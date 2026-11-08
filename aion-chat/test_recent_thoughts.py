@@ -49,9 +49,9 @@ class RecentThoughtsTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(recent_thoughts.time, "time", return_value=10000.0 + 4 * 86400):
             self.assertEqual("", await recent_thoughts.take_recent_thoughts_for_chat("aion"))
-        rows = await recent_thoughts.list_recent_thoughts("aion")
-        self.assertEqual(3, rows[0]["shown_count"])
-        self.assertEqual("resting", rows[0]["status"])
+            rows = await recent_thoughts.list_recent_thoughts("aion")
+            self.assertEqual(3, rows[0]["shown_count"])
+            self.assertEqual("resting", rows[0]["status"])
 
     async def test_archive_and_expire_do_not_delete_history(self):
         now = 10000.0
