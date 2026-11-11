@@ -233,7 +233,7 @@ class NasSyncTests(unittest.TestCase):
 
     def test_missing_credential_returns_failure_not_exception(self):
         with patch.object(backup_service, "load_webdav_credential", return_value=None):
-            ok, detail = backup_service.upload_to_nas(self.bundle, "AionsHome/chat-backups")
+            ok, detail = backup_service.upload_to_nas(self.bundle, "x")
         self.assertFalse(ok)
         self.assertIn("凭据", detail)
 
@@ -243,19 +243,57 @@ class NasSyncTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIsInstance(detail, str)
 
+    def test_endpoints_prefer_lan_over_tunnel(self):
+        """内网直连必须排在公网隧道前面 —— 隧道鉴权不稳。"""
+        endpoints = backup_service._nas_endpoints("https://example.ddnsto.com/docker/hemesdoc")
+        self.assertTrue(endpoints)
+        self.assertIn("192.168.3.162", endpoints[0])
+        self.assertNotIn("192.168.3.162", endpoints[1])
+
+    def test_lan_client_bypasses_system_proxy(self):
+        """内网端点不应走本机代理（Clash 对内网 WebDAV 转发不可靠）。"""
+        lan = backup_service.WebDavClient("http://192.168.3.162:5005/dav", "u", "p")
+        self.assertTrue(lan._is_lan())
+        tunnel = backup_service.WebDavClient("https://example.ddnsto.com/dav", "u", "p")
+        self.assertFalse(tunnel._is_lan())
+
     def test_credential_roundtrip_in_windows_credential_manager(self):
-        """凭据能写进 Windows 凭据管理器并读回来（读不到时静默跳过）。"""
-        ok = backup_service.save_webdav_credential(
-            "backup-test-user", "backup-test-pass", "http://example.invalid/dav"
-        )
-        if not ok:
-            self.skipTest("当前环境无法写入 Windows 凭据管理器")
-        cred = backup_service.load_webdav_credential()
-        self.assertIsNotNone(cred)
-        username, password, base = cred
-        self.assertEqual(username, "backup-test-user")
-        self.assertEqual(password, "backup-test-pass")
-        self.assertEqual(base, "http://example.invalid/dav")
+        """凭据能写进 Windows 凭据管理器并读回来。
+
+        必须用临时目标名 —— 直接写生产目标名会覆盖用户真实的 NAS 凭据。
+        """
+        import backup_service as module
+
+        temp_target = module.CRED_TARGET + "|test://roundtrip"
+        original = module.CRED_TARGET
+        module.CRED_TARGET = temp_target
+        try:
+            ok = module.save_webdav_credential(
+                "backup-test-user", "backup-test-pass", "http://example.invalid/dav"
+            )
+            if not ok:
+                self.skipTest("当前环境无法写入 Windows 凭据管理器")
+            cred = module.load_webdav_credential()
+            self.assertIsNotNone(cred)
+            username, password, base = cred
+            self.assertEqual(username, "backup-test-user")
+            self.assertEqual(password, "backup-test-pass")
+            self.assertEqual(base, "http://example.invalid/dav")
+        finally:
+            module.CRED_TARGET = original
+            self._delete_credential(temp_target)
+
+    @staticmethod
+    def _delete_credential(target: str) -> None:
+        """清理测试写入的凭据条目，避免残留污染真实凭据库。"""
+        try:
+            import win32cred  # type: ignore
+
+            for item in win32cred.CredEnumerate(None, 0):
+                if (item.get("TargetName") or "").startswith(target):
+                    win32cred.CredDelete(item["TargetName"], item["Type"])
+        except Exception:
+            pass
 
 
 class RestoreTests(unittest.TestCase):

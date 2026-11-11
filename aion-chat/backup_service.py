@@ -57,6 +57,11 @@ CRED_TARGET = "AionsHome:chat-backup:webdav"
 # UGOS 的 WebDAV 挂载点根目录不允许 MKCOL，只能在子目录里建，
 # 所以放在 vault 内部的独立目录里。
 REMOTE_DIR = "obvault-rebuild-20260812/AionsHome-Backups"
+# NAS 内网直连地址。公网 DDNSTO 隧道对同一 WebDAV 服务的鉴权不稳定
+# （曾出现"同一凭据、内网 207 / 公网 401"的差异），所以内网优先、隧道兜底。
+LAN_WEBDAV_BASE = "http://192.168.3.162:5005/docker/hemesdoc"
+# 隧道地址里的路径部分，内网地址复用同一路径
+REMOTE_PATH_PREFIX = "/docker/hemesdoc"
 # 默认保留策略：日备 14 天 + 周备 8 周 + 月备 6 个月
 KEEP_DAILY = 14
 KEEP_WEEKLY = 8
@@ -95,12 +100,12 @@ class SnapshotResult:
 def _split_target(target: str) -> tuple[str, str]:
     """把凭据目标名拆成 (用途, 基础地址)。
 
-    目标名形如 ``AionsHome:chat-backup:webdav|<基础地址>``。
-    cmdkey 不支持 Comment 字段，基础地址只能编码进目标名里。
+    目标名形如 ``<用途>|<基础地址>``。基础地址本身可能含 ``|`` 之外的字符，
+    所以按**最后一个** ``|`` 切分。
     """
     if "|" not in target:
         return target, ""
-    name, _, base = target.partition("|")
+    name, _, base = target.rpartition("|")
     return name, base.strip()
 
 
@@ -429,7 +434,7 @@ def prune_backups(backup_dir: Path | None = None, now: float | None = None) -> l
 class WebDavClient:
     """极简 WebDAV 客户端，只实现备份需要的 PUT / MKCOL / PROPFIND。"""
 
-    def __init__(self, base_url: str, username: str, password: str):
+    def __init__(self, base_url: str, username: str, password: str, use_proxy: bool | None = None):
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
@@ -437,6 +442,22 @@ class WebDavClient:
         # NAS 走 DDNSTO 自签证书，证书链无法校验；凭据是账号密码，不依赖 TLS 证书身份。
         self._context.check_hostname = False
         self._context.verify_mode = ssl.CERT_NONE
+        if use_proxy is None:
+            # 内网地址不走代理：本机代理（Clash）对内网 WebDAV 的转发不可靠，
+            # 而且备份是本机 -> NAS，走代理没有任何意义。
+            use_proxy = not self._is_lan()
+        self._opener = self._build_opener(use_proxy)
+
+    def _is_lan(self) -> bool:
+        return any(host in self.base_url for host in ("192.168.", "127.0.0.1", "localhost"))
+
+    def _build_opener(self, use_proxy: bool):
+        handlers = [urllib.request.HTTPSHandler(context=self._context)]
+        if use_proxy:
+            handlers.append(urllib.request.ProxyHandler())
+        else:
+            handlers.append(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(*handlers)
 
     def _auth_header(self) -> str:
         import base64
@@ -450,7 +471,7 @@ class WebDavClient:
         if depth:
             req.add_header("Depth", depth)
         try:
-            with urllib.request.urlopen(req, timeout=120, context=self._context) as resp:
+            with self._opener.open(req, timeout=120) as resp:
                 return resp.status, resp.read(2000)
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read(500)
@@ -492,6 +513,26 @@ class WebDavClient:
         return re.findall(r"<[a-zA-Z:]*:?href>([^<]+)</", body.decode("utf-8", "replace"))
 
 
+def _nas_endpoints(base_url: str | None) -> list[str]:
+    """列出可用的 NAS 端点，内网优先。
+
+    公网 DDNSTO 隧道对同一 WebDAV 服务的鉴权不稳定（实测同一凭据
+    内网 207 / 公网 401），所以内网直连优先，隧道只作兜底。
+    """
+    endpoints: list[str] = []
+    lan = LAN_WEBDAV_BASE
+    if lan and lan not in endpoints:
+        endpoints.append(lan)
+    if base_url:
+        tunnel = base_url.rstrip("/")
+        # 隧道地址自带路径前缀，内网地址的路径前缀一致时不再重复拼接
+        if tunnel.endswith(REMOTE_PATH_PREFIX):
+            tunnel = tunnel[: -len(REMOTE_PATH_PREFIX)]
+        if tunnel not in endpoints:
+            endpoints.append(tunnel)
+    return endpoints
+
+
 def upload_to_nas(
     bundle: Path,
     remote_dir: str,
@@ -503,27 +544,32 @@ def upload_to_nas(
 
     凭据优先取显式参数，其次取 Windows 凭据管理器。拿不到就返回失败原因，
     调用方不应因此中断本地备份。
+
+    依次尝试各端点（内网优先），任一成功即返回；全部失败则返回最后一个原因。
     """
     if base_url is None or username is None or password is None:
         cred = load_webdav_credential()
         if cred:
             username, password, base_url = cred
-    if not (base_url and username and password):
+    if not (username and password):
         return False, "缺少 NAS 凭据（Windows 凭据管理器无条目）"
 
-    client = WebDavClient(base_url, username, password)
-    if not client.ensure_dir(remote_dir):
-        return False, f"无法创建远端目录 {remote_dir}"
-
-    remote_path = f"{client.base_url}/{remote_dir.strip('/')}/{bundle.name}"
     try:
         content = bundle.read_bytes()
     except Exception as exc:  # noqa: BLE001
         return False, f"读取本地备份失败：{exc!r}"
 
-    if not client.put(remote_path, content):
-        return False, f"上传失败：{remote_path}"
-    return True, remote_path
+    last_error = ""
+    for endpoint in _nas_endpoints(base_url):
+        client = WebDavClient(endpoint, username, password)
+        if not client.ensure_dir(remote_dir):
+            last_error = f"无法创建远端目录 {remote_dir}（{endpoint}）"
+            continue
+        remote_path = f"{client.base_url}/{remote_dir.strip('/')}/{bundle.name}"
+        if client.put(remote_path, content):
+            return True, remote_path
+        last_error = f"上传失败：{remote_path}"
+    return False, last_error or "没有可用的 NAS 端点"
 
 
 # ── 定时任务 ──────────────────────────────────────
