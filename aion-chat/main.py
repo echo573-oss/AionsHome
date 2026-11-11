@@ -59,6 +59,7 @@ from routes import connor_browser as connor_browser_routes
 import post_sentinel
 import kitchen_sentinel
 import life_diary
+import backup_service
 from routes import life_diary as life_diary_routes
 from routes import kitchen as kitchen_routes
 from routes import voice as voice_routes
@@ -242,6 +243,8 @@ async def lifespan(app: FastAPI):
     compression_task = asyncio.create_task(auto_calendar_compression_loop())
     persona_evolution_task = asyncio.create_task(main_ai_persona_evolution_loop())
     connor_persona_evolution_task = asyncio.create_task(connor_persona_evolution_loop())
+    # 聊天数据每日自动备份（凌晨 3 点；NAS 同步失败不影响服务）
+    backup_task = asyncio.create_task(backup_service.backup_loop())
     idle_autonomy_mgr.start()
     board_patrol_mgr.start()
     ha_event_listener.start()

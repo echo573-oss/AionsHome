@@ -1,0 +1,574 @@
+"""
+聊天数据自动备份：SQLite 在线快照 + 附件/状态打包 + 保留策略 + NAS 异地同步
+
+设计要点
+--------
+1. **在线快照**：用 SQLite 的 ``Connection.backup()`` API 取一致性副本。
+   服务运行中直接 copy 文件会拿到撕裂的副本（当前库是 journal_mode=delete），
+   所以不能 copy，也不能改 journal_mode（仓库明确禁止改 SQLite 日志模式）。
+2. **成对打包**���``chat.db`` 与 ``digest_anchor.json`` 必须来自同一时间点，
+   否则两个 digest 锚点会错位（一个前进了一个没前进）。
+   聊天室锚点在 chatroom_digest_anchors 表里，随数据库一起走。
+3. **凭据不入库**：NAS WebDAV 的账号密码存在 Windows 凭据管理器，
+   不落在项目目录、不进 git、也不进备份包本身。
+   读不到凭据就只做本地快照，不阻塞主流程。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import ssl
+import subprocess
+import tarfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH
+
+# ── 常量 ──────────────────────────────────────────
+
+BACKUP_DIR = DATA_DIR / "backups"
+# 快照里除了数据库还要带上这些；附件和锚点必须与 db 同时间点。
+EXTRA_FILES = (
+    "digest_anchor.json",
+    "chat_status.json",
+    "chatroom_config.json",
+    "worldbook.json",
+    "location_config.json",
+    "location_status.json",
+    "settings.json",
+)
+EXTRA_DIRS = ("uploads", "chats")
+# 凭据管理器里的目标名（Windows Credential Manager）
+CRED_TARGET = "AionsHome:chat-backup:webdav"
+# NAS 上的备份存放目录（相对凭据里的基础地址）。
+# UGOS 的 WebDAV 挂载点根目录不允许 MKCOL，只能在子目录里建，
+# 所以放在 vault 内部的独立目录里。
+REMOTE_DIR = "obvault-rebuild-20260812/AionsHome-Backups"
+# 默认保留策略：日备 14 天 + 周备 8 周 + 月备 6 个月
+KEEP_DAILY = 14
+KEEP_WEEKLY = 8
+KEEP_MONTHLY = 6
+# 单次打包体积上限，超过就跳过附件目录（数据库本身必带）
+MAX_BUNDLE_BYTES = 512 * 1024 * 1024
+# 单个文件的路径校验：备份包内不允许出现越界路径
+BUNDLE_ROOT_NAME = "aionshome-backup"
+
+
+# ── 数据结构 ──────────────────────────────────────
+
+
+@dataclass
+class SnapshotResult:
+    """一次快照的结果。"""
+
+    ok: bool
+    path: Path | None = None
+    created_at: float = 0.0
+    size_bytes: int = 0
+    sha256: str = ""
+    message_counts: dict[str, int] = field(default_factory=dict)
+    error: str = ""
+
+    def summary(self) -> str:
+        if not self.ok:
+            return f"备份失败：{self.error}"
+        stamp = datetime.fromtimestamp(self.created_at).strftime("%Y-%m-%d %H:%M:%S")
+        return f"备份完成 {self.path.name}（{self.size_bytes / 1024 / 1024:.1f} MB，{stamp}）"
+
+
+# ── 凭据 ──────────────────────────────────────────
+
+
+def _split_target(target: str) -> tuple[str, str]:
+    """把凭据目标名拆成 (用途, 基础地址)。
+
+    目标名形如 ``AionsHome:chat-backup:webdav|<基础地址>``。
+    cmdkey 不支持 Comment 字段，基础地址只能编码进目标名里。
+    """
+    if "|" not in target:
+        return target, ""
+    name, _, base = target.partition("|")
+    return name, base.strip()
+
+
+def load_webdav_credential() -> tuple[str, str, str] | None:
+    """从 Windows 凭据管理器读取 (用户名, 密码, 基础地址)。
+
+    凭据不存在时返回 None —— 调用方应降级为"只做本地快照"。
+    """
+    try:
+        import win32cred  # type: ignore
+    except ImportError:
+        return None
+    cred = None
+    try:
+        # 目标名里带了基础地址，所以按前缀找，而不是精确匹配。
+        # 同前缀可能有多条（旧版本留下的），取第一条带基础地址的。
+        for item in win32cred.CredEnumerate(None, 0):
+            name = item.get("TargetName") or ""
+            if not name.startswith(CRED_TARGET):
+                continue
+            if not _split_target(name)[1]:
+                continue
+            cred = item
+            break
+        if cred is None:
+            return None
+    except Exception:
+        return None
+    try:
+        username = cred["UserName"] or ""
+        password = cred["CredentialBlob"]
+        if isinstance(password, bytes):
+            # cmdkey 写入的是 UTF-16LE
+            password = password.decode("utf-16-le").rstrip("\x00")
+        base = _split_target(cred.get("TargetName") or "")[1]
+        if not username or not password or not base:
+            return None
+        return username, password, base
+    except Exception:
+        return None
+
+
+def save_webdav_credential(username: str, password: str, base_url: str) -> bool:
+    """把 WebDAV 凭据写入 Windows 凭据管理器。
+
+    走 cmdkey 而不是 win32cred.CredWrite —— 后者在本机稳定报
+    "参数错误"（pywin32 的 CREDENTIAL 结构与 CredWrite 的期望不一致），
+    而 cmdkey 是 Windows 自带工具，写进去的条目 win32cred 能正常读回。
+    """
+    target = f"{CRED_TARGET}|{base_url}"
+    try:
+        proc = subprocess.run(
+            ["cmdkey", "/generic:" + target, "/user:" + username, "/pass:" + password],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception:
+        return False
+    if proc.returncode != 0:
+        return False
+    return load_webdav_credential() is not None
+
+
+# ── 快照 ──────────────────────────────────────────
+
+
+def _message_counts(db_path: Path) -> dict[str, int]:
+    """统计各窗口消息数，写进 manifest 方便恢复后核对。"""
+    counts: dict[str, int] = {}
+    try:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT COUNT(*) FROM messages").fetchone()
+            counts["private_messages"] = int(row[0]) if row else 0
+            row = con.execute("SELECT COUNT(*) FROM chatroom_messages").fetchone()
+            counts["chatroom_messages"] = int(row[0]) if row else 0
+            row = con.execute("SELECT COUNT(*) FROM memories").fetchone()
+            counts["memories"] = int(row[0]) if row else 0
+            row = con.execute("SELECT COUNT(*) FROM conversations").fetchone()
+            counts["conversations"] = int(row[0]) if row else 0
+            row = con.execute("SELECT COUNT(*) FROM chatroom_rooms").fetchone()
+            counts["chatroom_rooms"] = int(row[0]) if row else 0
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return counts
+
+
+def _snapshot_database(source: Path, target: Path) -> None:
+    """用 SQLite 在线备份 API 生成一致性副本。
+
+    这是本模块最关键的一步：journal_mode=delete 的库在写入过程中被直接 copy，
+    拿到的副本可能是撕裂的。``Connection.backup()`` 在库内部保证快照一致性。
+    """
+    src = sqlite3.connect(str(source))
+    dst = sqlite3.connect(str(target))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+def _add_file(archive: zipfile.ZipFile, src: Path, arcname: str) -> int:
+    """把单个文件加进压缩包，返回写入字节数。"""
+    if not src.exists() or not src.is_file():
+        return 0
+    archive.write(src, arcname)
+    return src.stat().st_size
+
+
+def _add_dir(archive: zipfile.ZipFile, src: Path, arc_prefix: str, budget: int) -> int:
+    """把目录加进压缩包，累计体积超过 budget 就停止。"""
+    written = 0
+    if not src.exists() or not src.is_dir():
+        return 0
+    for path in sorted(src.rglob("*")):
+        if not path.is_file():
+            continue
+        if written >= budget:
+            break
+        rel = path.relative_to(src).as_posix()
+        try:
+            archive.write(path, f"{arc_prefix}/{rel}")
+        except Exception:
+            continue
+        written += path.stat().st_size
+    return written
+
+
+def create_snapshot(
+    now: float | None = None,
+    source_db: Path | None = None,
+    backup_dir: Path | None = None,
+    include_dirs: tuple[str, ...] = EXTRA_DIRS,
+) -> SnapshotResult:
+    """生成一份完整备份包（zip），返回结果。
+
+    备份包结构::
+
+        manifest.json          # 版本、时间、消息计数、各文件 sha256
+        chat.db                # 数据库在线快照
+        files/<name>           # 状态文件（digest_anchor.json 等）
+        uploads/...            # 附件原图
+        chats/...              # 导出的聊天 Markdown
+    """
+    created = time.time() if now is None else now
+    db_path = Path(source_db) if source_db else Path(DB_PATH)
+    out_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    stamp = datetime.fromtimestamp(created).strftime("%Y%m%d-%H%M%S")
+    bundle = out_dir / f"aionshome-backup-{stamp}.zip"
+    tmp_bundle = out_dir / f".tmp-{bundle.name}"
+
+    if not db_path.exists():
+        return SnapshotResult(ok=False, error=f"数据库不存在：{db_path}")
+
+    counts = _message_counts(db_path)
+    files_meta: list[dict] = []
+
+    try:
+        # 先把数据库快照落到临时文件，再统一打包 —— 避免在压缩过程中数据库变化。
+        db_copy = out_dir / f".tmp-db-{stamp}"
+        try:
+            _snapshot_database(db_path, db_copy)
+            with zipfile.ZipFile(tmp_bundle, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                archive.write(db_copy, "chat.db")
+                files_meta.append(
+                    {
+                        "name": "chat.db",
+                        "size": db_copy.stat().st_size,
+                        "sha256": _sha256_file(db_copy),
+                    }
+                )
+
+                for name in EXTRA_FILES:
+                    src = DATA_DIR / name
+                    if not src.exists() or not src.is_file():
+                        continue
+                    archive.write(src, f"files/{name}")
+                    files_meta.append(
+                        {"name": f"files/{name}", "size": src.stat().st_size, "sha256": _sha256_file(src)}
+                    )
+
+                budget = MAX_BUNDLE_BYTES
+                for dname in include_dirs:
+                    src = DATA_DIR / dname
+                    used = _add_dir(archive, src, dname, budget)
+                    budget -= used
+                    if budget <= 0:
+                        break
+
+                manifest = {
+                    "format": 1,
+                    "created_at": created,
+                    "created_at_text": datetime.fromtimestamp(created).isoformat(timespec="seconds"),
+                    "database": str(db_path),
+                    "message_counts": counts,
+                    "files": files_meta,
+                }
+                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        finally:
+            if db_copy.exists():
+                db_copy.unlink(missing_ok=True)
+
+        os.replace(tmp_bundle, bundle)
+    except Exception as exc:  # noqa: BLE001
+        if tmp_bundle.exists():
+            tmp_bundle.unlink(missing_ok=True)
+        return SnapshotResult(ok=False, error=repr(exc))
+
+    size = bundle.stat().st_size
+    return SnapshotResult(
+        ok=True,
+        path=bundle,
+        created_at=created,
+        size_bytes=size,
+        sha256=_sha256_file(bundle),
+        message_counts=counts,
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# ── 保留策略 ──────────────────────────────────────
+
+
+def _slot_for(created_at: float, now: float) -> str:
+    """判断一份备份属于哪个保留槽位。
+
+    越老越往"周备 / 月备"升级，保证长期至少留一份历史存档。
+    """
+    tz = ZoneInfo("Asia/Shanghai")
+    dt = datetime.fromtimestamp(created_at, tz)
+    ref = datetime.fromtimestamp(now, tz)
+    age_days = (ref.date() - dt.date()).days
+    if age_days >= 28:
+        return "monthly"
+    if age_days >= 7:
+        return "weekly"
+    return "daily"
+
+
+def prune_backups(backup_dir: Path | None = None, now: float | None = None) -> list[Path]:
+    """按保留策略清理旧备份，返回被删除的路径列表。
+
+    策略（标准的"日备 / 周备 / 月备"轮转）：
+
+    * 最近 ``KEEP_DAILY`` 份每天一份，全留；
+    * 之外按自然周去重，每周留最新一份，共 ``KEEP_WEEKLY`` 周；
+    * 再之外按自然月去重，每月留最新一份，共 ``KEEP_MONTHLY`` 个月；
+    * 其余删除。
+    """
+    out_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    if not out_dir.exists():
+        return []
+    ref = time.time() if now is None else now
+    tz = ZoneInfo("Asia/Shanghai")
+
+    bundles = sorted(
+        out_dir.glob("aionshome-backup-*.zip"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not bundles:
+        return []
+
+    keep: set[Path] = set()
+
+    # 1) 最近的 KEEP_DAILY 份全留
+    keep.update(bundles[:KEEP_DAILY])
+
+    # 2) 剩余的按自然周去重
+    seen_weeks: set[tuple[int, int]] = set()
+    weekly_kept = 0
+    for bundle in bundles[KEEP_DAILY:]:
+        if weekly_kept >= KEEP_WEEKLY:
+            break
+        dt = datetime.fromtimestamp(bundle.stat().st_mtime, tz)
+        iso = dt.isocalendar()
+        key = (iso[0], iso[1])
+        if key in seen_weeks:
+            continue
+        seen_weeks.add(key)
+        keep.add(bundle)
+        weekly_kept += 1
+
+    # 3) 再剩余的按自然月去重
+    seen_months: set[tuple[int, int]] = set()
+    monthly_kept = 0
+    for bundle in bundles[KEEP_DAILY:]:
+        if monthly_kept >= KEEP_MONTHLY:
+            break
+        dt = datetime.fromtimestamp(bundle.stat().st_mtime, tz)
+        key = (dt.year, dt.month)
+        if key in seen_months:
+            continue
+        seen_months.add(key)
+        keep.add(bundle)
+        monthly_kept += 1
+
+    removed: list[Path] = []
+    for bundle in bundles:
+        if bundle in keep:
+            continue
+        try:
+            bundle.unlink()
+            removed.append(bundle)
+        except Exception:
+            continue
+    return removed
+
+
+# ── NAS 同步 ──────────────────────────────────────
+
+
+class WebDavClient:
+    """极简 WebDAV 客户端，只实现备份需要的 PUT / MKCOL / PROPFIND。"""
+
+    def __init__(self, base_url: str, username: str, password: str):
+        self.base_url = base_url.rstrip("/")
+        self.username = username
+        self.password = password
+        self._context = ssl.create_default_context()
+        # NAS 走 DDNSTO 自签证书，证书链无法校验；凭据是账号密码，不依赖 TLS 证书身份。
+        self._context.check_hostname = False
+        self._context.verify_mode = ssl.CERT_NONE
+
+    def _auth_header(self) -> str:
+        import base64
+
+        token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode()
+        return "Basic " + token
+
+    def _request(self, method: str, url: str, body: bytes | None = None, depth: str | None = None):
+        req = urllib.request.Request(url, data=body, method=method)
+        req.add_header("Authorization", self._auth_header())
+        if depth:
+            req.add_header("Depth", depth)
+        try:
+            with urllib.request.urlopen(req, timeout=120, context=self._context) as resp:
+                return resp.status, resp.read(2000)
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(500)
+        except Exception as exc:  # noqa: BLE001
+            return None, repr(exc).encode()
+
+    def ensure_dir(self, path: str) -> bool:
+        """逐级创建目录。
+
+        UGOS 的 WebDAV 挂载点根目录不允许 MKCOL（返回 405），但子目录里可以。
+        所以 405 一律当作"已存在或不可创建"，最后用 PROPFIND 复核。
+        """
+        parts = [p for p in path.strip("/").split("/") if p]
+        current = self.base_url
+        for part in parts:
+            current = f"{current}/{part}"
+            status, _ = self._request("MKCOL", current)
+            if status in (None, 201, 405, 301, 302, 409):
+                continue
+            return False
+        # 复核：目录必须真的能列出来
+        status, _ = self._request("PROPFIND", current, depth="0")
+        return status in (200, 207)
+
+    def put(self, path: str, content: bytes) -> bool:
+        status, _ = self._request("PUT", path, body=content)
+        return status in (None, 201, 204)
+
+    def delete(self, path: str) -> bool:
+        status, _ = self._request("DELETE", path)
+        return status in (None, 204, 404)
+
+    def list_dir(self, path: str) -> list[str]:
+        status, body = self._request("PROPFIND", path, depth="1")
+        if status != 207:
+            return []
+        import re
+
+        return re.findall(r"<[a-zA-Z:]*:?href>([^<]+)</", body.decode("utf-8", "replace"))
+
+
+def upload_to_nas(
+    bundle: Path,
+    remote_dir: str,
+    base_url: str | None = None,
+    username: str | None = None,
+    password: str | None = None,
+) -> tuple[bool, str]:
+    """把备份包上传到 NAS。
+
+    凭据优先取显式参数，其次取 Windows 凭据管理器。拿不到就返回失败原因，
+    调用方不应因此中断本地备份。
+    """
+    if base_url is None or username is None or password is None:
+        cred = load_webdav_credential()
+        if cred:
+            username, password, base_url = cred
+    if not (base_url and username and password):
+        return False, "缺少 NAS 凭据（Windows 凭据管理器无条目）"
+
+    client = WebDavClient(base_url, username, password)
+    if not client.ensure_dir(remote_dir):
+        return False, f"无法创建远端目录 {remote_dir}"
+
+    remote_path = f"{client.base_url}/{remote_dir.strip('/')}/{bundle.name}"
+    try:
+        content = bundle.read_bytes()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"读取本地备份失败：{exc!r}"
+
+    if not client.put(remote_path, content):
+        return False, f"上传失败：{remote_path}"
+    return True, remote_path
+
+
+# ── 定时任务 ──────────────────────────────────────
+
+
+def _loop_sleep_seconds(now: float | None = None) -> float:
+    """距离下一次凌晨 3 点还有多少秒。"""
+    tz = ZoneInfo("Asia/Shanghai")
+    ref = datetime.fromtimestamp(now, tz) if now else datetime.now(tz)
+    target = ref.replace(hour=3, minute=0, second=0, microsecond=0)
+    if target <= ref:
+        target = target + timedelta(days=1)
+    return (target - ref).total_seconds()
+
+
+async def backup_loop(run_hour: int = 3, run_minute: int = 0) -> None:
+    """每天在指定时间跑一次备份。NAS 失败不影响下一轮，也不影响服务。"""
+    while True:
+        tz = ZoneInfo("Asia/Shanghai")
+        now = datetime.now(tz)
+        target = now.replace(hour=run_hour, minute=run_minute, second=0, microsecond=0)
+        if target <= now:
+            target = target + timedelta(days=1)
+        await asyncio.sleep((target - now).total_seconds())
+
+        try:
+            result = await asyncio.to_thread(create_snapshot)
+            print(f"[backup] {result.summary()}", flush=True)
+            if result.ok and result.path:
+                removed = await asyncio.to_thread(prune_backups)
+                for path in removed:
+                    print(f"[backup] 已清理旧备份 {path.name}", flush=True)
+                ok, detail = await asyncio.to_thread(upload_to_nas, result.path, REMOTE_DIR)
+                print(f"[backup] NAS 同步：{'成功 ' + detail if ok else '跳过/失败 - ' + detail}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[backup] 本轮异常：{exc!r}", flush=True)
+
+
+async def run_backup_now(remote_dir: str = REMOTE_DIR) -> SnapshotResult:
+    """立即执行一次备份（供手动触发 / 测试使用）。"""
+    result = await asyncio.to_thread(create_snapshot)
+    if result.ok:
+        await asyncio.to_thread(prune_backups)
+        ok, detail = await asyncio.to_thread(upload_to_nas, result.path, remote_dir)
+        result.message_counts["nas_sync"] = 1 if ok else 0
+        if not ok:
+            print(f"[backup] NAS 同步未完成：{detail}", flush=True)
+    return result

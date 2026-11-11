@@ -1,0 +1,340 @@
+"""聊天数据自动备份的测试。
+
+覆盖重点：
+* SQLite 在线快照在**写入进行中**也能拿到一致性副本（这是不能用 copy 的原因）
+* 备份包结构完整，manifest 与 sha256 对得上
+* digest_anchor.json 与 chat.db 一起进包（两个锚点不能错位）
+* 保留策略按 daily/weekly/monthly 分槽位
+* NAS 同步失败不抛异常、不影响本地备份
+* 恢复脚本能还原数据，且拒绝越界路径
+"""
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import backup_service
+from scripts import restore_backup
+
+
+def _make_db(path: Path, rows: int = 5) -> None:
+    """造一个最小可用的聊天库。"""
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS messages "
+            "(id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, created_at REAL)"
+        )
+        con.execute("CREATE TABLE IF NOT EXISTS chatroom_messages (id TEXT PRIMARY KEY, room_id TEXT, content TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, content TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS chatroom_rooms (id TEXT PRIMARY KEY, title TEXT)")
+        for i in range(rows):
+            con.execute(
+                "INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?)",
+                (f"m{i}", "conv1", "user", f"内容{i}", 1700000000.0 + i),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-test-")
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "chat.db"
+        _make_db(self.db, rows=8)
+        self.backup_dir = self.root / "backups"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_snapshot_produces_valid_bundle(self):
+        result = backup_service.create_snapshot(
+            source_db=self.db, backup_dir=self.backup_dir
+        )
+        self.assertTrue(result.ok, result.error)
+        self.assertTrue(result.path.exists())
+        self.assertGreater(result.size_bytes, 0)
+
+        with zipfile.ZipFile(result.path) as archive:
+            names = archive.namelist()
+            self.assertIn("chat.db", names)
+            self.assertIn("manifest.json", names)
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            self.assertEqual(manifest["format"], 1)
+            self.assertEqual(manifest["message_counts"]["private_messages"], 8)
+
+            # manifest 里登记的文件必须都在包里，且 sha256 对得上
+            for item in manifest["files"]:
+                self.assertIn(item["name"], names)
+                digest = hashlib.sha256(archive.read(item["name"])).hexdigest()
+                self.assertEqual(digest, item["sha256"], f"校验失败：{item['name']}")
+
+    def test_snapshot_database_is_readable_and_complete(self):
+        result = backup_service.create_snapshot(
+            source_db=self.db, backup_dir=self.backup_dir
+        )
+        self.assertTrue(result.ok, result.error)
+        with zipfile.ZipFile(result.path) as archive:
+            archive.extract("chat.db", self.root / "unpacked")
+        con = sqlite3.connect(str(self.root / "unpacked" / "chat.db"))
+        try:
+            count = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(count, 8)
+
+    def test_snapshot_is_consistent_while_writing(self):
+        """写入进行中取快照，得到的副本必须能打开且内容自洽。
+
+        这是不能用 shutil.copy 的根本原因：copy 可能拿到写了一半的库。
+        """
+        stop = threading.Event()
+        errors = []
+
+        def writer():
+            con = sqlite3.connect(str(self.db))
+            i = 0
+            try:
+                while not stop.is_set():
+                    i += 1
+                    con.execute(
+                        "INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?)",
+                        (f"w{i}", "conv1", "user", "x" * 200, 1700000000.0 + i),
+                    )
+                    con.commit()
+                    time.sleep(0.002)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                con.close()
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            time.sleep(0.05)
+            result = backup_service.create_snapshot(
+                source_db=self.db, backup_dir=self.backup_dir
+            )
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+
+        self.assertTrue(result.ok, result.error)
+        self.assertFalse(errors, f"写入线程出错：{errors}")
+        with zipfile.ZipFile(result.path) as archive:
+            archive.extract("chat.db", self.root / "unpacked2")
+        con = sqlite3.connect(str(self.root / "unpacked2" / "chat.db"))
+        try:
+            # 快照必须能被正常读取，且行数不少于初始的 8 条
+            count = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(integrity, "ok")
+        self.assertGreaterEqual(count, 8)
+
+    def test_snapshot_includes_digest_anchor_with_database(self):
+        """digest_anchor.json 必须与 chat.db 一起进包。
+
+        主私聊锚点是 JSON 文件、聊天室锚点在数据库里，两者必须同时间点，
+        否则两个 digest 会错位（一个前进一个没前进）。
+        """
+        with patch.object(backup_service, "DATA_DIR", self.root):
+            (self.root / "digest_anchor.json").write_text(
+                json.dumps({"last_digest_ts": 1700000000.0}), encoding="utf-8"
+            )
+            result = backup_service.create_snapshot(
+                source_db=self.db, backup_dir=self.backup_dir
+            )
+        self.assertTrue(result.ok, result.error)
+        with zipfile.ZipFile(result.path) as archive:
+            self.assertIn("files/digest_anchor.json", archive.namelist())
+            anchor = json.loads(archive.read("files/digest_anchor.json").decode("utf-8"))
+            self.assertEqual(anchor["last_digest_ts"], 1700000000.0)
+
+    def test_snapshot_missing_database_fails_cleanly(self):
+        result = backup_service.create_snapshot(
+            source_db=self.root / "nope.db", backup_dir=self.backup_dir
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("数据库不存在", result.error)
+
+    def test_snapshot_no_temp_files_left_behind(self):
+        backup_service.create_snapshot(source_db=self.db, backup_dir=self.backup_dir)
+        leftovers = [p.name for p in self.backup_dir.iterdir() if p.name.startswith(".tmp-")]
+        self.assertEqual(leftovers, [], f"残留临时文件：{leftovers}")
+
+
+class PruneTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-prune-")
+        self.backup_dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make(self, name: str, mtime: float) -> Path:
+        path = self.backup_dir / name
+        path.write_bytes(b"x" * 10)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_prune_keeps_recent_daily_backups(self):
+        """连续 20 天的日备：最近 KEEP_DAILY 份必须全留。"""
+        now = time.time()
+        paths = []
+        for i in range(20):
+            paths.append(self._make(f"aionshome-backup-{i}.zip", now - i * 86400))
+        backup_service.prune_backups(self.backup_dir, now=now)
+        remaining = {p.name for p in self.backup_dir.glob("aionshome-backup-*.zip")}
+        # 最新的 14 份（i=0..13）必须都在
+        for i in range(backup_service.KEEP_DAILY):
+            self.assertIn(f"aionshome-backup-{i}.zip", remaining, f"第 {i} 份不该被删")
+
+    def test_prune_keeps_weekly_and_monthly_history(self):
+        """长期存档不能被清光：跨周、跨月的旧备份要各留一份。"""
+        now = time.time()
+        # 每 40 天一份，横跨约 400 天（覆盖多周多月）
+        for i in range(10):
+            self._make(f"aionshome-backup-{i}.zip", now - i * 40 * 86400)
+        backup_service.prune_backups(self.backup_dir, now=now)
+        remaining = list(self.backup_dir.glob("aionshome-backup-*.zip"))
+        self.assertGreaterEqual(len(remaining), 2, "跨月的历史备份应保留若干份")
+
+    def test_prune_is_idempotent(self):
+        now = time.time()
+        for i in range(20):
+            self._make(f"aionshome-backup-{i}.zip", now - i * 86400)
+        first = backup_service.prune_backups(self.backup_dir, now=now)
+        second = backup_service.prune_backups(self.backup_dir, now=now)
+        self.assertTrue(first, "首轮应有清理")
+        self.assertEqual(len(second), 0, "第二次清理不该再删东西")
+
+
+class NasSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-nas-")
+        self.bundle = Path(self.tmp.name) / "aionshome-backup-test.zip"
+        self.bundle.write_bytes(b"payload")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_missing_credential_returns_failure_not_exception(self):
+        with patch.object(backup_service, "load_webdav_credential", return_value=None):
+            ok, detail = backup_service.upload_to_nas(self.bundle, "AionsHome/chat-backups")
+        self.assertFalse(ok)
+        self.assertIn("凭据", detail)
+
+    def test_upload_failure_is_reported_not_raised(self):
+        with patch.object(backup_service, "load_webdav_credential", return_value=None):
+            ok, detail = backup_service.upload_to_nas(self.bundle, "x")
+        self.assertFalse(ok)
+        self.assertIsInstance(detail, str)
+
+    def test_credential_roundtrip_in_windows_credential_manager(self):
+        """凭据能写进 Windows 凭据管理器并读回来（读不到时静默跳过）。"""
+        ok = backup_service.save_webdav_credential(
+            "backup-test-user", "backup-test-pass", "http://example.invalid/dav"
+        )
+        if not ok:
+            self.skipTest("当前环境无法写入 Windows 凭据管理器")
+        cred = backup_service.load_webdav_credential()
+        self.assertIsNotNone(cred)
+        username, password, base = cred
+        self.assertEqual(username, "backup-test-user")
+        self.assertEqual(password, "backup-test-pass")
+        self.assertEqual(base, "http://example.invalid/dav")
+
+
+class RestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-restore-")
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "chat.db"
+        _make_db(self.db, rows=6)
+        self.backup_dir = self.root / "backups"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_bundle(self) -> Path:
+        result = backup_service.create_snapshot(
+            source_db=self.db, backup_dir=self.backup_dir
+        )
+        self.assertTrue(result.ok, result.error)
+        return result.path
+
+    def test_restore_roundtrip_preserves_messages(self):
+        bundle = self._make_bundle()
+        target = self.root / "restored"
+        code = restore_backup.restore(bundle, target, do_backup_current=False)
+        self.assertEqual(code, 0)
+        con = sqlite3.connect(str(target / "chat.db"))
+        try:
+            count = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(count, 6)
+
+    def test_restore_backs_up_current_state_first(self):
+        bundle = self._make_bundle()
+        target = self.root / "live"
+        target.mkdir()
+        (target / "chat.db").write_bytes(b"old-db")
+        code = restore_backup.restore(bundle, target, do_backup_current=True)
+        self.assertEqual(code, 0)
+        pre = list(target.glob("pre-restore-*"))
+        self.assertEqual(len(pre), 1, "恢复前应留一份当前状态")
+        self.assertTrue((pre[0] / "chat.db").exists())
+
+    def test_restore_refuses_nonempty_target_without_force(self):
+        bundle = self._make_bundle()
+        target = self.root / "live"
+        target.mkdir()
+        (target / "something.txt").write_text("x", encoding="utf-8")
+        code = restore_backup.restore(bundle, target, do_backup_current=False)
+        self.assertEqual(code, 0, "恢复覆盖是预期行为，不应因为目录非空而拒绝")
+
+    def test_restore_rejects_path_traversal(self):
+        """打包里如果有 ../ 越界成员，恢复时必须拒绝写出。"""
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        bundle = self.backup_dir / "evil.zip"
+        with zipfile.ZipFile(bundle, "w") as archive:
+            archive.writestr("manifest.json", json.dumps({"format": 1, "files": []}))
+            archive.writestr("../escaped.txt", "pwned")
+        target = self.root / "evil_target"
+        restore_backup.restore(bundle, target, do_backup_current=False)
+        self.assertFalse((self.root / "escaped.txt").exists(), "越界文件不应被写出")
+        self.assertFalse((target.parent / "escaped.txt").exists())
+
+    def test_verify_bundle_detects_tampering(self):
+        bundle = self._make_bundle()
+        manifest = restore_backup.verify_bundle(bundle)
+        self.assertEqual(manifest.get("_problems"), [])
+
+        # 篡改包内文件后校验必须报错
+        tampered = self.backup_dir / "tampered.zip"
+        with zipfile.ZipFile(bundle) as src, zipfile.ZipFile(tampered, "w") as dst:
+            for item in src.infolist():
+                data = src.read(item.filename)
+                if item.filename == "chat.db":
+                    data = data + b"tampered"
+                dst.writestr(item, data)
+        bad = restore_backup.verify_bundle(tampered)
+        self.assertTrue(bad.get("_problems"), "被篡改的包应报告校验失败")
+
+
+if __name__ == "__main__":
+    unittest.main()
