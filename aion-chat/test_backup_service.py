@@ -223,6 +223,23 @@ class PruneTests(unittest.TestCase):
         self.assertTrue(first, "首轮应有清理")
         self.assertEqual(len(second), 0, "第二次清理不该再删东西")
 
+    def test_select_keep_set_bounds_total(self):
+        """长期日备下保留份数必须有上限，不能无限增长。"""
+        now = time.time()
+        entries = [(f"aionshome-backup-{i}.zip", now - i * 86400) for i in range(730)]
+        keep = backup_service.select_keep_set(entries, now=now)
+        self.assertLessEqual(len(keep), backup_service.KEEP_DAILY + backup_service.KEEP_WEEKLY + backup_service.KEEP_MONTHLY)
+        self.assertGreater(len(keep), 0)
+
+    def test_select_keep_set_keeps_newest(self):
+        now = time.time()
+        entries = [(f"aionshome-backup-{i}.zip", now - i * 86400) for i in range(5)]
+        keep = backup_service.select_keep_set(entries, now=now)
+        self.assertIn("aionshome-backup-0.zip", keep)
+
+    def test_select_keep_set_empty(self):
+        self.assertEqual(backup_service.select_keep_set([], now=time.time()), set())
+
 
 class CatchupTests(unittest.TestCase):
     """关机 / 服务未运行时，错过预定时间点的补备份逻辑。"""
@@ -315,6 +332,44 @@ class NasSyncTests(unittest.TestCase):
         self.assertTrue(lan._is_lan())
         tunnel = backup_service.WebDavClient("https://example.ddnsto.com/dav", "u", "p")
         self.assertFalse(tunnel._is_lan())
+
+    def test_prune_nas_without_credential_is_safe(self):
+        """没有凭据时不能抛异常 —— 远端清理失败不该影响本地备份。"""
+        with patch.object(backup_service, "load_webdav_credential", return_value=None):
+            count, note = backup_service.prune_nas("AionsHome/chat-backups")
+        self.assertEqual(count, 0)
+        self.assertIn("凭据", note)
+
+    def test_prune_nas_deletes_excess_files(self):
+        """远端超过保留份数的要被删掉 —— 否则 NAS 会无限堆积。"""
+        now = time.time()
+        entries = [
+            (f"aionshome-backup-{i}.zip", now - i * 86400) for i in range(40)
+        ]
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.base_url = "http://fake/dav"
+
+            def ensure_dir(self, path):
+                return True
+
+            def list_files_with_mtime(self, path):
+                return entries
+
+            def delete(self, path):
+                name = path.split("/")[-1]
+                entries[:] = [e for e in entries if e[0] != name]
+                return True
+
+        with patch.object(backup_service, "WebDavClient", FakeClient), patch.object(
+            backup_service, "load_webdav_credential", return_value=("u", "p", "http://x")
+        ):
+            count, note = backup_service.prune_nas("dir", now=now)
+
+        self.assertGreater(count, 0, "超出的远端备份应被删除")
+        keep = backup_service.select_keep_set(entries, now=now)
+        self.assertEqual(len(entries), len(keep))
 
     def test_credential_roundtrip_in_windows_credential_manager(self):
         """凭据能写进 Windows 凭据管理器并读回来。

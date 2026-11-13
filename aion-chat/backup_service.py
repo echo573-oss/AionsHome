@@ -358,67 +358,80 @@ def _slot_for(created_at: float, now: float) -> str:
     return "daily"
 
 
-def prune_backups(backup_dir: Path | None = None, now: float | None = None) -> list[Path]:
-    """按保留策略清理旧备份，返回被删除的路径列表。
+def select_keep_set(
+    mtimes: list[tuple[str, float]],
+    now: float | None = None,
+    keep_daily: int = KEEP_DAILY,
+    keep_weekly: int = KEEP_WEEKLY,
+    keep_monthly: int = KEEP_MONTHLY,
+) -> set[str]:
+    """按保留策略挑出该留的文件名集合。
 
     策略（标准的"日备 / 周备 / 月备"轮转）：
 
-    * 最近 ``KEEP_DAILY`` 份每天一份，全留；
-    * 之外按自然周去重，每周留最新一份，共 ``KEEP_WEEKLY`` 周；
-    * 再之外按自然月去重，每月留最新一份，共 ``KEEP_MONTHLY`` 个月；
+    * 最近 ``keep_daily`` 份每天一份，全留；
+    * 之外按自然周去重，每周留最新一份，共 ``keep_weekly`` 周；
+    * 再之外按自然月去重，每月留最新一份，共 ``keep_monthly`` 个月；
     * 其余删除。
+
+    本地和 NAS 用同一套规则 —— 远端不清理的话，NAS 上会无限堆积。
     """
-    out_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
-    if not out_dir.exists():
-        return []
-    ref = time.time() if now is None else now
+    if not mtimes:
+        return set()
     tz = ZoneInfo("Asia/Shanghai")
+    ordered = sorted(mtimes, key=lambda item: item[1], reverse=True)
+    keep: set[str] = set()
 
-    bundles = sorted(
-        out_dir.glob("aionshome-backup-*.zip"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not bundles:
-        return []
-
-    keep: set[Path] = set()
-
-    # 1) 最近的 KEEP_DAILY 份全留
-    keep.update(bundles[:KEEP_DAILY])
+    # 1) 最近的 keep_daily 份全留
+    keep.update(name for name, _ in ordered[:keep_daily])
 
     # 2) 剩余的按自然周去重
     seen_weeks: set[tuple[int, int]] = set()
     weekly_kept = 0
-    for bundle in bundles[KEEP_DAILY:]:
-        if weekly_kept >= KEEP_WEEKLY:
+    for name, mtime in ordered[keep_daily:]:
+        if weekly_kept >= keep_weekly:
             break
-        dt = datetime.fromtimestamp(bundle.stat().st_mtime, tz)
-        iso = dt.isocalendar()
+        iso = datetime.fromtimestamp(mtime, tz).isocalendar()
         key = (iso[0], iso[1])
         if key in seen_weeks:
             continue
         seen_weeks.add(key)
-        keep.add(bundle)
+        keep.add(name)
         weekly_kept += 1
 
     # 3) 再剩余的按自然月去重
     seen_months: set[tuple[int, int]] = set()
     monthly_kept = 0
-    for bundle in bundles[KEEP_DAILY:]:
-        if monthly_kept >= KEEP_MONTHLY:
+    for name, mtime in ordered[keep_daily:]:
+        if monthly_kept >= keep_monthly:
             break
-        dt = datetime.fromtimestamp(bundle.stat().st_mtime, tz)
+        dt = datetime.fromtimestamp(mtime, tz)
         key = (dt.year, dt.month)
         if key in seen_months:
             continue
         seen_months.add(key)
-        keep.add(bundle)
+        keep.add(name)
         monthly_kept += 1
+
+    return keep
+
+
+def prune_backups(backup_dir: Path | None = None, now: float | None = None) -> list[Path]:
+    """按保留策略清理本地旧备份，返回被删除的路径列表。"""
+    out_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    if not out_dir.exists():
+        return []
+    ref = time.time() if now is None else now
+
+    bundles = list(out_dir.glob("aionshome-backup-*.zip"))
+    if not bundles:
+        return []
+    mtimes = [(p.name, p.stat().st_mtime) for p in bundles]
+    keep = select_keep_set(mtimes, now=ref)
 
     removed: list[Path] = []
     for bundle in bundles:
-        if bundle in keep:
+        if bundle.name in keep:
             continue
         try:
             bundle.unlink()
@@ -465,14 +478,21 @@ class WebDavClient:
         token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode()
         return "Basic " + token
 
-    def _request(self, method: str, url: str, body: bytes | None = None, depth: str | None = None):
+    def _request(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        depth: str | None = None,
+        max_bytes: int = 2000,
+    ):
         req = urllib.request.Request(url, data=body, method=method)
         req.add_header("Authorization", self._auth_header())
         if depth:
             req.add_header("Depth", depth)
         try:
             with self._opener.open(req, timeout=120) as resp:
-                return resp.status, resp.read(2000)
+                return resp.status, resp.read(max_bytes)
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read(500)
         except Exception as exc:  # noqa: BLE001
@@ -505,12 +525,46 @@ class WebDavClient:
         return status in (None, 204, 404)
 
     def list_dir(self, path: str) -> list[str]:
-        status, body = self._request("PROPFIND", path, depth="1")
+        status, body = self._request("PROPFIND", path, depth="1", max_bytes=200000)
         if status != 207:
             return []
         import re
 
         return re.findall(r"<[a-zA-Z:]*:?href>([^<]+)</", body.decode("utf-8", "replace"))
+
+    def list_files_with_mtime(self, path: str) -> list[tuple[str, float]]:
+        """列出目录下的文件及其修改时间 [(文件名, mtime)]。
+
+        WebDAV 的 PROPFIND 响应里有 ``<D:getlastmodified>``，
+        UGOS 返回 RFC 1123 格式（如 ``Fri, 13 Nov 2026 07:16:37 GMT``）。
+        """
+        status, body = self._request("PROPFIND", path, depth="1", max_bytes=500000)
+        if status != 207:
+            return []
+        import re
+        from email.utils import parsedate_to_datetime
+
+        text = body.decode("utf-8", "replace")
+        results: list[tuple[str, float]] = []
+        # 按 <D:response> 块拆开，逐块取 href 与 lastmodified
+        for block in re.findall(r"<[a-zA-Z:]*:?response[^>]*>(.*?)</[a-zA-Z:]*:?response>", text, re.S):
+            href = re.search(r"<[a-zA-Z:]*:?href>([^<]+)</", block)
+            if not href:
+                continue
+            name = href.group(1).rstrip("/").split("/")[-1]
+            if not name or "." not in name:
+                continue
+            modified = re.search(
+                r"<[a-zA-Z:]*:?getlastmodified>([^<]+)</", block, re.IGNORECASE
+            )
+            mtime = 0.0
+            if modified:
+                try:
+                    mtime = parsedate_to_datetime(modified.group(1)).timestamp()
+                except Exception:
+                    mtime = 0.0
+            results.append((name, mtime))
+        return results
 
 
 def _nas_endpoints(base_url: str | None) -> list[str]:
@@ -570,6 +624,50 @@ def upload_to_nas(
             return True, remote_path
         last_error = f"上传失败：{remote_path}"
     return False, last_error or "没有可用的 NAS 端点"
+
+
+def prune_nas(
+    remote_dir: str,
+    base_url: str | None = None,
+    username: str | None = None,
+    password: str | None = None,
+    now: float | None = None,
+) -> tuple[int, str]:
+    """按同一套保留策略清理 NAS 上的旧备份，返回 (删除数量, 说明)。
+
+    远端不清理的话，NAS 上会无限堆积 —— 本地清了、远端不清，等于白清。
+    """
+    if username is None or password is None:
+        cred = load_webdav_credential()
+        if cred:
+            username, password, base_url = cred
+    if not (username and password):
+        return 0, "缺少 NAS 凭据"
+
+    ref = time.time() if now is None else now
+    last_error = ""
+    for endpoint in _nas_endpoints(base_url):
+        client = WebDavClient(endpoint, username, password)
+        remote_path = f"{client.base_url}/{remote_dir.strip('/')}"
+        if not client.ensure_dir(remote_dir):
+            last_error = f"无法访问远端目录 {remote_dir}（{endpoint}）"
+            continue
+        entries = [
+            (name, mtime)
+            for name, mtime in client.list_files_with_mtime(remote_path)
+            if name.startswith("aionshome-backup-") and name.endswith(".zip")
+        ]
+        if not entries:
+            return 0, "远端暂无备份"
+        keep = select_keep_set(entries, now=ref)
+        removed = 0
+        for name, _ in entries:
+            if name in keep:
+                continue
+            if client.delete(f"{remote_path}/{name}"):
+                removed += 1
+        return removed, f"已清理 {removed} 份（共 {len(entries)} 份）"
+    return 0, last_error or "没有可用的 NAS 端点"
 
 
 # ── 定时任务 ──────────────────────────────────────
@@ -634,7 +732,7 @@ def needs_catchup(
 
 
 async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "") -> SnapshotResult:
-    """执行一次备份：本地快照 -> 清理旧档 -> 同步 NAS。"""
+    """执行一次备份：本地快照 -> 清理旧档 -> 同步 NAS -> 清理 NAS 旧档。"""
     label = f"[backup]{(' ' + reason) if reason else ''}"
     try:
         result = await asyncio.to_thread(create_snapshot)
@@ -642,10 +740,14 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "") -> Snap
         if result.ok and result.path:
             removed = await asyncio.to_thread(prune_backups)
             for path in removed:
-                print(f"[backup] 已清理旧备份 {path.name}", flush=True)
+                print(f"[backup] 已清理本地旧备份 {path.name}", flush=True)
             ok, detail = await asyncio.to_thread(upload_to_nas, result.path, remote_dir)
             print(f"{label} NAS 同步：{'成功 ' + detail if ok else '跳过/失败 - ' + detail}", flush=True)
             result.message_counts["nas_sync"] = 1 if ok else 0
+            # NAS 端同样按保留策略清理，否则远端会无限堆积
+            count, note = await asyncio.to_thread(prune_nas, remote_dir)
+            print(f"[backup] NAS 清理：{note}", flush=True)
+            result.message_counts["nas_pruned"] = count
         return result
     except Exception as exc:  # noqa: BLE001
         print(f"[backup] 本轮异常：{exc!r}", flush=True)
