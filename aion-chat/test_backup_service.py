@@ -18,8 +18,10 @@ import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import backup_service
 from scripts import restore_backup
@@ -220,6 +222,63 @@ class PruneTests(unittest.TestCase):
         second = backup_service.prune_backups(self.backup_dir, now=now)
         self.assertTrue(first, "首轮应有清理")
         self.assertEqual(len(second), 0, "第二次清理不该再删东西")
+
+
+class CatchupTests(unittest.TestCase):
+    """关机 / 服务未运行时，错过预定时间点的补备份逻辑。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-catchup-")
+        self.backup_dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make(self, name: str, mtime: float) -> Path:
+        path = self.backup_dir / name
+        path.write_bytes(b"x" * 10)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def _at(self, day_offset: int, hour: int) -> float:
+        """相对今天第 day_offset 天、hour 点的 Unix 时间戳。"""
+        tz = ZoneInfo("Asia/Shanghai")
+        today = datetime.now(tz).date()
+        target = datetime.combine(today + timedelta(days=day_offset), datetime.min.time(), tz)
+        return target.replace(hour=hour).timestamp()
+
+    def test_no_backup_at_all_needs_catchup(self):
+        self.assertTrue(backup_service.needs_catchup(backup_dir=self.backup_dir))
+
+    def test_todays_backup_does_not_need_catchup(self):
+        """今天已经备过 —— 不该重复备份。"""
+        self._make("aionshome-backup-today.zip", self._at(0, 3))
+        self.assertFalse(backup_service.needs_catchup(backup_dir=self.backup_dir))
+
+    def test_yesterdays_backup_does_not_need_catchup(self):
+        """昨天备过、今天还没到 3 点 —— 属于正常情况，不补。"""
+        self._make("aionshome-backup-yesterday.zip", self._at(-1, 3))
+        self.assertFalse(backup_service.needs_catchup(backup_dir=self.backup_dir))
+
+    def test_two_days_old_backup_needs_catchup(self):
+        """关机一整夜、隔天才开机 —— 必须补一份。"""
+        self._make("aionshome-backup-old.zip", self._at(-2, 3))
+        self.assertTrue(backup_service.needs_catchup(backup_dir=self.backup_dir))
+
+    def test_latest_snapshot_time_picks_newest(self):
+        now = time.time()
+        self._make("aionshome-backup-a.zip", now - 5000)
+        newest = self._make("aionshome-backup-b.zip", now - 100)
+        latest = backup_service.latest_snapshot_time(self.backup_dir)
+        self.assertAlmostEqual(latest, newest.stat().st_mtime, delta=2)
+
+    def test_latest_snapshot_time_empty_dir(self):
+        self.assertEqual(backup_service.latest_snapshot_time(self.backup_dir), 0.0)
+
+    def test_latest_snapshot_date(self):
+        self._make("aionshome-backup-today.zip", self._at(0, 3))
+        got = backup_service.latest_snapshot_date(self.backup_dir)
+        self.assertEqual(got, datetime.now(ZoneInfo("Asia/Shanghai")).date())
 
 
 class NasSyncTests(unittest.TestCase):

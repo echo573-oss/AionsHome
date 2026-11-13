@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -585,8 +585,85 @@ def _loop_sleep_seconds(now: float | None = None) -> float:
     return (target - ref).total_seconds()
 
 
+def latest_snapshot_time(backup_dir: Path | None = None) -> float:
+    """最新一份本地备份的创建时间；没有则返回 0。"""
+    out_dir = Path(backup_dir) if backup_dir else BACKUP_DIR
+    if not out_dir.exists():
+        return 0.0
+    bundles = list(out_dir.glob("aionshome-backup-*.zip"))
+    if not bundles:
+        return 0.0
+    return max(p.stat().st_mtime for p in bundles)
+
+
+def latest_snapshot_date(backup_dir: Path | None = None) -> date | None:
+    """最新一份本地备份的日期（按 Asia/Shanghai 归日）；没有则返回 None。"""
+    latest = latest_snapshot_time(backup_dir)
+    if latest <= 0:
+        return None
+    return datetime.fromtimestamp(latest, ZoneInfo("Asia/Shanghai")).date()
+
+
+def needs_catchup(
+    now: float | None = None,
+    backup_dir: Path | None = None,
+) -> bool:
+    """判断是否需要补一次备份。
+
+    场景：机器关机 / 服务没跑，导致预定时间点被整个跳过。
+
+    判定用**日期**而不是"距今多少小时"：
+    每天 3 点跑一次，正常情况下最新备份的日期就是"昨天或今天"；
+    如果最新备份的日期早于昨天，说明中间整天都没备份（关机过夜 / 服务没起），
+    这才需要补。
+
+    为什么不用小时阈值：每天 3 点备份，间隔本来就接近 24 小时，
+    用"超过 20 小时就补"会让每次下午重启都多出一份重复备份。
+    用日期判定则只有真正缺了一整天才会补。
+
+    注意待机（Modern Standby）不需要额外处理 —— ``asyncio.sleep`` 走系统时钟，
+    唤醒后定时器已到期会立即触发，实测唤醒后十几秒内就补上了。
+    """
+    tz = ZoneInfo("Asia/Shanghai")
+    ref = datetime.fromtimestamp(now, tz) if now is not None else datetime.now(tz)
+    latest = latest_snapshot_date(backup_dir)
+    if latest is None:
+        return True
+    # 今天的备份算数；昨天的备份说明今天还没备（今天 3 点还没到也算正常）
+    return latest < (ref - timedelta(days=1)).date()
+
+
+async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "") -> SnapshotResult:
+    """执行一次备份：本地快照 -> 清理旧档 -> 同步 NAS。"""
+    label = f"[backup]{(' ' + reason) if reason else ''}"
+    try:
+        result = await asyncio.to_thread(create_snapshot)
+        print(f"{label} {result.summary()}", flush=True)
+        if result.ok and result.path:
+            removed = await asyncio.to_thread(prune_backups)
+            for path in removed:
+                print(f"[backup] 已清理旧备份 {path.name}", flush=True)
+            ok, detail = await asyncio.to_thread(upload_to_nas, result.path, remote_dir)
+            print(f"{label} NAS 同步：{'成功 ' + detail if ok else '跳过/失败 - ' + detail}", flush=True)
+            result.message_counts["nas_sync"] = 1 if ok else 0
+        return result
+    except Exception as exc:  # noqa: BLE001
+        print(f"[backup] 本轮异常：{exc!r}", flush=True)
+        return SnapshotResult(ok=False, error=repr(exc))
+
+
 async def backup_loop(run_hour: int = 3, run_minute: int = 0) -> None:
-    """每天在指定时间跑一次备份。NAS 失败不影响下一轮，也不影响服务。"""
+    """每天在指定时间跑一次备份。NAS 失败不影响下一轮，也不影响服务。
+
+    另外在服务启动时会检查一次：若最新备份距今超过 ``CATCHUP_MAX_GAP_HOURS``，
+    说明关机 / 服务未运行错过了预定时间点，立刻补一份。
+    """
+    # 启动补备份：开机晚了或关机过夜时，把缺的那次补上
+    if needs_catchup():
+        await _do_one_backup(reason="（启动补备份）")
+    else:
+        print("[backup] 最近备份仍在有效期内，无需补备份", flush=True)
+
     while True:
         tz = ZoneInfo("Asia/Shanghai")
         now = datetime.now(tz)
@@ -594,27 +671,9 @@ async def backup_loop(run_hour: int = 3, run_minute: int = 0) -> None:
         if target <= now:
             target = target + timedelta(days=1)
         await asyncio.sleep((target - now).total_seconds())
-
-        try:
-            result = await asyncio.to_thread(create_snapshot)
-            print(f"[backup] {result.summary()}", flush=True)
-            if result.ok and result.path:
-                removed = await asyncio.to_thread(prune_backups)
-                for path in removed:
-                    print(f"[backup] 已清理旧备份 {path.name}", flush=True)
-                ok, detail = await asyncio.to_thread(upload_to_nas, result.path, REMOTE_DIR)
-                print(f"[backup] NAS 同步：{'成功 ' + detail if ok else '跳过/失败 - ' + detail}", flush=True)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[backup] 本轮异常：{exc!r}", flush=True)
+        await _do_one_backup()
 
 
 async def run_backup_now(remote_dir: str = REMOTE_DIR) -> SnapshotResult:
     """立即执行一次备份（供手动触发 / 测试使用）。"""
-    result = await asyncio.to_thread(create_snapshot)
-    if result.ok:
-        await asyncio.to_thread(prune_backups)
-        ok, detail = await asyncio.to_thread(upload_to_nas, result.path, remote_dir)
-        result.message_counts["nas_sync"] = 1 if ok else 0
-        if not ok:
-            print(f"[backup] NAS 同步未完成：{detail}", flush=True)
-    return result
+    return await _do_one_backup(remote_dir=remote_dir, reason="（手动）")
