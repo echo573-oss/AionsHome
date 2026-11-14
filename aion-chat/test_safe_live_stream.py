@@ -109,15 +109,28 @@ class SafeLiveStreamGuardTest(unittest.TestCase):
 
 
 class ConsumeSafeLiveStreamTest(unittest.IsolatedAsyncioTestCase):
-    async def test_normal_chat_is_capped_at_3000_but_theater_keeps_its_own_limit(self):
+    async def test_normal_chat_is_capped_at_5000_but_theater_keeps_its_own_limit(self):
         from stream_safety import THEATER_STREAM_POLICY
         visible = []
-        source = _Chunks(["哈" * 3000, "再来一句还想继续说"])
+        source = _Chunks(["哈" * 5000, "再来一句还想继续说"])
         result = await consume_safe_live_stream(source, visible.append)
         self.assertEqual(result.stop_reason, "length")
-        self.assertEqual(len("".join(visible)), 3000)
+        self.assertEqual(result.notice, "回复达到 5000 字符上限，已停止生成。")
+        self.assertEqual(len("".join(visible)), 5000)
         self.assertTrue(source.closed)
-        self.assertGreater(THEATER_STREAM_POLICY.max_chars, 3000)
+        self.assertGreater(THEATER_STREAM_POLICY.max_chars, 5000)
+
+    async def test_long_visible_reply_with_hidden_command_stays_within_raw_budget(self):
+        body = "".join(f"第{i:03d}步：核对当前执行细节与前置条件说明。\n" for i in range(200))  # 4600 chars
+        command = "[MEMORY:" + "m" * 1600 + "]"
+        source = _Chunks([body[:2500], body[2500:] + command + "结尾。"])
+        visible = []
+
+        result = await consume_safe_live_stream(source, visible.append)
+
+        self.assertIsNone(result.stop_reason)
+        self.assertIn(command, result.committed_text)
+        self.assertEqual("".join(visible), body + "结尾。")
 
     async def test_laughter_emoji_and_normal_short_repetitions_are_allowed(self):
         samples = ["哈哈哈哈哈哈哈哈哈哈哈哈！😂😂😂", "好呀好呀！" * 10,

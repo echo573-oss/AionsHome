@@ -75,7 +75,11 @@ from stream_safety import (
     StreamSafetyResult,
     consume_safe_stream,
 )
-from safe_live_stream import consume_safe_live_stream, KnownCommandStreamFilter
+from safe_live_stream import (
+    SAFE_LIVE_MAX_VISIBLE_CHARS,
+    consume_safe_live_stream,
+    KnownCommandStreamFilter,
+)
 from expressive_voice_markup import VOICE_SPAN
 from realtime_stream_transport import consume_realtime_transport
 from band_commands import process_band_vibration, with_band_vibration_attachment
@@ -338,7 +342,7 @@ def _chatroom_reply_failure_text(sender: str, reason: str | None = None) -> str:
     if not detail or lowered in {"empty", "empty_response", "no_content"}:
         return f"{label} 本次没有成功返回回复，请重试。"
     detail = {"transport": "连接中断", "quality": "返回内容异常，回复已停止",
-              "length": "回复达到 3000 字符上限", "repetition": "检测到持续重复，回复已停止"}.get(lowered, detail)
+              "length": f"回复达到 {SAFE_LIVE_MAX_VISIBLE_CHARS} 字符上限", "repetition": "检测到持续重复，回复已停止"}.get(lowered, detail)
     return f"{label} 本次回复失败：{detail}"
 
 

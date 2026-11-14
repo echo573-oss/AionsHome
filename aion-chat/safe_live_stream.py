@@ -17,8 +17,8 @@ SAFE_LIVE_QUARANTINE_CHARS = 16
 SAFE_LIVE_MAX_PENDING_COMMAND_CHARS = 512
 SAFE_LIVE_MAX_LONG_COMMAND_CHARS = 4_096
 # Control blocks (e.g. song lyrics) retain their existing separate budget.
-SAFE_LIVE_MAX_CHARS = 6_000
-SAFE_LIVE_MAX_VISIBLE_CHARS = 3_000
+SAFE_LIVE_MAX_CHARS = 10_000
+SAFE_LIVE_MAX_VISIBLE_CHARS = 5_000
 SAFE_LIVE_TOTAL_TIMEOUT = 900.0
 SAFE_LIVE_IDLE_TIMEOUT = 300.0
 
@@ -46,7 +46,7 @@ _BASE64_TOKEN = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{320,}={0,2}(?![A-Za
 # Laughter, emoji, and a few repeated sentences are normal conversation.
 _PARAGRAPH_LOOP = re.compile(r"(.{32,200}?)\1{5,}", re.DOTALL)
 _STOP_NOTICES = {
-    "length": "回复达到 3000 字符上限，已停止生成。",
+    "length": f"回复达到 {SAFE_LIVE_MAX_VISIBLE_CHARS} 字符上限，已停止生成。",
     "repetition": "检测到持续重复，已停止生成。",
     "quality": "回复内容异常，已停止生成。",
     "transport": "回复连接中断，可重试。",

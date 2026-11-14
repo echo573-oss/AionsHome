@@ -363,6 +363,10 @@ class ChatroomStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
                 _chatroom_reply_failure_text("aion", "connection reset"),
                 "测试角色 本次回复失败：connection reset",
             )
+            self.assertEqual(
+                _chatroom_reply_failure_text("aion", "length"),
+                "测试角色 本次回复失败：回复达到 5000 字符上限",
+            )
 
     async def test_failure_notice_is_persisted_without_tts_and_sent_to_client(self):
         queue = asyncio.Queue()
