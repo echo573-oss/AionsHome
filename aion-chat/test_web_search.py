@@ -9,6 +9,7 @@ from web_search import (
     clean_web_command_text,
     format_tavily_context,
     format_web_system_message,
+    parse_web_extract_command,
     parse_web_search_command,
     run_web_commands,
 )
@@ -64,10 +65,30 @@ class WebSearchOptionParsingTests(unittest.TestCase):
         self.assertEqual(options, {"topic": "news"})
 
     def test_system_message_hides_option_syntax_from_users(self):
-        message = format_web_system_message("小岚", ["AI新闻|topic=news"], [])
+        message = format_web_system_message(
+            "小岚",
+            ["AI新闻|topic=news"],
+            ["https://example.com/weather|depth=advanced"],
+        )
 
         self.assertIn("搜索「AI新闻」", message)
+        self.assertIn("读取网页「https://example.com/weather」", message)
         self.assertNotIn("topic=news", message)
+        self.assertNotIn("depth=advanced", message)
+
+    def test_extract_option_parsing_supports_advanced_and_query(self):
+        self.assertEqual(
+            parse_web_extract_command("https://example.com/a"),
+            ("https://example.com/a", {}),
+        )
+        self.assertEqual(
+            parse_web_extract_command("https://example.com/a|depth=advanced|query=实时温度"),
+            ("https://example.com/a", {"extract_depth": "advanced", "query": "实时温度"}),
+        )
+        self.assertEqual(
+            parse_web_extract_command("https://example.com/a｜advanced|depth=invalid"),
+            ("https://example.com/a", {"extract_depth": "advanced"}),
+        )
 
 
 class TavilySearchRequestTests(unittest.IsolatedAsyncioTestCase):
@@ -83,11 +104,10 @@ class TavilySearchRequestTests(unittest.IsolatedAsyncioTestCase):
             await run_web_commands(["AI新闻"], [])
 
         self.assertTrue(captured["auto_parameters"])
+        self.assertEqual(captured["search_depth"], "advanced")
         self.assertTrue(captured["include_answer"])
         self.assertFalse(captured["include_raw_content"])
         self.assertTrue(captured["include_usage"])
-        # search_depth 不写死，交给 auto_parameters 按查询意图判断。
-        self.assertNotIn("search_depth", captured)
 
     async def test_options_are_forwarded_to_the_request(self):
         captured = {}
@@ -166,6 +186,47 @@ class TavilySearchRequestTests(unittest.IsolatedAsyncioTestCase):
             clean_web_command_text("我去查一下[WEB_SEARCH:今天北京天气|fresh]等我。"),
             "我去查一下等我。",
         )
+
+    async def test_extract_defaults_to_advanced_and_forwards_options(self):
+        calls = []
+
+        async def fake_post(url, key, payload, *, timeout):
+            calls.append((url, dict(payload)))
+            return {"results": [{"url": payload["urls"][0], "raw_content": "ok"}]}
+
+        with patch("web_search.tavily_api_key", return_value="tvly-test"), \
+             patch("web_search._post_tavily", new=fake_post):
+            await run_web_commands(
+                [],
+                [
+                    "https://example.com/default",
+                    "https://example.com/basic|depth=basic|query=实时温度",
+                ],
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1]["extract_depth"], "advanced")
+        self.assertNotIn("query", calls[0][1])
+        self.assertEqual(calls[1][1]["extract_depth"], "basic")
+        self.assertEqual(calls[1][1]["query"], "实时温度")
+        self.assertEqual(calls[1][1]["chunks_per_source"], 3)
+
+    async def test_extract_advanced_capacity_rejection_retries_basic(self):
+        calls = []
+
+        async def fake_post(url, key, payload, *, timeout):
+            calls.append(dict(payload))
+            if payload.get("extract_depth") == "advanced":
+                raise TavilyError("Tavily 请求失败 [434]: 容量已满")
+            return {"results": [{"url": payload["urls"][0], "raw_content": "fallback"}]}
+
+        with patch("web_search.tavily_api_key", return_value="tvly-test"), \
+             patch("web_search._post_tavily", new=fake_post):
+            await run_web_commands([], ["https://example.com/spa|advanced"])
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["extract_depth"], "advanced")
+        self.assertEqual(calls[1]["extract_depth"], "basic")
 
 
 class TavilyContextFormattingTests(unittest.TestCase):

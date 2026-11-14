@@ -31,6 +31,7 @@ _MAX_EXTRACT_URLS = 3
 _TAVILY_TOPICS = {"general", "news", "finance"}
 _TAVILY_TIME_RANGES = {"day", "week", "month", "year"}
 _TAVILY_SEARCH_DEPTHS = {"basic", "advanced", "fast", "ultra-fast"}
+_TAVILY_EXTRACT_DEPTHS = {"basic", "advanced"}
 
 
 class TavilyError(RuntimeError):
@@ -80,6 +81,29 @@ def parse_web_search_command(raw: str) -> tuple[str, dict[str, Any]]:
         elif key == "depth" and value.lower() in _TAVILY_SEARCH_DEPTHS:
             options["search_depth"] = value.lower()
     return query, options
+
+
+def parse_web_extract_command(raw: str) -> tuple[str, dict[str, Any]]:
+    """拆出 [WEB_EXTRACT:URL|选项] 里的网址和 Tavily Extract 参数。"""
+    text = (raw or "").strip()
+    if not text:
+        return "", {}
+    parts = [part.strip() for part in WEB_SEARCH_OPTION_SEPARATOR.split(text)]
+    url = parts[0]
+    options: dict[str, Any] = {}
+    for option in parts[1:]:
+        if not option:
+            continue
+        key, sep, value = option.partition("=")
+        key = key.strip().lower()
+        value = value.strip()
+        if key == "advanced" and not sep:
+            options["extract_depth"] = "advanced"
+        elif key == "depth" and value.lower() in _TAVILY_EXTRACT_DEPTHS:
+            options["extract_depth"] = value.lower()
+        elif key == "query" and value:
+            options["query"] = value
+    return url, options
 
 
 def clean_web_command_text(text: str) -> str:
@@ -144,7 +168,8 @@ def format_web_system_message(actor_name: str, searches: list[str], extracts: li
         query, _ = parse_web_search_command(raw)
         if query.strip():
             parts.append(f"搜索「{query.strip()}」")
-    for url in extracts[:_MAX_EXTRACT_URLS]:
+    for raw in extracts[:_MAX_EXTRACT_URLS]:
+        url, _ = parse_web_extract_command(raw)
         if url.strip():
             parts.append(f"读取网页「{url.strip()}」")
     action = "、".join(parts) if parts else "联网查询"
@@ -166,15 +191,15 @@ async def tavily_search(
         raise TavilyError("未配置 Tavily API key")
     payload = {
         "query": query,
-        # 让 Tavily 按查询意图自动配置 topic / time_range 等参数；显式传入的选项优先。
+        # 让 Tavily 按查询意图自动配置 topic / time_range 等参数；默认使用 advanced 深度，显式传入的选项优先。
         "auto_parameters": True,
+        "search_depth": "advanced",
         "max_results": max(1, min(8, int(max_results or 5))),
         "include_answer": True,
         "include_raw_content": False,
         "include_images": False,
         "include_usage": True,
     }
-    # search_depth 不写死：auto_parameters 会按查询意图自动选择，需要精确控制时由选项显式指定。
     payload.update(options or {})
     try:
         return await _post_tavily(TAVILY_SEARCH_URL, key, payload, timeout=timeout)
@@ -187,16 +212,25 @@ async def tavily_search(
         return await _post_tavily(TAVILY_SEARCH_URL, key, retry, timeout=timeout)
 
 
-async def tavily_extract(url: str, *, query: str = "", timeout: float = 30.0) -> dict[str, Any]:
+async def tavily_extract(
+    url: str,
+    *,
+    query: str = "",
+    extract_depth: str = "advanced",
+    timeout: float = 30.0,
+) -> dict[str, Any]:
     url = url.strip()
     if not url:
         raise TavilyError("网页地址为空")
     key = tavily_api_key()
     if not key:
         raise TavilyError("未配置 Tavily API key")
+    depth = extract_depth.strip().lower() if isinstance(extract_depth, str) else "advanced"
+    if depth not in _TAVILY_EXTRACT_DEPTHS:
+        depth = "advanced"
     payload: dict[str, Any] = {
         "urls": [url],
-        "extract_depth": "basic",
+        "extract_depth": depth,
         "format": "markdown",
         "include_images": False,
         "include_usage": True,
@@ -205,7 +239,13 @@ async def tavily_extract(url: str, *, query: str = "", timeout: float = 30.0) ->
     if query.strip():
         payload["query"] = query.strip()
         payload["chunks_per_source"] = 3
-    return await _post_tavily(TAVILY_EXTRACT_URL, key, payload, timeout=timeout + 5)
+    try:
+        return await _post_tavily(TAVILY_EXTRACT_URL, key, payload, timeout=timeout + 5)
+    except TavilyError as error:
+        if depth != "advanced" or "[434]" not in str(error):
+            raise
+        retry = dict(payload, extract_depth="basic")
+        return await _post_tavily(TAVILY_EXTRACT_URL, key, retry, timeout=timeout + 5)
 
 
 async def run_web_commands(searches: list[str], extracts: list[str]) -> list[str]:
@@ -216,8 +256,15 @@ async def run_web_commands(searches: list[str], extracts: list[str]) -> list[str
             continue
         payload = await tavily_search(query, options=options)
         contexts.append(format_tavily_context(payload, kind="search"))
-    for url in [item.strip() for item in extracts if item.strip()][:_MAX_EXTRACT_URLS]:
-        payload = await tavily_extract(url)
+    for raw in [item.strip() for item in extracts if item.strip()][:_MAX_EXTRACT_URLS]:
+        url, options = parse_web_extract_command(raw)
+        if not url:
+            continue
+        payload = await tavily_extract(
+            url,
+            query=options.get("query", ""),
+            extract_depth=options.get("extract_depth", "advanced"),
+        )
         contexts.append(format_tavily_context(payload, kind="extract", max_chars_per_item=1200))
     return contexts
 

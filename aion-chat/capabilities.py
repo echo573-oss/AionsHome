@@ -709,9 +709,9 @@ async def build_capability_prompt_items(
             "选项可省略，系统会自己按查询意图判断；需要明确限定时再写："
             "topic=news 或 general 或 finance（内容类型），time_range=day 或 week 或 month 或 year（只看这段时间内发布的），"
             "fresh（强制实时抓取，适合天气、价格、比分这类随时更新的页面），"
-            "depth=advanced 或 basic 或 fast 或 ultra-fast（要更全的资料时用 advanced，会多花一次额度）。"
+            "depth=advanced 或 basic 或 fast 或 ultra-fast（默认已用 advanced，需要极速返回时可用 fast/basic）。"
             "多个选项之间用 | 分隔，例如：[WEB_SEARCH:今天北京天气|fresh]。"
-            "如果用户给的是具体网址并要求你看看网页内容，使用 [WEB_EXTRACT:完整URL]。"
+            "如果用户给的是具体网址并要求你看看网页内容，使用 [WEB_EXTRACT:完整URL]（默认已用 advanced 支持动态渲染，也可加 |depth=basic）。"
             "简单的常识问题，不需要联网搜索。"
         )
 
