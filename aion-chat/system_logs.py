@@ -12,14 +12,29 @@ from functools import wraps
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from config import BASE_DIR, DB_PATH
 
 LOG_DB_PATH = DB_PATH.with_name("system_logs.db")
 LIMIT = 100          # 每个分组各自保留的日志条数（私聊一组，每个聊天室房间各一组）
 log = logging.getLogger(__name__)
 _active_call = ContextVar("system_log_call", default=None)
+_UNSET = object()
+_active_room_id: ContextVar = ContextVar("system_log_room_id", default=_UNSET)
+_PRIVATE_ROOM_SQL = "(room IS NULL OR room = '')"
+_CHATROOM_ROOM_SQL = "(room IS NOT NULL AND room != '')"
 router = APIRouter()
+
+
+@contextmanager
+def room_log_context(room_id: str | None):
+    """显式绑定（或用 None 清除）当前协程树的聊天室 room_id 归属。"""
+    normalized = str(room_id).strip() if room_id else None
+    token = _active_room_id.set(normalized or None)
+    try:
+        yield
+    finally:
+        _active_room_id.reset(token)
 
 
 @contextmanager
@@ -50,10 +65,11 @@ def _ensure_room_column(db):
 
 
 def save_log(entry):
+    room = entry.get("room_id") or None
     with _connect() as db:
         db.execute("INSERT OR REPLACE INTO logs (id, started, payload, room) VALUES (?, ?, ?, ?)",
                    (entry["log_id"], entry["started_at"], json.dumps(entry, ensure_ascii=False, default=str),
-                    entry.get("room_id")))
+                    room))
         # 按 room 分组裁剪：私聊（room 为空）一组，每个聊天室房间各一组，
         # 每组各自保留最近 LIMIT 条，互不挤占。
         db.execute(
@@ -65,22 +81,63 @@ def save_log(entry):
             "  ) WHERE rn <= ?)", (LIMIT,))
 
 
+def _normalize_scope(scope: str | None) -> str | None:
+    value = (scope or "").strip().lower()
+    if not value:
+        return None
+    if value not in ("private", "chatroom"):
+        raise HTTPException(400, "scope 仅支持 private 或 chatroom")
+    return value
+
+
 @router.get("/api/system-logs")
-def list_logs(room_id: str | None = None):
-    """带 room_id 时返回该房间最近 LIMIT 条；不带时返回全局最近 LIMIT 条。"""
+def list_logs(room_id: str | None = None, scope: str | None = None):
+    """按房间或范围返回最近 LIMIT 条系统日志：
+    - 带非空 room_id：返回该聊天室房间最近 LIMIT 条
+    - scope='private' 或 room_id=''：仅返回主私聊与非聊天室系统日志
+    - scope='chatroom'：仅返回聊天室日志
+    - 都不传：保持向后兼容，返回全局最近 LIMIT 条
+    """
+    scope_norm = _normalize_scope(scope)
     with _connect() as db:
-        if room_id is None:
-            rows = db.execute("SELECT payload FROM logs ORDER BY started DESC LIMIT ?", (LIMIT,))
-        else:
+        if room_id:
+            if scope_norm == "private":
+                return []
             rows = db.execute("SELECT payload FROM logs WHERE room=? "
                               "ORDER BY started DESC LIMIT ?", (room_id, LIMIT))
+        elif scope_norm == "private" or room_id == "":
+            rows = db.execute(f"SELECT payload FROM logs WHERE {_PRIVATE_ROOM_SQL} "
+                              "ORDER BY started DESC LIMIT ?", (LIMIT,))
+        elif scope_norm == "chatroom":
+            rows = db.execute(f"SELECT payload FROM logs WHERE {_CHATROOM_ROOM_SQL} "
+                              "ORDER BY started DESC LIMIT ?", (LIMIT,))
+        else:
+            rows = db.execute("SELECT payload FROM logs ORDER BY started DESC LIMIT ?", (LIMIT,))
         return [json.loads(row[0]) for row in rows]
 
 
 @router.delete("/api/system-logs")
-def clear_logs(room_id: str | None = None):
+def clear_logs(room_id: str | None = None, scope: str | None = None):
+    scope_norm = _normalize_scope(scope)
     with _connect() as db:
-        db.execute("DELETE FROM logs WHERE (? IS NULL OR json_extract(payload,'$.room_id')=?)", (room_id, room_id))
+        if room_id:
+            if scope_norm != "private":
+                db.execute(
+                    "DELETE FROM logs WHERE room=? OR json_extract(payload,'$.room_id')=?",
+                    (room_id, room_id),
+                )
+        elif scope_norm == "private" or room_id == "":
+            db.execute(
+                f"DELETE FROM logs WHERE {_PRIVATE_ROOM_SQL} "
+                "AND (json_extract(payload,'$.room_id') IS NULL OR json_extract(payload,'$.room_id') = '')"
+            )
+        elif scope_norm == "chatroom":
+            db.execute(
+                f"DELETE FROM logs WHERE {_CHATROOM_ROOM_SQL} "
+                "OR (json_extract(payload,'$.room_id') IS NOT NULL AND json_extract(payload,'$.room_id') != '')"
+            )
+        else:
+            db.execute("DELETE FROM logs")
     return {"ok": True}
 
 
@@ -100,8 +157,9 @@ def enrich_debug(data):
             entry["usage"] = saved["usage"]
         if "model" in saved:
             entry["model"] = saved["model"]
+        room = entry.get("room_id") or None
         db.execute("UPDATE logs SET payload = ?, room = ? WHERE id = ?",
-                   (json.dumps(entry, ensure_ascii=False, default=str), entry.get("room_id"), log_id))
+                   (json.dumps(entry, ensure_ascii=False, default=str), room, log_id))
     return entry
 
 
@@ -218,10 +276,15 @@ def logged_ai_call(provider, *, model=None):
             if model is not None:
                 entry["model"] = model() if callable(model) else model
             meta = bound.arguments.get("meta")
-            from generation_control import current_generation
-            generation = current_generation()
-            if generation and generation.surface == "chatroom":
-                entry["room_id"] = generation.target
+            room_ctx = _active_room_id.get()
+            if room_ctx is not _UNSET:
+                if room_ctx:
+                    entry["room_id"] = room_ctx
+            else:
+                from generation_control import current_generation
+                generation = current_generation()
+                if generation and generation.surface == "chatroom" and generation.target:
+                    entry["room_id"] = generation.target
             if "meta" in signature.parameters:
                 if meta is None:
                     meta = {}

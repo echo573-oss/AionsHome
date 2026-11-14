@@ -13,6 +13,7 @@ from config import (
 )
 from database import get_db
 from ws import manager
+from system_logs import room_log_context
 
 # ── 文件路径 ──────────────────────────────────────
 LOCATION_CONFIG_PATH = DATA_DIR / "location_config.json"
@@ -943,6 +944,7 @@ async def _call_core_location(
     from web_search import WebCommandStreamFilter
     target = schedule_mgr._resolve_target({"origin": "aion"})
     is_chatroom = target["type"] == "chatroom"
+    target_room_id = (target.get("room_id") or None) if is_chatroom else None
     if is_chatroom:
         try:
             from chatroom import load_chatroom_config
@@ -1023,24 +1025,25 @@ async def _call_core_location(
                 continue
             yield chunk
 
-    stream_result = await _consume_background_stream(
-        content_stream(),
-        loc_command_filter,
-        loc_tts,
-    )
-    full_text = stream_result.committed_text
-    safety_notice = stream_result.notice
+    with room_log_context(target_room_id):
+        stream_result = await _consume_background_stream(
+            content_stream(),
+            loc_command_filter,
+            loc_tts,
+        )
+        full_text = stream_result.committed_text
+        safety_notice = stream_result.notice
 
-    if not full_text.strip() and not safety_notice:
-        return
+        if not full_text.strip() and not safety_notice:
+            return
 
-    full_text = await _process_background_reply_commands(
-        full_text,
-        target=target,
-        conv_id=conv_id,
-        sender="aion",
-        ai_msg_id=core_msg_id,
-    )
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target=target,
+            conv_id=conv_id,
+            sender="aion",
+            ai_msg_id=core_msg_id,
+        )
     if safety_notice:
         full_text = f"{full_text}\n\n[{safety_notice}]".strip()
     reasoning_content = (usage_meta.get("reasoning_content") or "").strip()

@@ -12,6 +12,7 @@ import aiosqlite
 
 import kitchen
 from model_json import extract_json_object
+from system_logs import room_log_context
 
 log = logging.getLogger(__name__)
 _worker = None
@@ -321,7 +322,8 @@ async def run_pending_once():
                     else:
                         parsed = json.loads(job['analysis']) if job['analysis'] else None
                         if not isinstance(parsed,dict) or parsed.get('version') != 2 or not isinstance(parsed.get('changes'),list):
-                            parsed = await _call_model(analysis_prompt(job, recent, data))
+                            with room_log_context((job.get('parent_id') or None) if job.get('scope') == 'chatroom' else None):
+                                parsed = await _call_model(analysis_prompt(job, recent, data))
                             parsed['version'] = 2  # Reanalyze pending pre-evidence results once.
                         if await _recent(job) != recent:
                             status = 'skipped'

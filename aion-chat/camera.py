@@ -16,6 +16,7 @@ from config import (
 )
 from database import get_db
 from ws import manager
+from system_logs import room_log_context
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
 from memory import recall_memories, format_recalled_memories_for_prompt
 from tts import TTSStreamer
@@ -1739,20 +1740,21 @@ class CameraMonitor:
             pass
         core_prompt = "\n".join(core_parts)
 
-        if room_type == "connor_1v1":
-            messages, digest_result = await build_connor_1v1_context(
-                room_id,
-                [],
-                query_text=core_prompt,
-                include_image_attachments=False,
-            )
-        else:
-            messages, digest_result = await build_connor_group_context(
-                room_id,
-                [],
-                query_text=core_prompt,
-                include_image_attachments=False,
-            )
+        with room_log_context(room_id):
+            if room_type == "connor_1v1":
+                messages, digest_result = await build_connor_1v1_context(
+                    room_id,
+                    [],
+                    query_text=core_prompt,
+                    include_image_attachments=False,
+                )
+            else:
+                messages, digest_result = await build_connor_group_context(
+                    room_id,
+                    [],
+                    query_text=core_prompt,
+                    include_image_attachments=False,
+                )
 
         fresh_fname = ""
         if screenshot_filename:
@@ -1808,25 +1810,26 @@ class CameraMonitor:
                         continue
                     yield chunk
 
-        transport_outcome = await _consume_background_realtime_stream(
-            content_stream,
-            model_key=model_key,
-            tts_streamer=core_tts,
-        )
-        if transport_outcome.manual_retry_required:
-            return
-        stream_result = transport_outcome.result
-        full_text = _strip_leading_cli_role_header(stream_result.committed_text)
-        safety_notice = stream_result.notice
-        if not full_text.strip() and not safety_notice:
-            return
-        full_text = await _process_background_reply_commands(
-            full_text,
-            target=target,
-            conv_id=None,
-            sender="connor",
-            ai_msg_id=core_msg_id,
-        )
+        with room_log_context(room_id):
+            transport_outcome = await _consume_background_realtime_stream(
+                content_stream,
+                model_key=model_key,
+                tts_streamer=core_tts,
+            )
+            if transport_outcome.manual_retry_required:
+                return
+            stream_result = transport_outcome.result
+            full_text = _strip_leading_cli_role_header(stream_result.committed_text)
+            safety_notice = stream_result.notice
+            if not full_text.strip() and not safety_notice:
+                return
+            full_text = await _process_background_reply_commands(
+                full_text,
+                target=target,
+                conv_id=None,
+                sender="connor",
+                ai_msg_id=core_msg_id,
+            )
         if safety_notice:
             full_text = f"{full_text}\n\n[{safety_notice}]".strip()
         reasoning_content = (usage_meta.get("reasoning_content") or "").strip()
@@ -1853,6 +1856,7 @@ class CameraMonitor:
             error_text=(
                 stream_result.diagnostic_error or stream_result.stop_reason
             ),
+            room_id=room_id,
         )
         if core_tts:
             try:
@@ -1925,6 +1929,7 @@ class CameraMonitor:
         )
         target = target_override or schedule_mgr._resolve_target({"origin": "aion"})
         is_chatroom = target["type"] == "chatroom"
+        target_room_id = (target.get("room_id") or None) if is_chatroom else None
         if is_chatroom:
             try:
                 from chatroom import load_chatroom_config
@@ -2051,30 +2056,31 @@ class CameraMonitor:
                     continue
                 yield chunk
 
-        transport_outcome = await _consume_background_realtime_stream(
-            content_stream,
-            model_key=model_key,
-            tts_streamer=core_tts,
-        )
-        if transport_outcome.manual_retry_required:
-            return
-        stream_result = transport_outcome.result
-        full_text = stream_result.committed_text
-        has_error = stream_result.stop_reason is not None
-        error_text = stream_result.diagnostic_error or stream_result.stop_reason
-        safety_notice = stream_result.notice
+        with room_log_context(target_room_id):
+            transport_outcome = await _consume_background_realtime_stream(
+                content_stream,
+                model_key=model_key,
+                tts_streamer=core_tts,
+            )
+            if transport_outcome.manual_retry_required:
+                return
+            stream_result = transport_outcome.result
+            full_text = stream_result.committed_text
+            has_error = stream_result.stop_reason is not None
+            error_text = stream_result.diagnostic_error or stream_result.stop_reason
+            safety_notice = stream_result.notice
 
-        full_text = _strip_leading_cli_role_header(full_text)
-        if not full_text.strip() and not safety_notice:
-            return
+            full_text = _strip_leading_cli_role_header(full_text)
+            if not full_text.strip() and not safety_notice:
+                return
 
-        full_text = await _process_background_reply_commands(
-            full_text,
-            target=target,
-            conv_id=conv_id,
-            sender="aion",
-            ai_msg_id=core_msg_id,
-        )
+            full_text = await _process_background_reply_commands(
+                full_text,
+                target=target,
+                conv_id=conv_id,
+                sender="aion",
+                ai_msg_id=core_msg_id,
+            )
         if safety_notice:
             full_text = f"{full_text}\n\n[{safety_notice}]".strip()
         reasoning_content = (usage_meta.get("reasoning_content") or "").strip()
@@ -2154,6 +2160,7 @@ class CameraMonitor:
             recalled_memories=recalled,
             has_error=has_error,
             error_text=error_text,
+            room_id=target_room_id,
         )
 
         now = time.time()

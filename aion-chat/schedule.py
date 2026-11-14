@@ -13,6 +13,7 @@ import aiosqlite
 from config import DB_PATH, DEFAULT_MODEL, load_worldbook, SETTINGS, resolve_model_transport_mode
 from database import get_db
 from ws import manager
+from system_logs import room_log_context
 from band_commands import process_band_vibration, with_band_vibration_attachment
 from hug_pillow_commands import process_hug_pillow_commands
 from capabilities import process_pat_commands
@@ -138,6 +139,7 @@ async def _broadcast_trigger_debug(
     recalled_memories: list | None = None,
     has_error: bool = False,
     error_text: str | None = None,
+    room_id: str | None = None,
 ) -> None:
     prompt_messages = prompt_messages or []
     debug_data = {
@@ -151,6 +153,8 @@ async def _broadcast_trigger_debug(
         "has_error": has_error,
         "error_text": error_text if has_error else None,
     }
+    if room_id:
+        debug_data["room_id"] = room_id
     await manager.broadcast({"type": "debug", "data": debug_data})
 
 
@@ -561,6 +565,7 @@ class ScheduleManager:
         # ── 确定响应目标 ──
         target = self._resolve_target(item)
         is_chatroom = target["type"] == "chatroom"
+        target_room_id = (target.get("room_id") or None) if is_chatroom else None
         sender = "connor" if origin == "connor" else "aion"
 
         # ── 组装 Prompt 调用 Core（与 camera._call_core 一致） ──
@@ -606,20 +611,21 @@ class ScheduleManager:
             room = dict(room)
             room_type = room.get("type", "group")
 
-            if room_type == "connor_1v1":
-                messages_ctx, _ = await build_connor_1v1_context(
-                    room_id,
-                    [],
-                    query_text=content,
-                    include_image_attachments=False,
-                )
-            else:
-                messages_ctx, _ = await build_connor_group_context(
-                    room_id,
-                    [],
-                    query_text=content,
-                    include_image_attachments=False,
-                )
+            with room_log_context(target_room_id):
+                if room_type == "connor_1v1":
+                    messages_ctx, _ = await build_connor_1v1_context(
+                        room_id,
+                        [],
+                        query_text=content,
+                        include_image_attachments=False,
+                    )
+                else:
+                    messages_ctx, _ = await build_connor_group_context(
+                        room_id,
+                        [],
+                        query_text=content,
+                        include_image_attachments=False,
+                    )
 
             now_str = datetime.now().strftime("%Y年%m月%d日  %H:%M:%S")
             if is_proactive:
@@ -785,58 +791,59 @@ class ScheduleManager:
                         continue
                     yield chunk
 
-        if use_realtime_wakeup:
-            transport_outcome = await _consume_background_realtime_stream(
-                content_stream,
-                model_key=debug_model_key,
-                tts_streamer=alarm_tts,
-            )
-            if transport_outcome.manual_retry_required:
+        with room_log_context(target_room_id):
+            if use_realtime_wakeup:
+                transport_outcome = await _consume_background_realtime_stream(
+                    content_stream,
+                    model_key=debug_model_key,
+                    tts_streamer=alarm_tts,
+                )
+                if transport_outcome.manual_retry_required:
+                    return
+                stream_result = transport_outcome.result
+            else:
+                stream_result = await _consume_background_stream(
+                    content_stream(),
+                    WebCommandStreamFilter(),
+                    alarm_tts,
+                )
+            full_text = stream_result.committed_text
+            has_error = stream_result.stop_reason is not None
+            error_text = stream_result.diagnostic_error or stream_result.stop_reason
+            safety_notice = stream_result.notice
+
+            if not full_text.strip() and not safety_notice:
                 return
-            stream_result = transport_outcome.result
-        else:
-            stream_result = await _consume_background_stream(
-                content_stream(),
-                WebCommandStreamFilter(),
-                alarm_tts,
+
+            # 检测 [MUSIC:xxx] 指令
+            music_matches = MUSIC_CMD_PATTERN.findall(full_text)
+            music_cards = []
+            if music_matches:
+                for keyword in music_matches:
+                    keyword = keyword.strip()
+                    try:
+                        results = search_songs(keyword, limit=5)
+                        if results:
+                            song = results[0]
+                            song["audio_url"] = get_audio_url(song["id"])
+                            song["candidates"] = results[1:4]
+                            music_cards.append(song)
+                    except Exception:
+                        pass
+                full_text = MUSIC_CMD_PATTERN.sub("", full_text).strip()
+
+            # 处理回复中可能包含的日程指令
+            if is_chatroom:
+                full_text = await process_schedule_commands(full_text, None, origin=origin, origin_room_id=target["room_id"], after_msg_id=ai_msg_id)
+            else:
+                full_text = await process_schedule_commands(full_text, conv_id, after_msg_id=ai_msg_id)
+            full_text = await _process_background_reply_commands(
+                full_text,
+                target=target,
+                conv_id=conv_id,
+                sender=sender,
+                ai_msg_id=ai_msg_id,
             )
-        full_text = stream_result.committed_text
-        has_error = stream_result.stop_reason is not None
-        error_text = stream_result.diagnostic_error or stream_result.stop_reason
-        safety_notice = stream_result.notice
-
-        if not full_text.strip() and not safety_notice:
-            return
-
-        # 检测 [MUSIC:xxx] 指令
-        music_matches = MUSIC_CMD_PATTERN.findall(full_text)
-        music_cards = []
-        if music_matches:
-            for keyword in music_matches:
-                keyword = keyword.strip()
-                try:
-                    results = search_songs(keyword, limit=5)
-                    if results:
-                        song = results[0]
-                        song["audio_url"] = get_audio_url(song["id"])
-                        song["candidates"] = results[1:4]
-                        music_cards.append(song)
-                except Exception:
-                    pass
-            full_text = MUSIC_CMD_PATTERN.sub("", full_text).strip()
-
-        # 处理回复中可能包含的日程指令
-        if is_chatroom:
-            full_text = await process_schedule_commands(full_text, None, origin=origin, origin_room_id=target["room_id"], after_msg_id=ai_msg_id)
-        else:
-            full_text = await process_schedule_commands(full_text, conv_id, after_msg_id=ai_msg_id)
-        full_text = await _process_background_reply_commands(
-            full_text,
-            target=target,
-            conv_id=conv_id,
-            sender=sender,
-            ai_msg_id=ai_msg_id,
-        )
         if safety_notice:
             full_text = f"{full_text}\n\n[{safety_notice}]".strip()
 
@@ -861,6 +868,7 @@ class ScheduleManager:
             recalled_memories=debug_recalled,
             has_error=has_error,
             error_text=error_text,
+            room_id=target_room_id,
         )
 
         # 刷新 TTS 剩余文本
@@ -900,6 +908,7 @@ class ScheduleManager:
         # ── 确定响应目标 ──
         target = self._resolve_target(item)
         is_chatroom = target["type"] == "chatroom"
+        target_room_id = (target.get("room_id") or None) if is_chatroom else None
         sender = "connor" if origin == "connor" else "aion"
 
         # 尝试截图。手机源必须等待本轮 request_id 对应的新照片。
@@ -1001,20 +1010,21 @@ class ScheduleManager:
             room = dict(room)
             room_type = room.get("type", "group")
 
-            if room_type == "connor_1v1":
-                messages_ctx, _ = await build_connor_1v1_context(
-                    room_id,
-                    [],
-                    query_text=content,
-                    include_image_attachments=False,
-                )
-            else:
-                messages_ctx, _ = await build_connor_group_context(
-                    room_id,
-                    [],
-                    query_text=content,
-                    include_image_attachments=False,
-                )
+            with room_log_context(target_room_id):
+                if room_type == "connor_1v1":
+                    messages_ctx, _ = await build_connor_1v1_context(
+                        room_id,
+                        [],
+                        query_text=content,
+                        include_image_attachments=False,
+                    )
+                else:
+                    messages_ctx, _ = await build_connor_group_context(
+                        room_id,
+                        [],
+                        query_text=content,
+                        include_image_attachments=False,
+                    )
 
             trigger_msg = {"role": "user", "content": trigger_prompt}
             if fname:
@@ -1133,58 +1143,59 @@ class ScheduleManager:
                         continue
                     yield chunk
 
-        if use_realtime_wakeup:
-            transport_outcome = await _consume_background_realtime_stream(
-                content_stream,
-                model_key=debug_model_key,
-                tts_streamer=monitor_tts,
-            )
-            if transport_outcome.manual_retry_required:
+        with room_log_context(target_room_id):
+            if use_realtime_wakeup:
+                transport_outcome = await _consume_background_realtime_stream(
+                    content_stream,
+                    model_key=debug_model_key,
+                    tts_streamer=monitor_tts,
+                )
+                if transport_outcome.manual_retry_required:
+                    return
+                stream_result = transport_outcome.result
+            else:
+                stream_result = await _consume_background_stream(
+                    content_stream(),
+                    WebCommandStreamFilter(),
+                    monitor_tts,
+                )
+            full_text = stream_result.committed_text
+            has_error = stream_result.stop_reason is not None
+            error_text = stream_result.diagnostic_error or stream_result.stop_reason
+            safety_notice = stream_result.notice
+
+            if not full_text.strip() and not safety_notice:
                 return
-            stream_result = transport_outcome.result
-        else:
-            stream_result = await _consume_background_stream(
-                content_stream(),
-                WebCommandStreamFilter(),
-                monitor_tts,
+
+            # 检测 [MUSIC:xxx] 指令
+            music_matches = MUSIC_CMD_PATTERN.findall(full_text)
+            music_cards = []
+            if music_matches:
+                for keyword in music_matches:
+                    keyword = keyword.strip()
+                    try:
+                        results = search_songs(keyword, limit=5)
+                        if results:
+                            song = results[0]
+                            song["audio_url"] = get_audio_url(song["id"])
+                            song["candidates"] = results[1:4]
+                            music_cards.append(song)
+                    except Exception:
+                        pass
+                full_text = MUSIC_CMD_PATTERN.sub("", full_text).strip()
+
+            # 处理回复中可能包含的日程指令
+            if is_chatroom:
+                full_text = await process_schedule_commands(full_text, None, origin=origin, origin_room_id=target["room_id"], after_msg_id=ai_msg_id)
+            else:
+                full_text = await process_schedule_commands(full_text, conv_id, after_msg_id=ai_msg_id)
+            full_text = await _process_background_reply_commands(
+                full_text,
+                target=target,
+                conv_id=conv_id,
+                sender=sender,
+                ai_msg_id=ai_msg_id,
             )
-        full_text = stream_result.committed_text
-        has_error = stream_result.stop_reason is not None
-        error_text = stream_result.diagnostic_error or stream_result.stop_reason
-        safety_notice = stream_result.notice
-
-        if not full_text.strip() and not safety_notice:
-            return
-
-        # 检测 [MUSIC:xxx] 指令
-        music_matches = MUSIC_CMD_PATTERN.findall(full_text)
-        music_cards = []
-        if music_matches:
-            for keyword in music_matches:
-                keyword = keyword.strip()
-                try:
-                    results = search_songs(keyword, limit=5)
-                    if results:
-                        song = results[0]
-                        song["audio_url"] = get_audio_url(song["id"])
-                        song["candidates"] = results[1:4]
-                        music_cards.append(song)
-                except Exception:
-                    pass
-            full_text = MUSIC_CMD_PATTERN.sub("", full_text).strip()
-
-        # 处理回复中可能包含的日程指令
-        if is_chatroom:
-            full_text = await process_schedule_commands(full_text, None, origin=origin, origin_room_id=target["room_id"], after_msg_id=ai_msg_id)
-        else:
-            full_text = await process_schedule_commands(full_text, conv_id, after_msg_id=ai_msg_id)
-        full_text = await _process_background_reply_commands(
-            full_text,
-            target=target,
-            conv_id=conv_id,
-            sender=sender,
-            ai_msg_id=ai_msg_id,
-        )
         if safety_notice:
             full_text = f"{full_text}\n\n[{safety_notice}]".strip()
 
@@ -1234,6 +1245,7 @@ class ScheduleManager:
             recalled_memories=[],
             has_error=has_error,
             error_text=error_text,
+            room_id=target_room_id,
         )
 
         # 刷新 TTS 剩余文本

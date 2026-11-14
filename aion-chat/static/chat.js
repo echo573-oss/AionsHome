@@ -1853,6 +1853,7 @@ function handleSync(msg) {
       handleActivityCheck(data.conv_id, data.n, data.msg_id);
     }
   } else if (type === "debug") {
+    if (data?.room_id) return;
     addSystemLog(data);
     // 通过 WebSocket 收到 debug 信息（语音发送时前端没有 SSE 流）
     if (data.msg_id && !streamingAiId) {
@@ -2402,9 +2403,78 @@ function toggleDebugDetail(msgId) {
 }
 
 // ── 系统日志 ──
-let sysLogHasUnreadError = false;  // 是否有未读的错误日志
+var sysLogHasUnreadError = false;  // 是否有未读的错误日志
 let sysLogLoadVersion = 0;
 let sysLogLocalLoaded = false;
+let sysLogReadErrorKeys = null;
+const SYS_LOG_READ_ERRORS_KEY = 'aion_system_log_read_errors_v1';
+const SYS_LOG_READ_ERRORS_LIMIT = 300;
+
+function _systemLogErrorKey(d) {
+  if (!d || typeof d !== 'object') return '';
+  return String(d.log_id || d.usage?.system_log_id || d._id || (d.msg_id ? `msg:${d.msg_id}` : '') || '');
+}
+
+function _getReadSystemLogErrors() {
+  if (sysLogReadErrorKeys) return sysLogReadErrorKeys;
+  sysLogReadErrorKeys = new Set();
+  try {
+    const saved = JSON.parse(localStorage.getItem(SYS_LOG_READ_ERRORS_KEY) || '[]');
+    if (Array.isArray(saved)) {
+      for (const key of saved) {
+        if (typeof key === 'string' && key) sysLogReadErrorKeys.add(key);
+      }
+    }
+  } catch (_) {}
+  return sysLogReadErrorKeys;
+}
+
+function _saveReadSystemLogErrors() {
+  try {
+    const keys = [..._getReadSystemLogErrors()].slice(-SYS_LOG_READ_ERRORS_LIMIT);
+    sysLogReadErrorKeys = new Set(keys);
+    localStorage.setItem(SYS_LOG_READ_ERRORS_KEY, JSON.stringify(keys));
+  } catch (_) {}
+}
+
+function _isSystemLogErrorRead(d) {
+  const key = _systemLogErrorKey(d);
+  return !!key && _getReadSystemLogErrors().has(key);
+}
+
+function _markSystemLogErrorsRead(entries) {
+  const readSet = _getReadSystemLogErrors();
+  let changed = false;
+  for (const d of entries || []) {
+    if (!d?.has_error) continue;
+    const key = _systemLogErrorKey(d);
+    if (!key) continue;
+    if (readSet.has(key)) {
+      readSet.delete(key);
+      readSet.add(key);
+    } else {
+      readSet.add(key);
+      changed = true;
+    }
+  }
+  if (changed) _saveReadSystemLogErrors();
+}
+
+function _isSystemLogModalOpen() {
+  return !!$("sysLogModal")?.classList?.contains('show');
+}
+
+function _syncSystemLogUnreadState() {
+  const hasUnread = systemLogs.some(item => item?.has_error && !_isSystemLogErrorRead(item));
+  sysLogHasUnreadError = hasUnread;
+  const btn = $("sysLogBtn");
+  if (!btn) return;
+  if (hasUnread) {
+    if (!btn.classList.contains('syslog-btn-flash')) btn.classList.add('syslog-btn-flash');
+  } else {
+    btn.classList.remove('syslog-btn-flash');
+  }
+}
 
 function saveLocalSystemLogs() {
   try {
@@ -2413,36 +2483,8 @@ function saveLocalSystemLogs() {
   } catch (_) {}
 }
 
-async function loadSystemLogs() {
-  if (!sysLogLocalLoaded) {
-    sysLogLocalLoaded = true;
-    try {
-      const local = JSON.parse(localStorage.getItem('aion_system_log_errors_v1') || '[]');
-      if (Array.isArray(local)) {
-        for (const d of local.slice(0, 100).reverse()) {
-          if (d && typeof d === 'object') addSystemLog(d);
-        }
-      }
-    } catch (_) {}
-  }
-  const version = ++sysLogLoadVersion;
-  const before = new Map(systemLogs.map(d => [d._id, d]));
-  try {
-    const saved = await api('GET', '/api/system-logs');
-    if (version !== sysLogLoadVersion || !Array.isArray(saved)) return;
-    // Preserve events arriving while the snapshot request was in flight.
-    const arrived = systemLogs.filter(d => before.get(d._id) !== d);
-    const localErrors = systemLogs.filter(d => !d.log_id);
-    systemLogs = [];
-    for (const d of [...saved].reverse()) addSystemLog(d);
-    for (const d of [...localErrors, ...arrived].reverse()) addSystemLog(d);
-    renderSystemLogList();
-  } catch (e) {
-    console.warn('读取系统日志失败:', e);
-  }
-}
-
-function addSystemLog(d) {
+function _mergeSystemLogEntry(d) {
+  if (!d || typeof d !== 'object' || d.room_id) return null;
   const logId = d.log_id || d.usage?.system_log_id;
   const index = systemLogs.findIndex(log => logId ? log.log_id === logId
     : (d.msg_id && log.msg_id === d.msg_id) || (d._id && log._id === d._id));
@@ -2456,15 +2498,55 @@ function addSystemLog(d) {
   systemLogs.unshift(item);
   systemLogs.sort((a, b) => b.started_at - a.started_at);
   systemLogs = systemLogs.slice(0, 100);
-  saveLocalSystemLogs();
-  // 如果是错误日志，闪烁系统日志按钮
-  if (d.has_error) {
-    sysLogHasUnreadError = true;
-    const btn = $("sysLogBtn");
-    if (btn && !btn.classList.contains('syslog-btn-flash')) {
-      btn.classList.add('syslog-btn-flash');
-    }
+  return item;
+}
+
+async function loadSystemLogs({ markRead = false } = {}) {
+  if (!sysLogLocalLoaded) {
+    sysLogLocalLoaded = true;
+    try {
+      const local = JSON.parse(localStorage.getItem('aion_system_log_errors_v1') || '[]');
+      if (Array.isArray(local)) {
+        for (const d of local.slice(0, 100).reverse()) {
+          _mergeSystemLogEntry(d);
+        }
+      }
+    } catch (_) {}
   }
+  if (markRead || _isSystemLogModalOpen()) {
+    _markSystemLogErrorsRead(systemLogs);
+  }
+  _syncSystemLogUnreadState();
+  const version = ++sysLogLoadVersion;
+  const before = new Map(systemLogs.map(d => [d._id, d]));
+  try {
+    const saved = await api('GET', '/api/system-logs?scope=private');
+    if (version !== sysLogLoadVersion || !Array.isArray(saved)) return;
+    // Preserve events arriving while the snapshot request was in flight.
+    const arrived = systemLogs.filter(d => before.get(d._id) !== d);
+    const localErrors = systemLogs.filter(d => !d.log_id);
+    systemLogs = [];
+    for (const d of [...saved].reverse()) _mergeSystemLogEntry(d);
+    for (const d of [...localErrors, ...arrived].reverse()) _mergeSystemLogEntry(d);
+    if (markRead || _isSystemLogModalOpen()) {
+      _markSystemLogErrorsRead(systemLogs);
+    }
+    saveLocalSystemLogs();
+    _syncSystemLogUnreadState();
+    renderSystemLogList();
+  } catch (e) {
+    console.warn('读取系统日志失败:', e);
+  }
+}
+
+function addSystemLog(d) {
+  const item = _mergeSystemLogEntry(d);
+  if (!item) return;
+  saveLocalSystemLogs();
+  if (item.has_error && _isSystemLogModalOpen()) {
+    _markSystemLogErrorsRead([item]);
+  }
+  _syncSystemLogUnreadState();
   renderSystemLogList();
 }
 
@@ -2619,7 +2701,7 @@ function renderSystemLogList() {
   const el = $("sysLogList");
   const countEl = $("sysLogCount");
   if (!el) return;
-  if (countEl) countEl.textContent = `共 ${systemLogs.length} 条（保留最近 100 条）`;
+  if (countEl) countEl.textContent = `主私聊 · 共 ${systemLogs.length} 条（不含聊天室，保留最近 100 条）`;
   if (systemLogs.length === 0) {
     el.innerHTML = '<div class="syslog-empty">暂无日志</div>';
     return;
@@ -2704,20 +2786,19 @@ function toggleSysLogDetail(id) {
 }
 
 function openSystemLog() {
-  // 清除红色闪烁
-  sysLogHasUnreadError = false;
-  const btn = $("sysLogBtn");
-  if (btn) btn.classList.remove('syslog-btn-flash');
+  // 清除红色闪烁，并记录当前错误已读，避免刷新列表或切回标签页时重新闪红
+  _markSystemLogErrorsRead(systemLogs);
+  _syncSystemLogUnreadState();
   renderSystemLogList();
-  $("sysLogModal").classList.add("show");
-  loadSystemLogs();
+  $("sysLogModal")?.classList?.add("show");
+  return loadSystemLogs({ markRead: true });
 }
 function closeSystemLog() {
-  $("sysLogModal").classList.remove("show");
+  $("sysLogModal")?.classList?.remove("show");
 }
 async function clearSystemLog() {
   try {
-    await api('DELETE', '/api/system-logs');
+    await api('DELETE', '/api/system-logs?scope=private');
   } catch (e) {
     showToast('日志清空失败，请稍后重试');
     return;
@@ -2725,9 +2806,7 @@ async function clearSystemLog() {
   ++sysLogLoadVersion;
   systemLogs = [];
   saveLocalSystemLogs();
-  sysLogHasUnreadError = false;
-  const btn = $("sysLogBtn");
-  if (btn) btn.classList.remove('syslog-btn-flash');
+  _syncSystemLogUnreadState();
   renderSystemLogList();
 }
 

@@ -1962,6 +1962,63 @@ function crHandleDebug(data) {
   crAddSystemLog(d);
 }
 
+const CR_SYS_LOG_READ_ERRORS_KEY = 'aion_cr_system_log_read_errors_v1';
+let _crSysLogReadErrorKeys = null;
+
+function _crSystemLogErrorKey(d) {
+  if (!d || typeof d !== 'object') return '';
+  const room = d.room_id || currentRoom?.id || '';
+  const key = d.log_id || d.usage?.system_log_id || d._id || (d.msg_id ? `msg:${d.msg_id}` : '');
+  return key ? `${room}:${key}` : '';
+}
+
+function _crGetReadErrorKeys() {
+  if (_crSysLogReadErrorKeys) return _crSysLogReadErrorKeys;
+  _crSysLogReadErrorKeys = new Set();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = JSON.parse(localStorage.getItem(CR_SYS_LOG_READ_ERRORS_KEY) || '[]');
+      if (Array.isArray(saved)) {
+        for (const key of saved) {
+          if (typeof key === 'string' && key) _crSysLogReadErrorKeys.add(key);
+        }
+      }
+    }
+  } catch (_) {}
+  return _crSysLogReadErrorKeys;
+}
+
+function _crIsErrorRead(d) {
+  const key = _crSystemLogErrorKey(d);
+  return !!key && _crGetReadErrorKeys().has(key);
+}
+
+function _crMarkErrorsRead(entries) {
+  const readSet = _crGetReadErrorKeys();
+  let changed = false;
+  for (const d of entries || []) {
+    if (!d?.has_error) continue;
+    const key = _crSystemLogErrorKey(d);
+    if (!key) continue;
+    if (readSet.has(key)) {
+      readSet.delete(key);
+      readSet.add(key);
+    } else {
+      readSet.add(key);
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const keys = [...readSet].slice(-300);
+        _crSysLogReadErrorKeys = new Set(keys);
+        localStorage.setItem(CR_SYS_LOG_READ_ERRORS_KEY, JSON.stringify(keys));
+      }
+    } catch (_) {}
+  }
+}
+
 function crAddSystemLog(d, live = true) {
   if (!currentRoom || d?.room_id !== currentRoom.id) return;
   const id = d.log_id || d.usage?.system_log_id;
@@ -1979,15 +2036,23 @@ function crAddSystemLog(d, live = true) {
   crSystemLogs.unshift(item);
   crSystemLogs.sort((a,b) => b.started_at-a.started_at);
   crSystemLogs = crSystemLogs.slice(0,100);
-  if (live && d.has_error) {
-    crSysLogHasUnreadError = true;
-    document.getElementById('crSysLogBtn')?.classList.add('cr-syslog-btn-flash');
+  const modalOpen = !!document.getElementById('crSysLogModal')?.classList?.contains('show');
+  if (item.has_error && modalOpen) {
+    _crMarkErrorsRead([item]);
   }
-  if (live && document.getElementById('crSysLogModal')?.classList.contains('show')) crRenderSystemLogList();
+  if (live && item.has_error && !modalOpen && !_crIsErrorRead(item)) {
+    crSysLogHasUnreadError = true;
+    document.getElementById('crSysLogBtn')?.classList?.add('cr-syslog-btn-flash');
+  }
+  if (live && modalOpen) crRenderSystemLogList();
 }
 
 function crLogTitle(d) {
   return [d.actor && crName(d.actor), d.model || (d.log_kind === 'ambient_voice' ? 'ambient-sentinel' : '?')].filter(Boolean).join(' · ');
+}
+
+function crSystemLogStatus(status) {
+  return { running: '调用中', success: '成功', error: '失败', cancelled: '已中断' }[status] || status;
 }
 
 function crPromptLabel(d) {
@@ -2048,6 +2113,10 @@ function crBuildTokenDetailHtml(u) {
 function crFormatSystemLogForCopy(d) {
   const lines = [];
   lines.push(`[${d._ts || ''}] ${crLogTitle(d)}`);
+  if (d.source) lines.push(`来源: ${d.source}`);
+  if (d.status) lines.push(`状态: ${crSystemLogStatus(d.status)}`);
+  if (d.duration_seconds != null) lines.push(`耗时: ${d.duration_seconds} 秒`);
+  if (d.usage) lines.push(`Token 用量: ${JSON.stringify(d.usage)}`);
   if (d.has_error && d.error_text) lines.push(`错误: ${d.error_text}`);
   if (d.log_kind === 'ambient_voice') {
     if (d.ambient_source) lines.push(`音源: ${d.ambient_source}`);
@@ -2216,6 +2285,8 @@ function crRenderSystemLogList() {
       <span class="cr-syslog-time">${d._ts}</span>
       ${errorTag}
       <span class="cr-syslog-model">📦 ${esc(crLogTitle(d))}</span>
+      ${d.source ? `<span class="cr-syslog-mem">${esc(d.source)}</span>` : ''}
+      ${d.status ? `<span class="cr-syslog-mem">${esc(crSystemLogStatus(d.status))}${d.duration_seconds != null ? ` · ${d.duration_seconds} 秒` : ''}</span>` : ''}
       <span class="cr-syslog-tokens">${tokenText}</span>
       <span class="${memCls}">${memText}</span>
       ${hasDetail ? `<button class="cr-syslog-detail-toggle" onclick="crToggleSysLogDetail('${detailId}')">详情 ▾</button>` : ''}
@@ -2237,10 +2308,11 @@ function crToggleSysLogDetail(id) {
 }
 
 async function crOpenSystemLog() {
+  _crMarkErrorsRead(crSystemLogs);
   crSysLogHasUnreadError = false;
-  document.getElementById('crSysLogBtn')?.classList.remove('cr-syslog-btn-flash');
+  document.getElementById('crSysLogBtn')?.classList?.remove('cr-syslog-btn-flash');
   crRenderSystemLogList();
-  document.getElementById('crSysLogModal')?.classList.add('show');
+  document.getElementById('crSysLogModal')?.classList?.add('show');
   if (!currentRoom) return;
   const version = ++crLogLoadVersion, roomId = currentRoom.id;
   try {
@@ -2249,6 +2321,7 @@ async function crOpenSystemLog() {
     const saved = await response.json();
     if (version !== crLogLoadVersion || roomId !== currentRoom?.id) return;
     saved.forEach(d => crAddSystemLog(d,false));
+    _crMarkErrorsRead(crSystemLogs);
     crRenderSystemLogList();
   } catch (e) { if (version === crLogLoadVersion) toast('暂时无法读取已保存的日志'); }
 }
@@ -2578,6 +2651,8 @@ async function selectRoom(roomId) {
   if (!room) return;
   if (currentRoom?.id !== roomId) {
     crSystemLogs = [];
+    crSysLogHasUnreadError = false;
+    document.getElementById('crSysLogBtn')?.classList.remove('cr-syslog-btn-flash');
     ++crLogLoadVersion;
     crCloseSystemLog();
   }

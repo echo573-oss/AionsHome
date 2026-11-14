@@ -214,6 +214,103 @@ class SystemLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entries[0]["model"], "sentinel-test")
         self.assertNotIn("secret-test-key", json.dumps(entries))
 
+    async def test_scope_filtering_and_clearing_separates_private_and_chatroom(self):
+        system_logs.save_log({"log_id": "priv1", "started_at": 1, "status": "success"})
+        system_logs.save_log({"log_id": "priv_empty", "room_id": "", "started_at": 2, "status": "success"})
+        system_logs.save_log({"log_id": "room_a", "room_id": "room-a", "started_at": 3, "status": "success"})
+        system_logs.save_log({"log_id": "room_b", "room_id": "room-b", "started_at": 4, "status": "success"})
+
+        app = FastAPI()
+        app.include_router(system_logs.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            priv = (await client.get("/api/system-logs?scope=private")).json()
+            self.assertEqual([e["log_id"] for e in priv], ["priv_empty", "priv1"])
+
+            empty_room = (await client.get("/api/system-logs?room_id=")).json()
+            self.assertEqual([e["log_id"] for e in empty_room], ["priv_empty", "priv1"])
+
+            room_a = (await client.get("/api/system-logs?room_id=room-a")).json()
+            self.assertEqual([e["log_id"] for e in room_a], ["room_a"])
+
+            rooms_all = (await client.get("/api/system-logs?scope=chatroom")).json()
+            self.assertEqual([e["log_id"] for e in rooms_all], ["room_b", "room_a"])
+
+            mismatch = (await client.get("/api/system-logs?scope=private&room_id=room-a")).json()
+            self.assertEqual(mismatch, [])
+
+            invalid = await client.get("/api/system-logs?scope=invalid")
+            self.assertEqual(invalid.status_code, 400)
+
+            all_logs = (await client.get("/api/system-logs")).json()
+            self.assertEqual([e["log_id"] for e in all_logs], ["room_b", "room_a", "priv_empty", "priv1"])
+
+            self.assertEqual((await client.delete("/api/system-logs?scope=private")).status_code, 200)
+            self.assertEqual((await client.get("/api/system-logs?scope=private")).json(), [])
+            self.assertEqual(
+                [e["log_id"] for e in (await client.get("/api/system-logs?scope=chatroom")).json()],
+                ["room_b", "room_a"],
+            )
+
+            system_logs.save_log({"log_id": "priv2", "started_at": 5, "status": "success"})
+            self.assertEqual((await client.delete("/api/system-logs?room_id=room-a")).status_code, 200)
+            self.assertEqual([e["log_id"] for e in (await client.get("/api/system-logs?room_id=room-a")).json()], [])
+            self.assertEqual([e["log_id"] for e in (await client.get("/api/system-logs?scope=private")).json()], ["priv2"])
+            self.assertEqual([e["log_id"] for e in (await client.get("/api/system-logs?room_id=room-b")).json()], ["room_b"])
+
+            self.assertEqual((await client.delete("/api/system-logs?scope=chatroom")).status_code, 200)
+            self.assertEqual((await client.get("/api/system-logs?scope=chatroom")).json(), [])
+            self.assertEqual([e["log_id"] for e in (await client.get("/api/system-logs?scope=private")).json()], ["priv2"])
+
+    async def test_room_log_context_binds_and_clears_over_generation(self):
+        from types import SimpleNamespace
+
+        @system_logs.logged_ai_call("test")
+        async def stream(messages, model, meta=None):
+            yield "ok"
+
+        with system_logs.room_log_context("room-ctx"):
+            _ = [c async for c in stream([], "m-ctx")]
+
+        fake_gen = SimpleNamespace(surface="chatroom", target="room-gen")
+        with patch("generation_control.current_generation", return_value=fake_gen):
+            _ = [c async for c in stream([], "m-gen")]
+            with system_logs.room_log_context(None):
+                _ = [c async for c in stream([], "m-private-override")]
+                with system_logs.room_log_context("room-inner"):
+                    _ = [c async for c in stream([], "m-inner")]
+            _ = [c async for c in stream([], "m-gen-after")]
+
+        self.assertEqual([e["model"] for e in system_logs.list_logs("room-ctx")], ["m-ctx"])
+        self.assertEqual([e["model"] for e in system_logs.list_logs("room-inner")], ["m-inner"])
+        self.assertEqual([e["model"] for e in system_logs.list_logs("room-gen")], ["m-gen-after", "m-gen"])
+        priv = system_logs.list_logs(scope="private")
+        self.assertEqual([e["model"] for e in priv], ["m-private-override"])
+        self.assertNotIn("room_id", priv[0])
+
+    async def test_schedule_broadcast_trigger_debug_room_id(self):
+        import schedule
+
+        broadcast = AsyncMock()
+        with patch.object(schedule.manager, "broadcast", broadcast):
+            await schedule._broadcast_trigger_debug(
+                msg_id="m_priv",
+                model_key="test-model",
+                usage_meta=None,
+                prompt_messages=[{"role": "user", "content": "hi"}],
+            )
+            priv_payload = broadcast.await_args_list[-1].args[0]["data"]
+            self.assertNotIn("room_id", priv_payload)
+
+            await schedule._broadcast_trigger_debug(
+                msg_id="m_room",
+                model_key="test-model",
+                usage_meta=None,
+                prompt_messages=[{"role": "user", "content": "hi"}],
+                room_id="room-1",
+            )
+            room_payload = broadcast.await_args_list[-1].args[0]["data"]
+            self.assertEqual(room_payload["room_id"], "room-1")
+
 
 if __name__ == "__main__":
     unittest.main()

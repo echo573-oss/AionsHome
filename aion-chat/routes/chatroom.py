@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from config import DEFAULT_MODEL, DATA_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, MODELS, SETTINGS, get_sentinel_config, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
 from ws import manager
-from system_logs import emit_chat_debug
+from system_logs import emit_chat_debug, room_log_context
 from reply_timing import model_started
 from generation_control import (cancellable, cancel_generation, generation_status, GenerationQueue, spawn_generation_task, current_generation)
 from cancelled_reply import save_cancelled_replies
@@ -394,8 +394,9 @@ def _chatroom_reply_guard(sender):
             scope = current_generation()
             previous_ids = set(scope.partials) if scope else set()
             try:
-                async with asyncio.timeout(960):
-                    return await function(room_id, *args, **kwargs)
+                with room_log_context(room_id):
+                    async with asyncio.timeout(960):
+                        return await function(room_id, *args, **kwargs)
             except Exception as exc:
                 reason = "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else (str(exc) or type(exc).__name__)
                 partial = next((p for key, p in reversed(list(scope.partials.items()))
@@ -1386,50 +1387,51 @@ async def _start_chatroom_lounge_visit(
         status_handle = None
 
     async def run() -> None:
-        report_message = None
-        try:
-            async with lounge_repository_provider() as repository:
-                result = await LoungeVisitCoordinator(
-                    friend_store,
-                    repository,
-                    mcp_manager,
-                    actor_name_resolver=actor_name,
-                ).run_visit(actor_id, friend_id, "chat", topic, compose_lounge_message)
-                report_message = await publish_outbound_report(
-                    actor_id,
-                    friend.display_name,
-                    result,
-                    repository,
-                    status_id=status_handle.status_id if status_handle else "",
-                )
-        except Exception:
+        with room_log_context(room_id):
             report_message = None
-        if status_handle is None:
-            return
-        try:
-            async with get_db() as db:
-                if report_message:
-                    removed = await remove_status(db, status_handle)
-                    if removed:
-                        await broadcast_synced(
-                            manager,
-                            {
-                                "type": "chatroom_msg_deleted",
-                                "data": {
-                                    "id": status_handle.message_id,
-                                    "room_id": status_handle.scope_id,
+            try:
+                async with lounge_repository_provider() as repository:
+                    result = await LoungeVisitCoordinator(
+                        friend_store,
+                        repository,
+                        mcp_manager,
+                        actor_name_resolver=actor_name,
+                    ).run_visit(actor_id, friend_id, "chat", topic, compose_lounge_message)
+                    report_message = await publish_outbound_report(
+                        actor_id,
+                        friend.display_name,
+                        result,
+                        repository,
+                        status_id=status_handle.status_id if status_handle else "",
+                    )
+            except Exception:
+                report_message = None
+            if status_handle is None:
+                return
+            try:
+                async with get_db() as db:
+                    if report_message:
+                        removed = await remove_status(db, status_handle)
+                        if removed:
+                            await broadcast_synced(
+                                manager,
+                                {
+                                    "type": "chatroom_msg_deleted",
+                                    "data": {
+                                        "id": status_handle.message_id,
+                                        "room_id": status_handle.scope_id,
+                                    },
                                 },
-                            },
-                        )
-                else:
-                    updated = await downgrade_status(db, status_handle)
-                    if updated:
-                        await broadcast_synced(
-                            manager,
-                            {"type": "chatroom_msg_updated", "data": updated},
-                        )
-        except Exception:
-            pass
+                            )
+                    else:
+                        updated = await downgrade_status(db, status_handle)
+                        if updated:
+                            await broadcast_synced(
+                                manager,
+                                {"type": "chatroom_msg_updated", "data": updated},
+                            )
+            except Exception:
+                pass
 
     spawn_generation_task(run())
     return friend.id
@@ -1625,38 +1627,39 @@ async def _chatroom_cam_check(
 
     full_text = ""
     tts_from_model = True
-    try:
-        if sender == "aion":
-            _temp = SETTINGS.get("temperature")
-            async for chunk in stream_ai(messages, model_key, temperature=_temp):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    await _broadcast_chatroom_ai_status(room_id, sender, chunk[len(CLI_STATUS_PREFIX):])
-                    continue
-                full_text += chunk
-        else:
-            async for chunk in _stream_connor_model(messages, model_key):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    await _broadcast_chatroom_ai_status(room_id, sender, chunk[len(CLI_STATUS_PREFIX):])
-                    continue
-                full_text += chunk
-    except Exception as e:
-        resolution = resolve_stream_failure(full_text, e, "监控查看失败")
-        full_text = resolution.visible_text
-        tts_from_model = resolution.had_partial_text
+    with room_log_context(room_id):
+        try:
+            if sender == "aion":
+                _temp = SETTINGS.get("temperature")
+                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        await _broadcast_chatroom_ai_status(room_id, sender, chunk[len(CLI_STATUS_PREFIX):])
+                        continue
+                    full_text += chunk
+            else:
+                async for chunk in _stream_connor_model(messages, model_key):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        await _broadcast_chatroom_ai_status(room_id, sender, chunk[len(CLI_STATUS_PREFIX):])
+                        continue
+                    full_text += chunk
+        except Exception as e:
+            resolution = resolve_stream_failure(full_text, e, "监控查看失败")
+            full_text = resolution.visible_text
+            tts_from_model = resolution.had_partial_text
 
-    if not full_text.strip():
-        await _save_msg(room_id, "system", "监控画面已获取，但模型没有返回分析结果。", auto_tts=False)
-        return
+        if not full_text.strip():
+            await _save_msg(room_id, "system", "监控画面已获取，但模型没有返回分析结果。", auto_tts=False)
+            return
 
-    from schedule import _process_background_reply_commands
-    reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
-    full_text = await _process_background_reply_commands(
-        full_text,
-        target={"type": "chatroom", "room_id": room_id},
-        conv_id=None,
-        sender=sender,
-        ai_msg_id=reply_msg_id,
-    )
+        from schedule import _process_background_reply_commands
+        reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "chatroom", "room_id": room_id},
+            conv_id=None,
+            sender=sender,
+            ai_msg_id=reply_msg_id,
+        )
     full_text = _normalize_cli_bubble_breaks(_visible_chatroom_text(full_text), model_key)
     await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
     print(f"[CHATROOM_CAM_CHECK] {sender} 查看监控完成, room={room_id}")
@@ -1701,35 +1704,36 @@ async def _chatroom_activity_check(room_id: str, sender: str, model_key: str, n:
 
     full_text = ""
     tts_from_model = True
-    try:
-        if sender == "aion":
-            _temp = SETTINGS.get("temperature")
-            async for chunk in stream_ai(messages, model_key, temperature=_temp):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    continue
-                full_text += chunk
-        else:
-            async for chunk in _stream_connor_model(messages, model_key):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    continue
-                full_text += chunk
-    except Exception as e:
-        resolution = resolve_stream_failure(full_text, e, "查看动态失败")
-        full_text = resolution.visible_text
-        tts_from_model = resolution.had_partial_text
+    with room_log_context(room_id):
+        try:
+            if sender == "aion":
+                _temp = SETTINGS.get("temperature")
+                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+            else:
+                async for chunk in _stream_connor_model(messages, model_key):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+        except Exception as e:
+            resolution = resolve_stream_failure(full_text, e, "查看动态失败")
+            full_text = resolution.visible_text
+            tts_from_model = resolution.had_partial_text
 
-    if not full_text.strip():
-        return
+        if not full_text.strip():
+            return
 
-    from schedule import _process_background_reply_commands
-    reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
-    full_text = await _process_background_reply_commands(
-        full_text,
-        target={"type": "chatroom", "room_id": room_id},
-        conv_id=None,
-        sender=sender,
-        ai_msg_id=reply_msg_id,
-    )
+        from schedule import _process_background_reply_commands
+        reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "chatroom", "room_id": room_id},
+            conv_id=None,
+            sender=sender,
+            ai_msg_id=reply_msg_id,
+        )
     full_text = _normalize_cli_bubble_breaks(_visible_chatroom_text(full_text), model_key)
     await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
     print(f"[CHATROOM_ACTIVITY] {sender} 查看动态完成, room={room_id}, n={n}")
@@ -1825,35 +1829,36 @@ async def _chatroom_poi_check(room_id: str, sender: str, model_key: str, categor
 
     full_text = ""
     tts_from_model = True
-    try:
-        if sender == "aion":
-            _temp = SETTINGS.get("temperature")
-            async for chunk in stream_ai(messages, model_key, temperature=_temp):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    continue
-                full_text += chunk
-        else:
-            async for chunk in _stream_connor_model(messages, model_key):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    continue
-                full_text += chunk
-    except Exception as e:
-        resolution = resolve_stream_failure(full_text, e, "周边搜索完成但回复生成失败")
-        full_text = resolution.visible_text
-        tts_from_model = resolution.had_partial_text
+    with room_log_context(room_id):
+        try:
+            if sender == "aion":
+                _temp = SETTINGS.get("temperature")
+                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+            else:
+                async for chunk in _stream_connor_model(messages, model_key):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+        except Exception as e:
+            resolution = resolve_stream_failure(full_text, e, "周边搜索完成但回复生成失败")
+            full_text = resolution.visible_text
+            tts_from_model = resolution.had_partial_text
 
-    if not full_text.strip():
-        return
+        if not full_text.strip():
+            return
 
-    from schedule import _process_background_reply_commands
-    reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
-    full_text = await _process_background_reply_commands(
-        full_text,
-        target={"type": "chatroom", "room_id": room_id},
-        conv_id=None,
-        sender=sender,
-        ai_msg_id=reply_msg_id,
-    )
+        from schedule import _process_background_reply_commands
+        reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "chatroom", "room_id": room_id},
+            conv_id=None,
+            sender=sender,
+            ai_msg_id=reply_msg_id,
+        )
     full_text = _normalize_cli_bubble_breaks(_visible_chatroom_text(full_text), model_key)
     await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
     searched_cats = "、".join(c.strip() for c in categories)
@@ -1921,35 +1926,36 @@ async def _chatroom_web_search(room_id: str, sender: str, model_key: str, payloa
 
     full_text = ""
     tts_from_model = True
-    try:
-        if sender == "aion":
-            _temp = SETTINGS.get("temperature")
-            async for chunk in stream_ai(messages, model_key, temperature=_temp):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    continue
-                full_text += chunk
-        else:
-            async for chunk in _stream_connor_model(messages, model_key):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    continue
-                full_text += chunk
-    except Exception as e:
-        resolution = resolve_stream_failure(full_text, e, "联网搜索完成但回复生成失败")
-        full_text = resolution.visible_text
-        tts_from_model = resolution.had_partial_text
+    with room_log_context(room_id):
+        try:
+            if sender == "aion":
+                _temp = SETTINGS.get("temperature")
+                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+            else:
+                async for chunk in _stream_connor_model(messages, model_key):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+        except Exception as e:
+            resolution = resolve_stream_failure(full_text, e, "联网搜索完成但回复生成失败")
+            full_text = resolution.visible_text
+            tts_from_model = resolution.had_partial_text
 
-    if not full_text.strip():
-        return
+        if not full_text.strip():
+            return
 
-    from schedule import _process_background_reply_commands
-    reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
-    full_text = await _process_background_reply_commands(
-        full_text,
-        target={"type": "chatroom", "room_id": room_id},
-        conv_id=None,
-        sender=sender,
-        ai_msg_id=reply_msg_id,
-    )
+        from schedule import _process_background_reply_commands
+        reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "chatroom", "room_id": room_id},
+            conv_id=None,
+            sender=sender,
+            ai_msg_id=reply_msg_id,
+        )
     full_text = _normalize_cli_bubble_breaks(_visible_chatroom_text(clean_web_command_text(full_text)), model_key)
     if not full_text.strip():
         return
@@ -2126,27 +2132,28 @@ async def _chatroom_memory_search(room_id: str, sender: str, model_key: str, pay
                     full_text += chunk
         return full_text
 
-    try:
-        full_text = await continue_memory_search(actor, messages, generate_search_reply, original_question)
-    except Exception as exc:
-        resolution = resolve_stream_failure(full_text, exc, "记忆搜索完成但回复生成失败")
-        full_text = resolution.visible_text
-        tts_from_model = resolution.had_partial_text
+    with room_log_context(room_id):
+        try:
+            full_text = await continue_memory_search(actor, messages, generate_search_reply, original_question)
+        except Exception as exc:
+            resolution = resolve_stream_failure(full_text, exc, "记忆搜索完成但回复生成失败")
+            full_text = resolution.visible_text
+            tts_from_model = resolution.had_partial_text
 
-    await _complete_chatroom_memory_search_status(room_id, str(payload.get("system_msg_id") or ""), actor)
+        await _complete_chatroom_memory_search_status(room_id, str(payload.get("system_msg_id") or ""), actor)
 
-    full_text, _ignored = extract_memory_search_requests(full_text, enabled=True)
-    if not full_text.strip():
-        return
-    from schedule import _process_background_reply_commands
-    reply_msg_id = f"cm_{time.time_ns()}_{actor[:1]}"
-    full_text = await _process_background_reply_commands(
-        full_text,
-        target={"type": "chatroom", "room_id": room_id},
-        conv_id=None,
-        sender=actor,
-        ai_msg_id=reply_msg_id,
-    )
+        full_text, _ignored = extract_memory_search_requests(full_text, enabled=True)
+        if not full_text.strip():
+            return
+        from schedule import _process_background_reply_commands
+        reply_msg_id = f"cm_{time.time_ns()}_{actor[:1]}"
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "chatroom", "room_id": room_id},
+            conv_id=None,
+            sender=actor,
+            ai_msg_id=reply_msg_id,
+        )
     full_text = _normalize_cli_bubble_breaks(
         _visible_chatroom_text(full_text), model_key
     )
@@ -2179,8 +2186,9 @@ async def _image_result(generation):
 async def _chatroom_image_gen(room_id: str, sender: str, prompt: str, is_selfie: bool):
     from image_gen import generate_chat_image
     prepared = []
-    filename, error = await _image_result(generate_chat_image(
-        prompt, is_selfie=is_selfie, source_identity=sender, on_prepared=prepared.append))
+    with room_log_context(room_id):
+        filename, error = await _image_result(generate_chat_image(
+            prompt, is_selfie=is_selfie, source_identity=sender, on_prepared=prepared.append))
     if filename:
         await _save_msg(room_id, sender, "", attachments=[f"/uploads/{filename}"])
     elif prepared:
@@ -2204,7 +2212,8 @@ async def _run_image_retry(message, attempt, snapshot):
             await db.execute('UPDATE chatroom_image_retries SET snapshot=? WHERE message_id=?',
                              (updated, message['id']))
             await db.commit()
-    filename, error = await _image_result(image_retry.generate(snapshot, on_snapshot=remember_snapshot))
+    with room_log_context(message.get("room_id")):
+        filename, error = await _image_result(image_retry.generate(snapshot, on_snapshot=remember_snapshot))
     attachments = [f'/uploads/{filename}'] if filename else [image_retry.marker(attempt)]
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
@@ -2262,7 +2271,8 @@ async def _chatroom_song_gen(room_id: str, sender: str, prompt: str, trigger_msg
     event_data = {"room_id": room_id, "sender": sender, "msg_id": trigger_msg_id}
     await manager.broadcast({"type": "chatroom_song_gen_start", "data": event_data})
     try:
-        result = await generate_song(prompt)
+        with room_log_context(room_id):
+            result = await generate_song(prompt)
         if result:
             title = result.get("title") or "AI 生成歌曲"
             attachment = {
@@ -2455,11 +2465,12 @@ async def _maybe_inject_room_mcp_context(
             yield chunk
 
     try:
-        return await inject_mcp_context(
-            history, query_text, model_key, actor=actor,
-            model_stream=connor_choice_stream if actor == "connor" else None,
-            scope_type="chatroom", scope_id=room_id,
-        )
+        with room_log_context(room_id):
+            return await inject_mcp_context(
+                history, query_text, model_key, actor=actor,
+                model_stream=connor_choice_stream if actor == "connor" else None,
+                scope_type="chatroom", scope_id=room_id,
+            )
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -2729,36 +2740,37 @@ async def _run_ambient_voice_reply(
         return
     _AMBIENT_GENERATING_ROOMS.add(room_id)
     try:
-        room, _ = await _load_room_and_messages(room_id)
-        if not room or room.get("type") != "group":
-            return
+        with room_log_context(room_id):
+            room, _ = await _load_room_and_messages(room_id)
+            if not room or room.get("type") != "group":
+                return
 
-        cam.reset_patrol_timer()
+            cam.reset_patrol_timer()
 
-        notice = _ambient_voice_notice(decision, forced=forced)
-        await _save_msg(room_id, "system", notice, msg_id=f"cm_{time.time_ns()}_av", auto_tts=False)
-        _, msgs = await _load_room_and_messages(room_id)
+            notice = _ambient_voice_notice(decision, forced=forced)
+            await _save_msg(room_id, "system", notice, msg_id=f"cm_{time.time_ns()}_av", auto_tts=False)
+            _, msgs = await _load_room_and_messages(room_id)
 
-        context_limit = room.get("context_minutes", 30)
-        query_text = decision.get("summary") or decision.get("topic") or ""
-        ambient_context = _ambient_voice_prompt(decision, forced=forced)
-        _q: asyncio.Queue = GenerationQueue()
+            context_limit = room.get("context_minutes", 30)
+            query_text = decision.get("summary") or decision.get("topic") or ""
+            ambient_context = _ambient_voice_prompt(decision, forced=forced)
+            _q: asyncio.Queue = GenerationQueue()
 
-        if speaker == "aion":
-            await _reply_aion(
-                room_id, msgs, context_limit, query_text, model_key, _q,
-                tts_enabled=tts_enabled,
-                tts_voice=tts_aion_voice,
-                ambient_context=ambient_context,
-            )
-        else:
-            await _reply_connor(
-                room_id, msgs, context_limit, query_text, _q,
-                connor_model_key=connor_model_key,
-                tts_enabled=tts_enabled,
-                tts_voice=tts_connor_voice,
-                ambient_context=ambient_context,
-            )
+            if speaker == "aion":
+                await _reply_aion(
+                    room_id, msgs, context_limit, query_text, model_key, _q,
+                    tts_enabled=tts_enabled,
+                    tts_voice=tts_aion_voice,
+                    ambient_context=ambient_context,
+                )
+            else:
+                await _reply_connor(
+                    room_id, msgs, context_limit, query_text, _q,
+                    connor_model_key=connor_model_key,
+                    tts_enabled=tts_enabled,
+                    tts_voice=tts_connor_voice,
+                    ambient_context=ambient_context,
+                )
     except Exception as e:
         print(f"[AMBIENT_VOICE] reply failed: {e}")
         import traceback
@@ -4129,7 +4141,8 @@ async def ambient_voice_evaluate(room_id: str, body: AmbientVoiceEvaluate):
             "importance": 1.0,
         }
     else:
-        decision = await _judge_ambient_voice(transcript)
+        with room_log_context(room_id):
+            decision = await _judge_ambient_voice(transcript)
     decision["source_label"] = source_label
     decision["source"] = (body.listener_source or "").strip()[:40]
     if not forced:
@@ -4525,14 +4538,15 @@ async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_k
             "content": str(msg.get("content") or "")[:200],
         })
     try:
-        digest = await instant_digest(
-            recent_for_digest,
-            group_participants={
-                "user": user_name,
-                "aion": ai_name,
-                "connor": connor_name,
-            },
-        )
+        with room_log_context(room_id):
+            digest = await instant_digest(
+                recent_for_digest,
+                group_participants={
+                    "user": user_name,
+                    "aion": ai_name,
+                    "connor": connor_name,
+                },
+            )
     except Exception:
         pass
 
