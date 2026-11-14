@@ -234,6 +234,133 @@ async def amap_weather(adcode: str, key: str) -> dict:
     return result
 
 
+WEATHER_CMD_PATTERN = re.compile(r"\[WEATHER\s*[：:]\s*([^\]]+)\]", re.IGNORECASE)
+_CITY_ADCODE_CACHE: dict[str, dict[str, str]] = {}
+_CURRENT_LOCATION_WEATHER_TOKENS = {"当前", "本地", "这里", "附近", "当前位置", "current"}
+
+
+async def amap_city_adcode(city_name: str, key: str) -> dict[str, str] | None:
+    """将中国国内城市/区县名称解析为高德 adcode。"""
+    normalized = (city_name or "").strip()
+    if not normalized or not key:
+        return None
+    cached = _CITY_ADCODE_CACHE.get(normalized)
+    if cached:
+        return dict(cached)
+    url = "https://restapi.amap.com/v3/config/district"
+    params = {"key": key, "keywords": normalized, "subdistrict": 0, "extensions": "base"}
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(url, params=params)
+            data = resp.json()
+        if data.get("status") == "1" and data.get("districts"):
+            d = data["districts"][0]
+            adcode = str(d.get("adcode") or "").strip()
+            name = str(d.get("name") or normalized).strip()
+            if adcode:
+                info = {"adcode": adcode, "name": name}
+                _CITY_ADCODE_CACHE[normalized] = info
+                return dict(info)
+    except Exception as e:
+        print(f"[Location] 城市行政区划查询失败({normalized}): {e}")
+    return None
+
+
+def format_amap_weather_result(city_label: str, data: dict) -> str:
+    """格式化高德实况与预报天气为模型可读文本。"""
+    live = data.get("live") if isinstance(data, dict) else {}
+    forecast = data.get("forecast") if isinstance(data, dict) else []
+    if not live and not forecast:
+        return f"【{city_label}】未获取到有效天气数据。"
+
+    lines = [f"【{city_label}（高德实时天气）】"]
+    if isinstance(live, dict) and live:
+        loc_parts = [p for p in (live.get("province"), live.get("city")) if p]
+        loc_text = " ".join(dict.fromkeys(loc_parts)) or city_label
+        weather = live.get("weather", "")
+        temp = live.get("temperature", "")
+        humidity = live.get("humidity", "")
+        wind_dir = live.get("winddirection", "")
+        wind_pow = live.get("windpower", "")
+        report_time = live.get("reporttime", "")
+        live_parts = [f"地区：{loc_text}"]
+        if weather:
+            live_parts.append(f"天气：{weather}")
+        if temp != "":
+            live_parts.append(f"实时温度：{temp}°C")
+        if humidity != "":
+            live_parts.append(f"湿度：{humidity}%")
+        if wind_dir or wind_pow:
+            live_parts.append(f"风向风力：{wind_dir}风{wind_pow}级" if wind_dir else f"风力：{wind_pow}级")
+        if report_time:
+            live_parts.append(f"发布时间：{report_time}")
+        lines.append("实况：" + " | ".join(live_parts))
+
+    if isinstance(forecast, list) and forecast:
+        lines.append("预报：")
+        for cast in forecast[:4]:
+            if not isinstance(cast, dict):
+                continue
+            date = cast.get("date", "")
+            day_w = cast.get("dayweather", "")
+            night_w = cast.get("nightweather", "")
+            day_t = cast.get("daytemp", "")
+            night_t = cast.get("nighttemp", "")
+            w_desc = day_w if day_w == night_w else f"{day_w}转{night_w}"
+            lines.append(f"- {date}：{w_desc}，{night_t}~{day_t}°C")
+
+    return "\n".join(lines)
+
+
+def format_weather_system_message(actor_name: str, cities: list[str]) -> str:
+    cleaned = [c.strip() for c in cities if c and c.strip()][:3]
+    target = "、".join(f"「{c}」" for c in cleaned) if cleaned else "天气"
+    return f"{actor_name}查询了{target}的实时天气"
+
+
+async def query_amap_weather_for_cities(cities: list[str]) -> str:
+    """按城市名列表查询高德实时天气与预报。"""
+    cfg = load_location_config()
+    amap_key = (cfg.get("amap_key") or "").strip()
+    if not amap_key:
+        return "【高德天气查询】\n未配置高德地图 API Key。"
+
+    unique_cities: list[str] = []
+    for raw in cities:
+        name = (raw or "").strip()
+        if name and name not in unique_cities:
+            unique_cities.append(name)
+        if len(unique_cities) >= 3:
+            break
+
+    if not unique_cities:
+        return "【高德天气查询】\n未指定查询城市。"
+
+    sections: list[str] = []
+    for city in unique_cities:
+        if city.lower() in _CURRENT_LOCATION_WEATHER_TOKENS:
+            status = load_location_status()
+            adcode = str(status.get("adcode") or "").strip()
+            if not adcode:
+                sections.append("【当前位置】尚未获取当前位置的行政区划编码，请指定具体城市名（如 杭州）。")
+                continue
+            label = str(status.get("address") or "当前位置").strip()
+            data = await amap_weather(adcode, amap_key)
+            sections.append(format_amap_weather_result(label, data))
+            continue
+
+        info = await amap_city_adcode(city, amap_key)
+        if not info:
+            sections.append(
+                f"【{city}】未在高德行政区划中找到该城市（高德天气仅支持中国国内省市区县；若是海外城市请改用 [WEB_SEARCH:...]）。"
+            )
+            continue
+        data = await amap_weather(info["adcode"], amap_key)
+        sections.append(format_amap_weather_result(info["name"], data))
+
+    return "\n\n".join(sections).strip()
+
+
 async def amap_poi_search(lng: float, lat: float, types: str, key: str, radius: int = 2000) -> list:
     """周边 POI 搜索"""
     url = "https://restapi.amap.com/v3/place/around"

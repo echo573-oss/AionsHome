@@ -138,6 +138,7 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
     CapabilityDef("health_context", "健康数据", "context", "注入近期健康摘要。", default_enabled=False, setting_key="health_share_enabled"),
     CapabilityDef('kitchen', '小厨房', 'life', '按需查询冰箱和菜单，独立厨房哨兵记录食材变化。', default_enabled=False, setting_key='kitchen_enabled'),
     CapabilityDef("web_search", "联网搜索/网页读取", "context", "注入 [WEB_SEARCH:查询] / [WEB_EXTRACT:URL]，让模型可主动联网搜索或读取用户分享的网页。", default_enabled=True, setting_key="web_search_enabled", runtime_note="需要配置 Tavily API key。"),
+    CapabilityDef("weather_search", "高德天气查询", "context", "注入 [WEATHER:城市名]，让模型可主动查询国内城市实时温度与天气预报。", default_enabled=True, setting_key="weather_search_enabled", runtime_note="需要配置高德地图 API Key。"),
     CapabilityDef(
         "english_corner_reminder",
         "学习角学习提醒",
@@ -422,6 +423,14 @@ def _is_web_search_available() -> bool:
     return bool((SETTINGS.get("tavily_api_key") or "").strip())
 
 
+def _is_weather_search_available() -> bool:
+    try:
+        from location import load_location_config
+        return bool((load_location_config().get("amap_key") or "").strip())
+    except Exception:
+        return False
+
+
 def capability_available(key: str) -> tuple[bool, str]:
     checks: dict[str, Callable[[], bool]] = {
         "activity_check": is_activity_tracking_enabled,
@@ -430,6 +439,7 @@ def capability_available(key: str) -> tuple[bool, str]:
         "pet_action": _is_pet_available,
         "luckin": _is_luckin_available,
         "web_search": _is_web_search_available,
+        "weather_search": _is_weather_search_available,
     }
     labels = {
         "activity_check": "活动日志 AI 联动未开启",
@@ -438,6 +448,7 @@ def capability_available(key: str) -> tuple[bool, str]:
         "pet_action": "桌宠未开启或不在线",
         "luckin": "瑞幸 MCP 未开启",
         "web_search": "Tavily API key 未配置",
+        "weather_search": "高德地图 API Key 未配置",
     }
     check = checks.get(key)
     if not check:
@@ -681,6 +692,14 @@ async def build_capability_prompt_items(
             "可用类型：餐饮美食、风景名胜、休闲娱乐、购物。"
             f"使用后系统会自动搜索并将结果发给你，你再根据结果回答{user_name}。"
             "一次只搜一个类型即可，搜索前不要编造内容。"
+        )
+
+    if is_capability_enabled("weather_search") and _is_weather_search_available():
+        abilities.append(
+            "[WEATHER:城市名] — 查询中国国内城市或区县的高德实时温度、天气、湿度、风力与未来几天预报"
+            "（例如：[WEATHER:杭州]；查用户当前所在城市可写 [WEATHER:当前]）。"
+            "查国内城市实时天气优先使用该指令，不要用 [WEB_SEARCH]；海外城市再改用 [WEB_SEARCH]。"
+            "系统会自动查询并把结果作为下一条消息发给你，你再根据结果自然回答。"
         )
 
     if is_capability_enabled("web_search") and _is_web_search_available():

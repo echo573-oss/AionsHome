@@ -153,6 +153,11 @@ from web_search import (
     format_web_system_message,
     run_web_commands,
 )
+from location import (
+    WEATHER_CMD_PATTERN,
+    format_weather_system_message,
+    query_amap_weather_for_cities,
+)
 from lounge_visit_commands import (
     LoungeVisitCommandStreamFilter,
     handle_lounge_visit_commands,
@@ -1999,6 +2004,9 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             web_extract_matches = WEB_EXTRACT_CMD_PATTERN.findall(full_text)
             if web_search_matches or web_extract_matches:
                 full_text = clean_web_command_text(full_text)
+            weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
+            if weather_matches:
+                full_text = WEATHER_CMD_PATTERN.sub("", full_text).strip()
 
             poi_matches = POI_SEARCH_PATTERN.findall(full_text)
             if poi_matches:
@@ -2170,6 +2178,13 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 await manager.broadcast({"type": "web_search", "data": web_data})
                 await _web_search_sys_msg(conv_id, web_search_matches, web_extract_matches, after_msg_id=ai_msg_id)
                 spawn_generation_task(perform_web_search_check(conv_id, model_key, web_search_matches, web_extract_matches))
+
+            if weather_matches:
+                weather_data = {'type': 'weather_search', 'conv_id': conv_id, 'cities': weather_matches, 'msg_id': ai_msg_id}
+                await _q.put(weather_data)
+                await manager.broadcast({"type": "weather_search", "data": weather_data})
+                await _weather_sys_msg(conv_id, weather_matches, after_msg_id=ai_msg_id)
+                spawn_generation_task(perform_weather_check(conv_id, model_key, weather_matches))
 
             if activity_n > 0:
                 activity_data = {'type': 'activity_check', 'conv_id': conv_id, 'n': activity_n, 'msg_id': ai_msg_id}
@@ -2696,6 +2711,9 @@ async def send_message(conv_id: str, body: MsgCreate):
             web_extract_matches = WEB_EXTRACT_CMD_PATTERN.findall(full_text)
             if web_search_matches or web_extract_matches:
                 full_text = clean_web_command_text(full_text)
+            weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
+            if weather_matches:
+                full_text = WEATHER_CMD_PATTERN.sub("", full_text).strip()
 
             # 检测 [POI_SEARCH:xxx] 指令 → 标记，后续触发自动搜索+追加回复
             poi_matches = POI_SEARCH_PATTERN.findall(full_text)
@@ -2917,6 +2935,13 @@ async def send_message(conv_id: str, body: MsgCreate):
                 await manager.broadcast({"type": "web_search", "data": web_data})
                 await _web_search_sys_msg(conv_id, web_search_matches, web_extract_matches, after_msg_id=ai_msg_id)
                 spawn_generation_task(perform_web_search_check(conv_id, model_key, web_search_matches, web_extract_matches))
+
+            if weather_matches:
+                weather_data = {'type': 'weather_search', 'conv_id': conv_id, 'cities': weather_matches, 'msg_id': ai_msg_id}
+                await _q.put(weather_data)
+                await manager.broadcast({"type": "weather_search", "data": weather_data})
+                await _weather_sys_msg(conv_id, weather_matches, after_msg_id=ai_msg_id)
+                spawn_generation_task(perform_weather_check(conv_id, model_key, weather_matches))
 
             # [查看动态:n] 查看设备活动摘要 → 携带摘要自动追加一轮 Core 回复
             if activity_n > 0:
@@ -3557,6 +3582,136 @@ async def perform_web_search_check(conv_id: str, model_key: str, searches: list[
     print(f"[WEB_SEARCH] 搜索完成，已自动追加回复: searches={len(searches)}, extracts={len(extracts)}")
 
 
+async def _weather_sys_msg(conv_id: str, cities: list[str], *, after_msg_id: str | None = None):
+    wb = load_worldbook()
+    ai_name = wb.get("ai_name", "AI")
+    text = format_weather_system_message(ai_name, cities)
+    now = time.time()
+    msg_id = f"msg_{time.time_ns()}_weather"
+    order_atts = [{"type": "system_notice_order", "after_msg_id": after_msg_id}] if after_msg_id else []
+    att_json = json.dumps(order_atts, ensure_ascii=False) if order_atts else "[]"
+    async with get_db() as db:
+        await db.execute(
+            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
+            (msg_id, conv_id, "system", text, now, att_json),
+        )
+        await db.commit()
+    msg = {"id": msg_id, "conv_id": conv_id, "role": "system", "content": text, "created_at": now, "attachments": order_atts}
+    await manager.broadcast({"type": "msg_created", "data": msg})
+
+
+async def perform_weather_check(conv_id: str, model_key: str, cities: list[str]):
+    if not cities:
+        return
+
+    try:
+        weather_context = await query_amap_weather_for_cities(cities)
+    except Exception as e:
+        weather_context = f"【高德天气查询】\n系统查询失败：{e}"
+
+    wb = load_worldbook()
+    user_name = wb.get("user_name", "用户")
+    ai_name = wb.get("ai_name", "AI")
+
+    prefix = build_persona_prefix(
+        wb,
+        persona_title=f"[系统设定 - {ai_name}人设]",
+        user_title=f"[系统设定 - {user_name}信息]",
+        codex_instructions=load_codex_custom_instructions(),
+    )
+
+    import aiosqlite
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT role, content, attachments FROM messages WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 6",
+            (conv_id,),
+        )
+        rows = await cur.fetchall()
+    recent = []
+    for r in reversed(rows):
+        _c = r["content"]
+        try:
+            _atts = json.loads(r["attachments"] or "[]") if r["attachments"] else []
+        except Exception:
+            _atts = []
+        for _a in _atts:
+            if isinstance(_a, dict) and _a.get("type") == "voice" and _a.get("transcript"):
+                _orig = _c.strip() if _c else ""
+                _c = f"[语音消息] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
+            elif isinstance(_a, dict) and _a.get("type") == "video_clip" and _a.get("transcript"):
+                _orig = _c.strip() if _c else ""
+                _c = f"[视频通话] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
+        recent.append({"role": r["role"], "content": _c, "attachments": []})
+
+    weather_prompt = (
+        f"你刚才为了回答{user_name}发起了高德天气查询，系统已经完成。以下是结果：\n\n"
+        f"{weather_context}\n\n"
+        f"请根据这些结构化天气数据自然回答{user_name}（直接报出实时温度和天气情况，不要写成报告）。"
+        "如果高德未查到海外城市，可改用 [WEB_SEARCH:...] 查询；否则不要再次输出 [WEATHER:...]。"
+    )
+    messages = prefix + recent + [{"role": "user", "content": weather_prompt}]
+
+    msg_id = f"msg_{int(time.time()*1000)}_weather_reply"
+    weather_tts = None
+    if manager.any_tts_enabled():
+        tts_voice = manager.get_tts_voice()
+        if tts_voice:
+            weather_tts = TTSStreamer(msg_id, tts_voice, manager)
+
+    full_text = ""
+    weather_reply_filter = WebCommandStreamFilter()
+    try:
+        _temp = SETTINGS.get("temperature")
+        async for chunk in stream_ai(messages, model_key, temperature=_temp):
+            if chunk.startswith(CLI_STATUS_PREFIX):
+                continue
+            full_text += chunk
+            visible_chunk = weather_reply_filter.feed(chunk)
+            if weather_tts and visible_chunk:
+                weather_tts.feed(visible_chunk)
+        visible_tail = weather_reply_filter.flush()
+        if weather_tts and visible_tail:
+            weather_tts.feed(visible_tail)
+    except Exception as e:
+        resolution = resolve_stream_failure(full_text, e, "天气查询完成但回复生成失败")
+        full_text = resolution.visible_text
+
+    if not full_text.strip():
+        return
+
+    from schedule import _process_background_reply_commands
+    full_text = await _process_background_reply_commands(
+        full_text,
+        target={"type": "private"},
+        conv_id=conv_id,
+        sender="aion",
+        ai_msg_id=msg_id,
+    )
+    full_text = _visible_ai_text(WEATHER_CMD_PATTERN.sub("", clean_web_command_text(full_text)))
+
+    now = time.time()
+    reply_atts = await with_band_vibration_attachment(msg_id, [])
+    att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
+    async with get_db() as db:
+        await db.execute(
+            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
+            (msg_id, conv_id, "assistant", full_text, now, att_json),
+        )
+        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        await db.commit()
+
+    ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now, "attachments": reply_atts}
+    await manager.broadcast({"type": "msg_created", "data": ai_msg})
+    if weather_tts:
+        try:
+            await weather_tts.flush()
+        except Exception:
+            pass
+    await export_conversation(conv_id)
+    print(f"[WEATHER] 天气查询完成，已自动追加回复: cities={cities}")
+
+
 # ── 服务端 POI 搜索 + 自动追加 Core 回复 ─────────
 async def perform_poi_check(conv_id: str, model_key: str, categories: list[str]):
     """Core 主动搜索周边 POI：拿最新坐标 → 搜索 → 携带结果自动追加一轮 Core 回复"""
@@ -4187,6 +4342,9 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             web_extract_matches = WEB_EXTRACT_CMD_PATTERN.findall(full_text)
             if web_search_matches or web_extract_matches:
                 full_text = clean_web_command_text(full_text)
+            weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
+            if weather_matches:
+                full_text = WEATHER_CMD_PATTERN.sub("", full_text).strip()
 
             # 检测 [POI_SEARCH:xxx] 指令
             poi_matches = POI_SEARCH_PATTERN.findall(full_text)
@@ -4360,6 +4518,13 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 await manager.broadcast({"type": "web_search", "data": web_data})
                 await _web_search_sys_msg(conv_id, web_search_matches, web_extract_matches, after_msg_id=ai_msg_id)
                 spawn_generation_task(perform_web_search_check(conv_id, model_key, web_search_matches, web_extract_matches))
+
+            if weather_matches:
+                weather_data = {'type': 'weather_search', 'conv_id': conv_id, 'cities': weather_matches, 'msg_id': ai_msg_id}
+                await _q.put(weather_data)
+                await manager.broadcast({"type": "weather_search", "data": weather_data})
+                await _weather_sys_msg(conv_id, weather_matches, after_msg_id=ai_msg_id)
+                spawn_generation_task(perform_weather_check(conv_id, model_key, weather_matches))
 
             # [查看动态:n] 查看设备活动摘要 → 携带摘要自动追加一轮 Core 回复
             if activity_n > 0:

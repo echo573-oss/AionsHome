@@ -101,6 +101,11 @@ from web_search import (
     format_web_system_message,
     run_web_commands,
 )
+from location import (
+    WEATHER_CMD_PATTERN,
+    format_weather_system_message,
+    query_amap_weather_for_cities,
+)
 from lounge_visit_commands import (
     LoungeVisitCommandStreamFilter,
     handle_lounge_visit_commands,
@@ -1094,6 +1099,18 @@ async def _process_chatroom_commands(
         )
         triggered["web_search"] = {"searches": web_search_matches, "extracts": web_extract_matches}
 
+    # ── 高德天气查询 ──
+    weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
+    if weather_matches:
+        full_text = WEATHER_CMD_PATTERN.sub("", full_text).strip()
+        await _chatroom_sys_msg(
+            room_id,
+            format_weather_system_message(who_label, weather_matches),
+            _q,
+            after_msg_id=msg_id,
+        )
+        triggered["weather"] = weather_matches
+
     # ── ROOM_NOTE (房间笔记静默随手写，不在聊天里剧透) ──
     from rooms import process_chat_room_note_commands
     _rn_actor = "connor" if str(who).lower() == "connor" else "aion"
@@ -1493,6 +1510,8 @@ def _fire_chatroom_followups(triggered: dict, room_id: str, sender: str, model_k
         spawn_generation_task(_chatroom_poi_check(room_id, sender, model_key, triggered["poi"]))
     if triggered.get("web_search"):
         spawn_generation_task(_chatroom_web_search(room_id, sender, model_key, triggered["web_search"]))
+    if triggered.get("weather"):
+        spawn_generation_task(_chatroom_weather_search(room_id, sender, model_key, triggered["weather"]))
     if triggered.get("memory_search"):
         spawn_generation_task(
             _chatroom_memory_search(
@@ -1936,6 +1955,97 @@ async def _chatroom_web_search(room_id: str, sender: str, model_key: str, payloa
         return
     await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
     print(f"[CHATROOM_WEB_SEARCH] {sender} 搜索完成, room={room_id}, searches={len(searches)}, extracts={len(extracts)}")
+
+
+async def _chatroom_weather_search(room_id: str, sender: str, model_key: str, cities: list[str]):
+    """聊天室版高德天气查询：查实况与预报 → 触发者追加回复到聊天室"""
+    from config import load_worldbook, SETTINGS
+
+    if not cities:
+        return
+
+    try:
+        weather_context = await query_amap_weather_for_cities(cities)
+    except Exception as e:
+        weather_context = f"【高德天气查询】\n系统查询失败：{e}"
+
+    wb = load_worldbook()
+    user_name = wb.get("user_name", "用户")
+    ai_name = wb.get("ai_name", "AI")
+    sender_label = _name_for_identity(sender)
+
+    _, msgs = await _load_room_and_messages(room_id, limit=10)
+    recent = _render_recent_room_messages_for_ai(msgs)
+
+    if sender == "connor":
+        from chatroom import _read_connor_persona
+
+        connor_persona = _read_connor_persona()
+        prefix_msgs = build_persona_prefix(
+            wb,
+            persona_title="",
+            user_title=f"[系统设定 - {user_name}信息]",
+            persona_text=connor_persona,
+            include_ai_persona=False,
+            include_system_prompt=False,
+        )
+    else:
+        prefix_msgs = build_persona_prefix(
+            wb,
+            persona_title=f"[系统设定 - {ai_name}人设]",
+            user_title=f"[系统设定 - {user_name}信息]",
+            codex_instructions=load_codex_custom_instructions(),
+            include_system_prompt=False,
+        )
+
+    weather_prompt = (
+        f"{sender_label}刚才为了回答{user_name}发起了高德天气查询，系统已经完成。以下是结果：\n\n"
+        f"{weather_context}\n\n"
+        f"请以{sender_label}自己的口吻，根据这些结构化天气数据自然回答{user_name}（直接报出实时温度和天气情况，不要写成报告）。"
+        "如果高德未查到海外城市，可改用 [WEB_SEARCH:...] 查询；否则不要再次输出 [WEATHER:...]。"
+    )
+    messages = prefix_msgs + recent + [{"role": "user", "content": weather_prompt}]
+
+    full_text = ""
+    tts_from_model = True
+    with room_log_context(room_id):
+        try:
+            if sender == "aion":
+                _temp = SETTINGS.get("temperature")
+                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+            else:
+                async for chunk in _stream_connor_model(messages, model_key):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+        except Exception as e:
+            resolution = resolve_stream_failure(full_text, e, "天气查询完成但回复生成失败")
+            full_text = resolution.visible_text
+            tts_from_model = resolution.had_partial_text
+
+        if not full_text.strip():
+            return
+
+        from schedule import _process_background_reply_commands
+        reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "chatroom", "room_id": room_id},
+            conv_id=None,
+            sender=sender,
+            ai_msg_id=reply_msg_id,
+        )
+    full_text = _normalize_cli_bubble_breaks(
+        _visible_chatroom_text(WEATHER_CMD_PATTERN.sub("", clean_web_command_text(full_text))),
+        model_key,
+    )
+    if not full_text.strip():
+        return
+    await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
+    print(f"[CHATROOM_WEATHER] {sender} 天气查询完成, room={room_id}, cities={cities}")
 
 
 async def _chatroom_memory_search(room_id: str, sender: str, model_key: str, payload: dict):

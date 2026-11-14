@@ -63,7 +63,7 @@ def _is_paragraph_loop(text: str) -> bool:
 
 _BRACKET_COMMAND_PREFIXES = tuple(value.upper() for value in (
     "[语音", "[猜拳", "[小游戏",
-    "[WEB_SEARCH", "[WEB_EXTRACT", "[LOUNGE_VISIT", "[MUSIC", "[MOMENT",
+    "[WEB_SEARCH", "[WEB_EXTRACT", "[WEATHER", "[LOUNGE_VISIT", "[MUSIC", "[MOMENT",
     "[MEMORY", "[许愿", "[查看动态", "[SELFIE", "[DRAW", "[SONG", "[COMPOSE", "[ROOM_NOTE",
     "[POI_SEARCH", "[TOY", "[SVAKOM", "[ANKNI", "[PET", "[HOME", "[BAND_VIBRATE", "[BAND_NOTE",
     "[LUCKIN", "[转账", "[悄悄话", "[WECHAT", "[ALARM", "[REMINDER",
@@ -76,7 +76,7 @@ _ANGLE_COMMAND_PREFIXES = ("<META", "<AUTONOMY_STATE")
 
 _LONG_FORM_BRACKET_PREFIXES = (
     "[语音",
-    "[WEB_SEARCH", "[WEB_EXTRACT", "[LOUNGE_VISIT", "[MUSIC", "[MOMENT",
+    "[WEB_SEARCH", "[WEB_EXTRACT", "[WEATHER", "[LOUNGE_VISIT", "[MUSIC", "[MOMENT",
     "[MEMORY", "[许愿", "[SELFIE", "[DRAW", "[POI_SEARCH", "[BAND_NOTE",
     "[LUCKIN", "[悄悄话", "[WECHAT", "[ALARM", "[REMINDER", "[MONITOR",
     "[HEART", "[微信消息", "[拍拍抱枕", "[HOME", "[APP_", "[DEVICE_",

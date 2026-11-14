@@ -18,7 +18,7 @@ WEB_EXTRACT_CMD_PATTERN = re.compile(r"\[WEB_EXTRACT\s*[：:]\s*([^\]]+)\]", re.
 WEB_SEARCH_OPTION_SEPARATOR = re.compile(r"[|｜]")
 _WEB_CMD_START_RE = re.compile(
     rf"(?P<voice>{OPEN}|{LEGACY_OPEN})|"
-    r"(?:\[|［|【)\s*(?:(?:WEB_SEARCH|WEB_EXTRACT|MEMORY_SEARCH|SELFIE|DRAW)\s*[：:]|BAND_VIBRATE\s*:"
+    r"(?:\[|［|【)\s*(?:(?:WEB_SEARCH|WEB_EXTRACT|WEATHER|MEMORY_SEARCH|SELFIE|DRAW)\s*[：:]|BAND_VIBRATE\s*:"
     r"|BAND_NOTE_(?:SINGLE|CALL)\s*[：:]|APP_(?:LOCK|TEMP_UNLOCK|UNLOCK)\s*:"
     r"|DEVICE_(?:LOCK|TEMP_UNLOCK)\s*:|DEVICE_UNLOCK"
     r"|(?:COME_HOME|LOOK_AT_ME)\s*:"
@@ -327,6 +327,7 @@ def _possible_command_prefix_len(text: str) -> int:
     )
     probes = (
         "[WEB_SEARCH:", "[WEB_SEARCH：", "[WEB_EXTRACT:", "[WEB_EXTRACT：",
+        "[WEATHER:", "[WEATHER：",
         "[BAND_VIBRATE:", "[SELFIE:", "[DRAW:",
         "[BAND_NOTE_SINGLE:", "[BAND_NOTE_SINGLE：",
         "[BAND_NOTE_CALL:", "[BAND_NOTE_CALL：",
