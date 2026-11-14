@@ -343,26 +343,30 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory() as directory, patch.object(
                 config, 'ANTIGRAVITY_MODELS_PATH', Path(directory) / 'models.json'
             ), patch.object(agy, 'discover_models', AsyncMock(return_value=[
+                {'model': 'gemini-4-hydrogen-high', 'name': 'Gemini 4 Hydrogen (High)'},
+                {'model': 'gemini-4-hydrogen-low', 'name': 'Gemini 4 Hydrogen (Low)'},
                 {'model': 'gemini-3.8-flash-high', 'name': 'Gemini 3.8 Flash (High)'},
                 {'model': 'claude-opus-5-5-medium', 'name': 'Claude Opus 5.5 (Medium)'},
                 {'model': 'gemini-3.1-pro-high', 'name': 'Gemini 3.1 Pro (High)'}
             ])):
                 rows = await settings.list_models()
-                self.assertEqual(len(config._read_antigravity_models()), 2)
-            route = next(row for row in rows if row['key'] == 'AGY · Gemini 3.8 Flash (High)')
+                self.assertEqual(len(config._read_antigravity_models()), 3)
+            route = next(row for row in rows if row['key'] == 'AGY · Gemini 3.8 Flash')
             self.assertEqual(route['provider'], 'antigravity_cli')
             self.assertEqual([row['key'] for row in rows if row['provider'] == 'antigravity_cli'],
-                             ['AGY · Gemini 3.8 Flash (High)', 'AGY · Claude Opus 5.5 (Medium)'])
+                             ['AGY · Gemini 4 Hydrogen', 'AGY · Gemini 3.8 Flash', 'AGY · Claude Opus 5.5'])
             key = route['key']
             self.assertEqual(config.resolve_model_key(key), key)
+            self.assertEqual(config.resolve_model_key('AGY · Claude Opus 5.5 (Medium)'), 'AGY · Claude Opus 5.5')
             config.refresh_custom_models()
-            self.assertEqual(config.MODELS[key]['model'], 'gemini-3.8-flash-high')
+            self.assertEqual(config.MODELS[key]['model'], 'gemini-3.8-flash')
+            self.assertEqual(config.MODELS['AGY · Gemini 4 Hydrogen']['model'], 'gemini-4-hydrogen')
             self.assertFalse(config.is_model_deprecated(key))
-            self.assertNotIn('AGY · Gemini 3.1 Pro (High)', config.MODELS)
+            self.assertNotIn('AGY · Gemini 3.1 Pro', config.MODELS)
             self.assertTrue(config.MODELS[key]['vision'])
             self.assertTrue(all(value['vision'] for value in config.ANTIGRAVITY_MODELS.values()))
             self.assertTrue(config.MODELS[key]['audio'])
-            self.assertFalse(config.MODELS['AGY · Claude Opus 5.5 (Medium)']['audio'])
+            self.assertFalse(config.MODELS['AGY · Claude Opus 5.5']['audio'])
             with tempfile.TemporaryDirectory() as directory, patch.object(
                 config, 'ANTIGRAVITY_MODELS_PATH', Path(directory) / 'old-cache.json'
             ):
@@ -373,7 +377,7 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
                 }), encoding='utf-8')
                 restored = config._read_antigravity_models()
                 self.assertTrue(restored[key]['audio'])
-                self.assertFalse(restored['AGY · Claude Opus 5.5 (Medium)']['audio'])
+                self.assertFalse(restored['AGY · Claude Opus 5.5']['audio'])
             self.assertTrue(config.is_model_deprecated('AGY-3.1pro'))
         finally:
             if hasattr(config, 'replace_antigravity_models'):

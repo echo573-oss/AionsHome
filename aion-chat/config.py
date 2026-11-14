@@ -367,31 +367,63 @@ DEPRECATED_MODEL_PROVIDERS = {"gemini_cli"}
 DEPRECATED_MODEL_KEYS = {"CLI-3.1pro", "AGY-3.1pro"}
 ANTIGRAVITY_MODELS_PATH = DATA_DIR / "antigravity_models.json"
 
-# AGY 模型开关：只展示未注释的官方 slug。取消注释后重启服务器、刷新页面。
-# antigravity_models.json 是自动生成的缓存，不要在那里修改开关。
+# AGY 模型开关：只展示未注释的基础模型（推理强度由「推理强度」选项单独控制）。
+# 取消注释后重启服务器、刷新页面即可；antigravity_models.json 是自动生成的缓存，不要在那里修改开关。
 ANTIGRAVITY_ENABLED_MODELS = (
-    "gemini-4-argon-medium",
-    "gemini-4-argon-high",
-    "gemini-4-argon-low",
-    "gemini-3.8-flash-high",
-    # "gemini-3.8-flash-medium",
-    # "gemini-3.8-flash-low",
-    # "gemini-3.7-flash-high",
-    # "gemini-3.7-flash-medium",
-    # "gemini-3.7-flash-low",
-    # "gemini-3.6-flash-high",
-    # "gemini-3.6-flash-medium",
-    # "gemini-3.6-flash-low",
-    # "gemini-3.1-pro-high",
-    # "gemini-3.1-pro-low",
-    # "claude-opus-5-5-low",
-    "claude-opus-5-5-medium",
-    # "claude-opus-5-5-high",
-    # "claude-sonnet-5-5-low",
-    # "claude-sonnet-5-5-medium",
-    # "claude-sonnet-5-5-high",
-    # "gpt-oss-120b-medium",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    # "gemini-3.7-flash",
+    # "gemini-3.6-flash",
+    # "gemini-3.1-pro",
+    "claude-opus-5-5",
+    # "claude-sonnet-5-5",
+    # "gpt-oss-120b",
 )
+
+def _clean_text(value) -> str:
+    return str(value or "").strip()
+
+
+_AGY_EFFORT_SLUG_RE = re.compile(r"-(low|medium|high|xhigh|max)$", re.IGNORECASE)
+_AGY_EFFORT_NAME_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
+
+
+def normalize_antigravity_base_model(model: str) -> str:
+    return _AGY_EFFORT_SLUG_RE.sub("", _clean_text(model))
+
+
+def normalize_antigravity_display_name(name: str) -> str:
+    return _AGY_EFFORT_NAME_RE.sub("", _clean_text(name))
+
+
+def _is_antigravity_model_enabled(model: str) -> bool:
+    slug = _clean_text(model)
+    base = normalize_antigravity_base_model(slug)
+    return slug in ANTIGRAVITY_ENABLED_MODELS or base in ANTIGRAVITY_ENABLED_MODELS
+
+
+def _normalize_antigravity_catalog(rows: dict) -> dict:
+    normalized = {}
+    for key, value in rows.items():
+        if not (isinstance(key, str) and key.startswith("AGY · ") and isinstance(value, dict)):
+            continue
+        if value.get("provider") != "antigravity_cli":
+            continue
+        raw_model = _clean_text(value.get("model"))
+        if not _is_antigravity_model_enabled(raw_model):
+            continue
+        base_model = normalize_antigravity_base_model(raw_model)
+        base_key = normalize_antigravity_display_name(key)
+        if base_key in normalized:
+            continue
+        normalized[base_key] = {
+            **value,
+            "model": base_model,
+            "vision": antigravity_model_supports_vision(base_model),
+            "audio": antigravity_model_supports_audio(base_model),
+        }
+    return normalized
 
 
 def antigravity_model_supports_vision(model: str) -> bool:
@@ -409,14 +441,7 @@ def _read_antigravity_models() -> dict:
         return {}
     if not isinstance(rows, dict):
         return {}
-    return {
-        key: {**value, "vision": antigravity_model_supports_vision(value.get("model", "")),
-              "audio": antigravity_model_supports_audio(value.get("model", ""))}
-        for key, value in rows.items()
-        if isinstance(key, str) and key.startswith("AGY · ")
-        and isinstance(value, dict) and value.get("provider") == "antigravity_cli"
-        and value.get("model") in ANTIGRAVITY_ENABLED_MODELS
-    }
+    return _normalize_antigravity_catalog(rows)
 
 
 ANTIGRAVITY_MODELS = _read_antigravity_models()
@@ -446,10 +471,6 @@ BUILTIN_MODELS = {
 if VERTEX_CREDENTIALS_PATH.is_file():
     for label, model_id in (("Vertex · 3.8 Flash", "gemini-3.8-flash"), ("Vertex · 4 Argon", "gemini-4-argon")):
         BUILTIN_MODELS[label] = {"provider": "vertex", "model": model_id, "vision": True, "audio": True}
-
-
-def _clean_text(value) -> str:
-    return str(value or "").strip()
 
 
 SIWC_DEFAULT_BASE_URL = "http://127.0.0.1:18765"
@@ -569,10 +590,7 @@ def refresh_custom_models() -> None:
 
 def replace_antigravity_models(models: dict, *, persist: bool = False) -> None:
     """Apply the AGY switches to the official catalog and its saved cache."""
-    models = {key: {**value, "vision": antigravity_model_supports_vision(value.get("model", "")),
-                   "audio": antigravity_model_supports_audio(value.get("model", ""))}
-              for key, value in models.items()
-              if value.get("model") in ANTIGRAVITY_ENABLED_MODELS}
+    models = _normalize_antigravity_catalog(models)
     for key in ANTIGRAVITY_MODELS:
         MODELS.pop(key, None)
     ANTIGRAVITY_MODELS.clear()
@@ -616,13 +634,19 @@ def iter_visible_models():
 
 
 def resolve_model_key(model_key: str | None) -> str:
-    candidates = [_clean_text(model_key), _clean_text(DEFAULT_MODEL)]
+    cleaned = _clean_text(model_key)
+    candidates = [cleaned]
+    if cleaned.startswith("AGY · "):
+        stripped = normalize_antigravity_display_name(cleaned)
+        if stripped and stripped != cleaned:
+            candidates.append(stripped)
+    candidates.append(_clean_text(DEFAULT_MODEL))
     for key in candidates:
         if key in MODELS and not is_model_deprecated(key):
             return key
     for key, _cfg in iter_visible_models():
         return key
-    return candidates[0] or candidates[1]
+    return candidates[0] or candidates[-1]
 
 # ── 摄像头默认配置 ───────────────────────────────
 DEFAULT_CAM_CFG = {
