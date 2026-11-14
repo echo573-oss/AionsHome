@@ -9,7 +9,7 @@ import time
 import httpx
 
 from config import get_key, SONGS_DIR
-from system_logs import logged_ai_call
+from system_logs import logged_ai_call, record_generation_params, record_runtime_info, update_runtime_info
 
 SONG_CMD_PATTERN = re.compile(r"\[SONG\]\s*([\s\S]*?)\s*\[/SONG\]", re.IGNORECASE)
 SONG_VISIBLE_SECTION_PATTERN = re.compile(
@@ -109,6 +109,16 @@ async def generate_song(prompt: str) -> dict | None:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{SONG_GEN_MODEL}:generateContent"
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    record_runtime_info(
+        provider="gemini",
+        model_id=SONG_GEN_MODEL,
+        endpoint=url,
+        api_interface="gemini_generateContent",
+    )
+    record_generation_params(
+        actual_sent={},
+        unsupported=("reasoning_effort",),
+    )
 
     try:
         async with httpx.AsyncClient(timeout=SONG_GEN_TIMEOUT) as client:
@@ -116,6 +126,10 @@ async def generate_song(prompt: str) -> dict | None:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            update_runtime_info({
+                "model_version": data.get("modelVersion"),
+                "response_id": data.get("responseId"),
+            })
 
         audio_b64, mime_type, text = _parse_generate_content(data)
         if not audio_b64:

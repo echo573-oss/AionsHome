@@ -288,3 +288,286 @@ test('chatroom system log stays read for open modal and late debug events', asyn
   assert.equal(p.crSysLogHasUnreadError, true);
   assert.equal(btnClasses.has('cr-syslog-btn-flash'), true);
 });
+
+test('private & chatroom logs merge, collapse, render, and copy runtime diagnostics', () => {
+  const sysLogList = { innerHTML: '' };
+  const sysLogCount = { textContent: '' };
+  const priv = {
+    systemLogs: [],
+    sysLogHasUnreadError: false,
+    Date, Math, console,
+    escHtml: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    api: async () => [],
+    localStorage: { getItem: () => null, setItem: () => {} },
+    $: id => ({ sysLogList, sysLogCount }[id] || null),
+    document: { getElementById: () => null },
+  };
+  vm.createContext(priv);
+  vm.runInContext(source.slice(source.indexOf('// ── 系统日志 ──'), source.indexOf('// ── 星标消息 ──')), priv);
+
+  const sampleLog = {
+    log_id: 'diag_1',
+    model: 'deepseek-ai/DeepSeek-V3',
+    model_key: '硅基DS',
+    status: 'success',
+    started_at: 100,
+    duration_ms: 820,
+    runtime_info: {
+      provider: 'siliconflow',
+      model_key: '硅基DS',
+      model_id: 'deepseek-ai/DeepSeek-V3',
+      model_version: 'unknown',
+      model_version_status: 'unknown',
+      response_model: 'deepseek-ai/DeepSeek-V3',
+      system_fingerprint: 'fp_123',
+      response_id: 'chatcmpl-1',
+      endpoint: 'https://api.siliconflow.cn/v1/chat/completions?key=***',
+      api_interface: 'openai_chat_completions',
+      environment: { transport: 'httpx' },
+    },
+    generation_params: {
+      fields: {
+        temperature: { status: 'sent', value: 0.45 },
+        top_p: { status: 'not_sent', value: null },
+        reasoning_effort: { status: 'unsupported', value: null },
+      },
+      actual_sent: { temperature: 0.45, stream: true },
+    },
+    tool_executions: [
+      {
+        call_id: 'txt_1',
+        mechanism: 'text_command',
+        tool_name: 'memory_write',
+        raw_command: '[MEMORY:喜欢黑咖啡]',
+        parsed_action: 'memory_write',
+        arguments: { content: '喜欢黑咖啡' },
+        result: 'saved_ok',
+        result_truncated: true,
+        result_original_chars: 18000,
+        status: 'success',
+        duration_ms: 12,
+        sequence: 1,
+      },
+      {
+        call_id: 'mcp_2',
+        mechanism: 'mcp',
+        tool_name: 'notes.search',
+        raw_command: '@notes search',
+        parsed_action: 'notes.search',
+        arguments: { q: 'plan' },
+        error: 'connection refused',
+        status: 'error',
+        duration_ms: 55,
+        sequence: 2,
+      },
+    ],
+  };
+
+  priv.addSystemLog({ log_id: 'diag_1', model: 'deepseek-ai/DeepSeek-V3', status: 'running', started_at: 100 });
+  priv.addSystemLog(sampleLog);
+  assert.equal(priv.systemLogs.length, 1);
+  assert.equal(priv.systemLogs[0].runtime_info.provider, 'siliconflow');
+  assert.equal(priv.systemLogs[0].generation_params.actual_sent.temperature, 0.45);
+  assert.equal(priv.systemLogs[0].tool_executions.length, 2);
+
+  priv.renderSystemLogList();
+  assert.match(sysLogList.innerHTML, /<details class="syslog-section">/);
+  assert.doesNotMatch(sysLogList.innerHTML, /<details class="syslog-section" open/);
+  assert.match(sysLogList.innerHTML, /模型运行信息/);
+  assert.match(sysLogList.innerHTML, /生成参数/);
+  assert.match(sysLogList.innerHTML, /工具执行记录/);
+  assert.match(sysLogList.innerHTML, /\[MEMORY:喜欢黑咖啡\]/);
+  assert.match(sysLogList.innerHTML, /已截断/);
+  assert.match(sysLogList.innerHTML, /connection refused/);
+
+  const privCopy = priv._formatSystemLogForCopy(priv.systemLogs[0]);
+  assert.match(privCopy, /模型运行信息:/);
+  assert.match(privCopy, /model_version: unknown/);
+  assert.match(privCopy, /模型生成参数:/);
+  assert.match(privCopy, /temperature: \[sent\] 0\.45/);
+  assert.match(privCopy, /工具执行记录:/);
+  assert.match(privCopy, /raw_command: \[MEMORY:喜欢黑咖啡\]/);
+  assert.match(privCopy, /原长 18000 字符/);
+
+  const roomSource = fs.readFileSync(`${__dirname}/static/chatroom.js`, 'utf8');
+  const crList = { innerHTML: '', querySelectorAll: () => [] };
+  const crCount = {};
+  const room = {
+    crSystemLogs: [], crMsgDebugData: {}, crLogLoadVersion: 0, crSysLogHasUnreadError: false,
+    currentRoom: { id: 'group' }, crName: () => 'Connor',
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    Date, Math, console,
+    document: { getElementById: id => ({ crSysLogList: crList, crSysLogCount: crCount })[id] },
+    fetch: async () => ({ ok: true, json: async () => [] }),
+    toast() {},
+  };
+  vm.createContext(room);
+  vm.runInContext(roomSource.slice(roomSource.indexOf('function crHandleDebug('), roomSource.indexOf('async function fetchChatroomModels()')), room);
+
+  room.crAddSystemLog({ ...sampleLog, log_id: 'cr_diag_1', room_id: 'group' });
+  room.crRenderSystemLogList();
+  assert.match(crList.innerHTML, /<details class="syslog-section">/);
+  assert.doesNotMatch(crList.innerHTML, /<details class="syslog-section" open/);
+  assert.match(crList.innerHTML, /工具执行记录/);
+  assert.match(crList.innerHTML, /notes\.search/);
+  const crCopy = room.crFormatSystemLogForCopy(room.crSystemLogs[0]);
+  assert.match(crCopy, /模型运行信息:/);
+  assert.match(crCopy, /模型生成参数:/);
+  assert.match(crCopy, /工具执行记录:/);
+  assert.match(crCopy, /notes\.search/);
+});
+
+test('system log type filters in private chat and chatroom modals', async () => {
+  const filterSource = fs.readFileSync(`${__dirname}/static/syslog-filter.js`, 'utf8');
+  const chatSource = fs.readFileSync(`${__dirname}/static/chat.js`, 'utf8');
+  const roomSource = fs.readFileSync(`${__dirname}/static/chatroom.js`, 'utf8');
+
+  const privFilters = { innerHTML: '' };
+  const privCount = { textContent: '' };
+  const privList = { innerHTML: '' };
+  const privCopyAllBtn = { textContent: '复制全部' };
+  const privBtn = { classList: { add() {}, remove() {}, contains: () => false } };
+  const privModal = { classList: { contains: () => true, add() {}, remove() {} } };
+  let privCopiedText = '';
+  const privAlerts = [];
+  const priv = {
+    systemLogs: [],
+    msgDebugData: {},
+    sysLogHasUnreadError: false,
+    sysLogBtn: privBtn,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    document: { getElementById: id => ({ sysLogBtn: privBtn, sysLogModal: privModal }[id] || null) },
+    navigator: { clipboard: { writeText: async t => { privCopiedText = t; } } },
+    alert: msg => privAlerts.push(msg),
+    api: async () => [],
+    fetch: async () => ({ ok: true, json: async () => [] }),
+    escHtml: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    escapeAttr: s => String(s ?? ''),
+    renderToolTags: () => '',
+    Date,
+    Math,
+    console,
+    $: id => ({
+      sysLogFilters: privFilters,
+      sysLogCount: privCount,
+      sysLogList: privList,
+      sysLogCopyAllBtn: privCopyAllBtn,
+      sysLogBtn: privBtn,
+      sysLogModal: privModal,
+    }[id] || null),
+  };
+  vm.createContext(priv);
+  vm.runInContext(filterSource, priv);
+  vm.runInContext(
+    chatSource.slice(chatSource.indexOf('// ── 系统日志 ──'), chatSource.indexOf('// ── 星标消息 ──')),
+    priv,
+  );
+
+  // Classify checks across legacy + explicit entries
+  assert.equal(priv.SysLogFilter.classify({ source: 'kitchen_chat.stream_with_kitchen', type: 'debug', msg_id: 'msg_1' }), 'chat');
+  assert.equal(priv.SysLogFilter.classify({ source: 'kitchen_chat.stream_with_kitchen' }), 'other');
+  assert.equal(priv.SysLogFilter.classify({ source: 'post_sentinel._call_model', provider: 'codex_sentinel' }), 'sentinel');
+  assert.equal(priv.SysLogFilter.classify({ source: 'memory._do_digest' }), 'memory');
+  assert.equal(priv.SysLogFilter.classify({ source: 'location.content_stream' }), 'proactive');
+  assert.equal(priv.SysLogFilter.classify({ source: 'routes.moments._ai_reply_to_moment' }), 'other');
+
+  priv.addSystemLog({ log_id: 'p_chat', model: 'chat-m', source: 'routes.chat.chat_stream', status: 'success', started_at: 10, prompt_messages: [] });
+  priv.addSystemLog({ log_id: 'p_search', model: 'search-m', source: 'routes.chat.perform_web_search_check', category: 'chat', status: 'success', started_at: 20, prompt_messages: [] });
+  priv.addSystemLog({ log_id: 'p_sentinel', model: 'sentinel-m', source: 'post_sentinel._call_model', provider: 'codex_sentinel', status: 'success', started_at: 30, prompt_messages: [] });
+  priv.addSystemLog({ log_id: 'p_mem', model: 'mem-m', source: 'memory._do_digest', status: 'success', started_at: 40, prompt_messages: [] });
+  priv.addSystemLog({ log_id: 'p_loc', model: 'loc-m', source: 'location.content_stream', category: 'proactive', status: 'error', has_error: true, error_text: 'timeout', started_at: 50, prompt_messages: [] });
+  priv.addSystemLog({ log_id: 'p_moment', model: 'moment-m', source: 'routes.moments._ai_reply_to_moment', status: 'success', started_at: 60, prompt_messages: [] });
+
+  assert.match(privFilters.innerHTML, /data-filter="all"[^>]*>全部<span[^>]*>6<\/span>/);
+  assert.match(privFilters.innerHTML, /data-filter="chat"[^>]*>💬 聊天<span[^>]*>2<\/span>/);
+  assert.match(privFilters.innerHTML, /data-filter="sentinel"[^>]*>🛡️ 哨兵<span[^>]*>1<\/span>/);
+  assert.match(privFilters.innerHTML, /data-filter="memory"[^>]*>🧠 记忆\/日记<span[^>]*>1<\/span>/);
+  assert.match(privFilters.innerHTML, /data-filter="proactive"[^>]*>⏰ 主动\/感知<span[^>]*>1<\/span>/);
+  assert.match(privFilters.innerHTML, /data-filter="other"[^>]*>🧩 其他<span[^>]*>1<\/span>/);
+  assert.match(privFilters.innerHTML, /data-filter="error"[^>]*>❌ 仅错误<span[^>]*>1<\/span>/);
+  assert.equal(privCopyAllBtn.textContent, '复制全部');
+
+  // Filter to chat only
+  priv.setSystemLogFilter('chat');
+  assert.match(privCount.textContent, /主私聊 · 💬 聊天 2 条 \/ 共 6 条/);
+  assert.match(privList.innerHTML, /chat-m/);
+  assert.match(privList.innerHTML, /search-m/);
+  assert.doesNotMatch(privList.innerHTML, /sentinel-m/);
+  assert.doesNotMatch(privList.innerHTML, /mem-m/);
+  assert.equal(privCopyAllBtn.textContent, '复制当前 (2)');
+
+  await priv.copyAllSystemLogs();
+  assert.match(privCopiedText, /chat-m/);
+  assert.doesNotMatch(privCopiedText, /sentinel-m/);
+  assert.equal(privAlerts.at(-1), '已复制当前筛选的系统日志');
+
+  // Incoming background sentinel entry updates pill count while staying filtered to chat
+  priv.addSystemLog({ log_id: 'p_sentinel_2', model: 'sentinel-m2', source: 'memory._call_sentinel_text', provider: 'codex_sentinel', status: 'success', started_at: 70, prompt_messages: [] });
+  assert.match(privFilters.innerHTML, /data-filter="sentinel"[^>]*>🛡️ 哨兵<span[^>]*>2<\/span>/);
+  assert.doesNotMatch(privList.innerHTML, /sentinel-m2/);
+
+  // Filter to error only
+  priv.setSystemLogFilter('error');
+  assert.match(privList.innerHTML, /loc-m/);
+  assert.doesNotMatch(privList.innerHTML, /chat-m/);
+
+  // Filter to empty bucket shows informative empty state while keeping filter pills
+  priv.systemLogs = priv.systemLogs.filter(x => x.log_id !== 'p_moment');
+  priv.setSystemLogFilter('other');
+  assert.match(privList.innerHTML, /当前筛选「🧩 其他」下暂无日志/);
+  assert.match(privFilters.innerHTML, /data-filter="all"/);
+
+  // Chatroom modal filter integration
+  const crFilters = { innerHTML: '' };
+  const crCount = { textContent: '' };
+  const crList = { innerHTML: '', querySelectorAll: () => [] };
+  const crCopyAllBtn = { textContent: '复制全部' };
+  const crBtn = { classList: { add() {}, remove() {}, contains: () => false } };
+  const crModal = { classList: { contains: () => true, add() {}, remove() {} } };
+  let crCopiedText = '';
+  const crToasts = [];
+  const room = {
+    crSystemLogs: [], crMsgDebugData: {}, crLogLoadVersion: 0, crSysLogHasUnreadError: false,
+    currentRoom: { id: 'group' }, crName: a => ({ aion: 'Aion', connor: 'Connor' }[a] || a),
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    navigator: { clipboard: { writeText: async t => { crCopiedText = t; } } },
+    Date, Math, console,
+    document: {
+      getElementById: id => ({
+        crSysLogFilters: crFilters,
+        crSysLogCount: crCount,
+        crSysLogList: crList,
+        crSysLogCopyAllBtn: crCopyAllBtn,
+        crSysLogBtn: crBtn,
+        crSysLogModal: crModal,
+      }[id] || null),
+    },
+    fetch: async () => ({ ok: true, json: async () => [] }),
+    toast: msg => crToasts.push(msg),
+  };
+  vm.createContext(room);
+  vm.runInContext(filterSource, room);
+  vm.runInContext(
+    roomSource.slice(roomSource.indexOf('function crHandleDebug('), roomSource.indexOf('async function fetchChatroomModels()')),
+    room,
+  );
+
+  room.crAddSystemLog({ log_id: 'c_connor', room_id: 'group', actor: 'connor', model: 'argon', source: 'routes.chatroom._stream_connor_model', status: 'success', started_at: 10, prompt_messages: [] });
+  room.crAddSystemLog({ log_id: 'c_ambient', room_id: 'group', log_kind: 'ambient_voice', category: 'sentinel', model: 'ambient-sentinel', status: 'success', started_at: 20, prompt_messages: [] });
+  room.crAddSystemLog({ log_id: 'c_err', room_id: 'group', actor: 'aion', model: 'aion-m', source: 'kitchen_chat.stream_with_kitchen', category: 'chat', status: 'error', has_error: true, error_text: 'failed', started_at: 30, prompt_messages: [] });
+
+  assert.match(crFilters.innerHTML, /data-filter="chat"[^>]*>💬 聊天<span[^>]*>2<\/span>/);
+  assert.match(crFilters.innerHTML, /data-filter="sentinel"[^>]*>🛡️ 哨兵<span[^>]*>1<\/span>/);
+  assert.match(crFilters.innerHTML, /data-filter="error"[^>]*>❌ 仅错误<span[^>]*>1<\/span>/);
+
+  room.crSetSystemLogFilter('sentinel');
+  assert.match(crCount.textContent, /当前聊天室 · 🛡️ 哨兵 1 条 \/ 共 3 条/);
+  assert.match(crList.innerHTML, /环境语音哨兵/);
+  assert.doesNotMatch(crList.innerHTML, /argon/);
+  assert.equal(crCopyAllBtn.textContent, '复制当前 (1)');
+
+  await room.crCopyAllSystemLogs();
+  assert.match(crCopiedText, /ambient-sentinel/);
+  assert.doesNotMatch(crCopiedText, /argon/);
+  assert.equal(crToasts.at(-1), '已复制当前筛选的系统日志');
+});

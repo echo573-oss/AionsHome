@@ -11,7 +11,7 @@ import httpx
 
 from config import SETTINGS, get_key, PUBLIC_DIR
 from album import save_generated_image
-from system_logs import logged_ai_call
+from system_logs import logged_ai_call, record_generation_params, record_runtime_info, update_runtime_info
 
 # 参考图位置（用于 SELFIE 模式）
 REFERENCE_IMAGE_PATH = PUBLIC_DIR / "生图锚点.jpg"
@@ -145,9 +145,12 @@ async def generate_image(prompt: str, is_selfie: bool = False, source_identity: 
     """
     if flow_model or SETTINGS.get('image_gen_provider') == 'flowai':
         from flowai_image_gen import generate_flowai_image, FLARE
+        used_flow_model = flow_model or SETTINGS.get('flowai_image_model', FLARE)
+        record_runtime_info(provider="flowai", model_id=used_flow_model, api_interface="flowai_image_gen")
+        record_generation_params(unsupported=("temperature", "top_p", "max_tokens", "reasoning_effort", "seed"))
         try:
             return await generate_flowai_image(prompt, is_selfie, source_identity, references=references,
-                                               model=flow_model or SETTINGS.get('flowai_image_model', FLARE),
+                                               model=used_flow_model,
                                                flow_job_id=flow_job_id, on_flow_job=on_flow_job)
         except Exception as exc:
             print(f'[image_gen] Flow AI 生图失败（{type(exc).__name__}）')
@@ -155,6 +158,8 @@ async def generate_image(prompt: str, is_selfie: bool = False, source_identity: 
                 raise
             return None
     if SETTINGS.get('image_gen_provider') == 'codex':
+        record_runtime_info(provider="codex_image", model_id=image_model_label(), api_interface="codex_cli_image")
+        record_generation_params(unsupported=("temperature", "top_p", "max_tokens", "reasoning_effort", "seed"))
         if raise_errors:
             return await _generate_codex_image(prompt, is_selfie, source_identity, references=references, raise_errors=True)
         return await _generate_codex_image(prompt, is_selfie, source_identity, references=references)
@@ -164,6 +169,13 @@ async def generate_image(prompt: str, is_selfie: bool = False, source_identity: 
         if not all(custom):
             print("[image_gen] 请完整填写生图 API 地址、Key 和模型名，或全部清空以使用 Gemini")
             return None
+        record_runtime_info(
+            provider="custom_openai_image",
+            model_id=custom[2],
+            endpoint=custom[0],
+            api_interface="openai_images_compatible",
+        )
+        record_generation_params(unsupported=("temperature", "top_p", "max_tokens", "reasoning_effort", "seed"))
         if references:
             return await _generate_openai_image(prompt, is_selfie, source_identity, *custom, references=references)
         return await _generate_openai_image(prompt, is_selfie, source_identity, *custom)
@@ -212,6 +224,16 @@ async def generate_image(prompt: str, is_selfie: bool = False, source_identity: 
             {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
         ]
     }
+    record_runtime_info(
+        provider="gemini",
+        model_id=IMAGE_GEN_MODEL,
+        endpoint=url,
+        api_interface="gemini_generateContent",
+    )
+    record_generation_params(
+        actual_sent={"responseModalities": ["IMAGE", "TEXT"]},
+        unsupported=("reasoning_effort",),
+    )
 
     try:
         async with httpx.AsyncClient(timeout=IMAGE_GEN_TIMEOUT) as client:
@@ -219,6 +241,10 @@ async def generate_image(prompt: str, is_selfie: bool = False, source_identity: 
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            update_runtime_info({
+                "model_version": data.get("modelVersion"),
+                "response_id": data.get("responseId"),
+            })
 
             # 解析响应，提取图片
             candidates = data.get("candidates", [])

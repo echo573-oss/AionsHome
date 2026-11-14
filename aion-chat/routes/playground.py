@@ -3,7 +3,7 @@
 通过 MCP 协议接入外部服务，AI 自主使用工具完成用户指令
 """
 
-import json, time, asyncio, logging
+import json, time, asyncio, logging, uuid
 
 import aiosqlite, httpx
 
@@ -22,7 +22,15 @@ from database import get_db
 from ws import manager
 from local_http import require_local_request
 from mcp_client import mcp_manager
-from system_logs import logged_ai_call
+from system_logs import (
+    append_tool_executions,
+    build_tool_execution,
+    logged_ai_call,
+    record_generation_params,
+    record_runtime_info,
+    record_sent_messages,
+    update_runtime_info,
+)
 
 logger = logging.getLogger("playground")
 
@@ -258,9 +266,24 @@ def _trim_messages(messages: list, max_chars: int = 40000) -> list:
 
 
 # ── 独立 AI 调用（带 tools 的 OpenAI 兼容格式）──
+def _playground_endpoint(provider: str) -> tuple[str, dict]:
+    if provider == "siliconflow":
+        return "https://api.siliconflow.cn/v1/chat/completions", {
+            "Authorization": f"Bearer {get_key('siliconflow')}",
+            "Content-Type": "application/json",
+        }
+    if provider in ("aipro", "gemini"):
+        return "https://vip.aipro.love/v1/chat/completions", {
+            "Authorization": f"Bearer {get_key('aipro')}",
+            "Content-Type": "application/json",
+        }
+    raise ValueError(f"不支持的 provider: {provider}")
+
+
 @logged_ai_call("playground_tools")
 async def _call_ai_with_tools(messages: list, tools: list, model_cfg: dict,
-                               cancel_event: asyncio.Event | None = None) -> dict:
+                               cancel_event: asyncio.Event | None = None,
+                               meta: dict | None = None) -> dict:
     """
     调用 AI 模型，支持 tool_calls 返回。
     返回 { "content": str|None, "tool_calls": list|None }
@@ -268,23 +291,11 @@ async def _call_ai_with_tools(messages: list, tools: list, model_cfg: dict,
     """
     provider = model_cfg["provider"]
     model = model_cfg["model"]
-
-    if provider == "siliconflow":
-        url = "https://api.siliconflow.cn/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {get_key('siliconflow')}", "Content-Type": "application/json"}
-    elif provider == "aipro":
-        url = "https://vip.aipro.love/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {get_key('aipro')}", "Content-Type": "application/json"}
-    elif provider == "gemini":
-        # Gemini 原生 API 不直接支持 OpenAI tools 格式，用 aipro 中转
-        url = "https://vip.aipro.love/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {get_key('aipro')}", "Content-Type": "application/json"}
-        model = model_cfg["model"]
-    else:
-        raise ValueError(f"不支持的 provider: {provider}")
+    url, headers = _playground_endpoint(provider)
 
     # 裁剪 messages 防止上下文爆炸；并剔除内部元数据，不外泄给供应商
     trimmed = _sanitize_messages(_trim_messages(messages))
+    await record_sent_messages(trimmed)
 
     payload = {
         "model": model,
@@ -292,6 +303,26 @@ async def _call_ai_with_tools(messages: list, tools: list, model_cfg: dict,
         "tools": tools,
         "temperature": 0.8,
     }
+    tool_names = [
+        (t.get("function") or {}).get("name")
+        for t in (tools or [])
+        if isinstance(t, dict) and (t.get("function") or {}).get("name")
+    ]
+    record_runtime_info(
+        provider=provider,
+        model_id=model,
+        endpoint=url,
+        api_interface="openai_chat_completions_tools",
+        environment={"tools_count": len(tools or []), "tool_names": tool_names},
+    )
+    record_generation_params(
+        actual_sent={
+            "temperature": payload["temperature"],
+            "stream": False,
+            "tools_count": len(tools or []),
+        },
+        unsupported=("top_p", "reasoning_effort", "seed"),
+    )
 
     async with httpx.AsyncClient(timeout=180) as client:
         resp = await client.post(url, json=payload, headers=headers)
@@ -299,6 +330,18 @@ async def _call_ai_with_tools(messages: list, tools: list, model_cfg: dict,
             err_text = resp.text[:500]
             raise RuntimeError(f"AI 调用失败 [{resp.status_code}]: {err_text}")
         data = resp.json()
+
+    update_runtime_info({
+        "response_model": data.get("model"),
+        "system_fingerprint": data.get("system_fingerprint"),
+        "response_id": data.get("id"),
+    })
+    usage = data.get("usage")
+    if meta is not None and isinstance(usage, dict):
+        meta["prompt_tokens"] = usage.get("prompt_tokens", 0)
+        meta["completion_tokens"] = usage.get("completion_tokens", 0)
+        meta["total_tokens"] = usage.get("total_tokens", 0)
+        meta["raw"] = usage
 
     choice = data.get("choices", [{}])[0]
     msg = choice.get("message", {})
@@ -310,31 +353,34 @@ async def _call_ai_with_tools(messages: list, tools: list, model_cfg: dict,
 
 # ── 流式文本 AI 调用（最终回复用）──
 @logged_ai_call("playground_text")
-async def _stream_ai_text(messages: list, model_cfg: dict, cancel_event: asyncio.Event | None = None):
+async def _stream_ai_text(messages: list, model_cfg: dict, cancel_event: asyncio.Event | None = None,
+                          meta: dict | None = None):
     """
     流式调用 AI（不带 tools），用于生成最终文字回复。
     """
     provider = model_cfg["provider"]
     model = model_cfg["model"]
-
-    if provider == "siliconflow":
-        url = "https://api.siliconflow.cn/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {get_key('siliconflow')}", "Content-Type": "application/json"}
-    elif provider == "aipro":
-        url = "https://vip.aipro.love/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {get_key('aipro')}", "Content-Type": "application/json"}
-    elif provider == "gemini":
-        url = "https://vip.aipro.love/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {get_key('aipro')}", "Content-Type": "application/json"}
-    else:
-        raise ValueError(f"不支持的 provider: {provider}")
+    url, headers = _playground_endpoint(provider)
+    sanitized_messages = _sanitize_messages(messages)
+    await record_sent_messages(sanitized_messages)
 
     payload = {
         "model": model,
-        "messages": _sanitize_messages(messages),
+        "messages": sanitized_messages,
         "stream": True,
         "temperature": 0.8,
     }
+    record_runtime_info(
+        provider=provider,
+        model_id=model,
+        endpoint=url,
+        api_interface="openai_chat_completions",
+    )
+    record_generation_params(
+        actual_sent={"temperature": payload["temperature"], "stream": True},
+        unsupported=("top_p", "reasoning_effort", "seed"),
+    )
+    runtime_updated = False
 
     async with httpx.AsyncClient(timeout=120) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
@@ -350,6 +396,15 @@ async def _stream_ai_text(messages: list, model_cfg: dict, cancel_event: asyncio
                         return
                     try:
                         chunk = json.loads(data)
+                        if not runtime_updated and isinstance(chunk, dict):
+                            if chunk.get("model") or chunk.get("system_fingerprint") or chunk.get("id"):
+                                update_runtime_info({
+                                    "response_model": chunk.get("model"),
+                                    "system_fingerprint": chunk.get("system_fingerprint"),
+                                    "response_id": chunk.get("id"),
+                                })
+                                if chunk.get("model"):
+                                    runtime_updated = True
                         delta = chunk["choices"][0].get("delta", {}) if chunk.get("choices") else {}
                         if "content" in delta and delta["content"]:
                             yield delta["content"]
@@ -502,6 +557,7 @@ async def run_instruction(req: RunRequest):
 
             max_rounds = 15  # 防止无限循环
             all_actions = []  # 记录所有行动
+            pg_turn_id = f"pg_{uuid.uuid4().hex[:12]}"
 
             for round_i in range(max_rounds):
                 if cancel_event.is_set():
@@ -509,9 +565,14 @@ async def run_instruction(req: RunRequest):
                     return
 
                 yield _sse("thinking", f"第 {round_i + 1} 轮思考中...", log_events)
+                round_meta = {
+                    "_model_key": req.model or model_cfg.get("model"),
+                    "_round_index": round_i + 1,
+                    "_turn_id": pg_turn_id,
+                }
 
                 try:
-                    ai_result = await _call_ai_with_tools(messages, tools, model_cfg, cancel_event)
+                    ai_result = await _call_ai_with_tools(messages, tools, model_cfg, cancel_event, meta=round_meta)
                 except Exception as e:
                     yield _sse("error", f"AI 调用失败: {str(e)}", log_events)
                     return
@@ -531,21 +592,27 @@ async def run_instruction(req: RunRequest):
                     assistant_msg = {"role": "assistant", "content": ai_content or ""}
                     assistant_msg["tool_calls"] = tool_calls
                     messages.append(assistant_msg)
+                    round_tool_records = []
 
-                    for tc in tool_calls:
+                    for seq_idx, tc in enumerate(tool_calls, 1):
                         func = tc.get("function", {})
                         tool_name = func.get("name", "unknown")
                         tool_args_str = func.get("arguments", "{}")
-                        tc_id = tc.get("id", f"call_{int(time.time()*1000)}")
+                        tc_id = tc.get("id", f"call_{int(time.time()*1000)}_{seq_idx}")
 
+                        args_error = None
                         try:
                             tool_args = json.loads(tool_args_str) if isinstance(tool_args_str, str) else tool_args_str
-                        except json.JSONDecodeError:
+                        except json.JSONDecodeError as je:
                             tool_args = {}
+                            args_error = f"JSONDecodeError: {je}"
 
                         yield _sse("tool_call", {"name": tool_name, "args": tool_args}, log_events)
 
                         # 调用 MCP 工具（带超时保护）
+                        t0 = time.time()
+                        exec_status = "success"
+                        exec_error = args_error
                         try:
                             tool_result = await asyncio.wait_for(
                                 mcp_manager.call_tool(server, tool_name, tool_args),
@@ -556,9 +623,32 @@ async def run_instruction(req: RunRequest):
                             )
                         except asyncio.TimeoutError:
                             result_text = "工具调用超时（60秒）"
+                            exec_status = "error"
+                            exec_error = result_text
                             logger.warning(f"[Playground] MCP tool {tool_name} 超时")
                         except Exception as e:
                             result_text = f"工具调用出错: {str(e)}"
+                            exec_status = "error"
+                            exec_error = f"{type(e).__name__}: {e}"
+                        t1 = time.time()
+                        round_tool_records.append(build_tool_execution(
+                            call_id=tc_id,
+                            mechanism="tool_calls+mcp",
+                            tool_name=tool_name,
+                            raw_command=tc,
+                            parsed_action=tool_name,
+                            arguments=tool_args if not args_error else {"raw_arguments": tool_args_str},
+                            result=result_text,
+                            status=exec_status,
+                            error=exec_error,
+                            started_at=t0,
+                            finished_at=t1,
+                            sequence=seq_idx,
+                            log_id=round_meta.get("system_log_id"),
+                            turn_id=pg_turn_id,
+                            round_index=round_i + 1,
+                            extra={"mcp_server": server},
+                        ))
 
                         yield _sse("tool_result", {"name": tool_name, "result": result_text[:2000]}, log_events)
                         all_actions.append(f"调用 {tool_name} → {result_text[:200]}")
@@ -570,6 +660,12 @@ async def run_instruction(req: RunRequest):
                             "content": result_text[:4000],
                         })
 
+                    await append_tool_executions(
+                        round_meta.get("system_log_id"),
+                        round_tool_records,
+                        turn_id=pg_turn_id,
+                        publish=True,
+                    )
                     continue  # 让 AI 继续处理工具结果
 
                 else:

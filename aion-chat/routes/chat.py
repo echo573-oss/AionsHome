@@ -18,7 +18,16 @@ from typing import Optional, List, Any
 from config import DEFAULT_MODEL, MODELS, load_worldbook, SETTINGS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, PUBLIC_DIR, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
 from ws import manager
-from system_logs import emit_chat_debug
+from system_logs import (
+    append_tool_executions,
+    collect_turn_tools,
+    emit_chat_debug,
+    update_tool_execution,
+)
+from text_command_logging import (
+    extract_text_protocol_commands,
+    finalize_text_command_records,
+)
 from reply_timing import model_started
 from generation_control import (current_generation, cancellable, cancel_generation, generation_status, GenerationQueue, spawn_generation_task)
 from cancelled_reply import save_cancelled_replies
@@ -1899,7 +1908,8 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
 
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
-    usage_meta: dict = {}
+    turn_id = f"turn_{ai_msg_id}"
+    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id}
 
     _q: asyncio.Queue = GenerationQueue()
 
@@ -1922,6 +1932,9 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         visible_text = ""
         has_error = False
         error_text = None
+        turn_tools: list[dict] = []
+        _tool_collector = collect_turn_tools(turn_tools)
+        _tool_collector.__enter__()
         try:
             await _q.put({"id": ai_msg_id, "type": "start"})
             try:
@@ -1934,7 +1947,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             async def content_stream():
                 _mark_first_text = model_started()
                 async for chunk in kitchen_stream(history,
-                        lambda prompts: stream_ai(prompts, model_key, usage_meta, max_tokens=body.max_tokens, cancel_event=cancel_event),
+                        lambda prompts: stream_ai(prompts, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
                         actor='aion', scope='private', parent_id=conv_id, query=body.content, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         await _q.put({"type": "cli_status", "text": chunk[len(CLI_STATUS_PREFIX):]})
@@ -1963,10 +1976,14 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 error_text = stripped
             if safety_notice:
                 full_text = f"{full_text}\n\n[{safety_notice}]".strip()
+            raw_model_output = full_text
 
             if not has_error and await _start_private_memory_search_if_requested(
                 full_text, conv_id=conv_id, model_key=model_key,
                 original_question=body.content, queue=_q, ai_msg_id=ai_msg_id,
+                system_log_id=usage_meta.get("system_log_id"),
+                turn_id=turn_id,
+                turn_tools=turn_tools,
             ):
                 return
 
@@ -2200,17 +2217,39 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             if pet_matches and _is_pet_available():
                 await manager.broadcast({"type": "pet_command", "data": {"action": pet_matches[-1].lower()}})
 
+            _tool_recs, _call_map = await _finalize_private_turn_tools(
+                raw_model_output=raw_model_output,
+                usage_meta=usage_meta,
+                ai_msg_id=ai_msg_id,
+                turn_id=turn_id,
+                turn_tools=turn_tools,
+                kitchen_state=kitchen_state,
+                music_cards=music_cards,
+                luckin_results=luckin_results,
+                lounge_visits=_lounge_visits,
+                saved_memories=saved_memories,
+                supervision_command=None,
+                has_error=has_error,
+            )
+            _src_log_id = usage_meta.get("system_log_id")
+
             if cam_triggered:
                 cam_data = build_monitor_alert_data('监控查看', type='cam_check', conv_id=conv_id, model_key=model_key, msg_id=ai_msg_id)
                 await _q.put(cam_data)
                 await manager.broadcast({"type": "cam_check", "data": cam_data})
-                spawn_generation_task(_delayed_cam_check(conv_id, model_key))
+                spawn_generation_task(_delayed_cam_check(
+                    conv_id, model_key,
+                    source_log_id=_src_log_id, call_id=_call_map.get("cam_check"), turn_id=turn_id,
+                ))
 
             if poi_matches:
                 poi_data = {'type': 'poi_search', 'conv_id': conv_id, 'categories': poi_matches, 'msg_id': ai_msg_id}
                 await _q.put(poi_data)
                 await manager.broadcast({"type": "poi_search", "data": poi_data})
-                spawn_generation_task(perform_poi_check(conv_id, model_key, poi_matches))
+                spawn_generation_task(perform_poi_check(
+                    conv_id, model_key, poi_matches,
+                    source_log_id=_src_log_id, call_id=_call_map.get("poi_search"), turn_id=turn_id,
+                ))
 
             if web_search_matches or web_extract_matches:
                 web_data = {
@@ -2223,20 +2262,31 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 await _q.put(web_data)
                 await manager.broadcast({"type": "web_search", "data": web_data})
                 await _web_search_sys_msg(conv_id, web_search_matches, web_extract_matches, after_msg_id=ai_msg_id)
-                spawn_generation_task(perform_web_search_check(conv_id, model_key, web_search_matches, web_extract_matches))
+                spawn_generation_task(perform_web_search_check(
+                    conv_id, model_key, web_search_matches, web_extract_matches,
+                    source_log_id=_src_log_id,
+                    call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
+                    turn_id=turn_id,
+                ))
 
             if weather_matches:
                 weather_data = {'type': 'weather_search', 'conv_id': conv_id, 'cities': weather_matches, 'msg_id': ai_msg_id}
                 await _q.put(weather_data)
                 await manager.broadcast({"type": "weather_search", "data": weather_data})
                 await _weather_sys_msg(conv_id, weather_matches, after_msg_id=ai_msg_id)
-                spawn_generation_task(perform_weather_check(conv_id, model_key, weather_matches))
+                spawn_generation_task(perform_weather_check(
+                    conv_id, model_key, weather_matches,
+                    source_log_id=_src_log_id, call_id=_call_map.get("weather"), turn_id=turn_id,
+                ))
 
             if activity_n > 0:
                 activity_data = {'type': 'activity_check', 'conv_id': conv_id, 'n': activity_n, 'msg_id': ai_msg_id}
                 await _q.put(activity_data)
                 await manager.broadcast({"type": "activity_check", "data": activity_data})
-                spawn_generation_task(perform_activity_check(conv_id, model_key, activity_n))
+                spawn_generation_task(perform_activity_check(
+                    conv_id, model_key, activity_n,
+                    source_log_id=_src_log_id, call_id=_call_map.get("activity_check"), turn_id=turn_id,
+                ))
 
             if video_call_triggered:
                 vc_data = {'type': 'video_call_incoming', 'conv_id': conv_id, 'msg_id': ai_msg_id}
@@ -2254,18 +2304,27 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 ig_data = {'type': 'image_gen_start', 'conv_id': conv_id, 'msg_id': ai_msg_id, 'is_selfie': image_gen_is_selfie}
                 await _q.put(ig_data)
                 await manager.broadcast({"type": "image_gen_start", "data": ig_data})
-                spawn_generation_task(_do_image_gen(conv_id, ai_msg_id, image_gen_prompt, image_gen_is_selfie))
+                spawn_generation_task(_do_image_gen(
+                    conv_id, ai_msg_id, image_gen_prompt, image_gen_is_selfie,
+                    source_log_id=_src_log_id,
+                    call_id=_call_map.get("selfie" if image_gen_is_selfie else "draw"),
+                    turn_id=turn_id,
+                ))
 
             if song_gen_prompt:
                 sg_data = {'type': 'song_gen_start', 'conv_id': conv_id, 'msg_id': ai_msg_id}
                 await _q.put(sg_data)
                 await manager.broadcast({"type": "song_gen_start", "data": sg_data})
-                spawn_generation_task(_do_song_gen(conv_id, ai_msg_id, song_gen_prompt))
+                spawn_generation_task(_do_song_gen(
+                    conv_id, ai_msg_id, song_gen_prompt,
+                    source_log_id=_src_log_id, call_id=_call_map.get("song_gen"), turn_id=turn_id,
+                ))
 
             debug_data = {
                 "type": "debug",
                 "model": model_key,
                 "msg_id": ai_msg_id,
+                "turn_id": turn_id,
                 "recall_keywords": recall_keywords_str,
                 "recall_query": recall_query,
                 "recall_topic": topic,
@@ -2273,6 +2332,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 "recalled_memories": debug_recalled,
                 "debug_top6": debug_top6_data,
                 "usage": usage_meta if usage_meta else None,
+                "tool_executions": _tool_recs,
                 "has_error": has_error,
                 "error_text": error_text if has_error else None,
             }
@@ -2289,6 +2349,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             except Exception:
                 traceback.print_exc()
         finally:
+            _tool_collector.__exit__(None, None, None)
             if active_generations.get(conv_id) is cancel_event:
                 active_generations.pop(conv_id, None)
             if tts_streamer:
@@ -2598,7 +2659,8 @@ async def send_message(conv_id: str, body: MsgCreate):
 
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
-    usage_meta: dict = {}
+    turn_id = f"turn_{ai_msg_id}"
+    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id}
 
     # ── 后台任务 + SSE 转发：AI 生成和保存在后台任务中完成，即使客户端断开也不丢失 ──
     _q: asyncio.Queue = GenerationQueue()
@@ -2625,6 +2687,9 @@ async def send_message(conv_id: str, body: MsgCreate):
         visible_text = ""
         has_error = False
         error_text = None
+        turn_tools: list[dict] = []
+        _tool_collector = collect_turn_tools(turn_tools)
+        _tool_collector.__enter__()
         try:
             await _q.put({"id": ai_msg_id, "type": "start"})
             try:
@@ -2637,7 +2702,7 @@ async def send_message(conv_id: str, body: MsgCreate):
             async def content_stream():
                 _mark_first_text = model_started()
                 async for chunk in kitchen_stream(history,
-                        lambda prompts: stream_ai(prompts, model_key, usage_meta, max_tokens=body.max_tokens, cancel_event=cancel_event),
+                        lambda prompts: stream_ai(prompts, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
                         actor='aion', scope='private', parent_id=conv_id, query=body.content, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         await _q.put({"type": "cli_status", "text": chunk[len(CLI_STATUS_PREFIX):]})
@@ -2667,10 +2732,14 @@ async def send_message(conv_id: str, body: MsgCreate):
                 error_text = stripped
             if safety_notice:
                 full_text = f"{full_text}\n\n[{safety_notice}]".strip()
+            raw_model_output = full_text
 
             if not has_error and await _start_private_memory_search_if_requested(
                 full_text, conv_id=conv_id, model_key=model_key,
                 original_question=body.content, queue=_q, ai_msg_id=ai_msg_id,
+                system_log_id=usage_meta.get("system_log_id"),
+                turn_id=turn_id,
+                turn_tools=turn_tools,
             ):
                 return
 
@@ -2957,19 +3026,41 @@ async def send_message(conv_id: str, body: MsgCreate):
             if pet_matches and _is_pet_available():
                 await manager.broadcast({"type": "pet_command", "data": {"action": pet_matches[-1].lower()}})
 
+            _tool_recs, _call_map = await _finalize_private_turn_tools(
+                raw_model_output=raw_model_output,
+                usage_meta=usage_meta,
+                ai_msg_id=ai_msg_id,
+                turn_id=turn_id,
+                turn_tools=turn_tools,
+                kitchen_state=kitchen_state,
+                music_cards=music_cards,
+                luckin_results=luckin_results,
+                lounge_visits=_lounge_visits,
+                saved_memories=saved_memories,
+                supervision_command=supervision_command,
+                has_error=has_error,
+            )
+            _src_log_id = usage_meta.get("system_log_id")
+
             # [CAM_CHECK] 服务端直接触发，前端只显示 UI 指示器
             if cam_triggered:
                 cam_data = build_monitor_alert_data('监控查看', type='cam_check', conv_id=conv_id, model_key=model_key, msg_id=ai_msg_id)
                 await _q.put(cam_data)
                 await manager.broadcast({"type": "cam_check", "data": cam_data})
-                spawn_generation_task(_delayed_cam_check(conv_id, model_key))
+                spawn_generation_task(_delayed_cam_check(
+                    conv_id, model_key,
+                    source_log_id=_src_log_id, call_id=_call_map.get("cam_check"), turn_id=turn_id,
+                ))
 
             # [POI_SEARCH] 搜索周边 → 携带结果自动追加一轮 Core 回复
             if poi_matches:
                 poi_data = {'type': 'poi_search', 'conv_id': conv_id, 'categories': poi_matches, 'msg_id': ai_msg_id}
                 await _q.put(poi_data)
                 await manager.broadcast({"type": "poi_search", "data": poi_data})
-                spawn_generation_task(perform_poi_check(conv_id, model_key, poi_matches))
+                spawn_generation_task(perform_poi_check(
+                    conv_id, model_key, poi_matches,
+                    source_log_id=_src_log_id, call_id=_call_map.get("poi_search"), turn_id=turn_id,
+                ))
 
             if web_search_matches or web_extract_matches:
                 web_data = {
@@ -2982,21 +3073,32 @@ async def send_message(conv_id: str, body: MsgCreate):
                 await _q.put(web_data)
                 await manager.broadcast({"type": "web_search", "data": web_data})
                 await _web_search_sys_msg(conv_id, web_search_matches, web_extract_matches, after_msg_id=ai_msg_id)
-                spawn_generation_task(perform_web_search_check(conv_id, model_key, web_search_matches, web_extract_matches))
+                spawn_generation_task(perform_web_search_check(
+                    conv_id, model_key, web_search_matches, web_extract_matches,
+                    source_log_id=_src_log_id,
+                    call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
+                    turn_id=turn_id,
+                ))
 
             if weather_matches:
                 weather_data = {'type': 'weather_search', 'conv_id': conv_id, 'cities': weather_matches, 'msg_id': ai_msg_id}
                 await _q.put(weather_data)
                 await manager.broadcast({"type": "weather_search", "data": weather_data})
                 await _weather_sys_msg(conv_id, weather_matches, after_msg_id=ai_msg_id)
-                spawn_generation_task(perform_weather_check(conv_id, model_key, weather_matches))
+                spawn_generation_task(perform_weather_check(
+                    conv_id, model_key, weather_matches,
+                    source_log_id=_src_log_id, call_id=_call_map.get("weather"), turn_id=turn_id,
+                ))
 
             # [查看动态:n] 查看设备活动摘要 → 携带摘要自动追加一轮 Core 回复
             if activity_n > 0:
                 activity_data = {'type': 'activity_check', 'conv_id': conv_id, 'n': activity_n, 'msg_id': ai_msg_id}
                 await _q.put(activity_data)
                 await manager.broadcast({"type": "activity_check", "data": activity_data})
-                spawn_generation_task(perform_activity_check(conv_id, model_key, activity_n))
+                spawn_generation_task(perform_activity_check(
+                    conv_id, model_key, activity_n,
+                    source_log_id=_src_log_id, call_id=_call_map.get("activity_check"), turn_id=turn_id,
+                ))
 
             # [视频电话] 延迟 10 秒后定向推送到最后发消息的客户端
             if video_call_triggered:
@@ -3016,18 +3118,27 @@ async def send_message(conv_id: str, body: MsgCreate):
                 ig_data = {'type': 'image_gen_start', 'conv_id': conv_id, 'msg_id': ai_msg_id, 'is_selfie': image_gen_is_selfie}
                 await _q.put(ig_data)
                 await manager.broadcast({"type": "image_gen_start", "data": ig_data})
-                spawn_generation_task(_do_image_gen(conv_id, ai_msg_id, image_gen_prompt, image_gen_is_selfie))
+                spawn_generation_task(_do_image_gen(
+                    conv_id, ai_msg_id, image_gen_prompt, image_gen_is_selfie,
+                    source_log_id=_src_log_id,
+                    call_id=_call_map.get("selfie" if image_gen_is_selfie else "draw"),
+                    turn_id=turn_id,
+                ))
 
             if song_gen_prompt:
                 sg_data = {'type': 'song_gen_start', 'conv_id': conv_id, 'msg_id': ai_msg_id}
                 await _q.put(sg_data)
                 await manager.broadcast({"type": "song_gen_start", "data": sg_data})
-                spawn_generation_task(_do_song_gen(conv_id, ai_msg_id, song_gen_prompt))
+                spawn_generation_task(_do_song_gen(
+                    conv_id, ai_msg_id, song_gen_prompt,
+                    source_log_id=_src_log_id, call_id=_call_map.get("song_gen"), turn_id=turn_id,
+                ))
 
             debug_data = {
                 "type": "debug",
                 "model": model_key,
                 "msg_id": ai_msg_id,
+                "turn_id": turn_id,
                 "recall_keywords": recall_keywords_str,
                 "recall_query": recall_query,
                 "recall_topic": topic,
@@ -3035,6 +3146,7 @@ async def send_message(conv_id: str, body: MsgCreate):
                 "recalled_memories": debug_recalled,
                 "debug_top6": debug_top6_data,
                 "usage": usage_meta if usage_meta else None,
+                "tool_executions": _tool_recs,
                 "has_error": has_error,
                 "error_text": error_text if has_error else None,
             }
@@ -3057,6 +3169,7 @@ async def send_message(conv_id: str, body: MsgCreate):
             except Exception:
                 traceback.print_exc()
         finally:
+            _tool_collector.__exit__(None, None, None)
             if active_generations.get(conv_id) is cancel_event:
                 active_generations.pop(conv_id, None)
             if tts_streamer:
@@ -3082,14 +3195,85 @@ async def send_message(conv_id: str, body: MsgCreate):
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 
+async def _finalize_private_turn_tools(
+    *,
+    raw_model_output: str,
+    usage_meta: dict | None,
+    ai_msg_id: str,
+    turn_id: str,
+    turn_tools: list[dict] | None,
+    kitchen_state: dict | None,
+    music_cards: list[dict] | None,
+    luckin_results: list[dict] | None,
+    lounge_visits: list | None,
+    saved_memories: list[dict] | None,
+    supervision_command: dict | None,
+    has_error: bool,
+) -> tuple[list[dict], dict[str, str]]:
+    """汇总本轮私聊的 MCP / 厨房 / 文字协议工具执行记录，并挂载到系统日志。"""
+    from system_logs import _merge_tool_records
+
+    system_log_id = usage_meta.get("system_log_id") if isinstance(usage_meta, dict) else None
+    extracted, call_map = extract_text_protocol_commands(
+        raw_model_output or "",
+        log_id=system_log_id,
+        msg_id=ai_msg_id,
+        turn_id=turn_id,
+        memory_search_enabled=False,
+    )
+    finalized = finalize_text_command_records(
+        extracted,
+        kitchen_records=(kitchen_state or {}).get("tool_records"),
+        music_cards=music_cards,
+        luckin_results=luckin_results,
+        lounge_visits=lounge_visits,
+        saved_memories=saved_memories,
+        supervision_command=supervision_command,
+        has_error=has_error,
+    )
+    combined = list(turn_tools or []) + list(finalized or [])
+    if system_log_id and combined:
+        updated = await append_tool_executions(
+            system_log_id,
+            combined,
+            msg_id=ai_msg_id,
+            turn_id=turn_id,
+            publish=False,
+        )
+        if updated and isinstance(updated.get("tool_executions"), list):
+            return list(updated["tool_executions"]), call_map
+    return _merge_tool_records([], combined), call_map
+
+
 # ── 异步生图任务 ─────────────────────────────────
-async def _do_image_gen(conv_id: str, trigger_msg_id: str, prompt: str, is_selfie: bool):
+async def _do_image_gen(
+    conv_id: str,
+    trigger_msg_id: str,
+    prompt: str,
+    is_selfie: bool,
+    *,
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
+):
     """按出场人物附带共享锚点，成功后作为图片消息保存并广播。"""
     from image_gen import generate_chat_image
 
+    started_at = time.time()
     try:
         filename = await generate_chat_image(prompt, is_selfie=is_selfie)
+        finished_at = time.time()
         if filename:
+            if source_log_id and call_id:
+                await update_tool_execution(
+                    source_log_id,
+                    call_id,
+                    status="success",
+                    result={"filename": filename, "url": f"/uploads/{filename}", "is_selfie": is_selfie},
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_ms=int((finished_at - started_at) * 1000),
+                )
             # 生成成功 → 创建新的 assistant 消息（仅含图片）
             now = time.time()
             img_msg_id = f"msg_{int(now*1000)}_img"
@@ -3109,24 +3293,69 @@ async def _do_image_gen(conv_id: str, trigger_msg_id: str, prompt: str, is_selfi
             await export_conversation(conv_id)
             print(f"[image_gen] 图片消息已创建: {img_msg_id}")
         else:
+            if source_log_id and call_id:
+                await update_tool_execution(
+                    source_log_id,
+                    call_id,
+                    status="error",
+                    error="生图未返回图片文件",
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_ms=int((finished_at - started_at) * 1000),
+                )
             # 生图失败 → 通知前端
             await manager.broadcast({"type": "image_gen_failed", "data": {"conv_id": conv_id, "trigger_msg_id": trigger_msg_id}})
             print("[image_gen] 生图失败，已通知前端")
     except Exception as e:
+        finished_at = time.time()
         print(f"[image_gen] 异步生图任务异常: {e}")
         error = ('图片生成超时，这次没有收到图片，请稍后再试' if isinstance(e, TimeoutError)
                  else str(e) if isinstance(e, ValueError) else '图片生成失败，请稍后重试')
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error=f"{type(e).__name__}: {e}",
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=int((finished_at - started_at) * 1000),
+            )
         await manager.broadcast({"type": "image_gen_failed", "data": {"conv_id": conv_id, "trigger_msg_id": trigger_msg_id, "error": error}})
 
 
 # ── 服务端延迟触发监控查看（不再依赖前端 API 调用） ─────
-async def _do_song_gen(conv_id: str, trigger_msg_id: str, prompt: str):
+async def _do_song_gen(
+    conv_id: str,
+    trigger_msg_id: str,
+    prompt: str,
+    *,
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
+):
     """Generate a song with Gemini Lyria and save it as a new assistant message."""
     from song_gen import generate_song
 
+    started_at = time.time()
     try:
         result = await generate_song(prompt)
+        finished_at = time.time()
         if result:
+            if source_log_id and call_id:
+                await update_tool_execution(
+                    source_log_id,
+                    call_id,
+                    status="success",
+                    result={
+                        "title": result.get("title") or "AI 生成歌曲",
+                        "url": result.get("url"),
+                        "model": result.get("model", "lyria-3-pro-preview"),
+                    },
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_ms=int((finished_at - started_at) * 1000),
+                )
             now = time.time()
             song_msg_id = f"msg_{int(now*1000)}_song"
             title = result.get("title") or "AI 生成歌曲"
@@ -3166,23 +3395,84 @@ async def _do_song_gen(conv_id: str, trigger_msg_id: str, prompt: str):
             await export_conversation(conv_id)
             print(f"[song_gen] Song message created: {song_msg_id}")
         else:
+            if source_log_id and call_id:
+                await update_tool_execution(
+                    source_log_id,
+                    call_id,
+                    status="error",
+                    error="歌曲生成未返回结果",
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_ms=int((finished_at - started_at) * 1000),
+                )
             await manager.broadcast({"type": "song_gen_failed", "data": {"conv_id": conv_id, "trigger_msg_id": trigger_msg_id}})
             print("[song_gen] Song generation failed")
     except Exception as e:
+        finished_at = time.time()
         print(f"[song_gen] Async song generation error: {e}")
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error=f"{type(e).__name__}: {e}",
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=int((finished_at - started_at) * 1000),
+            )
         await manager.broadcast({"type": "song_gen_failed", "data": {"conv_id": conv_id, "trigger_msg_id": trigger_msg_id}})
 
 
 _cam_check_active: set[str] = set()          # 去重：同一时间只允许一个 cam check
 
-async def _delayed_cam_check(conv_id: str, model_key: str, delay: float = 5.0):
+async def _delayed_cam_check(
+    conv_id: str,
+    model_key: str,
+    delay: float = 5.0,
+    *,
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
+):
     """服务端延迟后直接执行监控查看，避免多客户端重复触发"""
     await asyncio.sleep(delay)
     if conv_id in _cam_check_active:
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error="cam check already in progress",
+            )
         return  # 已有一个在进行中
     _cam_check_active.add(conv_id)
+    started_at = time.time()
     try:
         await perform_cam_check(conv_id, model_key)
+        finished_at = time.time()
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="success",
+                result="摄像头查看与后续回复已完成",
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=int((finished_at - started_at) * 1000),
+            )
+    except Exception as e:
+        finished_at = time.time()
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error=f"{type(e).__name__}: {e}",
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=int((finished_at - started_at) * 1000),
+            )
+        raise
     finally:
         _cam_check_active.discard(conv_id)
 
@@ -3333,10 +3623,30 @@ async def _start_private_memory_search_if_requested(
     original_question: str,
     queue: asyncio.Queue,
     ai_msg_id: str,
+    system_log_id: str | None = None,
+    turn_id: str | None = None,
+    turn_tools: list[dict] | None = None,
 ) -> bool:
     clean_text, requests = _private_memory_search_parse(full_text)
     if not requests:
         return False
+    extracted_cmds, call_map = extract_text_protocol_commands(
+        full_text,
+        log_id=system_log_id,
+        msg_id=ai_msg_id,
+        turn_id=turn_id,
+        memory_search_enabled=True,
+    )
+    mem_cmds = [rec for rec in extracted_cmds if rec.get("parsed_action") == "memory_search"]
+    all_records = list(turn_tools or []) + mem_cmds
+    if system_log_id and all_records:
+        await append_tool_executions(
+            system_log_id,
+            all_records,
+            msg_id=ai_msg_id,
+            turn_id=turn_id,
+            publish=False,
+        )
     preface = _visible_ai_text(clean_text)
     after_msg_id = None
     if preface:
@@ -3358,6 +3668,9 @@ async def _start_private_memory_search_if_requested(
             requests,
             original_question=original_question,
             status_msg_id=status_id,
+            source_log_id=system_log_id,
+            call_id=call_map.get("memory_search"),
+            turn_id=turn_id,
         )
     )
     return True
@@ -3386,17 +3699,35 @@ async def perform_private_memory_search(
     *,
     original_question: str,
     status_msg_id: str = "",
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
 ):
+    started_at = time.time()
+    search_error: str | None = None
     try:
         results = await asyncio.wait_for(
             search_actor_memories("aion", requests), timeout=30.0
         )
         memory_context = format_memory_search_context(results, original_question)
     except Exception as exc:
+        search_error = f"{type(exc).__name__}: {exc}"
         memory_context = (
             "[主动记忆搜索回执]\n"
             f"原始问题：{original_question[:500]}\n"
             f"系统搜索失败：{type(exc).__name__}。请明确说明暂时无法核实，不要猜测。"
+        )
+    finished_at = time.time()
+    if source_log_id and call_id:
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="error" if search_error else "success",
+            result=None if search_error else memory_context,
+            error=search_error,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
         )
 
     wb = load_worldbook()
@@ -3430,10 +3761,15 @@ async def perform_private_memory_search(
         if voice:
             tts_streamer = TTSStreamer(msg_id, voice, manager)
     full_text = ""
+    search_usage_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+        "_msg_id": msg_id,
+    }
     async def generate_search_reply(search_messages):
         nonlocal full_text
         full_text = ''
-        async for chunk in stream_ai(search_messages, model_key, temperature=SETTINGS.get("temperature")):
+        async for chunk in stream_ai(search_messages, model_key, search_usage_meta, temperature=SETTINGS.get("temperature")):
             if chunk.startswith(CLI_STATUS_PREFIX):
                 continue
             full_text += chunk
@@ -3517,6 +3853,9 @@ async def perform_web_search_check(
     searches: list[str],
     extracts: list[str],
     *,
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
     remaining_rounds: int = 1,
     executed_keys: set[tuple[str, str]] | None = None,
 ):
@@ -3524,14 +3863,29 @@ async def perform_web_search_check(
         return
 
     seen_keys = set(executed_keys or ()) | web_command_keys(searches, extracts)
+    started_at = time.time()
+    web_error: str | None = None
     try:
         context_items = await run_web_commands(searches, extracts)
         web_context = "\n\n".join(item for item in context_items if item.strip()).strip()
     except Exception as e:
+        web_error = f"{type(e).__name__}: {e}"
         web_context = f"【联网搜索结果】\n系统搜索失败：{e}"
 
     if not web_context:
         web_context = "【联网搜索结果】\n系统没有拿到可用结果。"
+    finished_at = time.time()
+    if source_log_id and call_id:
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="error" if web_error else "success",
+            result=None if web_error else web_context,
+            error=web_error,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
@@ -3588,9 +3942,14 @@ async def perform_web_search_check(
 
     full_text = ""
     web_reply_filter = WebCommandStreamFilter()
+    followup_usage_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+        "_msg_id": msg_id,
+    }
     try:
         _temp = SETTINGS.get("temperature")
-        async for chunk in stream_ai(messages, model_key, temperature=_temp):
+        async for chunk in stream_ai(messages, model_key, followup_usage_meta, temperature=_temp):
             if chunk.startswith(CLI_STATUS_PREFIX):
                 continue
             full_text += chunk
@@ -3665,6 +4024,9 @@ async def perform_web_search_check(
             model_key,
             follow_searches,
             follow_extracts,
+            source_log_id=followup_usage_meta.get("system_log_id") or source_log_id,
+            call_id=None,
+            turn_id=turn_id,
             remaining_rounds=remaining_rounds - 1,
             executed_keys=seen_keys,
         )
@@ -3688,14 +4050,37 @@ async def _weather_sys_msg(conv_id: str, cities: list[str], *, after_msg_id: str
     await manager.broadcast({"type": "msg_created", "data": msg})
 
 
-async def perform_weather_check(conv_id: str, model_key: str, cities: list[str]):
+async def perform_weather_check(
+    conv_id: str,
+    model_key: str,
+    cities: list[str],
+    *,
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
+):
     if not cities:
         return
 
+    started_at = time.time()
+    weather_error: str | None = None
     try:
         weather_context = await query_amap_weather_for_cities(cities)
     except Exception as e:
+        weather_error = f"{type(e).__name__}: {e}"
         weather_context = f"【高德天气查询】\n系统查询失败：{e}"
+    finished_at = time.time()
+    if source_log_id and call_id:
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="error" if weather_error else "success",
+            result=None if weather_error else weather_context,
+            error=weather_error,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
@@ -3749,9 +4134,14 @@ async def perform_weather_check(conv_id: str, model_key: str, cities: list[str])
 
     full_text = ""
     weather_reply_filter = WebCommandStreamFilter()
+    followup_usage_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+        "_msg_id": msg_id,
+    }
     try:
         _temp = SETTINGS.get("temperature")
-        async for chunk in stream_ai(messages, model_key, temperature=_temp):
+        async for chunk in stream_ai(messages, model_key, followup_usage_meta, temperature=_temp):
             if chunk.startswith(CLI_STATUS_PREFIX):
                 continue
             full_text += chunk
@@ -3801,16 +4191,34 @@ async def perform_weather_check(conv_id: str, model_key: str, cities: list[str])
 
 
 # ── 服务端 POI 搜索 + 自动追加 Core 回复 ─────────
-async def perform_poi_check(conv_id: str, model_key: str, categories: list[str]):
+async def perform_poi_check(
+    conv_id: str,
+    model_key: str,
+    categories: list[str],
+    *,
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
+):
     """Core 主动搜索周边 POI：拿最新坐标 → 搜索 → 携带结果自动追加一轮 Core 回复"""
     from location import (
         load_location_config, load_location_status, save_location_status,
         amap_poi_search, amap_regeo, format_location_for_prompt,
     )
 
+    started_at = time.time()
     cfg = load_location_config()
     amap_key = cfg.get("amap_key", "")
     if not amap_key:
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error="amap_key 未配置",
+                started_at=started_at,
+                finished_at=time.time(),
+            )
         return
 
     # 1. 取最新坐标（直接用缓存的最新 GPS 上报坐标，而不是上次 API 坐标）
@@ -3818,6 +4226,15 @@ async def perform_poi_check(conv_id: str, model_key: str, categories: list[str])
     lng = status.get("lng", 0)
     lat = status.get("lat", 0)
     if not lng or not lat:
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error="当前无可用定位坐标",
+                started_at=started_at,
+                finished_at=time.time(),
+            )
         return
 
     # 2. 用最新坐标重新做逆地理编码，更新地址
@@ -3846,6 +4263,15 @@ async def perform_poi_check(conv_id: str, model_key: str, categories: list[str])
     save_location_status(status)
 
     if not search_results:
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error="没有匹配到可查询的 POI 类别",
+                started_at=started_at,
+                finished_at=time.time(),
+            )
         return
 
     # 4. 格式化搜索结果
@@ -3867,6 +4293,17 @@ async def perform_poi_check(conv_id: str, model_key: str, categories: list[str])
                 entry += f" | {p['address']}"
             result_lines.append(entry)
     poi_text = "\n".join(result_lines)
+    finished_at = time.time()
+    if source_log_id and call_id:
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="success",
+            result=poi_text,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
 
     # 5. 构建消息上下文，携带 POI 搜索结果，让 Core 追加一轮回复
     wb = load_worldbook()
@@ -3925,9 +4362,14 @@ async def perform_poi_check(conv_id: str, model_key: str, categories: list[str])
             poi_tts = TTSStreamer(msg_id, tts_voice, manager)
 
     full_text = ""
+    followup_usage_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+        "_msg_id": msg_id,
+    }
     try:
         _temp = SETTINGS.get("temperature")
-        async for chunk in stream_ai(messages, model_key, temperature=_temp):
+        async for chunk in stream_ai(messages, model_key, followup_usage_meta, temperature=_temp):
             if chunk.startswith(CLI_STATUS_PREFIX):
                 continue
             full_text += chunk
@@ -3988,8 +4430,17 @@ async def perform_poi_check(conv_id: str, model_key: str, categories: list[str])
 
 
 # ── [查看动态:n] 查看设备活动摘要 → 自动追加 Core 回复 ─────
-async def perform_activity_check(conv_id: str, model_key: str, n: int = 6):
+async def perform_activity_check(
+    conv_id: str,
+    model_key: str,
+    n: int = 6,
+    *,
+    source_log_id: str | None = None,
+    call_id: str | None = None,
+    turn_id: str | None = None,
+):
     """Core 在聊天中使用 [查看动态:n]：获取摘要 → 注入 prompt → Core 回应"""
+    started_at = time.time()
     n = max(1, min(12, n)) if n > 0 else 6
 
     summary_text = get_activity_summary_for_prompt(n)
@@ -4057,6 +4508,17 @@ async def perform_activity_check(conv_id: str, model_key: str, n: int = 6):
 
     # 预生成 msg_id + TTS
     msg_id = f"msg_{int(time.time()*1000)}_ac"
+    finished_at = time.time()
+    if source_log_id and call_id:
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="success",
+            result=f"{summary_text}\n{user_dynamics_text}".strip(),
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
     ac_tts = None
     if manager.any_tts_enabled():
         tts_voice = manager.get_tts_voice()
@@ -4064,9 +4526,14 @@ async def perform_activity_check(conv_id: str, model_key: str, n: int = 6):
             ac_tts = TTSStreamer(msg_id, tts_voice, manager)
 
     full_text = ""
+    followup_usage_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+        "_msg_id": msg_id,
+    }
     try:
         _temp = SETTINGS.get("temperature")
-        async for chunk in stream_ai(messages, model_key, temperature=_temp):
+        async for chunk in stream_ai(messages, model_key, followup_usage_meta, temperature=_temp):
             if chunk.startswith(CLI_STATUS_PREFIX):
                 continue
             full_text += chunk
@@ -4279,7 +4746,8 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             )
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
-    usage_meta: dict = {}
+    turn_id = f"turn_{ai_msg_id}"
+    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id}
 
     # ── 后台任务 + SSE 转发：AI 生成和保存在后台任务中完成，即使客户端断开也不丢失 ──
     _q: asyncio.Queue = GenerationQueue()
@@ -4305,6 +4773,9 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         visible_text = ""
         has_error = False
         error_text = None
+        turn_tools: list[dict] = []
+        _tool_collector = collect_turn_tools(turn_tools)
+        _tool_collector.__enter__()
         try:
             await _q.put({"id": ai_msg_id, "type": "start"})
             kitchen_state = {}
@@ -4342,10 +4813,14 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 error_text = stripped
             if safety_notice:
                 full_text = f"{full_text}\n\n[{safety_notice}]".strip()
+            raw_model_output = full_text
 
             if not has_error and await _start_private_memory_search_if_requested(
                 full_text, conv_id=conv_id, model_key=model_key,
                 original_question=lounge_request_text, queue=_q, ai_msg_id=ai_msg_id,
+                system_log_id=usage_meta.get("system_log_id"),
+                turn_id=turn_id,
+                turn_tools=turn_tools,
             ):
                 return
 
@@ -4584,19 +5059,41 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             if pet_matches and _is_pet_available():
                 await manager.broadcast({"type": "pet_command", "data": {"action": pet_matches[-1].lower()}})
 
+            _tool_recs, _call_map = await _finalize_private_turn_tools(
+                raw_model_output=raw_model_output,
+                usage_meta=usage_meta,
+                ai_msg_id=ai_msg_id,
+                turn_id=turn_id,
+                turn_tools=turn_tools,
+                kitchen_state=kitchen_state,
+                music_cards=music_cards,
+                luckin_results=luckin_results,
+                lounge_visits=_lounge_visits,
+                saved_memories=saved_memories,
+                supervision_command=None,
+                has_error=has_error,
+            )
+            _src_log_id = usage_meta.get("system_log_id")
+
             # [CAM_CHECK] 服务端直接触发，前端只显示 UI 指示器
             if cam_triggered:
                 cam_data = build_monitor_alert_data('监控查看', type='cam_check', conv_id=conv_id, model_key=model_key, msg_id=ai_msg_id)
                 await _q.put(cam_data)
                 await manager.broadcast({"type": "cam_check", "data": cam_data})
-                spawn_generation_task(_delayed_cam_check(conv_id, model_key))
+                spawn_generation_task(_delayed_cam_check(
+                    conv_id, model_key,
+                    source_log_id=_src_log_id, call_id=_call_map.get("cam_check"), turn_id=turn_id,
+                ))
 
             # [POI_SEARCH] 搜索周边 → 携带结果自动追加一轮 Core 回复
             if poi_matches:
                 poi_data = {'type': 'poi_search', 'conv_id': conv_id, 'categories': poi_matches, 'msg_id': ai_msg_id}
                 await _q.put(poi_data)
                 await manager.broadcast({"type": "poi_search", "data": poi_data})
-                spawn_generation_task(perform_poi_check(conv_id, model_key, poi_matches))
+                spawn_generation_task(perform_poi_check(
+                    conv_id, model_key, poi_matches,
+                    source_log_id=_src_log_id, call_id=_call_map.get("poi_search"), turn_id=turn_id,
+                ))
 
             if web_search_matches or web_extract_matches:
                 web_data = {
@@ -4609,21 +5106,32 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 await _q.put(web_data)
                 await manager.broadcast({"type": "web_search", "data": web_data})
                 await _web_search_sys_msg(conv_id, web_search_matches, web_extract_matches, after_msg_id=ai_msg_id)
-                spawn_generation_task(perform_web_search_check(conv_id, model_key, web_search_matches, web_extract_matches))
+                spawn_generation_task(perform_web_search_check(
+                    conv_id, model_key, web_search_matches, web_extract_matches,
+                    source_log_id=_src_log_id,
+                    call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
+                    turn_id=turn_id,
+                ))
 
             if weather_matches:
                 weather_data = {'type': 'weather_search', 'conv_id': conv_id, 'cities': weather_matches, 'msg_id': ai_msg_id}
                 await _q.put(weather_data)
                 await manager.broadcast({"type": "weather_search", "data": weather_data})
                 await _weather_sys_msg(conv_id, weather_matches, after_msg_id=ai_msg_id)
-                spawn_generation_task(perform_weather_check(conv_id, model_key, weather_matches))
+                spawn_generation_task(perform_weather_check(
+                    conv_id, model_key, weather_matches,
+                    source_log_id=_src_log_id, call_id=_call_map.get("weather"), turn_id=turn_id,
+                ))
 
             # [查看动态:n] 查看设备活动摘要 → 携带摘要自动追加一轮 Core 回复
             if activity_n > 0:
                 activity_data = {'type': 'activity_check', 'conv_id': conv_id, 'n': activity_n, 'msg_id': ai_msg_id}
                 await _q.put(activity_data)
                 await manager.broadcast({"type": "activity_check", "data": activity_data})
-                spawn_generation_task(perform_activity_check(conv_id, model_key, activity_n))
+                spawn_generation_task(perform_activity_check(
+                    conv_id, model_key, activity_n,
+                    source_log_id=_src_log_id, call_id=_call_map.get("activity_check"), turn_id=turn_id,
+                ))
 
             # [视频电话] 延迟 10 秒后定向推送到最后发消息的客户端
             if video_call_triggered:
@@ -4643,18 +5151,27 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 ig_data = {'type': 'image_gen_start', 'conv_id': conv_id, 'msg_id': ai_msg_id, 'is_selfie': image_gen_is_selfie}
                 await _q.put(ig_data)
                 await manager.broadcast({"type": "image_gen_start", "data": ig_data})
-                spawn_generation_task(_do_image_gen(conv_id, ai_msg_id, image_gen_prompt, image_gen_is_selfie))
+                spawn_generation_task(_do_image_gen(
+                    conv_id, ai_msg_id, image_gen_prompt, image_gen_is_selfie,
+                    source_log_id=_src_log_id,
+                    call_id=_call_map.get("selfie" if image_gen_is_selfie else "draw"),
+                    turn_id=turn_id,
+                ))
 
             if song_gen_prompt:
                 sg_data = {'type': 'song_gen_start', 'conv_id': conv_id, 'msg_id': ai_msg_id}
                 await _q.put(sg_data)
                 await manager.broadcast({"type": "song_gen_start", "data": sg_data})
-                spawn_generation_task(_do_song_gen(conv_id, ai_msg_id, song_gen_prompt))
+                spawn_generation_task(_do_song_gen(
+                    conv_id, ai_msg_id, song_gen_prompt,
+                    source_log_id=_src_log_id, call_id=_call_map.get("song_gen"), turn_id=turn_id,
+                ))
 
             debug_data = {
                 "type": "debug",
                 "model": model_key,
                 "msg_id": ai_msg_id,
+                "turn_id": turn_id,
                 "recall_keywords": recall_keywords_str,
                 "recall_query": recall_query,
                 "recall_topic": topic,
@@ -4662,6 +5179,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 "recalled_memories": debug_recalled,
                 "debug_top6": debug_top6_data,
                 "usage": usage_meta if usage_meta else None,
+                "tool_executions": _tool_recs,
                 "has_error": has_error,
                 "error_text": error_text if has_error else None,
             }
@@ -4678,6 +5196,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             except Exception:
                 traceback.print_exc()
         finally:
+            _tool_collector.__exit__(None, None, None)
             if active_generations.get(conv_id) is cancel_event:
                 active_generations.pop(conv_id, None)
             if regen_tts:

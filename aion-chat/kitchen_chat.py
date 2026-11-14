@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import date
 
 import kitchen
 from config import load_worldbook
 from model_json import extract_json_object
 from stream_safety import StreamActivity
+from system_logs import build_tool_execution
 
 ABILITY = '[KITCHEN:查看] — 需要核对库存或按现有食材配餐时查询，等回执再推荐。日常报餐照常聊，食材记账交给厨房哨兵。'
 _QUERY = re.compile(r'吃(?:些|点儿?)?(?:什么|啥)|(?:能|可以)做(?:点儿?)?(?:什么|啥)|'
@@ -250,7 +252,20 @@ async def stream_with_kitchen(messages, generate, *, actor, scope, parent_id, qu
                 and (await kitchen.state())['epoch'] == state['epoch']):
             # Only an explicit model tool request may read stock and inject its receipt.
             state['payloads'], state['cards'], state['protocol_error'] = [], [], False
+            _kt0 = time.time()
             context = await read_context(actor=actor, status=status, state=state, query=query)
+            state.setdefault('tool_records', []).append(build_tool_execution(
+                mechanism='text_command',
+                tool_name='kitchen_lookup',
+                raw_command='[KITCHEN:查看]',
+                parsed_action='lookup_kitchen',
+                arguments={'actor': actor, 'scope': scope, 'query': query},
+                result=context or '厨房未返回可用库存/菜单状态',
+                status='success' if context and state.get('queried') else 'skipped',
+                started_at=_kt0,
+                finished_at=time.time(),
+                round_index=round_index + 1,
+            ))
             if context:
                 active += [{'role':'assistant','content':''.join(round_text)},
                            {'role':'system','content':context+'\n上面assistant是本条回复已经发出的内容与指令。只接着补充查询结果，不重复开场、观点、提醒或已经发出的功能指令。按用户原意决定是否附菜单，不再请求查询。'}]
@@ -343,6 +358,21 @@ async def finish_reply(text, *, actor, state):
         await kitchen.notify()
     if state.get('protocol_error') and not attachments:
         text = text.rstrip() + '\n\n菜单卡还没整理完整，可以再让我安排一次。'
+    if state.get('payloads') or state.get('cards') or state.get('protocol_error'):
+        menu_atts = [a for a in attachments if a.get('type') == 'kitchen_menu']
+        state.setdefault('tool_records', []).append(build_tool_execution(
+            mechanism='text_command',
+            tool_name='kitchen_menu',
+            raw_command={
+                'payloads': state.get('payloads') or [],
+                'card_ids': state.get('cards') or [],
+            },
+            parsed_action='save_or_attach_menu',
+            arguments={'actor': actor, 'target_meal': state.get('target_meal') or None},
+            result=menu_atts or None,
+            status='error' if (state.get('protocol_error') and not menu_atts) else 'success',
+            error='菜单卡解析未完整' if (state.get('protocol_error') and not menu_atts) else None,
+        ))
     if lookup:
         attachments.append({**lookup,'status':'done' if state.get('queried') else 'failed'})
     return text.strip(), attachments

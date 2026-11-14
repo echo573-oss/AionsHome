@@ -12,7 +12,7 @@ from database import get_db
 from album import save_generated_image
 from model_json import extract_json_object
 from ws import manager
-from system_logs import logged_ai_call
+from system_logs import logged_ai_call, record_generation_params, record_runtime_info
 
 
 # ── AI 判断是否送礼 + 生图 + 入库 ─────────────────
@@ -168,6 +168,21 @@ async def _generate_image(prompt: str, source_identity: str = "") -> str | None:
         "num_inference_steps": 20,
         "guidance_scale": 7.5,
     }
+    record_runtime_info(
+        provider="siliconflow",
+        model_id="Kwai-Kolors/Kolors",
+        endpoint=url,
+        api_interface="siliconflow_images_generations",
+    )
+    record_generation_params(
+        actual_sent={
+            "image_size": payload["image_size"],
+            "batch_size": payload["batch_size"],
+            "num_inference_steps": payload["num_inference_steps"],
+            "guidance_scale": payload["guidance_scale"],
+        },
+        unsupported=("temperature", "top_p", "max_tokens", "reasoning_effort", "seed"),
+    )
 
     try:
         async with httpx.AsyncClient(timeout=120) as client:

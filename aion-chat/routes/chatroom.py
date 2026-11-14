@@ -19,7 +19,17 @@ from pydantic import BaseModel, Field
 from config import DEFAULT_MODEL, DATA_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, MODELS, SETTINGS, get_sentinel_config, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
 from ws import manager
-from system_logs import emit_chat_debug, room_log_context
+from system_logs import (
+    append_tool_executions,
+    collect_turn_tools,
+    emit_chat_debug,
+    room_log_context,
+    update_tool_execution,
+)
+from text_command_logging import (
+    extract_text_protocol_commands,
+    finalize_text_command_records,
+)
 from reply_timing import model_started
 from generation_control import (cancellable, cancel_generation, generation_status, GenerationQueue, spawn_generation_task, current_generation)
 from cancelled_reply import save_cancelled_replies
@@ -920,6 +930,8 @@ async def _process_chatroom_commands(
             queue=_q,
         ),
     )
+    if _lounge_visits:
+        triggered["lounge_visits"] = _lounge_visits
 
     # ── 群聊悄悄话：只在 group 房间生效，内容投递到各自私聊窗口 ──
     private_whispers = PRIVATE_WHISPER_CMD_PATTERN.findall(full_text)
@@ -1063,6 +1075,7 @@ async def _process_chatroom_commands(
 
     full_text, luckin_results = await handle_luckin_commands(full_text)
     if luckin_results:
+        triggered["luckin_results"] = luckin_results
         luckin_atts = luckin_payment_attachments(luckin_results)
         if luckin_atts:
             triggered["luckin_payment"] = luckin_atts
@@ -1202,6 +1215,11 @@ async def _process_chatroom_commands(
                     await _register_explicit_memory_coverage(
                         coverage_owner, source_ids, mem_id,
                     )
+                    triggered.setdefault("saved_memories", []).append({
+                        "content": mem_content,
+                        "mem_id": mem_id,
+                        "memory_kind": mem_kind,
+                    })
                     await _chatroom_sys_msg(room_id, f"💾 {who_label}记住了：{mem_content[:50]}", _q, after_msg_id=msg_id)
                     mr_data = {
                         "type": "memory_record",
@@ -1503,8 +1521,25 @@ def _luckin_attachments_from_triggered(triggered: dict) -> list[dict]:
 #  群聊工具指令后续动作（异步执行）
 # ══════════════════════════════════════════════════
 
+def _followup_tool_ctx(tool_log: dict | None, *actions: str) -> dict | None:
+    if not isinstance(tool_log, dict):
+        return None
+    call_map = tool_log.get("call_map") or {}
+    call_id = None
+    for act in actions:
+        if call_map.get(act):
+            call_id = call_map[act]
+            break
+    source_log_id = tool_log.get("source_log_id")
+    turn_id = tool_log.get("turn_id")
+    if not source_log_id and not turn_id and not call_id:
+        return None
+    return {"source_log_id": source_log_id, "call_id": call_id, "turn_id": turn_id}
+
+
 def _fire_chatroom_followups(triggered: dict, room_id: str, sender: str, model_key: str, trigger_msg_id: str | None = None):
     """根据 _process_chatroom_commands 返回的 triggered dict，启动异步后续任务"""
+    tool_log = triggered.get("_tool_log") if isinstance(triggered, dict) else None
     if triggered.get("cam_check"):
         spawn_generation_task(
             _chatroom_cam_check(
@@ -1512,28 +1547,48 @@ def _fire_chatroom_followups(triggered: dict, room_id: str, sender: str, model_k
                 sender,
                 model_key,
                 system_msg_id=str(triggered["cam_check"]),
+                tool_log=_followup_tool_ctx(tool_log, "cam_check"),
             )
         )
     if triggered.get("activity"):
-        spawn_generation_task(_chatroom_activity_check(room_id, sender, model_key, triggered["activity"]))
+        spawn_generation_task(_chatroom_activity_check(
+            room_id, sender, model_key, triggered["activity"],
+            tool_log=_followup_tool_ctx(tool_log, "activity_check"),
+        ))
     if triggered.get("poi"):
-        spawn_generation_task(_chatroom_poi_check(room_id, sender, model_key, triggered["poi"]))
+        spawn_generation_task(_chatroom_poi_check(
+            room_id, sender, model_key, triggered["poi"],
+            tool_log=_followup_tool_ctx(tool_log, "poi_search"),
+        ))
     if triggered.get("web_search"):
-        spawn_generation_task(_chatroom_web_search(room_id, sender, model_key, triggered["web_search"]))
+        spawn_generation_task(_chatroom_web_search(
+            room_id, sender, model_key, triggered["web_search"],
+            tool_log=_followup_tool_ctx(tool_log, "web_search", "web_extract"),
+        ))
     if triggered.get("weather"):
-        spawn_generation_task(_chatroom_weather_search(room_id, sender, model_key, triggered["weather"]))
+        spawn_generation_task(_chatroom_weather_search(
+            room_id, sender, model_key, triggered["weather"],
+            tool_log=_followup_tool_ctx(tool_log, "weather"),
+        ))
     if triggered.get("memory_search"):
         spawn_generation_task(
             _chatroom_memory_search(
-                room_id, sender, model_key, triggered["memory_search"]
+                room_id, sender, model_key, triggered["memory_search"],
+                tool_log=_followup_tool_ctx(tool_log, "memory_search"),
             )
         )
     if triggered.get("image_gen"):
         ig = triggered["image_gen"]
-        spawn_generation_task(_chatroom_image_gen(room_id, sender, ig["prompt"], ig["is_selfie"]))
+        spawn_generation_task(_chatroom_image_gen(
+            room_id, sender, ig["prompt"], ig["is_selfie"],
+            tool_log=_followup_tool_ctx(tool_log, "selfie" if ig.get("is_selfie") else "draw"),
+        ))
     if triggered.get("song_gen"):
         sg = triggered["song_gen"]
-        spawn_generation_task(_chatroom_song_gen(room_id, sender, sg["prompt"], trigger_msg_id))
+        spawn_generation_task(_chatroom_song_gen(
+            room_id, sender, sg["prompt"], trigger_msg_id,
+            tool_log=_followup_tool_ctx(tool_log, "song_gen"),
+        ))
 
 
 async def _broadcast_chatroom_ai_status(room_id: str, sender: str, text: str):
@@ -1549,10 +1604,18 @@ async def _chatroom_cam_check(
     model_key: str,
     delay: float = 5.0,
     system_msg_id: str = "",
+    *,
+    tool_log: dict | None = None,
 ):
     """聊天室版监控查看：播放提示音 → 延迟截图 → AI 追加回复到聊天室"""
     from config import load_worldbook, SETTINGS
     from camera import cam, build_monitor_alert_data
+
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    turn_id = t_cfg.get("turn_id")
+    started_at = time.time()
 
     # 播放摄像头调起提示音，给用户反应时间
     await manager.broadcast({
@@ -1635,17 +1698,33 @@ async def _chatroom_cam_check(
 
     full_text = ""
     tts_from_model = True
+    followup_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+    }
+    if source_log_id and call_id:
+        finished_at = time.time()
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="success" if (jpg_bytes or image_result.camera_jpeg) else "error",
+            result={"source": frame_source, "screenshot": fname} if (jpg_bytes or image_result.camera_jpeg) else None,
+            error=None if (jpg_bytes or image_result.camera_jpeg) else (image_result.no_image_context or "未获取到监控画面"),
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
     with room_log_context(room_id):
         try:
             if sender == "aion":
                 _temp = SETTINGS.get("temperature")
-                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                async for chunk in stream_ai(messages, model_key, followup_meta, temperature=_temp):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         await _broadcast_chatroom_ai_status(room_id, sender, chunk[len(CLI_STATUS_PREFIX):])
                         continue
                     full_text += chunk
             else:
-                async for chunk in _stream_connor_model(messages, model_key):
+                async for chunk in _stream_connor_model(messages, model_key, followup_meta):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         await _broadcast_chatroom_ai_status(room_id, sender, chunk[len(CLI_STATUS_PREFIX):])
                         continue
@@ -1673,15 +1752,38 @@ async def _chatroom_cam_check(
     print(f"[CHATROOM_CAM_CHECK] {sender} 查看监控完成, room={room_id}")
 
 
-async def _chatroom_activity_check(room_id: str, sender: str, model_key: str, n: int):
+async def _chatroom_activity_check(
+    room_id: str,
+    sender: str,
+    model_key: str,
+    n: int,
+    *,
+    tool_log: dict | None = None,
+):
     """聊天室版查看动态：获取摘要 → AI 追加回复到聊天室"""
     from activity import get_activity_summary_for_prompt
     from config import load_worldbook, SETTINGS
 
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    turn_id = t_cfg.get("turn_id")
+    started_at = time.time()
     n = max(1, min(12, n))
     summary_text = get_activity_summary_for_prompt(n)
     if not summary_text:
         summary_text = "（当前没有设备活动记录）"
+    if source_log_id and call_id:
+        finished_at = time.time()
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="success",
+            result=summary_text,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
@@ -1712,16 +1814,20 @@ async def _chatroom_activity_check(room_id: str, sender: str, model_key: str, n:
 
     full_text = ""
     tts_from_model = True
+    followup_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+    }
     with room_log_context(room_id):
         try:
             if sender == "aion":
                 _temp = SETTINGS.get("temperature")
-                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                async for chunk in stream_ai(messages, model_key, followup_meta, temperature=_temp):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
             else:
-                async for chunk in _stream_connor_model(messages, model_key):
+                async for chunk in _stream_connor_model(messages, model_key, followup_meta):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
@@ -1747,7 +1853,14 @@ async def _chatroom_activity_check(room_id: str, sender: str, model_key: str, n:
     print(f"[CHATROOM_ACTIVITY] {sender} 查看动态完成, room={room_id}, n={n}")
 
 
-async def _chatroom_poi_check(room_id: str, sender: str, model_key: str, categories: list[str]):
+async def _chatroom_poi_check(
+    room_id: str,
+    sender: str,
+    model_key: str,
+    categories: list[str],
+    *,
+    tool_log: dict | None = None,
+):
     """聊天室版 POI 搜索：搜索周边 → AI 追加回复到聊天室"""
     from location import (
         load_location_config, load_location_status, save_location_status,
@@ -1755,15 +1868,25 @@ async def _chatroom_poi_check(room_id: str, sender: str, model_key: str, categor
     )
     from config import load_worldbook, SETTINGS
 
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    turn_id = t_cfg.get("turn_id")
+    started_at = time.time()
+
     cfg = load_location_config()
     amap_key = cfg.get("amap_key", "")
     if not amap_key:
+        if source_log_id and call_id:
+            await update_tool_execution(source_log_id, call_id, status="error", error="amap_key 未配置", started_at=started_at, finished_at=time.time())
         return
 
     status = load_location_status()
     lng = status.get("lng", 0)
     lat = status.get("lat", 0)
     if not lng or not lat:
+        if source_log_id and call_id:
+            await update_tool_execution(source_log_id, call_id, status="error", error="当前无可用定位坐标", started_at=started_at, finished_at=time.time())
         return
 
     geo_info = await amap_regeo(lng, lat, amap_key)
@@ -1788,6 +1911,8 @@ async def _chatroom_poi_check(room_id: str, sender: str, model_key: str, categor
     save_location_status(status)
 
     if not search_results:
+        if source_log_id and call_id:
+            await update_tool_execution(source_log_id, call_id, status="error", error="没有匹配到可查询的 POI 类别", started_at=started_at, finished_at=time.time())
         return
 
     result_lines = []
@@ -1808,6 +1933,17 @@ async def _chatroom_poi_check(room_id: str, sender: str, model_key: str, categor
                 entry += f" | {p['address']}"
             result_lines.append(entry)
     poi_text = "\n".join(result_lines)
+    if source_log_id and call_id:
+        finished_at = time.time()
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="success",
+            result=poi_text,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
@@ -1837,16 +1973,20 @@ async def _chatroom_poi_check(room_id: str, sender: str, model_key: str, categor
 
     full_text = ""
     tts_from_model = True
+    followup_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+    }
     with room_log_context(room_id):
         try:
             if sender == "aion":
                 _temp = SETTINGS.get("temperature")
-                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                async for chunk in stream_ai(messages, model_key, followup_meta, temperature=_temp):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
             else:
-                async for chunk in _stream_connor_model(messages, model_key):
+                async for chunk in _stream_connor_model(messages, model_key, followup_meta):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
@@ -1879,26 +2019,46 @@ async def _chatroom_web_search(
     model_key: str,
     payload: dict,
     *,
+    tool_log: dict | None = None,
     remaining_rounds: int = 1,
     executed_keys: set[tuple[str, str]] | None = None,
 ):
     """聊天室版联网搜索：Tavily 搜索/读取网页 → 触发者追加回复到聊天室"""
     from config import load_worldbook, SETTINGS
 
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    turn_id = t_cfg.get("turn_id")
     searches = payload.get("searches") or []
     extracts = payload.get("extracts") or []
     if not searches and not extracts:
         return
 
     seen_keys = set(executed_keys or ()) | web_command_keys(searches, extracts)
+    started_at = time.time()
+    web_error: str | None = None
     try:
         context_items = await run_web_commands(searches, extracts)
         web_context = "\n\n".join(item for item in context_items if item.strip()).strip()
     except Exception as e:
+        web_error = f"{type(e).__name__}: {e}"
         web_context = f"【联网搜索结果】\n系统搜索失败：{e}"
 
     if not web_context:
         web_context = "【联网搜索结果】\n系统没有拿到可用结果。"
+    if source_log_id and call_id:
+        finished_at = time.time()
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="error" if web_error else "success",
+            result=None if web_error else web_context,
+            error=web_error,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
@@ -1943,6 +2103,10 @@ async def _chatroom_web_search(
 
     full_text = ""
     tts_from_model = True
+    followup_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+    }
     reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
     follow_searches: list[str] = []
     follow_extracts: list[str] = []
@@ -1950,12 +2114,12 @@ async def _chatroom_web_search(
         try:
             if sender == "aion":
                 _temp = SETTINGS.get("temperature")
-                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                async for chunk in stream_ai(messages, model_key, followup_meta, temperature=_temp):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
             else:
-                async for chunk in _stream_connor_model(messages, model_key):
+                async for chunk in _stream_connor_model(messages, model_key, followup_meta):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
@@ -1996,22 +2160,53 @@ async def _chatroom_web_search(
             sender,
             model_key,
             {"searches": follow_searches, "extracts": follow_extracts},
+            tool_log={
+                "source_log_id": followup_meta.get("system_log_id") or source_log_id,
+                "call_id": None,
+                "turn_id": turn_id,
+            },
             remaining_rounds=remaining_rounds - 1,
             executed_keys=seen_keys,
         )
 
 
-async def _chatroom_weather_search(room_id: str, sender: str, model_key: str, cities: list[str]):
+async def _chatroom_weather_search(
+    room_id: str,
+    sender: str,
+    model_key: str,
+    cities: list[str],
+    *,
+    tool_log: dict | None = None,
+):
     """聊天室版高德天气查询：查实况与预报 → 触发者追加回复到聊天室"""
     from config import load_worldbook, SETTINGS
 
     if not cities:
         return
 
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    turn_id = t_cfg.get("turn_id")
+    started_at = time.time()
+    weather_error: str | None = None
     try:
         weather_context = await query_amap_weather_for_cities(cities)
     except Exception as e:
+        weather_error = f"{type(e).__name__}: {e}"
         weather_context = f"【高德天气查询】\n系统查询失败：{e}"
+    if source_log_id and call_id:
+        finished_at = time.time()
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="error" if weather_error else "success",
+            result=None if weather_error else weather_context,
+            error=weather_error,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
@@ -2052,16 +2247,20 @@ async def _chatroom_weather_search(room_id: str, sender: str, model_key: str, ci
 
     full_text = ""
     tts_from_model = True
+    followup_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+    }
     with room_log_context(room_id):
         try:
             if sender == "aion":
                 _temp = SETTINGS.get("temperature")
-                async for chunk in stream_ai(messages, model_key, temperature=_temp):
+                async for chunk in stream_ai(messages, model_key, followup_meta, temperature=_temp):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
             else:
-                async for chunk in _stream_connor_model(messages, model_key):
+                async for chunk in _stream_connor_model(messages, model_key, followup_meta):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         continue
                     full_text += chunk
@@ -2092,7 +2291,14 @@ async def _chatroom_weather_search(room_id: str, sender: str, model_key: str, ci
     print(f"[CHATROOM_WEATHER] {sender} 天气查询完成, room={room_id}, cities={cities}")
 
 
-async def _chatroom_memory_search(room_id: str, sender: str, model_key: str, payload: dict):
+async def _chatroom_memory_search(
+    room_id: str,
+    sender: str,
+    model_key: str,
+    payload: dict,
+    *,
+    tool_log: dict | None = None,
+):
     """Search only the speaking actor's store and append one formal reply."""
     from config import load_worldbook
 
@@ -2100,6 +2306,12 @@ async def _chatroom_memory_search(room_id: str, sender: str, model_key: str, pay
     original_question = str(payload.get("original_question") or "").strip()
     if not requests:
         return
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    turn_id = t_cfg.get("turn_id")
+    started_at = time.time()
+    search_error: str | None = None
     actor = _memory_actor_for_speaker(sender)
     try:
         results = await asyncio.wait_for(
@@ -2107,10 +2319,23 @@ async def _chatroom_memory_search(room_id: str, sender: str, model_key: str, pay
         )
         memory_context = format_memory_search_context(results, original_question)
     except Exception as exc:
+        search_error = f"{type(exc).__name__}: {exc}"
         memory_context = (
             "[主动记忆搜索回执]\n"
             f"原始问题：{original_question[:500]}\n"
             f"系统搜索失败：{type(exc).__name__}。请明确说明暂时无法核实，不要猜测。"
+        )
+    if source_log_id and call_id:
+        finished_at = time.time()
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="error" if search_error else "success",
+            result=None if search_error else memory_context,
+            error=search_error,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
         )
 
     wb = load_worldbook()
@@ -2157,15 +2382,19 @@ async def _chatroom_memory_search(room_id: str, sender: str, model_key: str, pay
 
     full_text = ""
     tts_from_model = True
+    followup_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+    }
     async def generate_search_reply(search_messages):
         nonlocal full_text
         full_text = ''
         if actor == "aion":
-            async for chunk in stream_ai(search_messages, model_key, temperature=SETTINGS.get("temperature")):
+            async for chunk in stream_ai(search_messages, model_key, followup_meta, temperature=SETTINGS.get("temperature")):
                 if not chunk.startswith(CLI_STATUS_PREFIX):
                     full_text += chunk
         else:
-            async for chunk in _stream_connor_model(search_messages, model_key):
+            async for chunk in _stream_connor_model(search_messages, model_key, followup_meta):
                 if not chunk.startswith(CLI_STATUS_PREFIX):
                     full_text += chunk
         return full_text
@@ -2221,12 +2450,35 @@ async def _image_result(generation):
         return None, '图片生成失败'
 
 
-async def _chatroom_image_gen(room_id: str, sender: str, prompt: str, is_selfie: bool):
+async def _chatroom_image_gen(
+    room_id: str,
+    sender: str,
+    prompt: str,
+    is_selfie: bool,
+    *,
+    tool_log: dict | None = None,
+):
     from image_gen import generate_chat_image
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    started_at = time.time()
     prepared = []
     with room_log_context(room_id):
         filename, error = await _image_result(generate_chat_image(
             prompt, is_selfie=is_selfie, source_identity=sender, on_prepared=prepared.append))
+    if source_log_id and call_id:
+        finished_at = time.time()
+        await update_tool_execution(
+            source_log_id,
+            call_id,
+            status="success" if filename else "error",
+            result={"filename": filename, "url": f"/uploads/{filename}", "is_selfie": is_selfie} if filename else None,
+            error=error or None if not filename else None,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=int((finished_at - started_at) * 1000),
+        )
     if filename:
         await _save_msg(room_id, sender, "", attachments=[f"/uploads/{filename}"])
     elif prepared:
@@ -2302,16 +2554,38 @@ async def retry_room_image(room_id: str, msg_id: str, body: ImageRetryClick):
 
 
 # ── 图片 URL 检测 & 下载保存 ──
-async def _chatroom_song_gen(room_id: str, sender: str, prompt: str, trigger_msg_id: str | None = None):
+async def _chatroom_song_gen(
+    room_id: str,
+    sender: str,
+    prompt: str,
+    trigger_msg_id: str | None = None,
+    *,
+    tool_log: dict | None = None,
+):
     """Generate a song for chatroom messages."""
     from song_gen import generate_song
 
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    call_id = t_cfg.get("call_id")
+    started_at = time.time()
     event_data = {"room_id": room_id, "sender": sender, "msg_id": trigger_msg_id}
     await manager.broadcast({"type": "chatroom_song_gen_start", "data": event_data})
     try:
         with room_log_context(room_id):
             result = await generate_song(prompt)
+        finished_at = time.time()
         if result:
+            if source_log_id and call_id:
+                await update_tool_execution(
+                    source_log_id,
+                    call_id,
+                    status="success",
+                    result={"title": result.get("title") or "AI 生成歌曲", "url": result.get("url"), "model": result.get("model", "lyria-3-pro-preview")},
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_ms=int((finished_at - started_at) * 1000),
+                )
             title = result.get("title") or "AI 生成歌曲"
             attachment = {
                 "type": "generated_song",
@@ -2336,9 +2610,30 @@ async def _chatroom_song_gen(room_id: str, sender: str, prompt: str, trigger_msg
             await manager.broadcast({"type": "chatroom_song_gen_done", "data": {**event_data, "song_msg_id": song_msg.get("id")}})
             print(f"[CHATROOM_SONG_GEN] {sender} song generated, room={room_id}")
         else:
+            if source_log_id and call_id:
+                await update_tool_execution(
+                    source_log_id,
+                    call_id,
+                    status="error",
+                    error="歌曲生成未返回结果",
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_ms=int((finished_at - started_at) * 1000),
+                )
             await manager.broadcast({"type": "chatroom_song_gen_failed", "data": event_data})
             print(f"[CHATROOM_SONG_GEN] {sender} song generation failed, room={room_id}")
     except Exception as e:
+        finished_at = time.time()
+        if source_log_id and call_id:
+            await update_tool_execution(
+                source_log_id,
+                call_id,
+                status="error",
+                error=f"{type(e).__name__}: {e}",
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=int((finished_at - started_at) * 1000),
+            )
         await manager.broadcast({"type": "chatroom_song_gen_failed", "data": event_data})
         print(f"[CHATROOM_SONG_GEN] {sender} song generation error: {e}")
 
@@ -2532,6 +2827,58 @@ async def _maybe_handle_connor_browser_context(
         pass
 
 
+async def _finalize_chatroom_turn_tools(
+    *,
+    raw_model_output: str,
+    usage_meta: dict | None,
+    msg_id: str,
+    turn_id: str,
+    turn_tools: list[dict] | None,
+    kitchen_state: dict | None,
+    triggered: dict | None,
+    has_error: bool,
+) -> tuple[list[dict], dict[str, str]]:
+    """汇总聊天室单轮的 MCP / 厨房 / 文字协议工具执行记录，并挂载到系统日志。"""
+    from system_logs import _merge_tool_records
+
+    system_log_id = usage_meta.get("system_log_id") if isinstance(usage_meta, dict) else None
+    trig = triggered if isinstance(triggered, dict) else {}
+    extracted, call_map = extract_text_protocol_commands(
+        raw_model_output or "",
+        log_id=system_log_id,
+        msg_id=msg_id,
+        turn_id=turn_id,
+        memory_search_enabled=bool(trig.get("memory_search")),
+    )
+    finalized = finalize_text_command_records(
+        extracted,
+        kitchen_records=(kitchen_state or {}).get("tool_records"),
+        music_cards=trig.get("music_cards"),
+        luckin_results=trig.get("luckin_results"),
+        lounge_visits=trig.get("lounge_visits"),
+        saved_memories=trig.get("saved_memories"),
+        supervision_command=trig.get("app_supervision_command"),
+        has_error=has_error,
+    )
+    trig["_tool_log"] = {
+        "source_log_id": system_log_id,
+        "call_map": call_map,
+        "turn_id": turn_id,
+    }
+    combined = list(turn_tools or []) + list(finalized or [])
+    if system_log_id and combined:
+        updated = await append_tool_executions(
+            system_log_id,
+            combined,
+            msg_id=msg_id,
+            turn_id=turn_id,
+            publish=False,
+        )
+        if updated and isinstance(updated.get("tool_executions"), list):
+            return list(updated["tool_executions"]), call_map
+    return _merge_tool_records([], combined), call_map
+
+
 def _chatroom_debug_payload(
     *,
     room_id: str,
@@ -2539,6 +2886,8 @@ def _chatroom_debug_payload(
     msg_id: str,
     digest_result: dict | None,
     usage_meta: dict | None = None,
+    tool_executions: list[dict] | None = None,
+    turn_id: str | None = None,
     has_error: bool = False,
     error_text: str | None = None,
 ) -> dict:
@@ -2554,6 +2903,7 @@ def _chatroom_debug_payload(
         "room_id": room_id,
         "model": model_key,
         "msg_id": msg_id,
+        "turn_id": turn_id,
         "recall_keywords": keywords_text,
         "recall_query": digest.get("recall_query", ""),
         "recall_topic": digest.get("topic", ""),
@@ -2561,6 +2911,7 @@ def _chatroom_debug_payload(
         "recalled_memories": digest.get("recalled_memories") or [],
         "debug_top6": digest.get("debug_top6") or [],
         "usage": {k:v for k,v in (usage_meta or {}).items() if not k.startswith("_")} or None,
+        "tool_executions": list(tool_executions or []),
         "has_error": has_error,
         "error_text": error_text if has_error else None,
     }
@@ -2588,6 +2939,7 @@ def _ambient_voice_debug_payload(
     return {
         "type": "debug",
         "log_kind": "ambient_voice",
+        "category": "sentinel",
         "room_id": room_id,
         "model": scfg.get("model") or "ambient-sentinel",
         "msg_id": f"ambient_{time.time_ns()}",
@@ -4406,15 +4758,17 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     _process_voice_attachments(connor_messages)
 
     connor_msg_id = f"cm_{int(time.time() * 1000)}_c"
+    turn_id = f"turn_{connor_msg_id}"
     await _q.put({"type": "connor_start", "id": connor_msg_id})
     kitchen_state = {}
+    turn_tools: list[dict] = []
 
     full_text = ""
     has_reply = False
     has_error = False
     error_text = None
     tts_from_model = True
-    usage_meta: dict = {"_room_log":{"room_id":room_id,"msg_id":connor_msg_id,"actor":"connor"}}
+    usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
     transport_mode = resolve_model_transport_mode(_resolve_connor_model(connor_model_key))
     live_tts = None
     if transport_mode == "safe_live" and tts_enabled and tts_connor_voice:
@@ -4426,9 +4780,10 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
             low_latency_first_chunk=True,
         )
 
-    await _maybe_inject_room_mcp_context(
-        connor_messages, msgs, query_text, connor_model_key, actor="connor", room_id=room_id,
-    )
+    with collect_turn_tools(turn_tools):
+        await _maybe_inject_room_mcp_context(
+            connor_messages, msgs, query_text, connor_model_key, actor="connor", room_id=room_id,
+        )
     await _maybe_handle_connor_browser_context(
         connor_messages, query_text, room_id, scope_type="chatroom" if room.get("type") != "connor_1v1" else "private",
     )
@@ -4450,14 +4805,15 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
             _mark_first_text(chunk)
             yield chunk
 
-    transport_outcome = await _consume_chatroom_realtime_stream(
-        content_stream,
-        _q,
-        chunk_type="connor_chunk",
-        model_key=_resolve_connor_model(connor_model_key),
-        tts_streamer=live_tts,
-        transport_mode=transport_mode,
-    )
+    with collect_turn_tools(turn_tools):
+        transport_outcome = await _consume_chatroom_realtime_stream(
+            content_stream,
+            _q,
+            chunk_type="connor_chunk",
+            model_key=_resolve_connor_model(connor_model_key),
+            tts_streamer=live_tts,
+            transport_mode=transport_mode,
+        )
     if transport_outcome.manual_retry_required or transport_outcome.result.stop_reason:
         await _save_chatroom_reply_failure(
             room_id,
@@ -4479,17 +4835,19 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     if not full_text:
         await _save_chatroom_reply_failure(room_id, "connor", _q, error_text or "empty_response", msg_id=connor_msg_id)
         return
+    raw_model_output = full_text
 
     # 工具指令处理（从文本中剥离并执行，与群聊保持一致）
     try:
-        clean_text, triggered = await _process_chatroom_commands(
-            full_text,
-            room_id,
-            "connor",
-            connor_msg_id,
-            _q,
-            user_text=query_text,
-        )
+        with collect_turn_tools(turn_tools):
+            clean_text, triggered = await _process_chatroom_commands(
+                full_text,
+                room_id,
+                "connor",
+                connor_msg_id,
+                _q,
+                user_text=query_text,
+            )
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -4497,8 +4855,20 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         clean_text = _visible_chatroom_text(full_text)
         triggered = {}
 
-    clean_text, kitchen_atts = await finish_kitchen_reply(clean_text, actor='connor', state=kitchen_state)
+    with collect_turn_tools(turn_tools):
+        clean_text, kitchen_atts = await finish_kitchen_reply(clean_text, actor='connor', state=kitchen_state)
     clean_text = _normalize_cli_bubble_breaks(clean_text, connor_model_key)
+
+    _tool_recs, _ = await _finalize_chatroom_turn_tools(
+        raw_model_output=raw_model_output,
+        usage_meta=usage_meta,
+        msg_id=connor_msg_id,
+        turn_id=turn_id,
+        turn_tools=turn_tools,
+        kitchen_state=kitchen_state,
+        triggered=triggered,
+        has_error=has_error,
+    )
 
     if triggered.get("memory_search") and not clean_text:
         await _q.put({"type": "connor_done", "message": None})
@@ -4541,6 +4911,8 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         msg_id=connor_msg_id,
         digest_result=digest_out,
         usage_meta=usage_meta,
+        tool_executions=_tool_recs,
+        turn_id=turn_id,
         has_error=has_error,
         error_text=error_text,
     ))
@@ -4634,14 +5006,16 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
         aion_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
     _process_voice_attachments(aion_history)
     aion_msg_id = f"cm_{int(time.time() * 1000)}_a"
+    turn_id = f"turn_{aion_msg_id}"
     await _q.put({"type": "aion_start", "id": aion_msg_id})
     kitchen_state = {}
+    turn_tools: list[dict] = []
 
     full_text = ""
     has_error = False
     error_text = None
     tts_from_model = True
-    usage_meta: dict = {"_room_log":{"room_id":room_id,"msg_id":aion_msg_id,"actor":"aion"}}
+    usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": aion_msg_id, "actor": "aion"}, "_turn_id": turn_id}
     transport_mode = resolve_model_transport_mode(model_key)
     live_tts = None
     if transport_mode == "safe_live" and tts_enabled and tts_voice:
@@ -4653,10 +5027,11 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
             low_latency_first_chunk=True,
         )
 
-    await _maybe_inject_room_mcp_context(
-        aion_history, msgs, query_text, model_key, actor="aion", room_id=room_id,
-        ambient_context=ambient_context,
-    )
+    with collect_turn_tools(turn_tools):
+        await _maybe_inject_room_mcp_context(
+            aion_history, msgs, query_text, model_key, actor="aion", room_id=room_id,
+            ambient_context=ambient_context,
+        )
 
     async def content_stream():
         usage_meta.pop("provider_error", None)
@@ -4673,15 +5048,16 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
             _mark_first_text(chunk)
             yield chunk
 
-    transport_outcome = await _consume_chatroom_realtime_stream(
-        content_stream,
-        _q,
-        chunk_type="aion_chunk",
-        model_key=model_key,
-        tts_streamer=live_tts,
-        transport_mode=transport_mode,
-        read_private_whispers=True,
-    )
+    with collect_turn_tools(turn_tools):
+        transport_outcome = await _consume_chatroom_realtime_stream(
+            content_stream,
+            _q,
+            chunk_type="aion_chunk",
+            model_key=model_key,
+            tts_streamer=live_tts,
+            transport_mode=transport_mode,
+            read_private_whispers=True,
+        )
     if transport_outcome.manual_retry_required or transport_outcome.result.stop_reason:
         await _save_chatroom_reply_failure(
             room_id,
@@ -4702,17 +5078,19 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     if not full_text.strip():
         await _save_chatroom_reply_failure(room_id, "aion", _q, error_text or "empty_response", msg_id=aion_msg_id)
         return digest_out
+    raw_model_output = full_text
 
     # 工具指令处理（从文本中剥离并执行）
     try:
-        clean_text, triggered = await _process_chatroom_commands(
-            full_text,
-            room_id,
-            "aion",
-            aion_msg_id,
-            _q,
-            user_text=query_text,
-        )
+        with collect_turn_tools(turn_tools):
+            clean_text, triggered = await _process_chatroom_commands(
+                full_text,
+                room_id,
+                "aion",
+                aion_msg_id,
+                _q,
+                user_text=query_text,
+            )
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -4720,8 +5098,20 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
         clean_text = _visible_chatroom_text(full_text)
         triggered = {}
 
-    clean_text, kitchen_atts = await finish_kitchen_reply(clean_text, actor='aion', state=kitchen_state)
+    with collect_turn_tools(turn_tools):
+        clean_text, kitchen_atts = await finish_kitchen_reply(clean_text, actor='aion', state=kitchen_state)
     clean_text = _normalize_cli_bubble_breaks(clean_text, model_key)
+
+    _tool_recs, _ = await _finalize_chatroom_turn_tools(
+        raw_model_output=raw_model_output,
+        usage_meta=usage_meta,
+        msg_id=aion_msg_id,
+        turn_id=turn_id,
+        turn_tools=turn_tools,
+        kitchen_state=kitchen_state,
+        triggered=triggered,
+        has_error=has_error,
+    )
 
     if triggered.get("memory_search") and not clean_text:
         await _q.put({"type": "aion_done", "message": None})
@@ -4759,6 +5149,8 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
         msg_id=aion_msg_id,
         digest_result=digest_out,
         usage_meta=usage_meta,
+        tool_executions=_tool_recs,
+        turn_id=turn_id,
         has_error=has_error,
         error_text=error_text,
     ))
@@ -4784,14 +5176,16 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         connor_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
     _process_voice_attachments(connor_history)
     connor_msg_id = f"cm_{int(time.time() * 1000)}_c"
+    turn_id = f"turn_{connor_msg_id}"
     await _q.put({"type": "connor_start", "id": connor_msg_id})
     kitchen_state = {}
+    turn_tools: list[dict] = []
 
     full_text = ""
     has_error = False
     error_text = None
     tts_from_model = True
-    usage_meta: dict = {"_room_log":{"room_id":room_id,"msg_id":connor_msg_id,"actor":"connor"}}
+    usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
     transport_mode = resolve_model_transport_mode(_resolve_connor_model(connor_model_key))
     live_tts = None
     if transport_mode == "safe_live" and tts_enabled and tts_voice:
@@ -4803,10 +5197,11 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
             low_latency_first_chunk=True,
         )
 
-    await _maybe_inject_room_mcp_context(
-        connor_history, msgs, query_text, connor_model_key, actor="connor", room_id=room_id,
-        ambient_context=ambient_context,
-    )
+    with collect_turn_tools(turn_tools):
+        await _maybe_inject_room_mcp_context(
+            connor_history, msgs, query_text, connor_model_key, actor="connor", room_id=room_id,
+            ambient_context=ambient_context,
+        )
     await _maybe_handle_connor_browser_context(
         connor_history, query_text, room_id,
         scope_type="private" if await _get_room_type(room_id) == "connor_1v1" else "chatroom",
@@ -4827,15 +5222,16 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
             _mark_first_text(chunk)
             yield chunk
 
-    transport_outcome = await _consume_chatroom_realtime_stream(
-        content_stream,
-        _q,
-        chunk_type="connor_chunk",
-        model_key=_resolve_connor_model(connor_model_key),
-        tts_streamer=live_tts,
-        transport_mode=transport_mode,
-        read_private_whispers=True,
-    )
+    with collect_turn_tools(turn_tools):
+        transport_outcome = await _consume_chatroom_realtime_stream(
+            content_stream,
+            _q,
+            chunk_type="connor_chunk",
+            model_key=_resolve_connor_model(connor_model_key),
+            tts_streamer=live_tts,
+            transport_mode=transport_mode,
+            read_private_whispers=True,
+        )
     if transport_outcome.manual_retry_required or transport_outcome.result.stop_reason:
         await _save_chatroom_reply_failure(
             room_id,
@@ -4857,17 +5253,19 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     if not full_text:
         await _save_chatroom_reply_failure(room_id, "connor", _q, error_text or "empty_response", msg_id=connor_msg_id)
         return digest_out
+    raw_model_output = full_text
 
     # 工具指令处理
     try:
-        clean_text, triggered = await _process_chatroom_commands(
-            full_text,
-            room_id,
-            "connor",
-            connor_msg_id,
-            _q,
-            user_text=query_text,
-        )
+        with collect_turn_tools(turn_tools):
+            clean_text, triggered = await _process_chatroom_commands(
+                full_text,
+                room_id,
+                "connor",
+                connor_msg_id,
+                _q,
+                user_text=query_text,
+            )
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -4875,8 +5273,20 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         clean_text = _visible_chatroom_text(full_text)
         triggered = {}
 
-    clean_text, kitchen_atts = await finish_kitchen_reply(clean_text, actor='connor', state=kitchen_state)
+    with collect_turn_tools(turn_tools):
+        clean_text, kitchen_atts = await finish_kitchen_reply(clean_text, actor='connor', state=kitchen_state)
     clean_text = _normalize_cli_bubble_breaks(clean_text, connor_model_key)
+
+    _tool_recs, _ = await _finalize_chatroom_turn_tools(
+        raw_model_output=raw_model_output,
+        usage_meta=usage_meta,
+        msg_id=connor_msg_id,
+        turn_id=turn_id,
+        turn_tools=turn_tools,
+        kitchen_state=kitchen_state,
+        triggered=triggered,
+        has_error=has_error,
+    )
 
     if triggered.get("memory_search") and not clean_text:
         await _q.put({"type": "connor_done", "message": None})
@@ -4921,6 +5331,8 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         msg_id=connor_msg_id,
         digest_result=digest_out,
         usage_meta=usage_meta,
+        tool_executions=_tool_recs,
+        turn_id=turn_id,
         has_error=has_error,
         error_text=error_text,
     ))

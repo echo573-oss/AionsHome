@@ -9,7 +9,17 @@ from pathlib import Path
 from threading import Lock
 
 from generation_control import own_stream, own_process
-from system_logs import logged_ai_call, record_cli_prompt, record_sent_messages
+from system_logs import (
+    build_tool_execution,
+    get_cli_version,
+    logged_ai_call,
+    record_cli_prompt,
+    record_generation_params,
+    record_runtime_info,
+    record_sent_messages,
+    record_tool_execution,
+    update_runtime_info,
+)
 from context_blocks import (
     CTX_RUNTIME,
     CTX_TRANSCRIPT,
@@ -546,6 +556,47 @@ def build_gemini_contents(history: list, *, include_audio: bool = False):
     return contents
 
 
+def _record_openai_request_log(
+    provider: str,
+    model: str,
+    url: str,
+    payload: dict,
+    *,
+    api_interface: str = "openai_chat_completions",
+    unsupported: tuple[str, ...] = ("top_p", "seed", "reasoning_effort"),
+    notes: dict[str, str] | None = None,
+    environment: dict | None = None,
+) -> None:
+    record_runtime_info(
+        provider=provider,
+        model_id=model,
+        endpoint=url,
+        api_interface=api_interface,
+        environment=environment,
+    )
+    sent = {}
+    for k in ("temperature", "top_p", "max_tokens", "reasoning_effort", "seed", "stream", "stream_options"):
+        if k in payload and payload[k] is not None:
+            sent[k] = payload[k]
+    record_generation_params(actual_sent=sent, unsupported=unsupported, notes=notes)
+
+
+def _capture_openai_chunk_runtime(chunk: dict, state: dict) -> None:
+    if state.get("done") or not isinstance(chunk, dict):
+        return
+    updates = {}
+    if chunk.get("model"):
+        updates["response_model"] = chunk["model"]
+    if chunk.get("system_fingerprint"):
+        updates["system_fingerprint"] = chunk["system_fingerprint"]
+    if chunk.get("id"):
+        updates["response_id"] = chunk["id"]
+    if updates:
+        update_runtime_info(updates)
+        if updates.get("response_model") or updates.get("system_fingerprint"):
+            state["done"] = True
+
+
 # ── 硅基流动 ──────────────────────────────────────
 @logged_ai_call("siliconflow")
 async def call_siliconflow(messages: list, model: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None):
@@ -560,6 +611,8 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
         payload["temperature"] = temperature
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
+    _record_openai_request_log("siliconflow", model, url, payload)
+    runtime_state = {}
     async with httpx.AsyncClient(timeout=120) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
             own_stream(resp)
@@ -578,6 +631,7 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
                         return
                     try:
                         chunk = json.loads(data)
+                        _capture_openai_chunk_runtime(chunk, runtime_state)
                         if meta is not None and "usage" in chunk and chunk["usage"]:
                             u = chunk["usage"]
                             meta["prompt_tokens"] = u.get("prompt_tokens", 0)
@@ -656,6 +710,9 @@ async def call_vertex(messages: list, model: str, meta: dict | None = None, temp
 
 async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio):
     normal_stop_seen = False
+    provider_name = "vertex" if "aiplatform.googleapis.com" in url else "gemini"
+    model_match = re.search(r"/models/([^/:?]+)", url)
+    model_id = model_match.group(1) if model_match else "unknown"
     contents = build_gemini_contents(messages, include_audio=include_audio)
     payload = {"contents": contents, "safetySettings": GEMINI_SAFETY_SETTINGS}
     system_parts = [
@@ -672,6 +729,19 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         gen_config["maxOutputTokens"] = max_tokens
     if gen_config:
         payload["generationConfig"] = gen_config
+    record_runtime_info(
+        provider=provider_name,
+        model_id=model_id,
+        endpoint=url,
+        api_interface="vertex_streamGenerateContent" if provider_name == "vertex" else "gemini_streamGenerateContent",
+        environment={"include_audio": bool(include_audio)},
+    )
+    record_generation_params(
+        actual_sent={**gen_config, "stream": True},
+        field_aliases={"max_tokens": "maxOutputTokens"},
+        unsupported=("reasoning_effort",),
+    )
+    version_recorded = False
     async with httpx.AsyncClient(timeout=120) as client:
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             own_stream(resp)
@@ -687,6 +757,16 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
                 if line.startswith("data: "):
                     try:
                         chunk = json.loads(line[6:])
+                        if not version_recorded and isinstance(chunk, dict):
+                            mv = chunk.get("modelVersion")
+                            rid = chunk.get("responseId")
+                            if mv or rid:
+                                update_runtime_info({
+                                    "model_version": mv,
+                                    "response_id": rid,
+                                })
+                                if mv:
+                                    version_recorded = True
                         if meta is not None and "usageMetadata" in chunk:
                             u = chunk["usageMetadata"]
                             meta["prompt_tokens"] = u.get("promptTokenCount", 0)
@@ -724,6 +804,8 @@ async def call_aipro(messages: list, model: str, meta: dict | None = None, tempe
         payload["temperature"] = temperature
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
+    _record_openai_request_log("aipro", model, url, payload)
+    runtime_state = {}
     async with httpx.AsyncClient(timeout=120) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
             own_stream(resp)
@@ -741,6 +823,7 @@ async def call_aipro(messages: list, model: str, meta: dict | None = None, tempe
                     return
                 try:
                     chunk = json.loads(data)
+                    _capture_openai_chunk_runtime(chunk, runtime_state)
                     if isinstance(chunk, dict) and chunk.get("error"):
                         yield data
                         return
@@ -808,6 +891,21 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
         payload["max_tokens"] = max_tokens
     if cfg.get("use_default_reasoning_effort") is False:
         payload["reasoning_effort"] = cfg.get("reasoning_effort", "high")
+    _record_openai_request_log(
+        "custom_openai",
+        model,
+        url,
+        payload,
+        unsupported=("top_p", "seed"),
+        notes={"reasoning_effort": "配置项 use_default_reasoning_effort=True 时按中转站默认不发送"}
+        if "reasoning_effort" not in payload
+        else None,
+        environment={
+            "audio_enabled": bool(cfg.get("audio", False)),
+            "video_enabled": bool(cfg.get("video", False)),
+        },
+    )
+    runtime_state = {}
     reasoning_status_sent = False
     content_started = False
     try:
@@ -828,6 +926,7 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
                         return
                     try:
                         chunk = json.loads(data)
+                        _capture_openai_chunk_runtime(chunk, runtime_state)
                         if isinstance(chunk, dict) and chunk.get("error"):
                             if meta is not None:
                                 meta["provider_error"] = data
@@ -1189,6 +1288,25 @@ async def call_gemini_cli(messages: list, model: str, meta: dict | None = None,
     # 通过前端「允许调用工具」开关控制。
     approval = "yolo" if SETTINGS.get("gemini_cli_tools_enabled", False) else "plan"
     cmd.extend(["--skip-trust", "--approval-mode", approval, "-o", "stream-json", "-p", " "])
+    version_cmd = [*cmd[:2], "--version"] if _GEMINI_SCRIPT else [cmd[0], "--version"]
+    cli_version = await get_cli_version("gemini_cli", version_cmd)
+    record_runtime_info(
+        provider="gemini_cli",
+        model_id=model,
+        endpoint="stdio://gemini-cli",
+        api_interface="gemini_cli_stream_json",
+        environment={
+            "cli_version": cli_version,
+            "approval_mode": approval,
+            "tools_enabled": approval == "yolo",
+        },
+    )
+    record_generation_params(
+        actual_sent={},
+        unsupported=("temperature", "top_p", "max_tokens", "reasoning_effort", "seed"),
+        notes={"temperature": "CLI 子进程不支持该生成参数"},
+    )
+    pending_tools: dict[str, dict] = {}
 
     try:
         await record_cli_prompt(prompt)
@@ -1235,7 +1353,13 @@ async def call_gemini_cli(messages: list, model: str, meta: dict | None = None,
 
                 etype = event.get("type", "")
 
-                if etype == "message":
+                if etype == "init":
+                    update_runtime_info({
+                        "response_model": event.get("model"),
+                        "response_id": event.get("session_id"),
+                    })
+
+                elif etype == "message":
                     # 只提取 assistant 的增量文本 (delta=true)
                     if event.get("role") == "assistant" and event.get("delta"):
                         content = event.get("content", "")
@@ -1244,7 +1368,24 @@ async def call_gemini_cli(messages: list, model: str, meta: dict | None = None,
 
                 elif etype == "tool_use":
                     tool_name = event.get("tool_name", "")
+                    tool_id = str(event.get("tool_id") or "")
                     params = event.get("parameters", {})
+                    if tool_id:
+                        pending_tools[tool_id] = {
+                            "started_at": time.time(),
+                            "tool_name": tool_name,
+                            "params": params,
+                            "raw_event": event,
+                        }
+                    else:
+                        record_tool_execution(build_tool_execution(
+                            mechanism="cli_native",
+                            tool_name=tool_name or "unknown",
+                            raw_command=event,
+                            parsed_action=tool_name or "unknown",
+                            arguments=params,
+                            status="running",
+                        ))
                     label = _CLI_TOOL_LABELS.get(tool_name, f"🔧 {tool_name}")
                     # 构造简洁的状态描述
                     detail = ""
@@ -1261,10 +1402,29 @@ async def call_gemini_cli(messages: list, model: str, meta: dict | None = None,
 
                 elif etype == "tool_result":
                     status = event.get("status", "")
-                    tool_id = event.get("tool_id", "")
+                    tool_id = str(event.get("tool_id") or "")
                     # tool_id 格式如 "google_web_search_1234_0"，提取 tool_name
                     parts = tool_id.rsplit("_", 2)
                     tname = "_".join(parts[:-2]) if len(parts) >= 3 else tool_id
+                    started_info = pending_tools.pop(tool_id, None) or {}
+                    tool_name_final = started_info.get("tool_name") or tname or "unknown"
+                    err_obj = event.get("error")
+                    err_str = (
+                        err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    ) if err_obj else (event.get("output") if status != "success" else None)
+                    record_tool_execution(build_tool_execution(
+                        call_id=tool_id or None,
+                        mechanism="cli_native",
+                        tool_name=tool_name_final,
+                        raw_command=started_info.get("raw_event") or event,
+                        parsed_action=tool_name_final,
+                        arguments=started_info.get("params"),
+                        result=event.get("output") if event.get("output") is not None else event.get("result"),
+                        status="success" if status == "success" else "error",
+                        error=err_str,
+                        started_at=started_info.get("started_at"),
+                        finished_at=time.time(),
+                    ))
                     label = _CLI_TOOL_LABELS.get(tname, f"🔧 {tname}")
                     if status == "success":
                         yield f"{CLI_STATUS_PREFIX}✅ {label} 完成"
@@ -1344,6 +1504,35 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
     prompt = _build_cli_prompt(prompt_messages, include_image_refs=False, include_audio_refs=False)
     yield f"{CLI_STATUS_PREFIX}正在回复🚀…"
     agy_effort = effort or (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
+    cli_version = await get_cli_version("antigravity_cli", [binary, "--version"])
+    has_media = bool(image_paths or audio_paths)
+    agent_name = antigravity_cli.VISION_AGENT_NAME if has_media else antigravity_cli.AGENT_NAME
+    effort_norm = str(agy_effort).strip().lower() if agy_effort else ""
+    effort_valid = effort_norm in {"low", "medium", "high", "xhigh", "max"}
+    effort_in_slug = bool(model and re.search(r"-(low|medium|high|xhigh|max)$", str(model).strip().lower()))
+    actual_sent_effort = effort_norm if (effort_valid and not effort_in_slug) else None
+    effort_note = None
+    if effort_in_slug:
+        effort_note = "推理档位已内嵌在模型标识中，未重复传 --effort"
+    elif not effort_valid:
+        effort_note = f"配置档位 {agy_effort!r} 不在 CLI 支持列表内，未传 --effort"
+    record_runtime_info(
+        provider="antigravity_cli",
+        model_id=model,
+        endpoint="stdio://agy",
+        api_interface="antigravity_cli_stream_json",
+        environment={
+            "cli_version": cli_version,
+            "agent": agent_name,
+            "image_count": len(image_paths),
+            "audio_count": len(audio_paths),
+        },
+    )
+    record_generation_params(
+        actual_sent={"reasoning_effort": actual_sent_effort} if actual_sent_effort else {},
+        unsupported=("temperature", "top_p", "max_tokens", "seed"),
+        notes={k: v for k, v in (("reasoning_effort", effort_note),) if v},
+    )
     try:
         async for event in antigravity_cli.stream_chat(
             binary, prompt, model, timeout=_antigravity_print_timeout(meta), image_paths=image_paths,
@@ -1707,6 +1896,8 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         return
 
     effort = reasoning_effort or (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
+    effort_norm = _normalize_codex_reasoning_effort(effort)
+    reasoning_summary_val = _codex_reasoning_summary()
 
     cmd = _build_codex_chat_command(
         node,
@@ -1715,6 +1906,28 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         model,
         image_paths=image_paths,
         reasoning_effort=effort,
+    )
+    cli_version = await get_cli_version("codex_cli", [node, get_codex_script(), "--version"])
+    record_runtime_info(
+        provider="codex_cli",
+        model_id=model,
+        endpoint="stdio://codex-app-server",
+        api_interface="codex_app_server_jsonrpc",
+        environment={
+            "cli_version": cli_version,
+            "sandbox": "read-only",
+            "approval_policy": "never",
+            "image_count": len(image_paths),
+        },
+    )
+    record_generation_params(
+        actual_sent={
+            "reasoning_effort": effort_norm,
+            "model_verbosity": "high",
+            "reasoning_summary": reasoning_summary_val,
+        },
+        unsupported=("temperature", "top_p", "max_tokens", "seed"),
+        field_aliases={"reasoning_effort": "model_reasoning_effort"},
     )
 
     try:
@@ -1769,6 +1982,28 @@ async def call_codex_sentinel(
     node = shutil.which("node") or "node"
     command = _build_codex_sentinel_command(node, get_codex_script())
     env = _build_codex_chat_environment()
+    cli_version = await get_cli_version("codex_cli", [node, get_codex_script(), "--version"])
+    record_runtime_info(
+        provider="codex_sentinel",
+        model_id=model,
+        endpoint="stdio://codex-app-server",
+        api_interface="codex_app_server_jsonrpc",
+        environment={
+            "cli_version": cli_version,
+            "sandbox": "read-only",
+            "approval_policy": "never",
+            "has_image": bool(image_b64),
+        },
+    )
+    record_generation_params(
+        actual_sent={
+            "reasoning_effort": "none",
+            "model_verbosity": "low",
+            "reasoning_summary": "none",
+        },
+        unsupported=("temperature", "top_p", "max_tokens", "seed"),
+        field_aliases={"reasoning_effort": "model_reasoning_effort"},
+    )
 
     async def _run(workspace: str, image_paths: list[str]) -> str:
         chunks: list[str] = []
@@ -2110,6 +2345,19 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
     if not payload["model"]:
         yield "[SIWC错误] 缺少模型名"
         return
+    await record_sent_messages(api_messages)
+    _record_openai_request_log(
+        "siwc",
+        payload["model"],
+        url,
+        payload,
+        api_interface="siwc_openai_chat_completions",
+        unsupported=("top_p", "seed"),
+        notes={"reasoning_effort": "配置为 auto/default 时未向 sidecar 发送 reasoning_effort"}
+        if "reasoning_effort" not in payload
+        else None,
+    )
+    runtime_state = {}
     try:
         async with httpx.AsyncClient(timeout=request_timeout) as client:
             try:
@@ -2135,6 +2383,7 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
                             chunk = json.loads(data)
                         except Exception:
                             continue
+                        _capture_openai_chunk_runtime(chunk, runtime_state)
                         if isinstance(chunk, dict) and chunk.get("error"):
                             err = chunk["error"]
                             msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -2190,41 +2439,54 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
         yield f"{CLI_STATUS_PREFIX}哨兵模型正在识别图片内容..."
         normalized = await _sentinel_describe_images(normalized)
         yield f"{CLI_STATUS_PREFIX}图片处理完成，正在等待模型回复..."
+    call_meta = meta if meta is not None else {}
+    call_meta["_model_key"] = model_key
+    call_meta["_model_cfg_meta"] = {
+        k: v
+        for k, v in (
+            ("route_id", cfg.get("route_id")),
+            ("route_name", cfg.get("name")),
+            ("vision", cfg.get("vision")),
+            ("audio", cfg.get("audio")),
+            ("video", cfg.get("video")),
+        )
+        if v is not None
+    }
     async def _raw_chunks():
         if cfg["provider"] == "siliconflow":
-            async for chunk in call_siliconflow(normalized, cfg["model"], meta, temperature, max_tokens):
+            async for chunk in call_siliconflow(normalized, cfg["model"], call_meta, temperature, max_tokens):
                 yield chunk
         elif cfg["provider"] in ("gemini", "vertex"):
             gemini_call = call_vertex if cfg["provider"] == "vertex" else call_gemini
             async for chunk in gemini_call(
-                normalized, cfg["model"], meta, temperature, max_tokens,
+                normalized, cfg["model"], call_meta, temperature, max_tokens,
                 include_audio=bool(cfg.get("audio", False)),
             ):
                 yield chunk
         elif cfg["provider"] == "aipro":
-            async for chunk in call_aipro(normalized, cfg["model"], meta, temperature, max_tokens):
+            async for chunk in call_aipro(normalized, cfg["model"], call_meta, temperature, max_tokens):
                 yield chunk
         elif cfg["provider"] == "custom_openai":
-            async for chunk in call_custom_openai(normalized, cfg, meta, temperature, max_tokens, request_timeout=request_timeout):
+            async for chunk in call_custom_openai(normalized, cfg, call_meta, temperature, max_tokens, request_timeout=request_timeout):
                 yield chunk
         elif cfg["provider"] == "gemini_cli":
-            async for chunk in call_gemini_cli(normalized, cfg["model"], meta, temperature, max_tokens):
+            async for chunk in call_gemini_cli(normalized, cfg["model"], call_meta, temperature, max_tokens):
                 yield chunk
         elif cfg["provider"] == "antigravity_cli":
-            agy_effort = (meta and meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
-            async for chunk in call_antigravity_cli(normalized, cfg["model"], meta, temperature, max_tokens, effort=agy_effort):
+            agy_effort = (call_meta and call_meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
+            async for chunk in call_antigravity_cli(normalized, cfg["model"], call_meta, temperature, max_tokens, effort=agy_effort):
                 yield chunk
         elif cfg["provider"] == "codex_cli":
-            codex_effort = (meta and meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
-            async for chunk in call_codex_cli(normalized, cfg["model"], meta, temperature, max_tokens, reasoning_effort=codex_effort):
+            codex_effort = (call_meta and call_meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
+            async for chunk in call_codex_cli(normalized, cfg["model"], call_meta, temperature, max_tokens, reasoning_effort=codex_effort):
                 yield chunk
         elif cfg["provider"] == "siwc":
-            async for chunk in call_siwc(normalized, cfg["model"], meta, temperature, max_tokens, request_timeout=request_timeout):
+            async for chunk in call_siwc(normalized, cfg["model"], call_meta, temperature, max_tokens, request_timeout=request_timeout):
                 yield chunk
         else:
-            yield f"[閿欒] 鏈煡 provider: {cfg.get('provider')}"
+            yield f"[错误] 未知 provider: {cfg.get('provider')}"
 
-    think_filter = ThinkTagReasoningFilter(meta)
+    think_filter = ThinkTagReasoningFilter(call_meta)
     async for chunk in _raw_chunks():
         if cancel_event and cancel_event.is_set():
             return

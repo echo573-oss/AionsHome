@@ -18,6 +18,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
 from config import DB_PATH
+from system_logs import build_tool_execution, emit_turn_tool_record
 
 DEFAULT_SETTINGS = {"transport": "native_bridge", "url": "http://127.0.0.1:3654/mcp", "autonomy_enabled": True}
 SHOPPING_LOCK = asyncio.Lock()  # Keep searches and independent shopping trips serialized.
@@ -280,11 +281,38 @@ async def check_connection(settings):
 
 
 async def mcp_search(keyword: str, settings: dict):
+    t0 = time.time()
+    args = {"keyword": keyword, "type": "all", "sourceApp": "AionsHome"}
     try:
         async with asyncio.timeout(150), mcp_session(settings) as session:
-            result = await session.call_tool("search_products", {"keyword": keyword, "type": "all", "sourceApp": "AionsHome"})
-            return tool_payload(result)
+            result = await session.call_tool("search_products", args)
+            payload = tool_payload(result)
+            emit_turn_tool_record(build_tool_execution(
+                mechanism="mcp",
+                tool_name="taobao.search_products",
+                raw_command={"server": "taobao_shopping", "tool": "search_products", "arguments": args},
+                parsed_action="search_products",
+                arguments=args,
+                result={"products_count": len(payload.get("products") or [])},
+                status="success",
+                started_at=t0,
+                finished_at=time.time(),
+                extra={"mcp_server": "taobao_shopping"},
+            ))
+            return payload
     except Exception as exc:
+        emit_turn_tool_record(build_tool_execution(
+            mechanism="mcp",
+            tool_name="taobao.search_products",
+            raw_command={"server": "taobao_shopping", "tool": "search_products", "arguments": args},
+            parsed_action="search_products",
+            arguments=args,
+            status="error",
+            error="淘宝 MCP 搜索失败：" + _error_message(exc),
+            started_at=t0,
+            finished_at=time.time(),
+            extra={"mcp_server": "taobao_shopping"},
+        ))
         raise RuntimeError("淘宝 MCP 搜索失败：" + _error_message(exc)) from exc
 
 

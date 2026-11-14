@@ -17,6 +17,7 @@ from pathlib import Path
 AGENT_NAME = 'home-companion'
 VISION_AGENT_NAME = 'home-companion-vision'
 from config import DATA_DIR; CHAT_WORKSPACE = DATA_DIR / 'antigravity-login'
+from system_logs import build_tool_execution, current_log_id, record_tool_execution, update_runtime_info
 PROFILE_SOURCE = Path(__file__).parent / 'prompts' / 'antigravity_companion.md'
 VISION_PROFILE_SOURCE = PROFILE_SOURCE.with_name('antigravity_companion_vision.md')
 CLI_SETTINGS = Path.home() / '.gemini' / 'antigravity-cli' / 'settings.json'
@@ -373,12 +374,30 @@ async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT
                             if config.get('agent') != agent:
                                 raise AntigravityError('AGY 陪伴配置未生效，已停止本次调用')
                             initialized = True
+                            if current_log_id():
+                                init_updates = {
+                                    "response_model": config.get("model"),
+                                    "model_version": config.get("model_version") or config.get("version"),
+                                    "environment": {"agent": config.get("agent"), "init_id": config.get("session_id") or config.get("conversation_id")},
+                                }
+                                update_runtime_info({k: v for k, v in init_updates.items() if v})
                             # 1.2.16 advertises the global tool registry here, even with
                             # excludeDefaultComponents enabled; it is not the agent's toolset.
                             yield {'kind': 'activity'}
                         elif kind == 'step_update':
                             step = event.get('step_update', {})
                             if step.get('subagent_info'):
+                                if current_log_id():
+                                    record_tool_execution(build_tool_execution(
+                                        call_id=step.get("step_id") or None,
+                                        mechanism="cli_native",
+                                        tool_name=step.get("tool_name") or "subagent",
+                                        raw_command=step,
+                                        parsed_action="blocked_subagent_tool",
+                                        arguments=step.get("subagent_info"),
+                                        status="error",
+                                        error="AGY 陪伴模式出现原生工具调用，已停止：" + step.get('tool_name', 'unknown'),
+                                    ))
                                 raise AntigravityError('AGY 陪伴模式出现原生工具调用，已停止：' + step.get('tool_name', 'unknown'))
                             if step.get('step_type') == 'tool' or step.get('tool_info'):
                                 info = step.get('tool_info') or {}
@@ -386,11 +405,46 @@ async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT
                                 params = info.get('parameters') or {}
                                 path = params.get('AbsolutePath') or params.get('Path') or params.get('path') or params.get('file_path') or ''
                                 allowed = {_resolve_agent_path(item, workspace) for item in attachment_paths}
-                                if (name not in ('view_file', 'read_file') or not path
-                                        or _resolve_agent_path(path, workspace) not in allowed):
-                                    raise AntigravityError('AGY 陪伴模式出现未授权的原生工具调用，已停止：' + (name or 'unknown'))
+                                authorized = bool(name in ('view_file', 'read_file') and path and _resolve_agent_path(path, workspace) in allowed)
+                                if not authorized:
+                                    err_msg = 'AGY 陪伴模式出现未授权的原生工具调用，已停止：' + (name or 'unknown')
+                                    if current_log_id():
+                                        record_tool_execution(build_tool_execution(
+                                            call_id=step.get("step_id") or info.get("call_id"),
+                                            mechanism="cli_native",
+                                            tool_name=name or "unknown",
+                                            raw_command=step,
+                                            parsed_action=name or "unknown",
+                                            arguments=params,
+                                            status="error",
+                                            error=err_msg,
+                                        ))
+                                    raise AntigravityError(err_msg)
                                 if info.get('error'):
-                                    raise AntigravityError('AGY 附件读取失败：' + str(info['error'].get('message', info['error'])))
+                                    err_msg = 'AGY 附件读取失败：' + str(info['error'].get('message', info['error']))
+                                    if current_log_id():
+                                        record_tool_execution(build_tool_execution(
+                                            call_id=step.get("step_id") or info.get("call_id"),
+                                            mechanism="cli_native",
+                                            tool_name=name or "unknown",
+                                            raw_command=step,
+                                            parsed_action=name or "unknown",
+                                            arguments=params,
+                                            status="error",
+                                            error=err_msg,
+                                        ))
+                                    raise AntigravityError(err_msg)
+                                if current_log_id():
+                                    record_tool_execution(build_tool_execution(
+                                        call_id=step.get("step_id") or info.get("call_id"),
+                                        mechanism="cli_native",
+                                        tool_name=name or "unknown",
+                                        raw_command=step,
+                                        parsed_action=name or "unknown",
+                                        arguments=params,
+                                        result=f"authorized attachment read: {path}",
+                                        status="success",
+                                    ))
                                 yield {'kind': 'activity'}
                                 continue
                             if step.get('step_type') == 'agent_response' and initialized:

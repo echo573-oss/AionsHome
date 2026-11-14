@@ -13,6 +13,8 @@ from typing import Any
 
 from config import SETTINGS
 from mcp_client import mcp_manager
+from system_logs import build_tool_execution, emit_turn_tool_record
+import time
 
 
 LUCKIN_SERVER_NAME = "Luckin Coffee"
@@ -219,10 +221,38 @@ def _raise_mcp_error(data: Any):
 
 async def _call_luckin_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
     await _ensure_luckin_server()
-    contents = await mcp_manager.call_tool(LUCKIN_SERVER_NAME, tool_name, arguments)
-    data = _decode_mcp_payload(contents)
-    _raise_mcp_error(data)
-    return data
+    t0 = time.time()
+    try:
+        contents = await mcp_manager.call_tool(LUCKIN_SERVER_NAME, tool_name, arguments)
+        data = _decode_mcp_payload(contents)
+        _raise_mcp_error(data)
+        emit_turn_tool_record(build_tool_execution(
+            mechanism="mcp",
+            tool_name=f"luckin.{tool_name}",
+            raw_command={"server": LUCKIN_SERVER_NAME, "tool": tool_name, "arguments": arguments},
+            parsed_action=tool_name,
+            arguments=arguments,
+            result=data,
+            status="success",
+            started_at=t0,
+            finished_at=time.time(),
+            extra={"mcp_server": LUCKIN_SERVER_NAME},
+        ))
+        return data
+    except Exception as exc:
+        emit_turn_tool_record(build_tool_execution(
+            mechanism="mcp",
+            tool_name=f"luckin.{tool_name}",
+            raw_command={"server": LUCKIN_SERVER_NAME, "tool": tool_name, "arguments": arguments},
+            parsed_action=tool_name,
+            arguments=arguments,
+            status="error",
+            error=f"{type(exc).__name__}: {exc}",
+            started_at=t0,
+            finished_at=time.time(),
+            extra={"mcp_server": LUCKIN_SERVER_NAME},
+        ))
+        raise
 
 
 def _resolve_coordinates() -> tuple[float, float]:

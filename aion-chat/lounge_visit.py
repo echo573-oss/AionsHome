@@ -13,6 +13,7 @@ from lounge_friends import LoungeFriend, LoungeFriendStore, redact_visitor_key
 from lounge_visit_repository import LoungeVisitRepository
 from lounge_visit_tasks import lounge_visit_tasks
 from mcp_client import MCPManager, MCPToolProtocolError, MCPToolTransportError
+from system_logs import build_tool_execution, emit_turn_tool_record
 
 
 ComposeNextMessage = Callable[
@@ -607,7 +608,18 @@ class LoungeVisitCoordinator:
         self, connection_id: str, tool_name: str, arguments: dict
     ) -> dict[str, object]:
         if tool_name not in _APPROVED_TOOLS:
+            emit_turn_tool_record(build_tool_execution(
+                mechanism="mcp",
+                tool_name=f"lounge.{tool_name}",
+                raw_command={"connection_id": connection_id, "tool": tool_name, "arguments": arguments},
+                parsed_action=tool_name,
+                arguments=arguments,
+                status="error",
+                error="remote_protocol_error: unapproved tool",
+                extra={"mcp_server": "visitor_lounge"},
+            ))
             raise _VisitStopped("interrupted", "remote_protocol_error")
+        t0 = time.time()
         try:
             result = await _await_hard_deadline(
                 self.mcp_manager.call_tool_json(
@@ -615,10 +627,47 @@ class LoungeVisitCoordinator:
                 ),
                 _TOOL_TIMEOUT_SECONDS,
             )
-        except MCPToolProtocolError:
+        except MCPToolProtocolError as exc:
+            emit_turn_tool_record(build_tool_execution(
+                mechanism="mcp",
+                tool_name=f"lounge.{tool_name}",
+                raw_command={"connection_id": connection_id, "tool": tool_name, "arguments": arguments},
+                parsed_action=tool_name,
+                arguments=arguments,
+                status="error",
+                error=f"remote_protocol_error: {exc}",
+                started_at=t0,
+                finished_at=time.time(),
+                extra={"mcp_server": "visitor_lounge"},
+            ))
             raise _VisitStopped("interrupted", "remote_protocol_error")
         if not isinstance(result, dict):
+            emit_turn_tool_record(build_tool_execution(
+                mechanism="mcp",
+                tool_name=f"lounge.{tool_name}",
+                raw_command={"connection_id": connection_id, "tool": tool_name, "arguments": arguments},
+                parsed_action=tool_name,
+                arguments=arguments,
+                result=result,
+                status="error",
+                error="remote_protocol_error: result not dict",
+                started_at=t0,
+                finished_at=time.time(),
+                extra={"mcp_server": "visitor_lounge"},
+            ))
             raise _VisitStopped("interrupted", "remote_protocol_error")
+        emit_turn_tool_record(build_tool_execution(
+            mechanism="mcp",
+            tool_name=f"lounge.{tool_name}",
+            raw_command={"connection_id": connection_id, "tool": tool_name, "arguments": arguments},
+            parsed_action=tool_name,
+            arguments=arguments,
+            result=result,
+            status="success",
+            started_at=t0,
+            finished_at=time.time(),
+            extra={"mcp_server": "visitor_lounge"},
+        ))
         return result
 
     async def _disconnect_bounded(self, connection_id: str) -> None:

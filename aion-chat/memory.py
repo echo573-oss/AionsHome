@@ -17,7 +17,13 @@ from memory_coverage import (
     mark_covered,
 )
 from ws import manager
-from system_logs import logged_ai_call
+from system_logs import (
+    logged_ai_call,
+    record_generation_params,
+    record_runtime_info,
+    record_sent_messages,
+    update_runtime_info,
+)
 
 # ── 向量工具 ──────────────────────────────────────
 EMBEDDING_MODEL = "gemini-embedding-001"
@@ -900,6 +906,54 @@ def _extract_gemini_final_text(data: dict) -> str:
     return "\n".join(text.strip() for text in visible if text.strip()).strip()
 
 
+async def _record_sentinel_request_log(scfg: dict, *, url: str, model: str, payload: dict, use_openai: bool, has_image: bool) -> None:
+    if use_openai:
+        record_runtime_info(
+            provider="sentinel_openai",
+            model_id=model,
+            endpoint=url,
+            api_interface="openai_chat_completions",
+            environment={"has_image": has_image},
+        )
+        record_generation_params(
+            actual_sent={
+                "temperature": payload.get("temperature"),
+                "max_tokens": payload.get("max_tokens"),
+                "enable_thinking": payload.get("enable_thinking"),
+                "stream": False,
+            },
+            unsupported=("reasoning_effort",),
+        )
+    else:
+        record_runtime_info(
+            provider="sentinel_gemini",
+            model_id=model,
+            endpoint=url,
+            api_interface="gemini_generateContent",
+            environment={"has_image": has_image},
+        )
+        record_generation_params(
+            actual_sent={},
+            unsupported=("reasoning_effort",),
+        )
+    if isinstance(payload.get("messages"), list):
+        await record_sent_messages(payload["messages"])
+
+
+def _record_sentinel_response_log(data: dict, *, use_openai: bool) -> None:
+    if use_openai:
+        update_runtime_info({
+            "response_model": data.get("model"),
+            "system_fingerprint": data.get("system_fingerprint"),
+            "response_id": data.get("id"),
+        })
+    else:
+        update_runtime_info({
+            "model_version": data.get("modelVersion"),
+            "response_id": data.get("responseId"),
+        })
+
+
 @logged_ai_call("sentinel_text")
 async def _call_sentinel_text(scfg: dict, prompt: str, timeout: int = 60) -> str | None:
     """统一调用哨兵模型（纯文本），支持 Gemini 原生和 OpenAI 兼容格式"""
@@ -920,12 +974,14 @@ async def _call_sentinel_text(scfg: dict, prompt: str, timeout: int = 60) -> str
             "max_tokens": 4096,
             "enable_thinking": False,
         }
+        await _record_sentinel_request_log(scfg, url=url, model=scfg["model"], payload=payload, use_openai=True, has_image=False)
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code != 200:
                 print(f"[Sentinel] OpenAI 兼容调用失败 {resp.status_code}: {resp.text[:500]}")
                 raise Exception(f"Sentinel API {resp.status_code}: {resp.text[:200]}")
             data = resp.json()
+            _record_sentinel_response_log(data, use_openai=True)
             return data["choices"][0]["message"]["content"].strip()
     else:
         model = scfg["model"]
@@ -937,10 +993,13 @@ async def _call_sentinel_text(scfg: dict, prompt: str, timeout: int = 60) -> str
             {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
             {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
         ]
+        payload = {"contents": contents, "safetySettings": safety_settings}
+        await _record_sentinel_request_log(scfg, url=url, model=model, payload=payload, use_openai=False, has_image=False)
         async with httpx.AsyncClient(timeout=timeout, proxy=_native_gemini_proxy()) as client:
-            resp = await client.post(url, json={"contents": contents, "safetySettings": safety_settings})
+            resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            _record_sentinel_response_log(data, use_openai=False)
             return _extract_gemini_final_text(data)
 
 
@@ -969,12 +1028,14 @@ async def _call_sentinel_vision(scfg: dict, prompt: str, img_b64: str, mime_type
             "max_tokens": 4096,
             "enable_thinking": False,
         }
+        await _record_sentinel_request_log(scfg, url=url, model=scfg["model"], payload=payload, use_openai=True, has_image=True)
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code != 200:
                 print(f"[Sentinel] OpenAI 兼容 Vision 调用失败 {resp.status_code}: {resp.text[:500]}")
                 raise Exception(f"Sentinel Vision API {resp.status_code}: {resp.text[:200]}")
             data = resp.json()
+            _record_sentinel_response_log(data, use_openai=True)
             return data["choices"][0]["message"]["content"].strip()
     else:
         model = scfg["model"]
@@ -989,10 +1050,13 @@ async def _call_sentinel_vision(scfg: dict, prompt: str, img_b64: str, mime_type
             {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
             {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
         ]
+        payload = {"contents": contents, "safetySettings": safety_settings}
+        await _record_sentinel_request_log(scfg, url=url, model=model, payload=payload, use_openai=False, has_image=True)
         async with httpx.AsyncClient(timeout=timeout, proxy=_native_gemini_proxy()) as client:
-            resp = await client.post(url, json={"contents": contents, "safetySettings": safety_settings})
+            resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            _record_sentinel_response_log(data, use_openai=False)
             return _extract_gemini_final_text(data)
 
 

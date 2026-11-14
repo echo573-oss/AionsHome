@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from capabilities import is_capability_enabled
 from mcp_client import is_chat_write_tool_name, mcp_manager
+from system_logs import build_tool_execution, emit_turn_tool_record, update_tool_execution
 
 
 TTL_SECONDS = 300
@@ -40,6 +41,8 @@ class PendingWrite:
     request_key: str
     created_at: float
     state: str = "pending"
+    source_log_id: str | None = None
+    source_call_id: str | None = None
 
     def public(self) -> dict:
         return {
@@ -156,15 +159,51 @@ async def execute_approved_write(item: PendingWrite) -> str:
         tools = await mcp_manager.connect(item.server)
     if item.tool not in {tool.get("name") for tool in tools}:
         raise ValueError("原工具不再存在")
-    async with asyncio.timeout(20):
-        contents = await mcp_manager.call_tool(
-            item.server, item.tool, item.arguments, fail_on_error=True,
-        )
-    result = "\n".join(
-        entry.get("text", "") for entry in contents
-        if isinstance(entry, dict) and entry.get("type") == "text"
-    )[:1300]
-    return result or "服务器已接收操作，但未返回可读结果。请在目标应用确认。"
+    async def _finalize(status: str, *, result_text: str | None = None, error_text: str | None = None, t0: float):
+        t1 = time.time()
+        if item.source_log_id and item.source_call_id:
+            await update_tool_execution(
+                item.source_log_id,
+                item.source_call_id,
+                result=result_text,
+                status=status,
+                error=error_text,
+                started_at=t0,
+                finished_at=t1,
+                extra={"mcp_server": item.server, "approval_id": item.approval_id, "approved_executed": True},
+            )
+        emit_turn_tool_record(build_tool_execution(
+            call_id=f"mcp_exec_{item.approval_id}",
+            mechanism="mcp",
+            tool_name=f"{item.server}.{item.tool}",
+            raw_command={"approval_id": item.approval_id, "server": item.server, "tool": item.tool, "arguments": item.arguments},
+            parsed_action=item.tool,
+            arguments=item.arguments,
+            result=result_text,
+            status=status,
+            error=error_text,
+            started_at=t0,
+            finished_at=t1,
+            log_id=item.source_log_id,
+            extra={"mcp_server": item.server, "approval_id": item.approval_id, "mode": "write_execute"},
+        ))
+
+    t0 = time.time()
+    try:
+        async with asyncio.timeout(20):
+            contents = await mcp_manager.call_tool(
+                item.server, item.tool, item.arguments, fail_on_error=True,
+            )
+        result = "\n".join(
+            entry.get("text", "") for entry in contents
+            if isinstance(entry, dict) and entry.get("type") == "text"
+        )[:1300]
+        final_result = result or "服务器已接收操作，但未返回可读结果。请在目标应用确认。"
+        await _finalize("success", result_text=final_result, t0=t0)
+        return final_result
+    except Exception as exc:
+        await _finalize("error", error_text=f"{type(exc).__name__}: {exc}", t0=t0)
+        raise
 
 
 class DecisionRequest(BaseModel):

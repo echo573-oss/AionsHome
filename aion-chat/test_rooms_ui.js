@@ -35,12 +35,16 @@ test('rooms.html, home.html, river.html, chat.html and chatroom.html wire rooms 
   assert.match(riverHtml, /href="\/river"/);
 
   assert.match(chatHtml, /openSubPage\('\/rooms'\)/);
-  assert.match(chatHtml, /chat\.js\?v=20261113-rooms/);
+  assert.match(chatHtml, /syslog-filter\.js\?v=20261114-syslog-filter/);
+  assert.match(chatHtml, /chat\.js\?v=20261114-syslog-filter/);
+  assert.match(chatHtml, /class="syslog-filters" id="sysLogFilters"/);
   assert.match(chatJs, /'\/rooms':\s*'私人空间'/);
   assert.match(chatJs, /'\/river':\s*'河'/);
 
   assert.match(chatroomHtml, /<span>私人空间<\/span>/);
-  assert.match(chatroomHtml, /chatroom\.js\?v=20261113-rooms/);
+  assert.match(chatroomHtml, /syslog-filter\.js\?v=20261114-syslog-filter/);
+  assert.match(chatroomHtml, /chatroom\.js\?v=20261114-syslog-filter/);
+  assert.match(chatroomHtml, /class="cr-syslog-filters" id="crSysLogFilters"/);
   assert.match(chatroomJs, /'\/rooms\?return=%2Fchatroom'/);
 });
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from generation_control import terminate_process_tree
+from system_logs import build_tool_execution, current_log_id, record_tool_execution, update_runtime_info
 
 import asyncio
 import contextlib
@@ -176,7 +177,7 @@ async def stream_codex_app_server(
     reasoning_started = False
 
     try:
-        await _request(
+        init_result = await _request(
             process,
             1,
             "initialize",
@@ -207,6 +208,16 @@ async def stream_codex_app_server(
         thread_id = str((thread_result.get("thread") or {}).get("id") or "")
         if not thread_id:
             raise CodexAppServerError("thread/start returned no thread id")
+        if current_log_id():
+            env_info = {
+                "user_agent": init_result.get("userAgent") if isinstance(init_result, dict) else None,
+                "thread_id": thread_id,
+                "model_provider": thread_result.get("modelProvider") if isinstance(thread_result, dict) else None,
+            }
+            update_runtime_info({
+                "response_model": thread_result.get("model") if isinstance(thread_result, dict) else None,
+                "environment": {k: v for k, v in env_info.items() if v},
+            })
 
         inputs = [{"type": "text", "text": prompt}]
         inputs.extend(
@@ -283,6 +294,26 @@ async def stream_codex_app_server(
             completed_text = _final_agent_text(message)
             if completed_text:
                 final_text = completed_text
+
+            if method == "item/completed" and current_log_id():
+                item = params.get("item") or {}
+                item_type = str(item.get("type") or "")
+                if item_type and item_type not in ("agentMessage", "reasoning", "userMessage", "imageGeneration"):
+                    item_status = "error" if (item.get("status") in ("failed", "error") or item.get("error")) else "success"
+                    err_obj = item.get("error")
+                    err_text = err_obj.get("message") if isinstance(err_obj, dict) else (str(err_obj) if err_obj else None)
+                    tool_name = item.get("tool") or item.get("command") or item_type
+                    record_tool_execution(build_tool_execution(
+                        call_id=item.get("id") or None,
+                        mechanism="cli_native",
+                        tool_name=str(tool_name),
+                        raw_command=item,
+                        parsed_action=item_type,
+                        arguments=item.get("arguments") or item.get("input") or item.get("command"),
+                        result=item.get("output") or item.get("aggregatedOutput") or item.get("result") or item.get("status"),
+                        status=item_status,
+                        error=err_text,
+                    ))
 
             if method == "error":
                 if params.get("willRetry") is True:

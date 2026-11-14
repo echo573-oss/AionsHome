@@ -2404,6 +2404,43 @@ function toggleDebugDetail(msgId) {
 
 // ── 系统日志 ──
 var sysLogHasUnreadError = false;  // 是否有未读的错误日志
+var sysLogFilter = 'all';
+
+function _getSysLogFilterApi() {
+  return typeof SysLogFilter !== 'undefined' ? SysLogFilter : null;
+}
+
+function getFilteredSystemLogs() {
+  const api = _getSysLogFilterApi();
+  return api ? api.filterLogs(systemLogs, sysLogFilter) : systemLogs;
+}
+
+function renderSystemLogFilters() {
+  const filtersEl = $("sysLogFilters");
+  const api = _getSysLogFilterApi();
+  sysLogFilter = api ? api.normalizeFilter(sysLogFilter) : 'all';
+  if (filtersEl && api) {
+    filtersEl.innerHTML = api.renderFilterBarHtml(systemLogs, sysLogFilter, {
+      handlerName: 'setSystemLogFilter',
+      buttonClass: 'syslog-filter-btn',
+      activeClass: 'active',
+      zeroClass: 'is-zero',
+      errorClass: 'is-error',
+      badgeClass: 'syslog-filter-count',
+    });
+  }
+  const copyAllBtn = $("sysLogCopyAllBtn");
+  if (copyAllBtn && api) {
+    const filteredCount = api.filterLogs(systemLogs, sysLogFilter).length;
+    copyAllBtn.textContent = sysLogFilter === 'all' ? '复制全部' : `复制当前 (${filteredCount})`;
+  }
+}
+
+function setSystemLogFilter(filterId) {
+  const api = _getSysLogFilterApi();
+  sysLogFilter = api ? api.normalizeFilter(filterId) : 'all';
+  renderSystemLogList();
+}
 let sysLogLoadVersion = 0;
 let sysLogLocalLoaded = false;
 let sysLogReadErrorKeys = null;
@@ -2483,6 +2520,23 @@ function saveLocalSystemLogs() {
   } catch (_) {}
 }
 
+function _mergeToolExecutionsList(existingList, incomingList) {
+  const merged = [];
+  const byId = new Map();
+  for (const item of [...(Array.isArray(existingList) ? existingList : []), ...(Array.isArray(incomingList) ? incomingList : [])]) {
+    if (!item || typeof item !== 'object') continue;
+    const cid = item.call_id;
+    if (cid && byId.has(cid)) {
+      const idx = byId.get(cid);
+      merged[idx] = { ...merged[idx], ...item };
+    } else {
+      if (cid) byId.set(cid, merged.length);
+      merged.push({ ...item });
+    }
+  }
+  return merged;
+}
+
 function _mergeSystemLogEntry(d) {
   if (!d || typeof d !== 'object' || d.room_id) return null;
   const logId = d.log_id || d.usage?.system_log_id;
@@ -2492,7 +2546,18 @@ function _mergeSystemLogEntry(d) {
   const startedAt = d.started_at ?? previous.started_at ?? Date.now() / 1000;
   const now = new Date(startedAt * 1000);
   const ts = now.toLocaleString('zh-CN', { hour12: false });
+  const runtimeInfo = (previous.runtime_info || d.runtime_info)
+    ? { ...(previous.runtime_info || {}), ...(d.runtime_info || {}) }
+    : (d.runtime_info ?? previous.runtime_info);
+  const generationParams = (previous.generation_params || d.generation_params)
+    ? { ...(previous.generation_params || {}), ...(d.generation_params || {}) }
+    : (d.generation_params ?? previous.generation_params);
+  const toolExecutions = _mergeToolExecutionsList(previous.tool_executions, d.tool_executions);
   const item = { ...previous, ...d, log_id: logId || previous.log_id, started_at: startedAt,
+    model_key: d.model_key || previous.model_key,
+    ...(runtimeInfo !== undefined ? { runtime_info: runtimeInfo } : {}),
+    ...(generationParams !== undefined ? { generation_params: generationParams } : {}),
+    ...(toolExecutions.length ? { tool_executions: toolExecutions } : {}),
     _ts: ts, _id: previous._id || d._id || 'slog_' + (logId || Date.now() + '_' + Math.random().toString(36).slice(2,6)) };
   if (index >= 0) systemLogs.splice(index, 1);
   systemLogs.unshift(item);
@@ -2640,12 +2705,183 @@ function _buildTokenDetailHtml(u) {
   return html;
 }
 
+function _sysEsc(v) {
+  const s = v === null || v === undefined ? '' : String(v);
+  return typeof escHtml === 'function' ? escHtml(s) : s;
+}
+
+function _sysJson(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'string') return v;
+  try { return JSON.stringify(v, null, 2); } catch (_) { return String(v); }
+}
+
+function _paramStatusLabel(status) {
+  return ({ sent: '已发送', not_sent: '未发送', unsupported: '不支持', unavailable: '无法获取' })[status] || status || '未知';
+}
+
+function _toolMechanismLabel(mech) {
+  return ({
+    tool_calls: '标准 tool_calls',
+    mcp: 'MCP 工具',
+    text_command: '文字协议指令',
+    cli_native: 'CLI 原生工具',
+  })[mech] || mech || '未知机制';
+}
+
+function _buildRuntimeInfoSectionHtml(info) {
+  if (!info || typeof info !== 'object') return '';
+  const provider = info.provider || 'unavailable';
+  const modelId = info.model_id || info.model_key || 'unavailable';
+  const ver = info.model_version && info.model_version !== 'unknown'
+    ? info.model_version
+    : (info.system_fingerprint ? `unknown (${info.system_fingerprint})` : 'unknown');
+  const rows = [
+    ['服务商 (Provider)', provider],
+    ['配置 Key (model_key)', info.model_key || 'unavailable'],
+    ['实际模型 ID', modelId],
+    ['模型版本', info.model_version === 'unknown' ? '未知 (unknown)' : (info.model_version || 'unknown')],
+    ['响应模型 (response_model)', info.response_model || 'unavailable'],
+    ['System Fingerprint', info.system_fingerprint || 'unavailable'],
+    ['Response ID', info.response_id || 'unavailable'],
+    ['接口类型 (api_interface)', info.api_interface || 'unavailable'],
+    ['Endpoint', info.endpoint || 'unavailable'],
+  ];
+  if (info.environment && typeof info.environment === 'object') {
+    rows.push(['运行环境', _sysJson(info.environment)]);
+  }
+  const rowsHtml = rows.map(([k, v]) =>
+    `<div class="syslog-kv-row"><span class="syslog-kv-k">${_sysEsc(k)}</span><span class="syslog-kv-v">${_sysEsc(v)}</span></div>`
+  ).join('');
+  return `<details class="syslog-section"><summary class="syslog-section-summary">🖥️ 模型运行信息 · ${_sysEsc(provider)} / ${_sysEsc(modelId)} · 版本: ${_sysEsc(ver)}</summary><div class="syslog-section-body syslog-kv-grid">${rowsHtml}</div></details>`;
+}
+
+function _buildGenerationParamsSectionHtml(gp) {
+  if (!gp || typeof gp !== 'object') return '';
+  const fields = gp.fields && typeof gp.fields === 'object' ? gp.fields : {};
+  const entries = Object.entries(fields);
+  if (!entries.length && (!gp.actual_sent || !Object.keys(gp.actual_sent).length)) return '';
+  const sentPairs = entries
+    .filter(([, meta]) => meta && meta.status === 'sent')
+    .map(([k, meta]) => `${k}=${typeof meta.value === 'object' ? JSON.stringify(meta.value) : meta.value}`);
+  const summaryText = sentPairs.length ? sentPairs.slice(0, 4).join(', ') + (sentPairs.length > 4 ? ` 等 ${sentPairs.length} 项` : '') : '无显式发送参数';
+  const rowsHtml = entries.map(([k, meta]) => {
+    const st = (meta && meta.status) || 'unavailable';
+    const valStr = st === 'sent'
+      ? (typeof meta.value === 'object' ? JSON.stringify(meta.value) : String(meta.value))
+      : _paramStatusLabel(st);
+    const extra = [meta?.wire_key ? `字段:${meta.wire_key}` : '', meta?.note || ''].filter(Boolean).join(' · ');
+    return `<div class="syslog-kv-row"><span class="syslog-kv-k">${_sysEsc(k)}</span><span class="syslog-kv-v"><span class="syslog-param-badge st-${_sysEsc(st)}">${_sysEsc(_paramStatusLabel(st))}</span> ${st === 'sent' ? _sysEsc(valStr) : ''}${extra ? ` <span class="syslog-note">(${_sysEsc(extra)})</span>` : ''}</span></div>`;
+  }).join('');
+  return `<details class="syslog-section"><summary class="syslog-section-summary">⚙️ 模型生成参数 · ${_sysEsc(summaryText)}</summary><div class="syslog-section-body syslog-kv-grid">${rowsHtml}</div></details>`;
+}
+
+function _buildToolExecutionsSectionHtml(list) {
+  if (!Array.isArray(list) || !list.length) return '';
+  let okCnt = 0, errCnt = 0, pendCnt = 0;
+  for (const t of list) {
+    if (t?.status === 'success') okCnt++;
+    else if (t?.status === 'error') errCnt++;
+    else pendCnt++;
+  }
+  const summaryStats = [`成功 ${okCnt}`, errCnt ? `失败 ${errCnt}` : '', pendCnt ? `进行中 ${pendCnt}` : ''].filter(Boolean).join(' / ');
+  const cardsHtml = list.map((t, idx) => {
+    const st = t?.status || 'pending';
+    const stLabel = st === 'success' ? '成功' : (st === 'error' ? '失败' : '进行中');
+    const seq = t?.sequence != null ? `#${t.sequence}` : `#${idx + 1}`;
+    const dur = t?.duration_ms != null ? `${t.duration_ms}ms` : '-';
+    const linkParts = [
+      t?.call_id ? `ID:${t.call_id}` : '',
+      t?.turn_id ? `轮次:${t.turn_id}` : '',
+      t?.msg_id ? `消息:${t.msg_id}` : '',
+      t?.round_index != null ? `第${t.round_index}轮` : '',
+    ].filter(Boolean).join(' · ');
+    const blocks = [];
+    if (t?.raw_command) {
+      blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">模型原始输出指令</div><pre class="syslog-tool-pre">${_sysEsc(t.raw_command)}</pre></div>`);
+    }
+    const actionLine = [t?.parsed_action ? `action=${t.parsed_action}` : '', t?.arguments !== undefined && t?.arguments !== null ? _sysJson(t.arguments) : ''].filter(Boolean).join('\n');
+    if (actionLine) {
+      const truncArg = t?.arguments_truncated ? `<span class="syslog-trunc-badge">已截断 · 原长 ${t.arguments_original_chars || '?'} 字符</span>` : '';
+      blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">后端解析操作与参数 ${truncArg}</div><pre class="syslog-tool-pre">${_sysEsc(actionLine)}</pre></div>`);
+    }
+    if (t?.result !== undefined && t?.result !== null && t?.result !== '') {
+      const truncRes = t?.result_truncated ? `<span class="syslog-trunc-badge">已截断 · 原长 ${t.result_original_chars || '?'} 字符</span>` : '';
+      blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">实际执行结果 ${truncRes}</div><pre class="syslog-tool-pre">${_sysEsc(_sysJson(t.result))}</pre></div>`);
+    }
+    if (t?.error) {
+      const truncErr = t?.error_truncated ? `<span class="syslog-trunc-badge">已截断 · 原长 ${t.error_original_chars || '?'} 字符</span>` : '';
+      blocks.push(`<div class="syslog-tool-block error"><div class="syslog-tool-lbl">错误信息 ${truncErr}</div><pre class="syslog-tool-pre">${_sysEsc(t.error)}</pre></div>`);
+    }
+    return `<div class="syslog-tool-card st-${_sysEsc(st)}"><div class="syslog-tool-head"><span class="syslog-tool-seq">${_sysEsc(seq)}</span><span class="syslog-tool-mech">${_sysEsc(_toolMechanismLabel(t?.mechanism))}</span><span class="syslog-tool-name">${_sysEsc(t?.tool_name || '?')}</span><span class="syslog-tool-st st-${_sysEsc(st)}">${stLabel}</span><span class="syslog-tool-dur">${_sysEsc(dur)}</span></div>${linkParts ? `<div class="syslog-tool-meta">${_sysEsc(linkParts)}</div>` : ''}${blocks.join('')}</div>`;
+  }).join('');
+  return `<details class="syslog-section"><summary class="syslog-section-summary">🛠️ 工具执行记录 · ${list.length} 次（${summaryStats}）</summary><div class="syslog-section-body syslog-tool-list">${cardsHtml}</div></details>`;
+}
+
+function _formatRuntimeInfoForCopy(info, lines) {
+  if (!info || typeof info !== 'object') return;
+  lines.push(
+    '模型运行信息:\n' +
+    `  服务商: ${info.provider || 'unavailable'}\n` +
+    `  model_key: ${info.model_key || 'unavailable'}\n` +
+    `  model_id: ${info.model_id || 'unavailable'}\n` +
+    `  model_version: ${info.model_version || 'unknown'}\n` +
+    `  response_model: ${info.response_model || 'unavailable'}\n` +
+    `  system_fingerprint: ${info.system_fingerprint || 'unavailable'}\n` +
+    `  response_id: ${info.response_id || 'unavailable'}\n` +
+    `  api_interface: ${info.api_interface || 'unavailable'}\n` +
+    `  endpoint: ${info.endpoint || 'unavailable'}\n` +
+    `  environment: ${JSON.stringify(info.environment || {})}`
+  );
+}
+
+function _formatGenerationParamsForCopy(gp, lines) {
+  if (!gp || typeof gp !== 'object') return;
+  const fields = gp.fields && typeof gp.fields === 'object' ? gp.fields : {};
+  const itemLines = Object.entries(fields).map(([k, meta]) => {
+    const st = (meta && meta.status) || 'unavailable';
+    const val = st === 'sent' ? JSON.stringify(meta.value) : _paramStatusLabel(st);
+    return `  ${k}: [${st}] ${val}${meta?.note ? ` (${meta.note})` : ''}`;
+  });
+  if (gp.actual_sent && Object.keys(gp.actual_sent).length) {
+    itemLines.push(`  actual_sent: ${JSON.stringify(gp.actual_sent)}`);
+  }
+  if (itemLines.length) lines.push('模型生成参数:\n' + itemLines.join('\n'));
+}
+
+function _formatToolExecutionsForCopy(list, lines) {
+  if (!Array.isArray(list) || !list.length) return;
+  const parts = ['工具执行记录:'];
+  list.forEach((t, idx) => {
+    const seq = t?.sequence != null ? t.sequence : (idx + 1);
+    parts.push(`  [${seq}] (${t?.mechanism || '?'}) ${t?.tool_name || '?'} | id=${t?.call_id || '?'} | status=${t?.status || '?'} | duration_ms=${t?.duration_ms ?? 'unavailable'}${t?.turn_id ? ` | turn_id=${t.turn_id}` : ''}${t?.msg_id ? ` | msg_id=${t.msg_id}` : ''}`);
+    if (t?.raw_command) parts.push(`    raw_command: ${t.raw_command}`);
+    if (t?.parsed_action) parts.push(`    parsed_action: ${t.parsed_action}`);
+    if (t?.arguments !== undefined && t?.arguments !== null) {
+      const trunc = t?.arguments_truncated ? ` [已截断, 原长 ${t.arguments_original_chars} 字符]` : '';
+      parts.push(`    arguments${trunc}: ${typeof t.arguments === 'string' ? t.arguments : JSON.stringify(t.arguments)}`);
+    }
+    if (t?.result !== undefined && t?.result !== null && t?.result !== '') {
+      const trunc = t?.result_truncated ? ` [已截断, 原长 ${t.result_original_chars} 字符]` : '';
+      parts.push(`    result${trunc}: ${typeof t.result === 'string' ? t.result : JSON.stringify(t.result)}`);
+    }
+    if (t?.error) {
+      const trunc = t?.error_truncated ? ` [已截断, 原长 ${t.error_original_chars} 字符]` : '';
+      parts.push(`    error${trunc}: ${t.error}`);
+    }
+  });
+  lines.push(parts.join('\n'));
+}
+
 function _formatSystemLogForCopy(d) {
   const lines = [];
   lines.push(`[${d._ts || ''}] ${d.model || '?'}`);
   if (d.source) lines.push(`来源: ${d.source}`);
   if (d.status) lines.push(`状态: ${systemLogStatus(d.status)}`);
   if (d.duration_seconds != null) lines.push(`耗时: ${d.duration_seconds} 秒`);
+  _formatRuntimeInfoForCopy(d.runtime_info, lines);
+  _formatGenerationParamsForCopy(d.generation_params, lines);
+  _formatToolExecutionsForCopy(d.tool_executions, lines);
   if (d.usage) lines.push(`Token 用量: ${JSON.stringify(d.usage)}`);
   if (d.has_error && d.error_text) lines.push(`错误: ${d.error_text}`);
   if (d.recall_topic) lines.push(`话题: ${d.recall_topic}`);
@@ -2684,10 +2920,11 @@ async function copySystemLogEntry(id) {
 }
 
 async function copyAllSystemLogs() {
-  if (!systemLogs.length) return;
+  const targets = getFilteredSystemLogs();
+  if (!targets.length) return;
   try {
-    await navigator.clipboard.writeText(systemLogs.map(_formatSystemLogForCopy).join('\n\n==============================\n\n'));
-    alert('已复制全部系统日志');
+    await navigator.clipboard.writeText(targets.map(_formatSystemLogForCopy).join('\n\n==============================\n\n'));
+    alert(sysLogFilter === 'all' ? '已复制全部系统日志' : '已复制当前筛选的系统日志');
   } catch (e) {
     console.error('复制全部系统日志失败:', e);
   }
@@ -2701,12 +2938,28 @@ function renderSystemLogList() {
   const el = $("sysLogList");
   const countEl = $("sysLogCount");
   if (!el) return;
-  if (countEl) countEl.textContent = `主私聊 · 共 ${systemLogs.length} 条（不含聊天室，保留最近 100 条）`;
-  if (systemLogs.length === 0) {
-    el.innerHTML = '<div class="syslog-empty">暂无日志</div>';
+  const api = typeof SysLogFilter !== 'undefined' ? SysLogFilter : null;
+  const activeFilter = api && typeof sysLogFilter !== 'undefined' ? api.normalizeFilter(sysLogFilter) : 'all';
+  if (typeof renderSystemLogFilters === 'function') renderSystemLogFilters();
+  const visibleLogs = api ? api.filterLogs(systemLogs, activeFilter) : systemLogs;
+  if (countEl) {
+    countEl.textContent = api
+      ? api.formatCountSummary({
+          prefix: '主私聊',
+          total: systemLogs.length,
+          filteredCount: visibleLogs.length,
+          activeFilter,
+          suffix: '（不含聊天室，保留最近 100 条）',
+          filteredSuffix: '（保留最近 100 条）',
+        })
+      : `主私聊 · 共 ${systemLogs.length} 条（不含聊天室，保留最近 100 条）`;
+  }
+  if (visibleLogs.length === 0) {
+    const emptyText = api ? api.emptyMessage(systemLogs.length, activeFilter) : '暂无日志';
+    el.innerHTML = `<div class="syslog-empty">${emptyText}</div>`;
     return;
   }
-  el.innerHTML = systemLogs.map(d => {
+  el.innerHTML = visibleLogs.map(d => {
     const u = d.usage;
     const tokenText = _buildTokenHtml(u);
     const isError = d.has_error;
@@ -2722,6 +2975,9 @@ function renderSystemLogList() {
     }
     // Token 详情（服务器原始数据）
     detailHtml += _buildTokenDetailHtml(u);
+    detailHtml += _buildRuntimeInfoSectionHtml(d.runtime_info);
+    detailHtml += _buildGenerationParamsSectionHtml(d.generation_params);
+    detailHtml += _buildToolExecutionsSectionHtml(d.tool_executions);
     // 即时哨兵结果
     if (d.is_search_needed !== undefined) {
       const searchTag = d.is_search_needed ? '<span style="color:#4caf50">✅ 需要搜索</span>' : '<span style="color:#ff9800">⏭️ 无需搜索</span>';
