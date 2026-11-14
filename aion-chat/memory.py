@@ -1166,7 +1166,15 @@ async def _generate_digest_diary(
         if not reason and data is None:
             reason = "返回内容不是可解析的 JSON 对象"
         if data is not None:
+            has_room_notes = isinstance(data.get("room_notes"), list)
             diary_entry, _ = normalize_diary_payload(data)
+            if has_room_notes:
+                return data, {
+                    "ok": True,
+                    "attempts": [{"model": primary_model, "ok": True, "reason": ""}],
+                    "model": primary_model,
+                    "fallback_used": False,
+                }
             if not diary_entry.get("content") and data.get("write_diary") is not False:
                 reason = "日记正文为空"
             else:
@@ -1511,23 +1519,36 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
             context_text = "\n".join(context_lines)
             summaries_text = "\n".join(f"- {s}" for s in all_summaries)
             time_str = datetime.now().strftime("%Y年%m月%d日 %A %H:%M:%S")
+            from rooms import apply_digest_room_notes, build_today_room_digest_context
+
+            today_rooms_ctx = await build_today_room_digest_context("aion")
+            today_rooms_block = f"{today_rooms_ctx}\n\n" if today_rooms_ctx else ""
             diary_prompt = (
                 f"{persona_block}"
                 f"当前时间：{time_str}\n\n"
                 f"你是{ai_name}。你刚刚整理了和{user_name}今天的聊天记忆，以下是你整理出的摘要：\n"
                 f"{summaries_text}\n\n"
+                f"{today_rooms_block}"
                 f"【最近上下文】\n{context_text}\n\n"
-                f"你可以自己决定要不要写一篇私密日记。只有确实有感触、自己想留下文字时才写，不用为了记忆总结凑篇数。"
-                f"日记是写给自己看的，不是给{user_name}的报告，不用记流水账。语气符合你的人设。"
-                f"如果不想写，write_diary=false，diary 的三个字段都留空；仍可独立选择朋友圈或礼物。"
-                f"你可以自行决定是否发布一次朋友圈，朋友圈不用每次都发，有想吐槽或者感慨，或者搞笑的事情，或者用朋友圈隔空向对方喊话。\n"
+                f"你拥有自己的独立房间「岚的房间」。整理完记忆后，你可以决定要不要在房间里写 0 到 3 篇笔记"
+                f"（放入 room_notes 数组；可以同时写多篇，比如一篇写成给{user_name}看的 diary，另一篇放在 private 私人页留给自己；都不想写则 room_notes 留空数组 []）。\n"
+                f"每篇 room_notes 字段说明：\n"
+                f"- status: \"diary\"（公开给指定读者的日记；家庭动态只显示「岚写了一篇日记」，绝不露标题正文）/ \"locked\"（暗号页，凭暗号解锁，不进家庭动态）/ \"private\"（仅自己可见，不进家庭动态）\n"
+                f"- title / content / mood: 标题、正文、此刻心情\n"
+                f"- readers: 可见读者数组（例如 [\"user\"]，若也邀请 Lumi 则写 [\"user\", \"connor\"]；private 时写 []）\n"
+                f"- commenters: 允许留言者数组（可与 readers 不同，例如 [\"user\"] 或 []）\n"
+                f"- response_expectation: \"silent\"（只是想让你看见，不用特意回复）/ \"open\"（想说什么都可以）/ \"eager\"（很想听到你的回应）\n"
+                f"- passphrase / passphrase_hint: 仅 status=\"locked\" 时填写，hint 只给温柔线索、不要在提示里泄露暗号本身。\n"
+                f"只写确有感触的内容，语气符合你的人设，不要写成工作报告，也不要与今天已写笔记重复。\n"
+                f"你也可以独立决定是否发布一次朋友圈，朋友圈不用每次都发，有想吐槽或者感慨，或者搞笑的事情，或者用朋友圈隔空向对方喊话。\n"
                 f"moment.expect_reply 表示发布朋友圈后是否希望另一个角色主动评论：true=希望对方回复，false=只发布、不触发回复；请根据朋友圈内容和你当下是否想与对方互动自行决定。\n"
                 f"你可以自行决定是否给{user_name}送一份图片小礼物。送礼应是更低概率的特殊事件，只在特殊日子，或聊天中确实有特别温馨、感动、有意义、值得纪念的内容时才送；不要为了完成任务而送礼，也不要用礼物重复日记或朋友圈已经表达的普通感想。\n"
                 f"givegift 为 true 时，gift.image_prompt 填写英文生图提示词，gift.message 填写符合你人设、自然真挚的赠言；为 false 时两项留空。\n\n"
                 f"直接输出JSON，不要解释，不要说话，不要输出 Markdown：\n"
                 f"{{\n"
-                f"  \"write_diary\": true,\n"
-                f"  \"diary\": {{\"title\": \"日记标题\", \"content\": \"日记正文\", \"mood\": \"此刻心情\"}},\n"
+                f"  \"room_notes\": [\n"
+                f"    {{\"status\": \"diary\", \"title\": \"标题\", \"content\": \"正文\", \"mood\": \"心情\", \"readers\": [\"user\"], \"commenters\": [\"user\"], \"response_expectation\": \"open\", \"passphrase\": \"\", \"passphrase_hint\": \"\"}}\n"
+                f"  ],\n"
                 f"  \"post_moment\": false,\n"
                 f"  \"moment\": {{\"content\": \"朋友圈内容，post_moment 为 false 时留空\", \"expect_reply\": false}},\n"
                 f"  \"givegift\": false,\n"
@@ -1537,22 +1558,20 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
             diary_messages = context_msgs + [{"role": "user", "content": diary_prompt}]
             diary_data, diary_generation = await _generate_digest_diary(diary_messages, model_key)
 
-            from diary import normalize_diary_payload, publish_ai_moment, save_diary_entry
+            from diary import normalize_diary_payload, publish_ai_moment
             if diary_data:
-                diary_entry, moment_entry = normalize_diary_payload(diary_data)
-                saved_diary = None
-                if diary_data.get("write_diary") is not False and diary_entry.get("content"):
-                    saved_diary = await save_diary_entry(
-                        author="aion",
-                        title=diary_entry.get("title", ""),
-                        content=diary_entry.get("content", ""),
-                        mood=diary_entry.get("mood", ""),
-                        source_type="memory_digest",
-                        source_ref=conv_id or "",
-                        source_start_ts=new_msgs[0]["created_at"],
-                        source_end_ts=new_msgs[-1]["created_at"],
-                    )
-                diary_generation["diary_saved"] = bool(saved_diary)
+                _, moment_entry = normalize_diary_payload(diary_data)
+                saved_notes = await apply_digest_room_notes(
+                    "aion",
+                    diary_data,
+                    source_type="memory_digest",
+                    source_ref=conv_id or "",
+                    source_start_ts=new_msgs[0]["created_at"],
+                    source_end_ts=new_msgs[-1]["created_at"],
+                )
+                diary_generation["diary_saved"] = bool(saved_notes)
+                diary_generation["room_notes_saved"] = len(saved_notes)
+                diary_generation.setdefault("moment_published", False)
                 if moment_entry and moment_entry.get("content"):
                     published_moment = await publish_ai_moment(
                         author="aion",
@@ -1567,8 +1586,9 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
                     await send_gift_from_decision(diary_data, sender="aion")
                 except Exception as e:
                     print(f"[digest] 执行送礼决定失败: {e}")
-                diary_generation["message"] = ("日记已生成" if saved_diary else "本次没有想写的日记") + (
-                    "，并发布了朋友圈" if diary_generation["moment_published"] else "，本次未选择发布朋友圈"
+                notes_msg = f"房间笔记已写入 {len(saved_notes)} 篇" if saved_notes else "本次没有想写的房间笔记"
+                diary_generation["message"] = notes_msg + (
+                    "，并发布了朋友圈" if diary_generation.get("moment_published") else "，本次未选择发布朋友圈"
                 )
         except Exception as e:
             print(f"[digest] 生成日记失败: {e}")

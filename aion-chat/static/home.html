@@ -187,6 +187,9 @@ body[data-theme="dark"] .page-dot.active {
   object-fit: cover;
   display: block;
 }
+.app-icon .icon-img img[src^="/public/funIcon_0006_日记本.png"] {
+  filter: saturate(.78) brightness(1.04);
+}
 body[data-theme="dark"] .app-icon .icon-img img.is-svg-icon,
 body[data-theme="dark"] .app-icon .icon-img img:is([src^="/public/home-icons-v4/"], [src^="/public/kitchen-icon.svg"]) {
   filter: brightness(.9) saturate(.93);
@@ -598,7 +601,7 @@ const APPS = [
   { id: 'chatroom', name: '聊天室', icon: '/public/home-icons-v4/chatroom.svg', url: '/chatroom' ,  dock: true  },
   { id: 'memory',   name: '记忆库',   icon: '/public/home-icons-v4/memory.svg',  url: '/memory' ,  dock: true },
   { id: 'moments',  name: '朋友圈',   icon: '/public/home-icons-v4/moments.svg',  url: '/moments' ,  dock: true },
-  { id: 'diary',    name: '日记本',   icon: '/public/funIcon_0006_日记本.png', url: '/diary' },
+  { id: 'diary',    name: '私人空间',   icon: '/public/funIcon_0006_日记本.png?v=20261112-handdrawn', url: '/rooms' },
   { id: 'music-box', name: '小音乐盒', icon: '/public/home-icons-v4/music-box.svg', url: '/music-box' },
   { id: 'music-station', name: '点歌台', icon: '/public/home-icons-v4/music-station.svg', url: '/music-station' },
   { id: 'album', name: '相册', icon: '/public/home-icons-v4/album.svg', url: '/album' },
@@ -935,7 +938,7 @@ function appCellHTML(cell, cellIndex) {
 
 function appHTML(app, options = {}) {
   const disabled = !app.url;
-  const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : '';
+  const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : app.id === 'diary' ? 'id="roomsBadge"' : '';
   const skinKey = app.url === '/lounge-board' ? 'lounge-board' : app.id;
   const iconSrc = window.AionSkin ? window.AionSkin.getHomeIcon(skinKey, app.icon) : app.icon;
   const isSvg = String(iconSrc || '').split('?')[0].toLowerCase().endsWith('.svg');
@@ -1420,6 +1423,22 @@ async function checkMomentsUnread() {
 }
 checkMomentsUnread();
 setInterval(checkMomentsUnread, 60000);
+
+/* ── 私人空间未读红点检查 ── */
+async function checkRoomsUnread() {
+  try {
+    const res = await fetch('/api/rooms/unread');
+    const data = await res.json();
+    const badge = document.getElementById('roomsBadge');
+    if (badge) badge.classList.toggle('show', Boolean(data.has_unread));
+  } catch(e) {}
+}
+checkRoomsUnread();
+setInterval(checkRoomsUnread, 60000);
+window.addEventListener('focus', () => checkRoomsUnread());
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) checkRoomsUnread();
+});
 </script>
 <script>if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');</script>
 <script src="/static/home-popups.js?v=20260923"></script>

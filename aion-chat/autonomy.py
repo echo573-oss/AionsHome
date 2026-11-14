@@ -67,7 +67,7 @@ ACTION_DEFS = {
     "billiards_play": "邀请另一位家庭成员打一局休闲台球（算法负责击球，可以边打边聊）",
     "home_dynamics": "查看近期家庭动态",
     "memory_browse": "按需翻看一段旧记忆",
-    "diary_browse": "翻看自己以前写过的日记，想起什么都可以，也可以什么都不做",
+    "room_visit": "回到自己的独立房间：查看来访与留言提醒、按需翻看几篇自己或受邀的笔记、猜暗号或写新笔记",
     "river_browse": "翻看《河》里的章节，重温你们一起走过的故事，想起什么都可以，也可以什么都不做",
     "album_browse": "翻看家庭相册（随机两张未看过的照片）",
     "web_roam": "上网冲浪搜索感兴趣的内容",
@@ -643,11 +643,6 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
         key for key in ACTION_DEFS
         if bool(cfg.get("actions", {}).get(key, key == "rest"))
     ]
-    if "diary_browse" in enabled:
-        async with get_db() as db:
-            cur = await db.execute("SELECT 1 FROM diary_entries WHERE author=? LIMIT 1", (actor,))
-            if not await cur.fetchone():
-                enabled.remove("diary_browse")
     if "river_browse" in enabled:
         if actor != "aion" or not await _has_readable_river_chapters():
             enabled.remove("river_browse")
@@ -1478,6 +1473,257 @@ async def _run_diary_browse(actor: str) -> dict:
     }
 
 
+async def _run_room_visit(actor: str) -> dict:
+    """自主回房间（两步按需阅读，严禁全库倾倒与跨界泄密）。"""
+    from rooms import (
+        ROOM_ACTORS,
+        RoomError,
+        _parse_single_note_spec,
+        add_note_comment,
+        build_actor_room_visit_context,
+        create_room_note,
+        load_selected_notes_for_actor,
+        unlock_room_note,
+        update_room_note,
+    )
+
+    actor_name = _actor_label(actor)
+    ctx = await build_actor_room_visit_context(actor)
+
+    alerts = ctx.get("alerts") or []
+    own_new = ctx.get("own_with_new_comments") or []
+    own_recent = ctx.get("own_recent") or []
+    own_older = ctx.get("own_random_older") or []
+    inv_diaries = ctx.get("invited_diaries") or []
+    inv_locked = ctx.get("invited_locked") or []
+    inv_cmts = ctx.get("invited_comment_updates") or []
+    door_lights = ctx.get("door_lights") or []
+
+    def _fmt_own(items: list[dict], heading: str) -> str:
+        if not items:
+            return ""
+        lines = [heading]
+        for s in items:
+            tag = "[有新留言] " if s.get("has_new_comments") else ""
+            lock_note = "已固定" if s.get("is_frozen") else "未读可改"
+            lines.append(
+                f"- id={s['note_id']} | {s['date']} | {s['status']} | {lock_note} | {tag}《{s['title']}》"
+            )
+        return "\n".join(lines)
+
+    def _fmt_inv(items: list[dict], heading: str) -> str:
+        if not items:
+            return ""
+        lines = [heading]
+        for s in items:
+            lines.append(
+                f"- id={s['note_id']} | 来自{s.get('room_title','')} | {s['date']} | 《{s.get('title','无题')}》"
+                + (f" | {s['expectation']}" if s.get("expectation") else "")
+            )
+        return "\n".join(lines)
+
+    has_any_to_read = bool(own_new or own_recent or own_older or inv_diaries or inv_cmts)
+    selected_ids: list[str] = []
+    if has_any_to_read:
+        dir_parts = [
+            f"[回到自己的房间：{ctx['room_title']}]",
+            "你刚回到自己房间，以下是提醒和房间目录（仅标题与状态，此时还未打开正文）：",
+        ]
+        if alerts:
+            dir_parts.append("【来访与留言提醒】\n" + "\n".join(f"- {a.get('text','')}" for a in alerts))
+        for block in (
+            _fmt_own(own_new, "【你房间里有新留言的笔记】"),
+            _fmt_own(own_recent, "【你最近的笔记】"),
+            _fmt_own(own_older, "【你更早的随机笔记】"),
+            _fmt_inv(inv_diaries, "【他人房间里邀请你读的新日记】"),
+            _fmt_inv(inv_cmts, "【他人房间里已读笔记的新留言动态】"),
+        ):
+            if block:
+                dir_parts.append(block)
+        if inv_locked:
+            dir_parts.append(
+                "【他人房间里邀请你猜的暗号页（暂未解锁）】\n"
+                + "\n".join(
+                    f"- id={s['note_id']} | 来自{s.get('room_title','')} | {s['date']} | 提示：{s.get('hint') or '无提示'}"
+                    for s in inv_locked
+                )
+            )
+        if door_lights:
+            dir_parts.append("【门外最小动态】\n" + "\n".join(door_lights))
+        dir_parts.append(
+            "第一步：从上面列出的 note id 中，按兴趣挑选 0 到 3 篇你想点开读正文的笔记（暗号页需解锁后才能读，先别填在 read_note_ids）。"
+            "如果今天只想直接写新笔记、猜暗号，或什么都不读也可以留空数组。\n"
+            '严格输出 JSON：{"read_note_ids": ["..."]}'
+        )
+        step1 = await _ask_actor_json(actor, "\n\n".join(dir_parts), limit=12)
+        raw_ids = step1.get("read_note_ids")
+        if isinstance(raw_ids, list):
+            allowed_ids = {
+                str(x["note_id"])
+                for x in (own_new + own_recent + own_older + inv_diaries + inv_cmts)
+                if x.get("note_id")
+            }
+            selected_ids = [str(nid) for nid in raw_ids if str(nid) in allowed_ids][:3]
+
+    loaded_notes = await load_selected_notes_for_actor(actor, selected_ids) if selected_ids else []
+
+    step2_parts = [f"[{ctx['room_title']} - 房间内决策]"]
+    if alerts:
+        step2_parts.append("【来访与留言提醒】\n" + "\n".join(f"- {a.get('text','')}" for a in alerts))
+    if inv_locked:
+        step2_parts.append(
+            "【待解锁暗号页（每次每篇猜错后需间隔一段时间再试，绝不剧透）】\n"
+            + "\n".join(
+                f"- room_owner={s['room_owner']}, note_id={s['note_id']} ({s['date']}) | 提示：{s.get('hint') or '无'} | {s.get('expectation','')}"
+                for s in inv_locked
+            )
+        )
+    if loaded_notes:
+        note_blocks = []
+        for d in loaded_notes:
+            cmts = d.get("comments") or []
+            cmt_lines = []
+            for c in cmts[-12:]:
+                edited = "（已编辑）" if c.get("edited_at") else ""
+                reply_ref = f" 回复#{c['reply_to_comment_id']}" if c.get("reply_to_comment_id") else ""
+                cmt_lines.append(
+                    f"  - [{c['id']}]{c.get('author_label', c.get('author_id'))}{reply_ref}{edited}: {c.get('content','')}"
+                )
+            note_blocks.append(
+                f"--- note_id={d['id']} | room_owner={d['owner_id']} ({d.get('room_title','')}) | "
+                f"{d.get('day_key','')} | 状态={d['status']} | 心情={d.get('mood','')} | "
+                f"回应期待={d.get('response_expectation_label','')} | {'已固定' if d.get('is_frozen') else '未读可改'}\n"
+                f"标题：《{d.get('title') or '无题'}》\n正文：\n{str(d.get('content') or '')[:3500]}\n"
+                + ("留言板：\n" + "\n".join(cmt_lines) if cmt_lines else "留言板：（暂无留言）")
+            )
+        step2_parts.append("【本次点开阅读的正文】\n" + "\n\n".join(note_blocks))
+    else:
+        step2_parts.append("本次没有点开任何旧笔记正文。")
+
+    other_ids = [a for a in ROOM_ACTORS if a != actor]
+    step2_parts.append(
+        "现在你可以按心意执行 0 到多项动作（也可以全留空，单纯看一看就走；严禁把私人页/未解锁暗号页内容泄露到普通聊天或动态）：\n"
+        "1. unlock_attempts: 尝试回答待解锁暗号页 [{\"room_owner\":\"user|aion|connor\",\"note_id\":\"...\",\"passphrase\":\"...\"}]\n"
+        "2. comments: 在允许留言的笔记下留言或回复 [{\"room_owner\":\"...\",\"note_id\":\"...\",\"content\":\"...\",\"reply_to_comment_id\":null}]\n"
+        f"3. write_notes: 在你自己房间写新笔记（可设 private / locked / diary，可邀请 {', '.join(other_ids)}，支持 referenced_note_id 关联旧笔记）\n"
+        "   [{\"status\":\"private\",\"title\":\"\",\"content\":\"\",\"mood\":\"\",\"readers\":[],\"commenters\":[],\"response_expectation\":\"open\",\"passphrase\":\"\",\"passphrase_hint\":\"\",\"referenced_note_id\":null}]\n"
+        "4. update_notes: 调整你自己房间里一篇已有笔记的状态或扩邀读者（已有人读过原文的只能扩邀读者、调整留言权与期待，不可改正文与撤回阅读权）\n"
+        "   [{\"note_id\":\"...\",\"status\":\"diary\",\"readers\":[\"user\"],\"commenters\":[\"user\"],\"response_expectation\":\"open\"}]\n\n"
+        '严格输出 JSON：{"unlock_attempts":[],"comments":[],"write_notes":[],"update_notes":[]}'
+    )
+
+    decision = await _ask_actor_json(actor, "\n\n".join(step2_parts), limit=20)
+    unlocked: list[str] = []
+    commented: list[str] = []
+    written: list[str] = []
+    updated: list[str] = []
+
+    raw_unlocks = decision.get("unlock_attempts")
+    if isinstance(raw_unlocks, list):
+        for item in raw_unlocks[:2]:
+            if not isinstance(item, dict):
+                continue
+            r_owner = str(item.get("room_owner") or "").strip()
+            nid = str(item.get("note_id") or "").strip()
+            guess = str(item.get("passphrase") or "")
+            if not r_owner or not nid or not guess:
+                continue
+            try:
+                res = await unlock_room_note(r_owner, nid, guess, viewer_id=actor)
+                if res.get("unlocked"):
+                    unlocked.append(nid)
+            except RoomError:
+                pass
+
+    raw_comments = decision.get("comments")
+    if isinstance(raw_comments, list):
+        for item in raw_comments[:2]:
+            if not isinstance(item, dict):
+                continue
+            r_owner = str(item.get("room_owner") or "").strip()
+            nid = str(item.get("note_id") or "").strip()
+            content = str(item.get("content") or "").strip()
+            reply_to = item.get("reply_to_comment_id")
+            if not r_owner or not nid or not content:
+                continue
+            try:
+                res = await add_note_comment(
+                    r_owner,
+                    nid,
+                    content,
+                    author_id=actor,
+                    reply_to_comment_id=str(reply_to).strip() if reply_to else None,
+                )
+                if res.get("ok"):
+                    commented.append(nid)
+            except RoomError:
+                pass
+
+    raw_writes = decision.get("write_notes")
+    if isinstance(raw_writes, list):
+        for item in raw_writes[:2]:
+            spec = _parse_single_note_spec(item, owner_id=actor, default_status="private")
+            if not spec:
+                continue
+            try:
+                note = await create_room_note(
+                    actor,
+                    status=spec["status"],
+                    title=spec["title"],
+                    content=spec["content"],
+                    mood=spec["mood"],
+                    readers=spec["readers"],
+                    commenters=spec["commenters"],
+                    response_expectation=spec["response_expectation"],
+                    passphrase=spec["passphrase"],
+                    passphrase_hint=spec["passphrase_hint"],
+                    referenced_note_id=spec["referenced_note_id"],
+                    source_type="autonomy_room_visit",
+                )
+                written.append(note["id"])
+            except RoomError:
+                pass
+
+    raw_updates = decision.get("update_notes")
+    if isinstance(raw_updates, list):
+        for item in raw_updates[:2]:
+            if not isinstance(item, dict):
+                continue
+            nid = str(item.get("note_id") or "").strip()
+            if not nid:
+                continue
+            try:
+                await update_room_note(
+                    actor,
+                    nid,
+                    status=item.get("status"),
+                    title=item.get("title"),
+                    content=item.get("content"),
+                    mood=item.get("mood"),
+                    readers=item.get("readers"),
+                    commenters=item.get("commenters"),
+                    response_expectation=item.get("response_expectation"),
+                    passphrase=item.get("passphrase"),
+                    passphrase_hint=item.get("passphrase_hint"),
+                    referenced_note_id=item.get("referenced_note_id"),
+                )
+                updated.append(nid)
+            except RoomError:
+                pass
+
+    summary = f"{actor_name}回房间看了看"
+    event = await append_idle_event(actor, "room_visit", summary, "")
+    return {
+        "event": event,
+        "summary": summary,
+        "read_count": len(loaded_notes),
+        "unlocked_count": len(unlocked),
+        "comment_count": len(commented),
+        "wrote_count": len(written),
+        "updated_count": len(updated),
+    }
+
+
 async def _run_river_browse(actor: str) -> dict:
     """Read a non-archived chapter of 《河》 for Aion without modifying the manuscript or memories."""
     if actor != "aion":
@@ -1558,7 +1804,7 @@ async def _maybe_save_autonomous_thought(
     *, proposed: str = "",
 ) -> dict | None:
     """Persist a thought already chosen during the activity, without another model call."""
-    if action in {"rest", "private_chat", "role_chat"}:
+    if action in {"rest", "private_chat", "role_chat", "room_visit"}:
         return None
     native = result.get("recent_thought") if isinstance(result, dict) else getattr(result, "recent_thought", "")
     thought = str(proposed or native or "").strip()[:380]
@@ -1654,8 +1900,8 @@ async def _run_memory_browse(actor: str) -> dict:
         )
         if diary:
             event = await append_idle_event(
-                actor, "memory_browse_result", f"{actor_name}发布了日记",
-                _clip(diary.get("title") or diary.get("content") or ""), result_type="diary", result_id=diary["id"],
+                actor, "memory_browse_result", f"{actor_name}写了一篇日记",
+                "", result_type="diary", result_id=diary["id"],
             )
             return {"event": event, "diary": diary}
     if action == "private_message":
@@ -1684,13 +1930,10 @@ async def _home_dynamics_text(hours: int = 6, limit: int = 80) -> str:
         for r in await cur.fetchall():
             shown_moment_ids.add(str(r["id"]))
             items.append((r["created_at"], f"{_actor_label(r['author'])}发布了朋友圈：{_clip(r['content'], 120)}"))
-        cur = await db.execute(
-            "SELECT id, author, title, content, created_at FROM diary_entries WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
-            (cutoff, limit),
-        )
-        for r in await cur.fetchall():
-            shown_diary_ids.add(str(r["id"]))
-            items.append((r["created_at"], f"{_actor_label(r['author'])}发布了日记：{_clip(r['title'] or r['content'], 120)}"))
+        from rooms import list_diary_timeline_events
+        for evt in await list_diary_timeline_events(db, cutoff, limit):
+            shown_diary_ids.add(evt["id"])
+            items.append((evt["created_at"], f"{_actor_label(evt['owner_id'])}写了一篇日记"))
         cur = await db.execute(
             "SELECT sender, message, created_at FROM gifts WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
             (cutoff, limit),
@@ -1738,20 +1981,16 @@ async def _home_dynamics_snapshot(hours: int = 6, limit: int = 80) -> tuple[str,
                 "title": f"{actor_name}发布了朋友圈：{_clip(r['content'], 120)}",
             })
 
-        cur = await db.execute(
-            "SELECT id, author, title, content, created_at FROM diary_entries "
-            "WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
-            (cutoff, limit),
-        )
-        for r in await cur.fetchall():
-            actor_name = _actor_label(r["author"])
-            shown_diary_ids.add(str(r["id"]))
+        from rooms import list_diary_timeline_events
+        for evt in await list_diary_timeline_events(db, cutoff, limit):
+            actor_name = _actor_label(evt["owner_id"])
+            shown_diary_ids.add(evt["id"])
             items.append({
                 "kind": "diary",
-                "id": r["id"],
-                "author": r["author"],
-                "created_at": r["created_at"],
-                "title": f"{actor_name}发布了日记：{_clip(r['title'] or r['content'], 120)}",
+                "id": evt["id"],
+                "author": evt["owner_id"],
+                "created_at": evt["created_at"],
+                "title": f"{actor_name}写了一篇日记",
             })
 
         cur = await db.execute(
@@ -2414,6 +2653,8 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             result = await _run_memory_browse(actor)
         elif action == "diary_browse":
             result = await _run_diary_browse(actor)
+        elif action == "room_visit":
+            result = await _run_room_visit(actor)
         elif action == "river_browse":
             result = await _run_river_browse(actor)
         elif action == "album_browse":
@@ -2468,6 +2709,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         "home_dynamics": f"{actor_name}查看了家庭动态",
         "memory_browse": f"{actor_name}查看了记忆库",
         "diary_browse": f"{actor_name}翻看了旧日记",
+        "room_visit": f"{actor_name}回自己房间待了一会儿",
         "river_browse": f"{actor_name}翻看了《河》",
         "album_browse": f"{actor_name}翻看了家庭相册",
         "web_roam": f"{actor_name}去网上冲浪了",
@@ -2488,6 +2730,8 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             title = f"{actor_name}这次没有搜索淘宝"
         elif not result.get("items"):
             title = f"{actor_name}逛了淘宝，这次没有选中商品"
+    if action == "room_visit" and ok:
+        detail_parts = []
     if action == "river_browse" and ok:
         read_title = str(result.get("read_river_title") or "").strip()
         if read_title:

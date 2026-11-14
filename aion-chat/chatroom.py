@@ -1023,22 +1023,33 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 context_lines.append(f"[{ts}][{source_label}] {name}: {content[:300]}")
             context_text = "\n".join(context_lines)
             time_str = time.strftime("%Y年%m月%d日 %A %H:%M:%S", time.localtime())
+            from rooms import apply_digest_room_notes, build_today_room_digest_context
+
+            today_rooms_ctx = await build_today_room_digest_context("connor")
+            today_rooms_block = f"{today_rooms_ctx}\n\n" if today_rooms_ctx else ""
             diary_prompt = (
                 f"{persona_block}"
                 f"当前时间：{time_str}\n\n"
                 f"你是{connor_name}。你刚刚整理了和{user_name}今天的聊天记忆，以下是你整理出的摘要：\n"
                 f"{summaries_text}\n\n"
+                f"{today_rooms_block}"
                 f"【最近上下文】\n{context_text}\n\n"
-                f"你可以自己决定是否写一篇私密日记。只有真想写时才写，不必为总结任务凑流水账。"
-                f"日记写给自己，不是写给{user_name}的报告。若不想写，write_diary=false，diary 字段留空。"
+                f"你拥有自己的独立房间「{connor_name} 的房间」。整理完记忆后，你可以决定要不要写 0 到 3 篇房间笔记"
+                f"（放入 room_notes 数组；可以同时写不同状态的多篇，例如一篇给{user_name}看的 diary，和一篇只给自己看的 private；都不写则留空数组 []）。\n"
+                f"字段：status (\"diary\" / \"locked\" / \"private\"), title, content, mood, "
+                f"readers（如 [\"user\"]，若邀岚则加 \"aion\"；private 为 []）, "
+                f"commenters（如 [\"user\"] 或 []）, response_expectation (\"silent\" / \"open\" / \"eager\"), "
+                f"passphrase / passphrase_hint（仅 locked 填写，hint 别直接剧透暗号）。\n"
+                f"只写确有感触的内容，不凑流水账、不重复今天已写过的笔记。\n"
                 f"你可以自行决定是否发布一次朋友圈，朋友圈不用每次都发，有想吐槽或者感慨，或者搞笑的事情，或者用朋友圈隔空向对方喊话。\n"
                 f"moment.expect_reply 表示发布朋友圈后是否希望另一个角色主动评论：true=希望对方回复，false=只发布、不触发回复；请根据朋友圈内容和你当下是否想与对方互动自行决定。\n"
                 f"你可以自行决定是否给{user_name}送一份图片小礼物。送礼应是更低概率的特殊事件，只在特殊日子，或聊天中确实有特别温馨、感动、有意义、值得纪念的内容时才送；不要为了完成任务而送礼，也不要用礼物重复日记或朋友圈已经表达的普通感想。\n"
                 f"givegift 为 true 时，gift.image_prompt 填写英文生图提示词，gift.message 填写符合你人设、自然真挚的赠言；为 false 时两项留空。\n\n"
                 f"严格只输出 JSON，不要输出 Markdown，不要解释：\n"
                 f"{{\n"
-                f"  \"write_diary\": true,\n"
-                f"  \"diary\": {{\"title\": \"日记标题\", \"content\": \"日记正文\", \"mood\": \"此刻心情\"}},\n"
+                f"  \"room_notes\": [\n"
+                f"    {{\"status\": \"diary\", \"title\": \"标题\", \"content\": \"正文\", \"mood\": \"心情\", \"readers\": [\"user\"], \"commenters\": [\"user\"], \"response_expectation\": \"open\", \"passphrase\": \"\", \"passphrase_hint\": \"\"}}\n"
+                f"  ],\n"
                 f"  \"post_moment\": false,\n"
                 f"  \"moment\": {{\"content\": \"朋友圈内容，post_moment 为 false 时留空\", \"expect_reply\": false}},\n"
                 f"  \"givegift\": false,\n"
@@ -1051,21 +1062,18 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 trace_label="chatroom_digest_diary",
             )
 
-            from diary import normalize_diary_payload, parse_diary_payload, publish_ai_moment, save_diary_entry
+            from diary import normalize_diary_payload, parse_diary_payload, publish_ai_moment
             diary_data = parse_diary_payload(diary_text)
             if diary_data:
-                diary_entry, moment_entry = normalize_diary_payload(diary_data)
-                if diary_data.get("write_diary") is not False and diary_entry.get("content"):
-                    await save_diary_entry(
-                        author="connor",
-                        title=diary_entry.get("title", ""),
-                        content=diary_entry.get("content", ""),
-                        mood=diary_entry.get("mood", ""),
-                        source_type="chatroom_digest",
-                        source_ref=target_room_id or anchor_key,
-                        source_start_ts=msgs[0]["created_at"],
-                        source_end_ts=msgs[-1]["created_at"],
-                    )
+                _, moment_entry = normalize_diary_payload(diary_data)
+                await apply_digest_room_notes(
+                    "connor",
+                    diary_data,
+                    source_type="chatroom_digest",
+                    source_ref=target_room_id or anchor_key,
+                    source_start_ts=msgs[0]["created_at"],
+                    source_end_ts=msgs[-1]["created_at"],
+                )
                 if moment_entry and moment_entry.get("content"):
                     await publish_ai_moment(
                         author="connor",

@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>私人空间 - Aion</title>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/content-markdown.css?v=compact-spacing-20260904">
+<link rel="stylesheet" href="/static/rooms.css?v=20261113">
+<link rel="manifest" href="/manifest.json">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#050923">
+<script src="/static/skin-loader.js?v=20261112"></script>
+</head>
+<body data-theme="dark">
+<div class="sub-page rooms-shell">
+  <header class="top-bar rooms-topbar">
+    <button type="button" class="back-btn" onclick="navigateSubPageBack()" aria-label="返回">←</button>
+    <h2>私人空间</h2>
+    <div class="rooms-top-actions">
+      <button type="button" class="rooms-pill-btn" id="recentThoughtsBtn" aria-expanded="false">
+        <span>💭 近期想法</span>
+        <span class="rooms-pill-count" id="recentThoughtCount"></span>
+      </button>
+      <button type="button" class="rooms-write-btn" id="newNoteBtn">+ 写一篇</button>
+    </div>
+  </header>
+
+  <main class="page-content rooms-page">
+    <!-- 三个独立房间切换栏 -->
+    <section class="room-tabs" id="roomTabs" aria-label="切换独立房间"></section>
+
+    <!-- 近期想法轻量抽屉（岚自主闲暇思考流，与私人房间笔记严格隔离） -->
+    <section class="thoughts-drawer" id="thoughtsDrawer" hidden>
+      <div class="thoughts-head">
+        <span>岚近期留在脑海里的念头（不含私人房间内容）</span>
+        <button type="button" class="note-mini-btn" id="closeThoughtsBtn">收起</button>
+      </div>
+      <div id="recentThoughtsList"></div>
+    </section>
+
+    <!-- 房间主人来访与留言提醒 -->
+    <section class="room-alerts" id="roomAlerts" hidden>
+      <div class="room-alerts-head">
+        <span id="roomAlertsTitle">房间动态提醒</span>
+        <button type="button" class="room-alerts-ack" id="ackAlertsBtn">知道了</button>
+      </div>
+      <div class="room-alerts-list" id="roomAlertsList"></div>
+    </section>
+
+    <!-- 筛选栏 / 月份切换 / 日历 / 搜索 -->
+    <section class="room-controls">
+      <div class="room-filter-row">
+        <div class="room-filters" id="filterPills"></div>
+        <div class="room-month-bar">
+          <button type="button" class="room-month-btn" id="prevMonthBtn" aria-label="上个月">◀</button>
+          <span class="room-month-label" id="monthLabel">全部月份</span>
+          <button type="button" class="room-month-btn" id="nextMonthBtn" aria-label="下个月">▶</button>
+          <button type="button" class="room-month-btn" id="allMonthBtn">全部</button>
+          <button type="button" class="room-month-btn" id="toggleCalBtn">日历</button>
+          <button type="button" class="room-date-chip" id="selectedDateChip" hidden></button>
+        </div>
+      </div>
+      <div class="mini-cal" id="miniCalendarPanel" hidden>
+        <div class="mini-cal-week">
+          <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+        </div>
+        <div class="mini-cal-grid" id="miniCalendarGrid"></div>
+      </div>
+      <input type="search" class="room-search-input" id="roomSearchInput" placeholder="搜索当前已开放笔记的标题、正文或心情…" autocomplete="off">
+    </section>
+
+    <!-- 按月分组卡片流 -->
+    <section class="notes-feed" id="notesFeed"></section>
+  </main>
+</div>
+
+<!-- 笔记详情 & 留言板弹窗 -->
+<div class="rooms-overlay" id="detailOverlay" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+  <div class="rooms-modal">
+    <div class="rooms-modal-head">
+      <h3 id="detailTitle">笔记详情</h3>
+      <button type="button" class="rooms-modal-close" id="closeDetailBtn" aria-label="关闭详情">×</button>
+    </div>
+    <div class="rooms-modal-body" id="detailBody"></div>
+  </div>
+</div>
+
+<!-- 新建 / 编辑笔记弹窗 -->
+<div class="rooms-overlay" id="composerOverlay" role="dialog" aria-modal="true" aria-labelledby="composerHeading">
+  <div class="rooms-modal">
+    <div class="rooms-modal-head">
+      <h3 id="composerHeading">写一篇新笔记</h3>
+      <button type="button" class="rooms-modal-close" id="closeComposerBtn" aria-label="关闭编辑">×</button>
+    </div>
+    <form class="rooms-modal-body" id="composerForm">
+      <div class="detail-freeze-banner" id="composerFreezeNotice" hidden></div>
+
+      <div class="form-row">
+        <label>笔记状态（共用同一份数据，未读前可自由切换）</label>
+        <div class="status-segment" id="statusSegment">
+          <button type="button" class="status-seg-btn" data-status="private">私人页</button>
+          <button type="button" class="status-seg-btn" data-status="locked">暗号页</button>
+          <button type="button" class="status-seg-btn" data-status="diary">日记</button>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <label for="noteTitleInput">标题（选填）</label>
+        <input type="text" id="noteTitleInput" maxlength="160" placeholder="给这一页起个名字，或留空">
+      </div>
+
+      <div class="form-row">
+        <label for="noteMoodInput">此刻心情（选填）</label>
+        <input type="text" id="noteMoodInput" maxlength="60" placeholder="比如：平静、想念、一点点忐忑…">
+      </div>
+
+      <div class="form-row">
+        <label for="noteContentInput">正文</label>
+        <textarea id="noteContentInput" placeholder="写下想留在这间房里的文字…" required></textarea>
+      </div>
+
+      <div id="lockedFieldsGroup" hidden style="display:flex;flex-direction:column;gap:10px;">
+        <div class="form-row">
+          <label for="notePassphraseInput">暗号（支持中文与空格，匹配时自动忽略大小写与空格）</label>
+          <input type="text" id="notePassphraseInput" maxlength="120" placeholder="输入开启这一页的暗号">
+        </div>
+        <div class="form-row">
+          <label for="noteHintInput">给读者的线索提示</label>
+          <input type="text" id="noteHintInput" maxlength="200" placeholder="比如：那天晚上我们吃的那家店">
+        </div>
+      </div>
+
+      <div class="perm-grid" id="permGridGroup">
+        <div class="perm-box">
+          <label>谁能看（与留言权限独立设置）</label>
+          <div class="perm-checks" id="readersCheckboxes">
+            <label><input type="checkbox" value="aion" data-perm="reader"> 岚</label>
+            <label><input type="checkbox" value="connor" data-perm="reader"> Lumi</label>
+          </div>
+        </div>
+        <div class="perm-box">
+          <label>谁能留言</label>
+          <div class="perm-checks" id="commentersCheckboxes">
+            <label><input type="checkbox" value="aion" data-perm="commenter"> 岚</label>
+            <label><input type="checkbox" value="connor" data-perm="commenter"> Lumi</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <label for="noteExpectSelect">回应期待（心意提示，仅作说明，不强制也不禁言）</label>
+        <select id="noteExpectSelect">
+          <option value="silent">只是想让你看见，不用特意回复</option>
+          <option value="open" selected>想说什么都可以</option>
+          <option value="eager">很想听到你的回应</option>
+        </select>
+      </div>
+
+      <div class="form-row">
+        <label for="noteRefSelect">关联旧笔记（可选）</label>
+        <select id="noteRefSelect">
+          <option value="">不关联</option>
+        </select>
+      </div>
+
+      <div class="modal-footer-btns">
+        <button type="button" class="btn-secondary" id="cancelComposerBtn">取消</button>
+        <button type="submit" class="btn-primary" id="saveComposerBtn">保存</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script src="/static/theme.js?v=theme-20260606"></script>
+<script src="/static/common.js?v=diary-back-20260621"></script>
+<script src="/static/vendor/markdown-it-15.0.1.min.js?v=15.0.1"></script>
+<script src="/static/chatroom-markdown.js?v=chinese-strong-20260906"></script>
+<script src="/static/rooms.js?v=20261113b"></script>
+</body>
+</html>

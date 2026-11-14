@@ -128,6 +128,7 @@ _STRIP_PATTERNS = [
     re.compile(r'\[DATE_(?:BACKGROUND|BG|STATE|ACTION)\s*:\s*[^\]]*\]', re.IGNORECASE),
     re.compile(r'\[DATE_END_READY\]', re.IGNORECASE),
     re.compile(r'\[悄悄话[：:][^\]]*\]'),
+    re.compile(r'[\[［]\s*ROOM_NOTE\s*[\]］][\s\S]*?(?:[\[［]\s*/\s*ROOM_NOTE\s*[\]］]|$)', re.IGNORECASE),
     re.compile(r'<meta>[\s\S]*?</meta>'),
     re.compile(r'<autonomy_state>[\s\S]*?</autonomy_state>', re.IGNORECASE),
     re.compile(r'<autonomy_state\b[\s\S]*$', re.IGNORECASE),
@@ -174,6 +175,11 @@ def _has_unclosed_tag(text: str) -> bool:
         return True
     lowered = text.lower()
     if lowered.count('<autonomy_state>') > lowered.count('</autonomy_state>'):
+        return True
+    if (
+        lowered.count('[room_note]') > lowered.count('[/room_note]')
+        or lowered.count('［room_note］') > lowered.count('［/room_note］')
+    ):
         return True
     return False
 

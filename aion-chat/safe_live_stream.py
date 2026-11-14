@@ -64,7 +64,7 @@ def _is_paragraph_loop(text: str) -> bool:
 _BRACKET_COMMAND_PREFIXES = tuple(value.upper() for value in (
     "[语音", "[猜拳", "[小游戏",
     "[WEB_SEARCH", "[WEB_EXTRACT", "[LOUNGE_VISIT", "[MUSIC", "[MOMENT",
-    "[MEMORY", "[许愿", "[查看动态", "[SELFIE", "[DRAW", "[SONG", "[COMPOSE",
+    "[MEMORY", "[许愿", "[查看动态", "[SELFIE", "[DRAW", "[SONG", "[COMPOSE", "[ROOM_NOTE",
     "[POI_SEARCH", "[TOY", "[SVAKOM", "[ANKNI", "[PET", "[HOME", "[BAND_VIBRATE", "[BAND_NOTE",
     "[LUCKIN", "[转账", "[悄悄话", "[WECHAT", "[ALARM", "[REMINDER",
     "[MONITOR", "[SCHEDULE_DEL", "[SCHEDULE_LIST", "[NEXT_CHAT", "[HEART",
@@ -206,7 +206,7 @@ class KnownCommandStreamFilter:
 
     @staticmethod
     def _prefixes_for(char: str) -> tuple[str, ...]:
-        if char == "[":
+        if char in ("[", "［"):
             return _BRACKET_COMMAND_PREFIXES
         if char == "【":
             return _FULLWIDTH_COMMAND_PREFIXES
@@ -244,7 +244,7 @@ class KnownCommandStreamFilter:
         memory_prefix = re.fullmatch(r"[\[［【]\s*([A-Za-z_]*)\s*", candidate)
         if memory_prefix and "MEMORY_SEARCH".startswith(memory_prefix.group(1).upper()):
             return False, True
-        upper = candidate.upper()
+        upper = candidate.translate(BRACKETS).upper()
         prefixes = self._prefixes_for(candidate[0])
         matched_prefix = next((prefix for prefix in prefixes if upper.startswith(prefix)), "")
         known = bool(matched_prefix)
@@ -256,13 +256,15 @@ class KnownCommandStreamFilter:
                 self._close_token = "[/SONG]"
             elif upper.startswith("[COMPOSE"):
                 self._close_token = "[/COMPOSE]"
+            elif upper.startswith("[ROOM_NOTE"):
+                self._close_token = "[/ROOM_NOTE]"
             elif candidate[0] == "【":
                 self._close_token = "】"
             elif candidate[0] == "<":
                 self._close_token = "</META>" if upper.startswith("<META") else "</AUTONOMY_STATE>"
             else:
                 self._close_token = "]"
-            if matched_prefix in ("[SONG", "[COMPOSE"):
+            if matched_prefix in ("[SONG", "[COMPOSE", "[ROOM_NOTE"):
                 self._active_limit = SAFE_LIVE_MAX_CHARS
             elif (
                 matched_prefix in _LONG_FORM_BRACKET_PREFIXES
@@ -284,7 +286,7 @@ class KnownCommandStreamFilter:
         while buf:
             if self._close_token:
                 active_buf = self._active_tail + buf
-                upper = active_buf.upper()
+                upper = active_buf.translate(BRACKETS).upper()
                 if self._any_close_bracket:
                     closing = re.search(r"[\]］】]", active_buf)
                     end = closing.start() if closing else -1
@@ -351,6 +353,90 @@ class KnownCommandStreamFilter:
                 self.stop_reason = "quality"
                 return "", self.stop_reason
         return pending, None
+
+
+class RoomNoteCommandStreamFilter:
+    """在流式输出中剥离 [ROOM_NOTE]...[/ROOM_NOTE]，不在聊天气泡里闪现或剧透。"""
+
+    _OPEN_PREFIX = "[ROOM_NOTE"
+    _CLOSE_TOKEN = "[/ROOM_NOTE]"
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._in_tag = False
+        self._tag_buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        buf = self._pending + chunk
+        self._pending = ""
+        out: list[str] = []
+
+        while buf:
+            if self._in_tag:
+                combined = self._tag_buf + buf
+                upper = combined.translate(BRACKETS).upper()
+                end = upper.find(self._CLOSE_TOKEN)
+                if end < 0:
+                    if len(combined) > SAFE_LIVE_MAX_CHARS:
+                        self._in_tag = False
+                        self._tag_buf = ""
+                        return "".join(out)
+                    keep = len(self._CLOSE_TOKEN) - 1
+                    self._tag_buf = combined[-keep:] if len(combined) > keep else combined
+                    return "".join(out)
+                buf = combined[end + len(self._CLOSE_TOKEN):]
+                self._in_tag = False
+                self._tag_buf = ""
+                continue
+
+            starts = [pos for tok in ("[", "［") if (pos := buf.find(tok)) >= 0]
+            if not starts:
+                out.append(buf)
+                break
+            start = min(starts)
+            if start > 0:
+                out.append(buf[:start])
+                buf = buf[start:]
+
+            norm = buf.translate(BRACKETS).upper()
+            if norm.startswith(self._OPEN_PREFIX):
+                close_open = norm.find("]")
+                if close_open < 0:
+                    if len(buf) > 32:
+                        out.append(buf[0])
+                        buf = buf[1:]
+                        continue
+                    self._pending = buf
+                    break
+                if re.fullmatch(r"\[ROOM_NOTE\s*\]", norm[:close_open + 1]):
+                    self._in_tag = True
+                    self._tag_buf = ""
+                    buf = buf[close_open + 1:]
+                    continue
+                out.append(buf[0])
+                buf = buf[1:]
+                continue
+
+            if len(norm) < len(self._OPEN_PREFIX) and self._OPEN_PREFIX.startswith(norm):
+                self._pending = buf
+                break
+
+            out.append(buf[0])
+            buf = buf[1:]
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_tag:
+            self._in_tag = False
+            self._tag_buf = ""
+            self._pending = ""
+            return ""
+        pending = self._pending
+        self._pending = ""
+        return pending
 
 
 async def _deliver(callback: Callable[[str], object | Awaitable[object]], text: str) -> None:

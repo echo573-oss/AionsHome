@@ -321,16 +321,11 @@ async def get_timeline(hours: int = 24, limit: int = 300):
                 title += f"（{len(atts)}张图）"
             items.append(_timeline_item(r["created_at"], "moment", actor, title, _clip(r["content"]), r["id"], atts))
 
-        cur = await db.execute(
-            "SELECT id, author, title, content, created_at FROM diary_entries "
-            "WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
-            (cutoff, limit),
-        )
-        for r in await cur.fetchall():
-            actor = _actor_name(r["author"], names)
-            shown_diary_ids.add(str(r["id"]))
-            detail = r["title"] or _clip(r["content"])
-            items.append(_timeline_item(r["created_at"], "diary", actor, f"{actor} 发布了日记", _clip(detail), r["id"]))
+        from rooms import list_diary_timeline_events
+        for evt in await list_diary_timeline_events(db, cutoff, limit):
+            actor = _actor_name(evt["owner_id"], names)
+            shown_diary_ids.add(evt["id"])
+            items.append(_timeline_item(evt["created_at"], "diary", actor, f"{actor}写了一篇日记", "", evt["id"]))
 
         cur = await db.execute(
             "SELECT id, image_path, message, created_at, sender FROM gifts "
@@ -366,7 +361,7 @@ async def get_timeline(hours: int = 24, limit: int = 300):
                           if isinstance(p, dict) and str(p.get("url", "")).startswith("/uploads/album/")]
             items.append(_timeline_item(
                 r["created_at"], "idle_event", actor,
-                title, r["detail"] if meta.get("selected_action") == "album_browse" else _clip(r["detail"]), r["id"], photo_urls,
+                title, "" if str(r["result_type"] or "") == "diary" else (r["detail"] if meta.get("selected_action") == "album_browse" else _clip(r["detail"])), r["id"], photo_urls,
             ))
 
     user_groups = await list_grouped_user_events(since=cutoff, limit=limit)

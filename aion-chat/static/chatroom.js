@@ -5855,7 +5855,7 @@ function goHome() {
 }
 
 function crOpenDiary() {
-  const diaryUrl = '/diary?return=%2Fchatroom';
+  const diaryUrl = '/rooms?return=%2Fchatroom';
   if (window.parent !== window && typeof window.parent.openSubPage === 'function') {
     window.parent.openSubPage(diaryUrl);
   } else {

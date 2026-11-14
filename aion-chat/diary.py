@@ -15,8 +15,8 @@ from ws import manager
 
 
 def _is_diary_payload(data: Any) -> bool:
-    """只接受包含日记字段的顶层对象，避免误把嵌套的 moment 当成完整结果。"""
-    return isinstance(data, dict) and "diary" in data
+    """只接受包含日记/房间笔记字段的顶层对象，避免误把嵌套的 moment 当成完整结果。"""
+    return isinstance(data, dict) and ("diary" in data or "room_notes" in data)
 
 
 def _repair_unescaped_json_quotes(candidate: str, max_repairs: int = 32) -> Optional[dict[str, Any]]:
@@ -179,6 +179,27 @@ async def save_diary_entry(
             ),
         )
         await db.commit()
+    try:
+        from rooms import create_room_note
+
+        readers = ["aion", "connor"] if author == "user" else ["user"]
+        await create_room_note(
+            author,
+            status="diary",
+            title=entry["title"],
+            content=entry["content"],
+            mood=entry["mood"],
+            readers=readers,
+            commenters=readers,
+            response_expectation="open",
+            source_type=entry["source_type"],
+            source_ref=entry["source_ref"],
+            source_start_ts=entry["source_start_ts"],
+            source_end_ts=entry["source_end_ts"],
+            created_at=entry["created_at"],
+        )
+    except Exception:
+        pass
     await manager.broadcast({"type": "diary_new", "data": entry})
     return entry
 

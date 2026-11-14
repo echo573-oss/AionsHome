@@ -28,7 +28,7 @@ ACTION_IDS = (
     "billiards_play",
     "home_dynamics",
     "memory_browse",
-    "diary_browse",
+    "room_visit",
     "river_browse",
     "album_browse",
     "web_roam",
@@ -164,6 +164,9 @@ def _decode_actions(raw: str | None, actor: str | None = None) -> dict[str, bool
         stored = json.loads(raw or "{}")
     except (TypeError, json.JSONDecodeError):
         stored = {}
+    if "room_visit" not in stored and "diary_browse" in stored:
+        stored = dict(stored)
+        stored["room_visit"] = bool(stored["diary_browse"])
     return {
         key: bool(stored.get(key, key not in DEFAULT_OFF_ACTIONS)) and action_allowed_for_actor(key, actor)
         for key in ACTION_IDS

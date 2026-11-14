@@ -1094,6 +1094,16 @@ async def _process_chatroom_commands(
         )
         triggered["web_search"] = {"searches": web_search_matches, "extracts": web_extract_matches}
 
+    # ── ROOM_NOTE (房间笔记静默随手写，不在聊天里剧透) ──
+    from rooms import process_chat_room_note_commands
+    _rn_actor = "connor" if str(who).lower() == "connor" else "aion"
+    full_text, _ = await process_chat_room_note_commands(
+        full_text,
+        actor=_rn_actor,
+        source_type="chatroom",
+        source_ref=f"chatroom:{room_id}:{msg_id}",
+    )
+
     # ── MOMENT (朋友圈) ──
     moment_matches = MOMENT_CMD_PATTERN.findall(full_text)
     if moment_matches:

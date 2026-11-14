@@ -1204,18 +1204,27 @@ def get_user_dynamics_for_prompt(hours: int = 1, limit: int = 12) -> str:
                     text += f"：{detail}"
                 items.append((float(row["created_at"]), text))
 
-            rows = conn.execute(
-                "SELECT id, author, title, content, created_at FROM diary_entries "
-                "WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
-                (cutoff, limit),
-            ).fetchall()
-            for row in rows:
-                actor = _user_dynamic_actor(row["author"], names)
-                detail = _user_dynamic_clip(row["title"] or row["content"])
-                text = f"{actor} 发布了日记"
-                if detail:
-                    text += f"：{detail}"
-                items.append((float(row["created_at"]), text))
+            has_room_notes = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_notes' LIMIT 1"
+            ).fetchone()
+            if has_room_notes:
+                rows = conn.execute(
+                    "SELECT id, owner_id, created_at FROM room_notes "
+                    "WHERE status='diary' AND created_at >= ? ORDER BY created_at DESC LIMIT ?",
+                    (cutoff, limit),
+                ).fetchall()
+                for row in rows:
+                    actor = _user_dynamic_actor(row["owner_id"], names)
+                    items.append((float(row["created_at"]), f"{actor} 写了一篇日记"))
+            else:
+                rows = conn.execute(
+                    "SELECT id, author, created_at FROM diary_entries "
+                    "WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
+                    (cutoff, limit),
+                ).fetchall()
+                for row in rows:
+                    actor = _user_dynamic_actor(row["author"], names)
+                    items.append((float(row["created_at"]), f"{actor} 写了一篇日记"))
 
             rows = conn.execute(
                 "SELECT id, message, created_at, sender FROM gifts "

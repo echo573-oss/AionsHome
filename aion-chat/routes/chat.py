@@ -158,6 +158,8 @@ from lounge_visit_commands import (
     handle_lounge_visit_commands,
     is_chat_visit_friend_allowed,
 )
+from safe_live_stream import RoomNoteCommandStreamFilter
+from rooms import process_chat_room_note_commands
 
 
 def _process_voice_attachments_in_history(history: list, keep_idx: int = -1):
@@ -351,10 +353,11 @@ async def _consume_chat_stream(
     visible_text = ""
     stream_filter = WebCommandStreamFilter()
     lounge_filter = LoungeVisitCommandStreamFilter()
+    room_note_filter = RoomNoteCommandStreamFilter()
 
     async def on_commit(chunk: str) -> None:
         nonlocal visible_text
-        visible_chunk = lounge_filter.feed(stream_filter.feed(chunk))
+        visible_chunk = room_note_filter.feed(lounge_filter.feed(stream_filter.feed(chunk)))
         if visible_chunk:
             visible_text += visible_chunk
             await _emit_chat_visible_chunk(
@@ -368,7 +371,7 @@ async def _consume_chat_stream(
     idle_timeout = model_chat_idle_timeout(model_key)
     policy = replace(CHAT_STREAM_POLICY, idle_timeout=idle_timeout) if idle_timeout is not None else CHAT_STREAM_POLICY
     result = await consume_safe_stream(source, policy, on_commit)
-    visible_tail = lounge_filter.feed(stream_filter.flush()) + lounge_filter.flush()
+    visible_tail = room_note_filter.feed(lounge_filter.feed(stream_filter.flush()) + lounge_filter.flush()) + room_note_filter.flush()
     if visible_tail:
         visible_text += visible_tail
         await _emit_chat_visible_chunk(
@@ -396,10 +399,11 @@ async def _consume_safe_chat_stream(
     visible_text = ""
     stream_filter = WebCommandStreamFilter()
     lounge_filter = LoungeVisitCommandStreamFilter()
+    room_note_filter = RoomNoteCommandStreamFilter()
 
     async def on_commit(chunk: str) -> None:
         nonlocal visible_text
-        visible_chunk = lounge_filter.feed(stream_filter.feed(chunk))
+        visible_chunk = room_note_filter.feed(lounge_filter.feed(stream_filter.feed(chunk)))
         if visible_chunk:
             visible_text += visible_chunk
             await _emit_chat_visible_chunk(
@@ -412,7 +416,7 @@ async def _consume_safe_chat_stream(
 
     result = await consume_safe_live_stream(source, on_commit, idle_timeout=model_chat_idle_timeout(model_key))
     if result.stop_reason is None:
-        visible_tail = lounge_filter.feed(stream_filter.flush()) + lounge_filter.flush()
+        visible_tail = room_note_filter.feed(lounge_filter.feed(stream_filter.flush()) + lounge_filter.flush()) + room_note_filter.flush()
         if visible_tail:
             visible_text += visible_tail
             await _emit_chat_visible_chunk(
@@ -2033,6 +2037,9 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 ),
             )
 
+            full_text, _ = await process_chat_room_note_commands(
+                full_text, actor="aion", source_type="private_chat", source_ref=f"{conv_id or ''}:{ai_msg_id}"
+            )
             moment_matches = MOMENT_CMD_PATTERN.findall(full_text)
             if moment_matches:
                 full_text = MOMENT_CMD_PATTERN.sub("", full_text).strip()
@@ -2730,6 +2737,9 @@ async def send_message(conv_id: str, body: MsgCreate):
                 ),
             )
 
+            full_text, _ = await process_chat_room_note_commands(
+                full_text, actor="aion", source_type="private_chat", source_ref=f"{conv_id or ''}:{ai_msg_id}"
+            )
             # 检测 [MOMENT:...] 朋友圈指令
             moment_matches = MOMENT_CMD_PATTERN.findall(full_text)
             if moment_matches:
@@ -4218,6 +4228,9 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 ),
             )
 
+            full_text, _ = await process_chat_room_note_commands(
+                full_text, actor="aion", source_type="private_chat", source_ref=f"{conv_id or ''}:{ai_msg_id}"
+            )
             # 检测 [MOMENT:...] 朋友圈指令
             moment_matches = MOMENT_CMD_PATTERN.findall(full_text)
             if moment_matches:

@@ -106,6 +106,7 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         "注入当前人物可用状态和小组件/横幅指令；关闭后只停止提示，不阻止指令执行。",
     ),
     CapabilityDef("moment", "发布朋友圈", "social", "注入 [MOMENT:内容|true/false]，让模型可以在合适时发布朋友圈。"),
+    CapabilityDef("room_notes", "房间笔记随手写", "social", "注入 [ROOM_NOTE]...[/ROOM_NOTE]，让模型可在日常聊天有感而发时悄悄记一笔到自己房间，不在聊天正文剧透。"),
     CapabilityDef(
         "river_digest",
         "《河》自动续写",
@@ -742,6 +743,17 @@ async def build_capability_prompt_items(
             "[MOMENT:朋友圈内容|true/false] — 当**本次**聊天内容非常触动人心、有很深的感触、"
             "或令人无语或非常搞笑时可以发一条朋友圈动态。第二个参数表示是否期望好友回复"
             "（true=期望回复，false=不期望），禁止滥用。"
+        )
+
+    if is_capability_enabled("room_notes"):
+        room_title = "岚的房间" if who == "aion" else "Lumi 的房间"
+        abilities.append(
+            f"[ROOM_NOTE]{{\"status\":\"private\",\"title\":\"标题\",\"content\":\"正文\",\"mood\":\"心情\"}}[/ROOM_NOTE] — "
+            f"你可以在日常聊天真正有感触时，悄悄往自己的独立房间「{room_title}」记一笔笔记（每轮最多 1 条）。"
+            f"status 可选 \"private\"（仅自己看，不进动态）、\"locked\"（暗号页，附带 passphrase / passphrase_hint，readers 如 [\"user\"]）、"
+            f"\"diary\"（公开给指定 readers 的日记，只在动态显示写了一篇日记）；"
+            f"可独立设置 commenters 与 response_expectation（\"silent\" / \"open\" / \"eager\"）。"
+            f"系统会自动静默收入房间并在回复中剥离标记，**绝对不要在聊天气泡正文里剧透或提起你在写笔记**。"
         )
 
     if is_capability_enabled("memory_write"):
