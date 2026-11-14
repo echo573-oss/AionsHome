@@ -304,6 +304,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
   判断尺度：提交信息能用 `<type>: <中文一句话>` 讲清楚，不用"和 / 还有"硬凑多件事；这样出问题时可以精确回滚单个功能。
 - **按路径显式 `git add`**：严禁 `git add -A`（见上方「主工作区会被并行会话写入」）。提交前用 `git status` 逐文件核对，确认没有混入别人的在制品、也不要把 `data/`、`downloads/`、安装包、日志或凭据提交进仓库。
 - **只提交，不自动推送**：用户明确说要推送时才 `git push`；日常本机改动不要自动同步到 GitHub。
+- **推送前必须排查私人信息（严禁随 `git push` 上传）**：执行 `git push` 前逐一核对待推送提交的改动（`git diff origin/main..HEAD`），确认不包含任何本机公网地址 / 个人域名 / 内网穿透或组网地址与端口、个人聊天对话记录、记忆 / 日记原文、真实路径或照片、`.env` / API Key / 凭据与导出文件；即使写在配置模板、文档、注释或测试用例里也不允许提交推送。
 - **回滚优先 `git revert`**：已提交的改动用 `git revert <hash>` 做反向提交，避免 `git reset --hard` 丢历史或强推。
   - 若目标提交改过 `database.py` 表结构，回滚代码前先备份 `aion-chat/data/chat.db`（git 只管代码，不管真实数据）。
   - 回滚代码后记得用 `重启小家与QQ.bat` 真正换进程；如涉及 `static/` 下 js/css，留意 `?v=` 版本号避免浏览器和 App 吃旧缓存。
