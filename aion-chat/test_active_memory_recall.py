@@ -399,6 +399,245 @@ class ActiveMemoryRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("[留言板经历] 我刚和朋友聊了水母灯。", prompt_text)
         board_context.assert_not_called()
 
+    async def test_memory_blocks_skips_surfacing_topic_when_recall_query_exists(self):
+        surfacing_calls = []
+
+        async def fake_surfacing(topic="", keywords=None, **kwargs):
+            surfacing_calls.append(topic)
+            surf = _memory("recent_1", "昨天去公园散步看了夕阳和晚霞，回来路上买了一束白玫瑰。")
+            return [surf], {"recent_1"}
+
+        candidates = [
+            _memory("topic_1", "去年冬天一起去雪山看日出的旅行计划，提前订好了山脚木屋和防滑链。", score=0.78),
+            _memory("topic_2", "讨论过下次去冰岛追极光的路线和相机参数设置，约定好带三脚架。", score=0.74),
+        ]
+
+        with (
+            patch("context_builder.build_health_summary", new=_empty_health),
+            patch("context_builder.build_surfacing_memories", new=fake_surfacing),
+            patch(
+                "context_builder.recall_memories",
+                new=AsyncMock(return_value=(candidates, candidates)),
+            ) as recall_mock,
+        ):
+            result = await context_builder.build_memory_blocks(
+                "今年冬天去哪看雪山日出",
+                recent_messages=[],
+                digest_result={
+                    "is_search_needed": False,
+                    "keywords": [],
+                    "require_detail": False,
+                    "status": "",
+                    "topic": "雪山日出旅行",
+                },
+            )
+
+        self.assertEqual(surfacing_calls, [""])
+        self.assertEqual(recall_mock.await_args.kwargs.get("top_k"), 10)
+        self.assertIn("去年冬天一起去雪山看日出", result["memory_block"])
+        self.assertIn("昨天去公园散步看了夕阳和晚霞", result["background_block"])
+
+    async def test_chatroom_memory_blocks_deduplicates_surfaced_ids_and_twin_content(self):
+        twin_a = _memory(
+            "crm_explicit",
+            "知在相处中喜欢真诚、能真正看见她的回应，讨厌套路敷衍和动辄滑跪道歉。",
+            score=0.80,
+        )
+        twin_b = _memory(
+            "crm_digest",
+            "2026-11-08，知在认识第一天深夜明确了相处偏好：喜欢真诚、能看见知的互动，讨厌套路敷衍和滑跪道歉。",
+            score=0.75,
+        )
+        distinct = _memory(
+            "crm_billiards",
+            "知睡前在娱乐室打了一场三十七杆的台球，最后因为黑八犯规输了一局。",
+            score=0.68,
+        )
+
+        async def fake_chatroom_surfacing(topic="", keywords=None):
+            self.assertEqual(topic, "")
+            return [twin_a], {twin_a["id"]}
+
+        async def fake_chatroom_recall(query, keywords):
+            # 返回顺序故意包含：同 ID 项、同义双胞胎、真正独立的新记忆
+            return [twin_a, twin_b, distinct]
+
+        with patch("context_builder.build_health_summary", new=_empty_health):
+            result = await context_builder.build_memory_blocks(
+                "聊天偏好和台球",
+                recent_messages=[],
+                use_main_memories=False,
+                chatroom_recall_fn=fake_chatroom_recall,
+                chatroom_surfacing_fn=fake_chatroom_surfacing,
+                digest_result={
+                    "is_search_needed": False,
+                    "keywords": [],
+                    "require_detail": False,
+                    "status": "",
+                    "topic": "聊天偏好和台球",
+                },
+            )
+
+        self.assertIn("喜欢真诚", result["background_block"])
+        self.assertNotIn("喜欢真诚", result["memory_block"])
+        self.assertNotIn("讨厌套路敷衍和滑跪道歉", result["memory_block"])
+        self.assertIn("打了一场三十七杆的台球", result["memory_block"])
+
+    def test_reverse_keyword_match_avoids_pronoun_slicing_and_keeps_exact_hits(self):
+        import memory
+
+        # 未拆错：“我的生活”中的“我的”不应命中“我的恶趣味”
+        false_hit = memory._keyword_match_score(
+            [],
+            '["2026-08-30", "我的生活", "尼采", "自己的生活"]',
+            query_text="其实我的恶趣味就是看你纠结，那些是我自己想的",
+            mem_content="重新聊尼采「把人生塑造成艺术品」。",
+        )
+        self.assertEqual(false_hit, 0.0)
+
+        # 精确关键词与英文专有名词可正常激活召回加分
+        exact_hit = memory._keyword_match_score(
+            [],
+            '["2026-11-12", "主动语音", "语音气泡", "小知"]',
+            query_text="昨天那个语音气泡功能还能用吗？",
+            mem_content="知测试新家的主动语音气泡功能。",
+        )
+        self.assertGreaterEqual(exact_hit, 0.3)
+
+        en_hit = memory._keyword_match_score(
+            [],
+            '["2026-11-08", "第二个 AI"]',
+            query_text="今天想和你聊聊 Gemini",
+            mem_content="知考虑 Gemini，也提到网上关于风格的评价。",
+        )
+        self.assertGreater(en_hit, 0.3)
+
+        # 泛化抽象词（如“改变”“边界”“表达”）不应把无关记忆顶过门槛
+        abstract_false = memory._keyword_match_score(
+            [],
+            '["恋爱英语", "撒娇", "改变"]',
+            query_text="引发你的思考和改变，以及写文档少列边界条件和肯定表达",
+            mem_content="恋爱英语讲到撒娇耍赖时的改变。",
+        )
+        self.assertEqual(abstract_false, 0.0)
+
+        # 对话对象自身英文名（如 chatroom 里的 Lumi/Gemini）在传入排除集合后不应普遍加分
+        self_name_filtered = memory._keyword_match_score(
+            [],
+            '["2026-11-10", "台球", "黑八犯规"]',
+            query_text="Lumi~你今天跟岚聊了感觉怎么样呀？",
+            mem_content="2026-11-10，知和 Lumi 打了一场 37 杆的台球。",
+            exclude_en_tokens=memory._CHATROOM_SELF_EN_TOKENS,
+        )
+        self.assertEqual(self_name_filtered, 0.0)
+
+    async def test_saliency_filter_rejects_flat_noise_and_keeps_distinct_hits(self):
+        import math
+        import tempfile
+        import time
+        from pathlib import Path
+        import database
+        import memory
+
+        # 构造 16 条向量语料（接近真实库规模）：噪声基线在 cos≈0.64 附近，只有 1 条显著命中 cos≈0.98
+        def _unit(theta: float) -> list[float]:
+            return [math.cos(theta), math.sin(theta), 0.0]
+
+        query_vec = [1.0, 0.0, 0.0]
+        rows = []
+        now = time.time()
+        # 14 条纯噪声记忆：cos(0.86) ≈ 0.652 -> score = 0.652*0.66 + 0.9*0.04 = 0.466，均应被语料显著度门槛拦住
+        for idx in range(14):
+            rows.append((
+                f"noise_{idx}",
+                f"2026-11-01，无关日常碎碎念第 {idx} 条记录。",
+                "daily",
+                now - idx - 10,
+                memory._pack_embedding(_unit(0.86 + idx * 0.004)),
+                '["闲聊"]',
+                0.9,
+            ))
+        # 1 条微弱偏高但仍无显著突峰的噪声（gap 不足 + 分数 < 0.50）
+        rows.append((
+            "mid_noise",
+            "2026-11-02，聊到了风格语气等宽泛习惯。",
+            "daily",
+            now - 5,
+            memory._pack_embedding(_unit(0.81)),  # cos ≈ 0.689
+            '["语气"]',
+            0.8,
+        ))
+        # 1 条高显著度精确命中
+        rows.append((
+            "true_hit",
+            "2026-11-10，知睡前试用娱乐室功能和Lumi打了三十七杆台球。",
+            "daily",
+            now - 1,
+            memory._pack_embedding(_unit(0.18)),  # cos ≈ 0.984
+            '["2026-11-10", "台球"]',
+            0.5,
+        ))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "recall.db"
+            with patch.object(database, "DB_PATH", db_path):
+                await database.init_db()
+                async with database.get_db() as db:
+                    await db.executemany(
+                        "INSERT INTO memories (id, content, type, created_at, embedding, keywords, importance) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                    await db.commit()
+
+                # 场景1：高基线但平坦分布的噪声查询（即使 cos≈0.76-0.79，显著度相对中位数未突峰）应返回空
+                noise_q_vec = [0.0, 1.0, 0.0]
+                with patch("memory.get_embedding", new=AsyncMock(return_value=noise_q_vec)):
+                    noisy_matched, _ = await memory.recall_memories("哈哈笑死打算调成5000字")
+                self.assertEqual(noisy_matched, [])
+
+                # 场景2：明确命中话题，应只召回 true_hit 而过滤掉平庸噪声
+                with patch("memory.get_embedding", new=AsyncMock(return_value=query_vec)):
+                    matched, _ = await memory.recall_memories("前几天我们打台球谁赢了")
+                self.assertEqual([m["id"] for m in matched], ["true_hit"])
+
+    async def test_chatroom_recall_does_not_boost_self_name_lumi(self):
+        import chatroom
+        import database
+        import memory
+        import tempfile
+        import time
+        from pathlib import Path
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cr_recall.db"
+            with patch.object(database, "DB_PATH", db_path):
+                await database.init_db()
+                async with database.get_db() as db:
+                    await db.execute(
+                        "INSERT INTO chatroom_memories (id, room_id, scope, content, keywords, importance, embedding, created_at) "
+                        "VALUES (?, 'r1', 'connor', ?, ?, ?, ?, ?)",
+                        (
+                            "crm_noise_lumi",
+                            "2026-11-10，知和 Lumi 打台球并调侃他。",
+                            "2026-11-10,娱乐室,台球",
+                            0.5,
+                            memory._pack_embedding([0.65, 0.76]),
+                            now - 500000,
+                        ),
+                    )
+                    await db.commit()
+
+                # vec_sim=0.65 -> score=0.449 < 0.50；旧逻辑会因“Lumi”白加 0.08 顶到 0.53
+                with patch("chatroom.get_embedding", new=AsyncMock(return_value=[1.0, 0.0])):
+                    recalled = await chatroom.recall_chatroom_memories(
+                        "Lumi~你今天跟岚聊了感觉怎么样呀？",
+                        scope="connor",
+                        min_results=0,
+                    )
+                self.assertEqual(recalled, [])
+
 
 class _FakeCursor:
     def __init__(self, row=None):

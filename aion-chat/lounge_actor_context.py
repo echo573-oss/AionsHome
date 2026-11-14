@@ -54,7 +54,7 @@ async def _actor_memory_blocks(
 
     async def recall(query, keywords):
         return await recall_chatroom_memories(
-            query, room_id, "connor", keywords, top_k=5, min_results=3
+            query, room_id, "connor", keywords, top_k=8, min_results=0
         )
 
     return await build_memory_blocks(

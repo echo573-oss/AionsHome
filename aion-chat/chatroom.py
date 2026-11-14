@@ -15,6 +15,9 @@ from model_json import extract_json_object
 from memory import (
     get_embedding, cosine_similarity, _pack_embedding, _unpack_embedding, _keyword_match_score,
     _memory_time_payload, _format_raw_evidence_block,
+    clean_timeline_query_text, dedupe_memories, any_memory_overlap,
+    DEFAULT_RECALL_THRESHOLD, _MAIN_SELF_EN_TOKENS, _CHATROOM_SELF_EN_TOKENS,
+    _build_keyword_df, _filter_salient_recall,
 )
 from memory_coverage import (
     OWNER_SECOND,
@@ -489,7 +492,7 @@ async def recall_chatroom_memories(
     scope: str = "group",
     query_keywords: list[str] = None,
     top_k: int = 5,
-    threshold: float = 0.45,
+    threshold: float = DEFAULT_RECALL_THRESHOLD,
     min_results: int = 0,
 ) -> list[dict]:
     """从 Connor 记忆库召回相关摘要记忆（所有聊天窗口共享）。"""
@@ -497,7 +500,8 @@ async def recall_chatroom_memories(
         "id, room_id, scope, scope AS type, content, keywords, importance, "
         "embedding, source_start_ts, source_end_ts, created_at, unresolved, source_msg_id, evidence_summary"
     )
-    query_emb = await get_embedding(query_text, timeout=4)
+    clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
+    query_emb = await get_embedding(clean_query, timeout=4)
     if not query_emb:
         if min_results <= 0:
             return []
@@ -518,7 +522,7 @@ async def recall_chatroom_memories(
             mem["kw_score"] = 0.0
             mem.update(_memory_time_payload(mem))
             fallback.append(mem)
-        return fallback
+        return dedupe_memories(fallback)[:top_k]
 
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
@@ -529,26 +533,43 @@ async def recall_chatroom_memories(
         )
         rows = await cur.fetchall()
 
+    corpus_size, kw_df = _build_keyword_df(rows)
+    exclude_en = _MAIN_SELF_EN_TOKENS if scope == "aion" else _CHATROOM_SELF_EN_TOKENS
     scored = []
     for row in rows:
         mem = dict(row)
         mem_emb = _unpack_embedding(mem["embedding"])
         vec_sim = cosine_similarity(query_emb, mem_emb)
-        kw_score = _keyword_match_score(query_keywords or [], mem.get("keywords", "")) if query_keywords else 0
-        importance = mem.get("importance", 0.5)
-        final = vec_sim * 0.6 + kw_score * 0.3 + importance * 0.1
+        kw_score = _keyword_match_score(
+            query_keywords or [],
+            mem.get("keywords", ""),
+            query_text=clean_query,
+            mem_content=mem.get("content", ""),
+            exclude_en_tokens=exclude_en,
+            kw_df=kw_df,
+            corpus_size=corpus_size,
+        )
+        importance = float(mem.get("importance") or 0.5)
+        final = vec_sim * 0.66 + kw_score * 0.30 + importance * 0.04
         mem["score"] = round(final, 4)
         mem["vec_sim"] = round(vec_sim, 4)
         mem["kw_score"] = round(kw_score, 4)
-        mem["importance"] = round(float(importance or 0.5), 2)
+        mem["importance"] = round(importance, 2)
         mem.update(_memory_time_payload(mem))
         scored.append(mem)
 
     scored.sort(key=lambda x: x["score"], reverse=True)
-    matched = [m for m in scored if m["score"] >= threshold][:top_k]
+    deduped_scored = dedupe_memories(scored)
+    salient_ids = {
+        m["id"]
+        for m in _filter_salient_recall(
+            scored, threshold=threshold, corpus_size=corpus_size,
+        )
+    }
+    matched = [m for m in deduped_scored if m["id"] in salient_ids][:top_k]
     if min_results > 0 and len(matched) < min_results:
         seen_ids = {m["id"] for m in matched}
-        for mem in scored:
+        for mem in deduped_scored:
             if len(matched) >= min(top_k, min_results):
                 break
             if mem["id"] in seen_ids:
@@ -633,12 +654,16 @@ async def build_surfacing_chatroom_memories(
                         "unresolved": False,
                     })
             scored.sort(key=lambda x: x["sim"], reverse=True)
-            for item in scored[:3]:
-                if len(result) >= max_total:
+            stage2_count = 0
+            for item in scored:
+                if len(result) >= max_total or stage2_count >= 3:
                     break
+                if any_memory_overlap(item["content"], result):
+                    continue
                 item.update(_memory_time_payload(item))
                 result.append(item)
                 surfaced_ids.add(item["id"])
+                stage2_count += 1
 
     # 3. 近期补充（最近 3 天）
     if len(result) < max_total:
@@ -650,13 +675,15 @@ async def build_surfacing_chatroom_memories(
                 "WHERE scope = ? AND COALESCE(archive_state,'active')='active' "
                 "AND COALESCE(source_end_ts, source_start_ts, created_at) > ? "
                 "ORDER BY COALESCE(source_end_ts, source_start_ts, created_at) DESC LIMIT ?",
-                ("connor", three_days_ago, max_total)
+                ("connor", three_days_ago, max_total * 2)
             )
             recent_rows = await cur.fetchall()
         for row in recent_rows:
             if len(result) >= max_total:
                 break
             if row["id"] in surfaced_ids:
+                continue
+            if any_memory_overlap(row["content"], result):
                 continue
             item = {
                 "id": row["id"],
@@ -1368,7 +1395,7 @@ async def build_aion_group_context(
     for msg in merged[-6:]:
         sender = msg.get("sender", "user")
         role = "assistant" if sender in ("aion", "assistant") else "user"
-        recent_for_digest.append({"role": role, "content": msg.get("content", "")[:200]})
+        recent_for_digest.append({"role": role, "sender": sender, "content": msg.get("content", "")[:200]})
     actual_recent = [m for m in recent_for_digest if m["role"] in ("user", "assistant")][-3:]
 
     # 4. 记忆召回：主角色只读取主记忆库，不合并副角色的聊天室记忆。
@@ -1500,12 +1527,12 @@ async def build_connor_group_context(
     for msg in merged[-6:]:
         sender = msg.get("sender", "user")
         role = "assistant" if sender == "connor" else "user"
-        recent_for_digest.append({"role": role, "content": msg.get("content", "")[:200]})
+        recent_for_digest.append({"role": role, "sender": sender, "content": msg.get("content", "")[:200]})
     actual_recent = [m for m in recent_for_digest if m["role"] in ("user", "assistant")][-3:]
 
     # 3. 记忆召回（Connor 只读聊天室记忆，不读 Aion 主记忆库）
     async def _chatroom_recall(query, keywords):
-        return await recall_chatroom_memories(query, room_id, "connor", keywords, top_k=5, min_results=3)
+        return await recall_chatroom_memories(query, room_id, "connor", keywords, top_k=10, min_results=0)
 
     async def _chatroom_surfacing(topic, keywords):
         return await build_surfacing_chatroom_memories(topic, keywords)
@@ -1643,12 +1670,12 @@ async def build_connor_1v1_context(
     for msg in merged[-6:]:
         sender = msg.get("sender", "user")
         role = "assistant" if sender == "connor" else "user"
-        recent_for_digest.append({"role": role, "content": msg.get("content", "")[:200]})
+        recent_for_digest.append({"role": role, "sender": sender, "content": msg.get("content", "")[:200]})
     actual_recent = [m for m in recent_for_digest if m["role"] in ("user", "assistant")][-3:]
 
     # 记忆召回（走统一 build_memory_blocks，含本地路由 + 背景浮现 + 原文追溯）
     async def _chatroom_recall(query, keywords):
-        return await recall_chatroom_memories(query, room_id, "connor", keywords, top_k=5, min_results=3)
+        return await recall_chatroom_memories(query, room_id, "connor", keywords, top_k=10, min_results=0)
 
     async def _chatroom_surfacing(topic, keywords):
         return await build_surfacing_chatroom_memories(topic, keywords)

@@ -25,7 +25,12 @@ from cancelled_reply import save_cancelled_replies
 from active_window_state import record_aion_private_active
 from ai_providers import stream_ai, CLI_STATUS_PREFIX, model_chat_idle_timeout
 from kitchen_chat import chat_stream as kitchen_stream, finish_reply as finish_kitchen_reply
-from memory import recall_memories, instant_digest, fetch_source_details, build_surfacing_memories, get_embedding, _pack_embedding, format_recalled_memories_for_prompt, memory_kind_for_type, memory_kind_label
+from memory import (
+    recall_memories, instant_digest, fetch_source_details, build_surfacing_memories,
+    get_embedding, _pack_embedding, format_recalled_memories_for_prompt,
+    memory_kind_for_type, memory_kind_label, clean_timeline_query_text,
+    select_recalled_memories, _is_user_timeline_entry,
+)
 from memory_write_policy import resolve_memory_kind
 from memory_coverage import OWNER_MAIN, mark_covered
 from camera import cam, CAM_CHECK_CMD, perform_cam_check, build_monitor_alert_data
@@ -1828,14 +1833,15 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         status=digest_result.get("status", ""),
     )
 
+    surfacing_topic = "" if recall_query else topic
     async def _do_surfacing():
-        return await build_surfacing_memories(topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
+        return await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
     async def _do_recall():
         if recall_query:
-            return await recall_memories(recall_query, query_keywords=recall_keywords, worldbook_persona=wb.get("ai_persona"))
+            return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
         return [], []
 
-    (surfaced, surfaced_ids), (_, debug_top6) = await asyncio.gather(
+    (surfaced, surfaced_ids), (matched_mems, debug_top6) = await asyncio.gather(
         _do_surfacing(), _do_recall()
     )
 
@@ -1861,7 +1867,9 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         )
 
     if recall_query:
-        recalled = [r for r in debug_top6 if r["score"] >= 0.45 and r["id"] not in surfaced_ids][:5]
+        recalled = select_recalled_memories(
+            matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
+        )
         if (is_search_needed or digest_result.get("require_detail")) and recalled:
                             # 原文只挂最相关的那一条，避免把无关召回的长回复一起塞进 prompt。
                             # 取「第一条有来源的」而非固定 recalled[0]——最相关的可能是无来源的旧记忆。
@@ -2519,15 +2527,17 @@ async def send_message(conv_id: str, body: MsgCreate):
             status=digest_result.get("status", ""),
         )
 
+        surfacing_topic = "" if recall_query else topic
+
         async def _do_surfacing():
-            return await build_surfacing_memories(topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
+            return await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
 
         async def _do_recall():
             if recall_query:
-                return await recall_memories(recall_query, query_keywords=recall_keywords, worldbook_persona=wb.get("ai_persona"))
+                return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
             return [], []
 
-        (surfaced, surfaced_ids), (_, debug_top6) = await asyncio.gather(
+        (surfaced, surfaced_ids), (matched_mems, debug_top6) = await asyncio.gather(
             _do_surfacing(), _do_recall()
         )
 
@@ -2554,7 +2564,9 @@ async def send_message(conv_id: str, body: MsgCreate):
 
         # 4. RAG 精确召回（与背景记忆去重，使用已并行获取的结果）
         if recall_query:
-            recalled = [r for r in debug_top6 if r["score"] >= 0.45 and r["id"] not in surfaced_ids][:5]
+            recalled = select_recalled_memories(
+                matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
+            )
             # 如果需要补充记忆证据
             if (is_search_needed or digest_result.get("require_detail")) and recalled:
                                 # 原文只挂最相关的那一条，避免把无关召回的长回复一起塞进 prompt。
@@ -4086,11 +4098,11 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
     # 图片保留最近两轮用户上下文 + 语音消息处理（与 send_message 一致）
     last_user_idx = -1
     for i in range(len(history) - 1, -1, -1):
-        if history[i]["role"] == "user":
+        if _is_user_timeline_entry(history[i]):
             last_user_idx = i
             break
     lounge_request_text = (
-        history[last_user_idx].get("content", "") if last_user_idx >= 0 else ""
+        clean_timeline_query_text(history[last_user_idx].get("content", "")) if last_user_idx >= 0 else ""
     )
     _process_voice_attachments_in_history(history, keep_idx=last_user_idx)
 
@@ -4112,16 +4124,19 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
     # ── 构建注入块（顺序：prefix → 系统能力 → 当前时间 → 背景记忆 → 相关记忆 → 上下文）──
     cap_idx = len(prefix) if prefix else 0
 
+    latest_user_query_text = clean_timeline_query_text(
+        next(
+            (m.get("content", "") for m in reversed(actual_recent) if _is_user_timeline_entry(m)),
+            "",
+        )
+    )
     context_messages = await _build_private_context_messages(
         user_name=user_name,
         ai_name=ai_name,
         model_key=model_key,
         whisper_mode=whisper_mode,
         conv_id=conv_id,
-        query_text=next(
-            (m.get("content", "") for m in reversed(actual_recent) if m.get("role") == "user"),
-            "",
-        ),
+        query_text=latest_user_query_text,
     )
     history[cap_idx:cap_idx] = context_messages
     inject_offset = len(context_messages)
@@ -4154,8 +4169,18 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         topic = digest_result.get("topic", "")
         is_search_needed = digest_result.get("is_search_needed", False)
 
-        # 3. 注入背景记忆（动态内容，进资料通道）
-        surfaced, surfaced_ids = await build_surfacing_memories(topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
+        # 3. 构造精确召回查询（同时决定背景记忆是否需要做 Stage 2 话题向量浮现）
+        recall_query = _build_recall_query(
+            topic,
+            recall_keywords,
+            query_text=latest_user_query_text,
+            recent_messages=actual_recent,
+            status=digest_result.get("status", ""),
+        )
+        surfacing_topic = "" if recall_query else topic
+
+        # 4. 注入背景记忆（动态内容，进资料通道）
+        surfaced, surfaced_ids = await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
         if surfaced:
             unresolved_lines = [
                 f"📌 {format_recalled_memories_for_prompt([m])[2:]}（还没做/还没去）"
@@ -4176,22 +4201,15 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 f"在对话中如果有关联可以自然提起：\n{mem_text}",
             )
 
-        # 4. RAG 精确召回（与背景记忆去重）
-        recall_query = _build_recall_query(
-            topic,
-            recall_keywords,
-            query_text=next((m.get("content", "") for m in reversed(actual_recent) if m.get("role") == "user"), ""),
-            recent_messages=actual_recent,
-            status=digest_result.get("status", ""),
-        )
-
         if recall_query:
-            _, debug_top6 = await recall_memories(recall_query, query_keywords=recall_keywords, worldbook_persona=wb.get("ai_persona"))
+            matched_mems, debug_top6 = await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
         else:
-            debug_top6 = []
+            matched_mems, debug_top6 = [], []
 
         if recall_query:
-            recalled = [r for r in debug_top6 if r["score"] >= 0.45 and r["id"] not in surfaced_ids][:5]
+            recalled = select_recalled_memories(
+                matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
+            )
             if (is_search_needed or digest_result.get("require_detail")) and recalled:
                                 # 原文只挂最相关的那一条，避免把无关召回的长回复一起塞进 prompt。
                                 # 取「第一条有来源的」而非固定 recalled[0]——最相关的可能是无来源的旧记忆。

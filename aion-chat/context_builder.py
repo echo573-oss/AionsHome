@@ -41,6 +41,7 @@ from activity import get_device_context_for_prompt
 from memory import (
     instant_digest, recall_memories, build_surfacing_memories,
     fetch_source_details, format_recalled_memories_for_prompt,
+    clean_timeline_query_text, dedupe_memories, select_recalled_memories,
 )
 
 # ── 工具指令正则（供调用方做后处理用，集中定义） ──
@@ -357,13 +358,14 @@ def _build_recall_query(
         keywords = [k.strip() for k in re.split(r"[,，、\s]+", keywords) if k.strip()]
     keyword_text = " ".join(str(k).strip() for k in (keywords or []) if str(k).strip())
 
-    base = str(topic or "").strip()
+    base = clean_timeline_query_text(str(topic or "")).strip()
+    cleaned_query_text = clean_timeline_query_text(str(query_text or "")).strip()
     base_from_keywords = False
     if not base and keyword_text:
         base = f"当前话题：{keyword_text}"
         base_from_keywords = True
     if not base:
-        return str(query_text or "").strip()
+        return cleaned_query_text
 
     if base_from_keywords:
         return base.strip()
@@ -447,8 +449,12 @@ async def build_memory_blocks(
     )
 
     # 并行执行：背景浮现 + 向量召回 + 聊天室记忆
+    # 当有明确的当前查询（recall_query）时，[背景记忆]只负责未决事项+近3天兜底（surfacing_topic=""），
+    # 不再在 Stage 2 抢占当前话题 Top 3，把当前话题最相关的记忆留给 [相关记忆]。
+    surfacing_topic = "" if recall_query else topic
     surfaced = []
     surfaced_ids = set()
+    main_matched = []
     main_candidates = []
     chatroom_mems = []
 
@@ -456,17 +462,17 @@ async def build_memory_blocks(
     task_labels = []  # 跟踪每个 task 对应的功能
 
     if use_main_memories:
-        tasks.append(build_surfacing_memories(topic, recall_keywords, worldbook_persona=worldbook_persona))
+        tasks.append(build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=worldbook_persona))
         task_labels.append("main_surfacing")
         if recall_query:
-            tasks.append(recall_memories(recall_query, query_keywords=recall_keywords, worldbook_persona=worldbook_persona))
+            tasks.append(recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=worldbook_persona))
         else:
             async def _empty_recall():
                 return ([], [])
             tasks.append(_empty_recall())
         task_labels.append("main_recall")
     elif chatroom_surfacing_fn:
-        tasks.append(chatroom_surfacing_fn(topic, recall_keywords))
+        tasks.append(chatroom_surfacing_fn(surfacing_topic, recall_keywords))
         task_labels.append("chatroom_surfacing")
 
     if chatroom_recall_fn and recall_query:
@@ -483,7 +489,7 @@ async def build_memory_blocks(
         elif label == "chatroom_surfacing":
             surfaced, surfaced_ids = results[i]
         elif label == "main_recall":
-            _, main_candidates = results[i]
+            main_matched, main_candidates = results[i]
         elif label == "chatroom_recall":
             chatroom_mems = results[i]
 
@@ -505,20 +511,28 @@ async def build_memory_blocks(
             f"在对话中如果有关联可以自然提起：\n{mem_text}"
         )
 
-    # RAG 摘要召回；always_include_recalled 用于需要每轮主动带摘要记忆的上下文。
+    # RAG 摘要召回；与背景记忆做 ID + 3-gram 内容去重，避免同源/双胞胎记忆重复注入
     recalled = []
     if recall_query:
-        # 主记忆库
-        if main_candidates:
-            recalled = [r for r in main_candidates if r["score"] >= 0.45 and r["id"] not in surfaced_ids][:5]
-        # 聊天室记忆合并
+        # 主记忆库（不再用未过显著度过滤的 main_candidates 回填，避免低相关噪声重新混入）
+        if main_matched:
+            recalled = select_recalled_memories(
+                main_matched,
+                None,
+                surfaced=surfaced,
+                surfaced_ids=surfaced_ids,
+            )
+        # 聊天室记忆合并（同样过滤 surfaced_ids 与高度重合的双胞胎记忆）
         if chatroom_mems:
-            seen_content = {m["content"][:100] for m in recalled}
-            for m in chatroom_mems:
-                if m.get("content", "")[:100] not in seen_content:
-                    recalled.append(m)
-                    seen_content.add(m["content"][:100])
-            recalled = recalled[:max_recalled_memories]
+            valid_chatroom = [
+                m for m in chatroom_mems
+                if ("score" not in m) or float(m.get("score") or 0.0) >= 0.50
+            ]
+            recalled = dedupe_memories(
+                recalled + valid_chatroom,
+                existing=surfaced,
+                exclude_ids=surfaced_ids,
+            )[:max_recalled_memories]
 
     if recalled:
         mem_lines = format_recalled_memories_for_prompt(recalled)
