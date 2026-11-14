@@ -95,6 +95,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 - 新接口放 `routes/`，不要往 `main.py` 里继续堆。
 - 改业务行为默认配测试。
 - 提交信息：`<type>: <中文一句话>`，type 用 `feat` / `fix` / `refactor` / `docs` / `test` / `chore`。
+  一个独立功能或修复配一次提交（详见文末「Git 提交、推送与回滚」）。
 - **改了 `static/` 下的 js / css，要顺手 bump 引用处的 `?v=` 版本号**（`<script src="/static/chat.js?v=...">`）：
   不 bump 的话浏览器和 Android WebView 会继续吃缓存里的旧文件，用户看不到改动。
   这不是改缓存策略——缓存策略本身别动（见下方"当前不要做的三件事"）。
@@ -297,7 +298,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
   出现 `FAILED_PRECONDITION: User location is not supported` 时，原因是推理请求直连了国内 IP，
   要在 Clash Verge 打开 TUN（虚拟网卡模式，需服务模式），而不是继续加环境变量。
 - `requirements.txt`：edge-tts 升到 7.3.1。
-### 提交与推送
+## Git 提交、推送与回滚
 
-- 用户约定：**只有明确说要推送时才 `git push`**；日常本机改动不要自动同步到 GitHub。
-- 提交前按路径显式 `git add`（见上方「主工作区会被并行会话写入」），不要把别人的在制品和密钥推进去。
+- **一个独立功能或修复就提交一次**：完成单个功能/修复并跑过相关增量测试后及时提交，不要把多个无关功能攒成一大包。
+  判断尺度：提交信息能用 `<type>: <中文一句话>` 讲清楚，不用"和 / 还有"硬凑多件事；这样出问题时可以精确回滚单个功能。
+- **按路径显式 `git add`**：严禁 `git add -A`（见上方「主工作区会被并行会话写入」）。提交前用 `git status` 逐文件核对，确认没有混入别人的在制品、也不要把 `data/`、`downloads/`、安装包、日志或凭据提交进仓库。
+- **只提交，不自动推送**：用户明确说要推送时才 `git push`；日常本机改动不要自动同步到 GitHub。
+- **回滚优先 `git revert`**：已提交的改动用 `git revert <hash>` 做反向提交，避免 `git reset --hard` 丢历史或强推。
+  - 若目标提交改过 `database.py` 表结构，回滚代码前先备份 `aion-chat/data/chat.db`（git 只管代码，不管真实数据）。
+  - 回滚代码后记得用 `重启小家与QQ.bat` 真正换进程；如涉及 `static/` 下 js/css，留意 `?v=` 版本号避免浏览器和 App 吃旧缓存。
