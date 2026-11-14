@@ -340,6 +340,87 @@ class NasSyncTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertIn("凭据", note)
 
+    def test_auth_failure_stops_before_public_endpoint(self):
+        """密码错时不能接着打公网。
+
+        各端点用的是同一份凭据 —— 内网 401 就说明密码不对，
+        再打公网只会在服务端（DDNSTO）那边留下失败记录，攒够就封 IP。
+        """
+        calls = []
+
+        class FakeClient:
+            def __init__(self, base_url, *args, **kwargs):
+                self.base_url = base_url
+                calls.append(base_url)
+
+            def probe(self):
+                return 401
+
+            def ensure_dir(self, path):
+                calls.append("ensure_dir")
+                return True
+
+            def put(self, path, content):
+                calls.append("put")
+                return True
+
+        with patch.object(backup_service, "WebDavClient", FakeClient):
+            ok, detail = backup_service.upload_to_nas(self.bundle, "dir")
+
+        self.assertFalse(ok)
+        self.assertIn("认证被拒", detail)
+        # 只碰了第一个端点（内网），没有走到公网
+        self.assertEqual(len(calls), 1)
+        self.assertIn("192.168.3.162", calls[0])
+
+    def test_network_failure_falls_back_to_public(self):
+        """内网连不上（人在外面）时，才走公网隧道 —— 这是公网兜底唯一合理用途。"""
+        calls = []
+
+        class FakeClient:
+            def __init__(self, base_url, *args, **kwargs):
+                self.base_url = base_url
+                calls.append(base_url)
+
+            def probe(self):
+                return None if "192.168" in self.base_url else 207
+
+            def ensure_dir(self, path):
+                return True
+
+            def put(self, path, content):
+                return True
+
+        with patch.object(backup_service, "WebDavClient", FakeClient):
+            ok, detail = backup_service.upload_to_nas(self.bundle, "dir")
+
+        self.assertTrue(ok, detail)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("192.168.3.162", calls[0])
+        self.assertNotIn("192.168.3.162", calls[1])
+
+    def test_auth_failure_skips_public_prune(self):
+        """远端清理同理：认证被拒就不打公网。"""
+        calls = []
+
+        class FakeClient:
+            def __init__(self, base_url, *args, **kwargs):
+                self.base_url = base_url
+                calls.append(base_url)
+
+            def probe(self):
+                return 401
+
+            def list_files_with_mtime(self, path):
+                return []
+
+        with patch.object(backup_service, "WebDavClient", FakeClient):
+            count, note = backup_service.prune_nas("dir")
+
+        self.assertEqual(count, 0)
+        self.assertIn("认证被拒", note)
+        self.assertEqual(len(calls), 1)
+
     def test_prune_nas_deletes_excess_files(self):
         """远端超过保留份数的要被删掉 —— 否则 NAS 会无限堆积。"""
         now = time.time()
@@ -350,6 +431,9 @@ class NasSyncTests(unittest.TestCase):
         class FakeClient:
             def __init__(self, *args, **kwargs):
                 self.base_url = "http://fake/dav"
+
+            def probe(self):
+                return 207
 
             def ensure_dir(self, path):
                 return True

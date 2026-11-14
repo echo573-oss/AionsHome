@@ -478,6 +478,16 @@ class WebDavClient:
         token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode()
         return "Basic " + token
 
+    def probe(self) -> int | None:
+        """一次轻量认证探测：只发 1 个 PROPFIND，返回 HTTP 状态码。
+
+        用途是**在真正上传前**确认这个端点 + 这份凭据能不能用，
+        这样凭据坏掉时最多只留 1 条失败记录，而不是整串 MKCOL/PROPFIND/PUT。
+        返回 None 表示连不上（网络问题）。
+        """
+        status, _ = self._request("PROPFIND", self.base_url + "/", depth="0", max_bytes=512)
+        return status
+
     def _request(
         self,
         method: str,
@@ -599,7 +609,16 @@ def upload_to_nas(
     凭据优先取显式参数，其次取 Windows 凭据管理器。拿不到就返回失败原因，
     调用方不应因此中断本地备份。
 
-    依次尝试各端点（内网优先），任一成功即返回；全部失败则返回最后一个原因。
+    端点策略（重要）
+    ----------------
+    各端点用的是**同一份凭据**，所以：
+
+    * 内网返回 **401/403**（认证被拒）→ 立刻停止，**不再尝试公网**。
+      换端点解决不了密码问题，而且继续打公网只会在对方那边留下失败记录
+      （DDNSTO 按来源 IP 统计认证失败次数，攒够就封 IP）。
+    * 内网连不上（None）→ 说明人在外面 / NAS 不在本地网段，
+      这时**才**走公网隧道 —— 这是公网兜底唯一合理的用途。
+    * 其他状态码（5xx 等）→ 端点本身有问题，可以换一个端点试试。
     """
     if base_url is None or username is None or password is None:
         cred = load_webdav_credential()
@@ -616,6 +635,18 @@ def upload_to_nas(
     last_error = ""
     for endpoint in _nas_endpoints(base_url):
         client = WebDavClient(endpoint, username, password)
+
+        # 先花 1 个请求确认"这个端点 + 这份凭据"可用
+        status = client.probe()
+        if status in (401, 403):
+            return False, (
+                f"认证被拒（HTTP {status}）：{endpoint} —— "
+                "密码问题不会因换端点而好转，已停止以免在公网留下失败记录"
+            )
+        if status is None:
+            last_error = f"无法连接：{endpoint}"
+            continue
+
         if not client.ensure_dir(remote_dir):
             last_error = f"无法创建远端目录 {remote_dir}（{endpoint}）"
             continue
@@ -648,6 +679,14 @@ def prune_nas(
     last_error = ""
     for endpoint in _nas_endpoints(base_url):
         client = WebDavClient(endpoint, username, password)
+        # 与 upload_to_nas 同样的保护：认证被拒就不再打下一个端点，
+        # 免得凭据坏了还在公网上留下失败记录。
+        status = client.probe()
+        if status in (401, 403):
+            return 0, f"认证被拒（HTTP {status}）：{endpoint}，已跳过远端清理"
+        if status is None:
+            last_error = f"无法连接：{endpoint}"
+            continue
         remote_path = f"{client.base_url}/{remote_dir.strip('/')}"
         if not client.ensure_dir(remote_dir):
             last_error = f"无法访问远端目录 {remote_dir}（{endpoint}）"
