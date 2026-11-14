@@ -705,13 +705,14 @@ async def build_capability_prompt_items(
     if is_capability_enabled("web_search") and _is_web_search_available():
         abilities.append(
             "[WEB_SEARCH:查询内容|选项] — 当用户问今天、最新、价格、新闻、政策、版本、资料核实，或你判断知识库中没有答案需要外部实时信息时使用。"
-            "一次只写一个清晰查询；不要编造搜索结果。系统会搜索网页并把干净结果作为下一条消息发给你，你再根据结果自然回答。"
+            "每次写清晰具体的查询（如有多个独立检索方向可并列写多条，一轮最多 3 条）；不要编造搜索结果。系统会搜索网页并把干净结果作为下一条消息发给你，你再根据结果自然回答。"
             "选项可省略，系统会自己按查询意图判断；需要明确限定时再写："
             "topic=news 或 general 或 finance（内容类型），time_range=day 或 week 或 month 或 year（只看这段时间内发布的），"
             "fresh（强制实时抓取，适合天气、价格、比分这类随时更新的页面），"
             "depth=advanced 或 basic 或 fast 或 ultra-fast（默认已用 advanced，需要极速返回时可用 fast/basic）。"
             "多个选项之间用 | 分隔，例如：[WEB_SEARCH:今天北京天气|fresh]。"
-            "如果用户给的是具体网址并要求你看看网页内容，使用 [WEB_EXTRACT:完整URL]（默认已用 advanced 支持动态渲染，也可加 |depth=basic）。"
+            "如果用户给的是具体网址并要求你查看网页内容（或搜索摘要不够、需要读某个网页正文），使用 [WEB_EXTRACT:完整URL]（默认已用 advanced 支持动态渲染，也可加 |depth=basic 或 |query=关注点）。"
+            "当用户一次发了多个网址时，请为每个网址单独输出一条 [WEB_EXTRACT:完整URL]（一轮最多 3 条），不要只读取第一个。"
             "简单的常识问题，不需要联网搜索。"
         )
 

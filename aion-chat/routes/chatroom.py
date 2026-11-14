@@ -102,8 +102,11 @@ from web_search import (
     WEB_SEARCH_CMD_PATTERN,
     WebCommandStreamFilter,
     clean_web_command_text,
+    extract_followup_web_commands,
+    followup_web_verification_hint,
     format_web_system_message,
     run_web_commands,
+    web_command_keys,
 )
 from location import (
     WEATHER_CMD_PATTERN,
@@ -542,7 +545,7 @@ def _process_voice_attachments(history: list):
 #  群聊工具指令处理
 # ══════════════════════════════════════════════════
 
-async def _chatroom_sys_msg(room_id: str, text: str, _q: asyncio.Queue, after_msg_id: str = None):
+async def _chatroom_sys_msg(room_id: str, text: str, _q: asyncio.Queue | None = None, after_msg_id: str = None):
     """在聊天室中插入系统消息气泡"""
     now = time.time()
     msg_id = f"cm_{time.time_ns()}_sys"
@@ -557,7 +560,8 @@ async def _chatroom_sys_msg(room_id: str, text: str, _q: asyncio.Queue, after_ms
         )
         await db.commit()
     msg = {"id": msg_id, "room_id": room_id, "sender": "system", "content": text, "created_at": now, "attachments": order_atts}
-    await _q.put({"type": "system_msg", "message": msg})
+    if _q is not None:
+        await _q.put({"type": "system_msg", "message": msg})
     await broadcast_synced(manager, {"type": "chatroom_msg_created", "data": msg})
     return msg
 
@@ -1869,7 +1873,15 @@ async def _chatroom_poi_check(room_id: str, sender: str, model_key: str, categor
     print(f"[CHATROOM_POI] {sender} 搜索完成, room={room_id}, categories={searched_cats}")
 
 
-async def _chatroom_web_search(room_id: str, sender: str, model_key: str, payload: dict):
+async def _chatroom_web_search(
+    room_id: str,
+    sender: str,
+    model_key: str,
+    payload: dict,
+    *,
+    remaining_rounds: int = 1,
+    executed_keys: set[tuple[str, str]] | None = None,
+):
     """聊天室版联网搜索：Tavily 搜索/读取网页 → 触发者追加回复到聊天室"""
     from config import load_worldbook, SETTINGS
 
@@ -1878,6 +1890,7 @@ async def _chatroom_web_search(room_id: str, sender: str, model_key: str, payloa
     if not searches and not extracts:
         return
 
+    seen_keys = set(executed_keys or ()) | web_command_keys(searches, extracts)
     try:
         context_items = await run_web_commands(searches, extracts)
         web_context = "\n\n".join(item for item in context_items if item.strip()).strip()
@@ -1924,12 +1937,15 @@ async def _chatroom_web_search(room_id: str, sender: str, model_key: str, payloa
         "请先自行归纳总结搜索结果，只提供与当前问题或分享主题直接相关的关键信息。"
         "请像平时聊天一样自然表达，不要写成搜索报告，不要逐条复述搜索结果，也不要长篇大论。"
         "「简短答案」只是搜索引擎给的线索，不是你要输出的答案；请以来源内容为准，用自己的话和口吻说。"
-        f"除非确实必须继续核实，否则不要再次输出 [WEB_SEARCH:...] 或 [WEB_EXTRACT:...]。"
+        f"{followup_web_verification_hint(remaining_rounds)}"
     )
     messages = prefix_msgs + recent + [{"role": "user", "content": web_prompt}]
 
     full_text = ""
     tts_from_model = True
+    reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
+    follow_searches: list[str] = []
+    follow_extracts: list[str] = []
     with room_log_context(room_id):
         try:
             if sender == "aion":
@@ -1948,23 +1964,41 @@ async def _chatroom_web_search(room_id: str, sender: str, model_key: str, payloa
             full_text = resolution.visible_text
             tts_from_model = resolution.had_partial_text
 
-        if not full_text.strip():
-            return
+        if remaining_rounds > 0:
+            follow_searches, follow_extracts = extract_followup_web_commands(
+                full_text,
+                executed_keys=seen_keys,
+            )
 
-        from schedule import _process_background_reply_commands
-        reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
-        full_text = await _process_background_reply_commands(
-            full_text,
-            target={"type": "chatroom", "room_id": room_id},
-            conv_id=None,
-            sender=sender,
-            ai_msg_id=reply_msg_id,
-        )
+        if full_text.strip():
+            from schedule import _process_background_reply_commands
+            full_text = await _process_background_reply_commands(
+                full_text,
+                target={"type": "chatroom", "room_id": room_id},
+                conv_id=None,
+                sender=sender,
+                ai_msg_id=reply_msg_id,
+            )
     full_text = _normalize_cli_bubble_breaks(_visible_chatroom_text(clean_web_command_text(full_text)), model_key)
-    if not full_text.strip():
-        return
-    await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
+    saved_reply = bool(full_text.strip())
+    if saved_reply:
+        await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
     print(f"[CHATROOM_WEB_SEARCH] {sender} 搜索完成, room={room_id}, searches={len(searches)}, extracts={len(extracts)}")
+
+    if remaining_rounds > 0 and (follow_searches or follow_extracts):
+        await _chatroom_sys_msg(
+            room_id,
+            format_web_system_message(sender_label, follow_searches, follow_extracts),
+            after_msg_id=reply_msg_id if saved_reply else None,
+        )
+        await _chatroom_web_search(
+            room_id,
+            sender,
+            model_key,
+            {"searches": follow_searches, "extracts": follow_extracts},
+            remaining_rounds=remaining_rounds - 1,
+            executed_keys=seen_keys,
+        )
 
 
 async def _chatroom_weather_search(room_id: str, sender: str, model_key: str, cities: list[str]):

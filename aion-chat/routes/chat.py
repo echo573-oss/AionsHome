@@ -155,8 +155,11 @@ from web_search import (
     WEB_SEARCH_CMD_PATTERN,
     WebCommandStreamFilter,
     clean_web_command_text,
+    extract_followup_web_commands,
+    followup_web_verification_hint,
     format_web_system_message,
     run_web_commands,
+    web_command_keys,
 )
 from location import (
     WEATHER_CMD_PATTERN,
@@ -3508,10 +3511,19 @@ async def _web_search_sys_msg(
     await manager.broadcast({"type": "msg_created", "data": msg})
 
 
-async def perform_web_search_check(conv_id: str, model_key: str, searches: list[str], extracts: list[str]):
+async def perform_web_search_check(
+    conv_id: str,
+    model_key: str,
+    searches: list[str],
+    extracts: list[str],
+    *,
+    remaining_rounds: int = 1,
+    executed_keys: set[tuple[str, str]] | None = None,
+):
     if not searches and not extracts:
         return
 
+    seen_keys = set(executed_keys or ()) | web_command_keys(searches, extracts)
     try:
         context_items = await run_web_commands(searches, extracts)
         web_context = "\n\n".join(item for item in context_items if item.strip()).strip()
@@ -3563,7 +3575,7 @@ async def perform_web_search_check(conv_id: str, model_key: str, searches: list[
         "请先自行归纳总结搜索结果，只提供与当前问题或分享主题直接相关的关键信息。"
         "请像平时聊天一样自然表达，不要写成搜索报告，不要逐条复述搜索结果，也不要长篇大论。"
         "「简短答案」只是搜索引擎给的线索，不是你要输出的答案；请以来源内容为准，用自己的话和口吻说。"
-        f"除非确实必须继续核实，否则不要再次输出 [WEB_SEARCH:...] 或 [WEB_EXTRACT:...]。"
+        f"{followup_web_verification_hint(remaining_rounds)}"
     )
     messages = prefix + recent + [{"role": "user", "content": web_prompt}]
 
@@ -3592,39 +3604,70 @@ async def perform_web_search_check(conv_id: str, model_key: str, searches: list[
         resolution = resolve_stream_failure(full_text, e, "联网搜索完成但回复生成失败")
         full_text = resolution.visible_text
 
-    if not full_text.strip():
-        return
-
-    from schedule import _process_background_reply_commands
-    full_text = await _process_background_reply_commands(
-        full_text,
-        target={"type": "private"},
-        conv_id=conv_id,
-        sender="aion",
-        ai_msg_id=msg_id,
+    follow_searches, follow_extracts = (
+        extract_followup_web_commands(full_text, executed_keys=seen_keys)
+        if remaining_rounds > 0
+        else ([], [])
     )
-    full_text = _visible_ai_text(clean_web_command_text(full_text))
 
-    now = time.time()
-    reply_atts = await with_band_vibration_attachment(msg_id, [])
-    att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", full_text, now, att_json),
+    if full_text.strip():
+        from schedule import _process_background_reply_commands
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "private"},
+            conv_id=conv_id,
+            sender="aion",
+            ai_msg_id=msg_id,
         )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-        await db.commit()
+        full_text = _visible_ai_text(clean_web_command_text(full_text))
 
-    ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now, "attachments": reply_atts}
-    await manager.broadcast({"type": "msg_created", "data": ai_msg})
-    if web_tts:
-        try:
-            await web_tts.flush()
-        except Exception:
-            pass
-    await export_conversation(conv_id)
+    saved_reply = bool(full_text.strip())
+    if saved_reply:
+        now = time.time()
+        reply_atts = await with_band_vibration_attachment(msg_id, [])
+        att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
+        async with get_db() as db:
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
+                (msg_id, conv_id, "assistant", full_text, now, att_json),
+            )
+            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+            await db.commit()
+
+        ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now, "attachments": reply_atts}
+        await manager.broadcast({"type": "msg_created", "data": ai_msg})
+        if web_tts:
+            try:
+                await web_tts.flush()
+            except Exception:
+                pass
+        await export_conversation(conv_id)
+
     print(f"[WEB_SEARCH] 搜索完成，已自动追加回复: searches={len(searches)}, extracts={len(extracts)}")
+
+    if remaining_rounds > 0 and (follow_searches or follow_extracts):
+        follow_data = {
+            "type": "web_search",
+            "conv_id": conv_id,
+            "searches": follow_searches,
+            "extracts": follow_extracts,
+            "msg_id": msg_id if saved_reply else None,
+        }
+        await manager.broadcast({"type": "web_search", "data": follow_data})
+        await _web_search_sys_msg(
+            conv_id,
+            follow_searches,
+            follow_extracts,
+            after_msg_id=msg_id if saved_reply else None,
+        )
+        await perform_web_search_check(
+            conv_id,
+            model_key,
+            follow_searches,
+            follow_extracts,
+            remaining_rounds=remaining_rounds - 1,
+            executed_keys=seen_keys,
+        )
 
 
 async def _weather_sys_msg(conv_id: str, cities: list[str], *, after_msg_id: str | None = None):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from typing import Any
@@ -27,6 +28,10 @@ _WEB_CMD_START_RE = re.compile(
 )
 _MAX_QUERIES = 3
 _MAX_EXTRACT_URLS = 3
+_SEARCH_MAX_CHARS_PER_ITEM = 1000
+_EXTRACT_SINGLE_MAX_CHARS = 12000
+_EXTRACT_TOTAL_BUDGET_CHARS = 18000
+_EXTRACT_MIN_CHARS_PER_ITEM = 5000
 # Tavily 支持的取值，模型给的非法值一律忽略。
 _TAVILY_TOPICS = {"general", "news", "finance"}
 _TAVILY_TIME_RANGES = {"day", "week", "month", "year"}
@@ -89,7 +94,7 @@ def parse_web_extract_command(raw: str) -> tuple[str, dict[str, Any]]:
     if not text:
         return "", {}
     parts = [part.strip() for part in WEB_SEARCH_OPTION_SEPARATOR.split(text)]
-    url = parts[0]
+    url = parts[0].strip().strip("<>").strip()
     options: dict[str, Any] = {}
     for option in parts[1:]:
         if not option:
@@ -110,6 +115,93 @@ def clean_web_command_text(text: str) -> str:
     cleaned = WEB_SEARCH_CMD_PATTERN.sub("", text or "")
     cleaned = WEB_EXTRACT_CMD_PATTERN.sub("", cleaned)
     return cleaned.strip()
+
+
+def _command_dedupe_key(kind: str, target: str, options: dict[str, Any]) -> tuple[str, str]:
+    normalized = target.casefold() if kind == "search" else target
+    opts = tuple(sorted((k, str(v)) for k, v in options.items()))
+    return kind, f"{normalized}|{opts}"
+
+
+def web_command_keys(searches: list[str], extracts: list[str]) -> set[tuple[str, str]]:
+    """计算一组搜索/网页读取指令的规范化去重键。"""
+    keys: set[tuple[str, str]] = set()
+    for raw in searches:
+        query, options = parse_web_search_command(str(raw or ""))
+        if query:
+            keys.add(_command_dedupe_key("search", query, options))
+    for raw in extracts:
+        url, options = parse_web_extract_command(str(raw or ""))
+        if url:
+            keys.add(_command_dedupe_key("extract", url, options))
+    return keys
+
+
+def _collect_unique_commands(
+    raw_items: list[str],
+    *,
+    kind: str,
+    seen: set[tuple[str, str]] | None = None,
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """按类型解析、去重并截断一组联网指令，返回 `(原始文本, 目标, 选项)`。"""
+    specs = {
+        "search": (parse_web_search_command, _MAX_QUERIES),
+        "extract": (parse_web_extract_command, _MAX_EXTRACT_URLS),
+    }
+    parser, limit = specs[kind]
+    tracked = seen if seen is not None else set()
+    collected: list[tuple[str, str, dict[str, Any]]] = []
+    for raw in raw_items:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        target, options = parser(text)
+        if not target:
+            continue
+        key = _command_dedupe_key(kind, target, options)
+        if key in tracked:
+            continue
+        tracked.add(key)
+        collected.append((text, target, options))
+        if len(collected) >= limit:
+            break
+    return collected
+
+
+def extract_followup_web_commands(
+    text: str,
+    *,
+    executed_keys: set[tuple[str, str]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """从后续回复中提取尚未执行过的联网搜索或网页读取指令。"""
+    seen = set(executed_keys or ())
+    searches = [
+        raw
+        for raw, _, _ in _collect_unique_commands(
+            WEB_SEARCH_CMD_PATTERN.findall(text or ""),
+            kind="search",
+            seen=seen,
+        )
+    ]
+    extracts = [
+        raw
+        for raw, _, _ in _collect_unique_commands(
+            WEB_EXTRACT_CMD_PATTERN.findall(text or ""),
+            kind="extract",
+            seen=seen,
+        )
+    ]
+    return searches, extracts
+
+
+def followup_web_verification_hint(remaining_rounds: int) -> str:
+    """根据剩余追查轮数生成联网结果回灌时的二次指令约束。"""
+    if remaining_rounds > 0:
+        return (
+            "如果以上结果已足以回答，请不要再输出 [WEB_SEARCH:...] 或 [WEB_EXTRACT:...]。"
+            "只有当确实还有关键网页正文未读取、或必须继续核实时，才可再输出一次指令补充读取。"
+        )
+    return "本轮请直接根据以上结果回答，不要再输出 [WEB_SEARCH:...] 或 [WEB_EXTRACT:...]。"
 
 
 def format_tavily_context(payload: dict, *, kind: str = "search", max_chars_per_item: int = 700) -> str:
@@ -147,12 +239,28 @@ def format_tavily_context(payload: dict, *, kind: str = "search", max_chars_per_
         if date:
             lines.append(f"发布时间：{date}")
         if snippet:
-            lines.append(f"内容：{_truncate(snippet, max_chars_per_item)}")
+            truncated = _truncate(snippet, max_chars_per_item)
+            if kind == "extract" and len(snippet) > max_chars_per_item:
+                lines.append(f"内容：{truncated}\n（网页正文共 {len(snippet)} 字符，已截取前 {max_chars_per_item} 字符）")
+            else:
+                lines.append(f"内容：{truncated}")
 
     failed = payload.get("failed_results")
     if isinstance(failed, list) and failed:
         lines.append("")
         lines.append(f"未成功读取：{len(failed)} 个来源")
+        for item in failed[:5]:
+            if isinstance(item, dict):
+                f_url = _clean_text(item.get("url"))
+                f_err = _clean_text(item.get("error") or item.get("reason") or item.get("detail"))
+                if f_url and f_err:
+                    lines.append(f"- {f_url}（{f_err}）")
+                elif f_url:
+                    lines.append(f"- {f_url}")
+                elif f_err:
+                    lines.append(f"- {f_err}")
+            elif item:
+                lines.append(f"- {_clean_text(item)}")
 
     usage = payload.get("usage")
     if isinstance(usage, dict) and usage.get("credits") is not None:
@@ -248,24 +356,75 @@ async def tavily_extract(
         return await _post_tavily(TAVILY_EXTRACT_URL, key, retry, timeout=timeout + 5)
 
 
+def _extract_char_limit(url_count: int) -> int:
+    if url_count <= 1:
+        return _EXTRACT_SINGLE_MAX_CHARS
+    return min(
+        _EXTRACT_SINGLE_MAX_CHARS,
+        max(_EXTRACT_MIN_CHARS_PER_ITEM, _EXTRACT_TOTAL_BUDGET_CHARS // url_count),
+    )
+
+
+def _prepare_web_tasks(
+    searches: list[str],
+    extracts: list[str],
+) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, dict[str, Any]]]]:
+    search_tasks = [
+        (query, options)
+        for _, query, options in _collect_unique_commands(searches, kind="search")
+    ]
+    extract_tasks = [
+        (url, options)
+        for _, url, options in _collect_unique_commands(extracts, kind="extract")
+    ]
+    return search_tasks, extract_tasks
+
+
 async def run_web_commands(searches: list[str], extracts: list[str]) -> list[str]:
-    contexts: list[str] = []
-    for raw in [item.strip() for item in searches if item.strip()][:_MAX_QUERIES]:
-        query, options = parse_web_search_command(raw)
-        if not query:
-            continue
+    search_tasks, extract_tasks = _prepare_web_tasks(searches, extracts)
+    if not search_tasks and not extract_tasks:
+        return []
+
+    extract_max_chars = _extract_char_limit(len(extract_tasks))
+
+    async def _run_search(query: str, options: dict[str, Any]) -> str:
         payload = await tavily_search(query, options=options)
-        contexts.append(format_tavily_context(payload, kind="search"))
-    for raw in [item.strip() for item in extracts if item.strip()][:_MAX_EXTRACT_URLS]:
-        url, options = parse_web_extract_command(raw)
-        if not url:
-            continue
+        return format_tavily_context(payload, kind="search", max_chars_per_item=_SEARCH_MAX_CHARS_PER_ITEM)
+
+    async def _run_extract(url: str, options: dict[str, Any]) -> str:
         payload = await tavily_extract(
             url,
             query=options.get("query", ""),
             extract_depth=options.get("extract_depth", "advanced"),
         )
-        contexts.append(format_tavily_context(payload, kind="extract", max_chars_per_item=1200))
+        return format_tavily_context(payload, kind="extract", max_chars_per_item=extract_max_chars)
+
+    specs: list[tuple[str, str]] = (
+        [("search", query) for query, _ in search_tasks]
+        + [("extract", url) for url, _ in extract_tasks]
+    )
+    coros = (
+        [_run_search(query, options) for query, options in search_tasks]
+        + [_run_extract(url, options) for url, options in extract_tasks]
+    )
+    outcomes = await asyncio.gather(*coros, return_exceptions=True)
+
+    contexts: list[str] = []
+    errors: list[BaseException] = []
+    success_count = 0
+    for (kind, target), outcome in zip(specs, outcomes):
+        if isinstance(outcome, BaseException):
+            errors.append(outcome)
+            if kind == "search":
+                contexts.append(f"【联网搜索结果】\n查询：{target}\n搜索失败：{outcome}")
+            else:
+                contexts.append(f"【网页读取结果】\nURL：{target}\n读取失败：{outcome}")
+        else:
+            success_count += 1
+            contexts.append(outcome)
+
+    if success_count == 0 and errors:
+        raise errors[0]
     return contexts
 
 

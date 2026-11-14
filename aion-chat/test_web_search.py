@@ -7,11 +7,13 @@ from web_search import (
     WEB_SEARCH_CMD_PATTERN,
     WebCommandStreamFilter,
     clean_web_command_text,
+    extract_followup_web_commands,
     format_tavily_context,
     format_web_system_message,
     parse_web_extract_command,
     parse_web_search_command,
     run_web_commands,
+    web_command_keys,
 )
 
 
@@ -255,6 +257,107 @@ class TavilyContextFormattingTests(unittest.TestCase):
         self.assertIn("发布时间：2026-07-01", text)
         self.assertNotIn("raw page content", text)
         self.assertLess(len(text), 900)
+
+    def test_format_extract_context_lists_failed_urls_and_truncation_note(self):
+        payload = {
+            "results": [
+                {
+                    "title": "Long Article",
+                    "url": "https://example.com/article",
+                    "raw_content": "Body paragraph " * 400,
+                }
+            ],
+            "failed_results": [
+                {"url": "https://example.com/blocked", "error": "HTTP 403 Forbidden"}
+            ],
+        }
+
+        text = format_tavily_context(payload, kind="extract", max_chars_per_item=1500)
+
+        self.assertIn("【网页读取结果】", text)
+        self.assertIn("网页正文共", text)
+        self.assertIn("已截取前 1500 字符", text)
+        self.assertIn("https://example.com/blocked（HTTP 403 Forbidden）", text)
+
+
+class TavilyExtractBudgetAndFollowupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_single_extract_preserves_content_beyond_1200_chars(self):
+        long_body = "A" * 5000 + "TAIL_MARKER"
+
+        async def fake_post(url, key, payload, *, timeout):
+            return {"results": [{"url": payload["urls"][0], "raw_content": long_body}]}
+
+        with patch("web_search.tavily_api_key", return_value="tvly-test"), \
+             patch("web_search._post_tavily", new=fake_post):
+            contexts = await run_web_commands([], ["https://example.com/report"])
+
+        self.assertEqual(len(contexts), 1)
+        self.assertIn("TAIL_MARKER", contexts[0])
+        self.assertNotIn("已截取前", contexts[0])
+
+    async def test_multiple_extracts_dedupe_scale_budget_and_keep_partial_successes(self):
+        called_urls = []
+
+        async def fake_post(url, key, payload, *, timeout):
+            target = payload["urls"][0]
+            called_urls.append(target)
+            if target.endswith("/fail"):
+                raise TavilyError("Tavily 请求失败 [504]: timeout")
+            return {"results": [{"url": target, "raw_content": target + ":" + ("X" * 7000)}]}
+
+        with patch("web_search.tavily_api_key", return_value="tvly-test"), \
+             patch("web_search._post_tavily", new=fake_post):
+            contexts = await run_web_commands(
+                [],
+                [
+                    "https://example.com/one",
+                    "https://example.com/one",
+                    "https://example.com/fail",
+                    "https://example.com/three",
+                ],
+            )
+
+        self.assertEqual(
+            called_urls,
+            ["https://example.com/one", "https://example.com/fail", "https://example.com/three"],
+        )
+        self.assertEqual(len(contexts), 3)
+        self.assertIn("已截取前 6000 字符", contexts[0])
+        self.assertIn("读取失败", contexts[1])
+        self.assertIn("https://example.com/fail", contexts[1])
+        self.assertIn("已截取前 6000 字符", contexts[2])
+
+    def test_extract_followup_web_commands_filters_already_executed_items(self):
+        seen = web_command_keys(["OpenAI incident"], ["https://example.com/one"])
+        reply = (
+            "我补看另外两篇。"
+            "[WEB_SEARCH:OpenAI incident]"
+            "[WEB_SEARCH:OpenAI Hugging Face incident]"
+            "[WEB_EXTRACT:<https://example.com/one>]"
+            "[WEB_EXTRACT:https://example.com/two]"
+            "[WEB_EXTRACT:https://example.com/three]"
+        )
+
+        searches, extracts = extract_followup_web_commands(reply, executed_keys=seen)
+
+        self.assertEqual(searches, ["OpenAI Hugging Face incident"])
+        self.assertEqual(
+            extracts,
+            ["https://example.com/two", "https://example.com/three"],
+        )
+
+    async def test_capability_prompt_mentions_multiple_web_extract_commands(self):
+        import capabilities
+
+        with patch.object(capabilities, "is_capability_enabled", side_effect=lambda k: k == "web_search"), \
+             patch.object(capabilities, "_is_web_search_available", return_value=True), \
+             patch.object(capabilities, "proactive_ability_text", return_value=""), \
+             patch.object(capabilities, "autonomy_prompt_text", return_value=""):
+            items = await capabilities.build_capability_prompt_items("知")
+
+        joined = "\n".join(items)
+        self.assertIn("[WEB_EXTRACT:完整URL]", joined)
+        self.assertIn("一轮最多 3 条", joined)
 
 
 if __name__ == "__main__":
