@@ -29,6 +29,7 @@ ACTION_IDS = (
     "home_dynamics",
     "memory_browse",
     "diary_browse",
+    "river_browse",
     "album_browse",
     "web_roam",
     "xhs_roam",
@@ -40,6 +41,16 @@ ACTION_IDS = (
     "wish_pool",
 )
 DEFAULT_OFF_ACTIONS = {"album_browse", "board_check", "board_visit", "billiards_play"}
+ACTOR_ONLY_ACTIONS: dict[str, tuple[str, ...]] = {
+    "river_browse": ("aion",),
+}
+
+
+def action_allowed_for_actor(action: str, actor: str | None) -> bool:
+    allowed = ACTOR_ONLY_ACTIONS.get(action)
+    if not allowed or not actor:
+        return True
+    return actor in allowed
 
 _AUTONOMY_WAKE_ACTOR = ContextVar("autonomy_wake_actor", default="")
 
@@ -79,8 +90,11 @@ def _clamp_minutes(value: Any, fallback: int) -> int:
     return max(MIN_INTERVAL_MINUTES, min(MAX_INTERVAL_MINUTES, minutes))
 
 
-def _default_actions() -> dict[str, bool]:
-    return {key: key not in DEFAULT_OFF_ACTIONS for key in ACTION_IDS}
+def _default_actions(actor: str | None = None) -> dict[str, bool]:
+    return {
+        key: (key not in DEFAULT_OFF_ACTIONS) and action_allowed_for_actor(key, actor)
+        for key in ACTION_IDS
+    }
 
 
 async def ensure_autonomy_tables(db) -> None:
@@ -134,8 +148,8 @@ async def ensure_autonomy_tables(db) -> None:
         "ON autonomy_state_packets(status, wake_at)"
     )
     now = time.time()
-    defaults = json.dumps(_default_actions(), ensure_ascii=False)
     for actor in ACTOR_IDS:
+        defaults = json.dumps(_default_actions(actor), ensure_ascii=False)
         await db.execute(
             "INSERT OR IGNORE INTO autonomy_actor_configs "
             "(actor_id,enabled,min_interval_minutes,max_interval_minutes,actions_json,created_at,updated_at) "
@@ -145,12 +159,15 @@ async def ensure_autonomy_tables(db) -> None:
     await db.commit()
 
 
-def _decode_actions(raw: str | None) -> dict[str, bool]:
+def _decode_actions(raw: str | None, actor: str | None = None) -> dict[str, bool]:
     try:
         stored = json.loads(raw or "{}")
     except (TypeError, json.JSONDecodeError):
         stored = {}
-    return {key: bool(stored.get(key, key not in DEFAULT_OFF_ACTIONS)) for key in ACTION_IDS}
+    return {
+        key: bool(stored.get(key, key not in DEFAULT_OFF_ACTIONS)) and action_allowed_for_actor(key, actor)
+        for key in ACTION_IDS
+    }
 
 
 def _config_from_row(row) -> dict:
@@ -160,7 +177,7 @@ def _config_from_row(row) -> dict:
         "min_interval_minutes": int(row["min_interval_minutes"]),
         "max_interval_minutes": int(row["max_interval_minutes"]),
         "relationship_started_on": row["relationship_started_on"] or None,
-        "actions": _decode_actions(row["actions_json"]),
+        "actions": _decode_actions(row["actions_json"], row["actor_id"]),
         "timer_started_at": float(row["timer_started_at"]) if row["timer_started_at"] is not None else None,
         "next_wake_at": float(row["next_wake_at"]) if row["next_wake_at"] is not None else None,
         "updated_at": float(row["updated_at"]),
@@ -216,7 +233,7 @@ async def update_actor_config(
         if isinstance(actions, dict):
             for key in ACTION_IDS:
                 if key in actions:
-                    next_actions[key] = bool(actions[key])
+                    next_actions[key] = bool(actions[key]) and action_allowed_for_actor(key, actor)
         now = time.time()
         timer_started_at = current.get("timer_started_at")
         next_wake_at = current.get("next_wake_at")

@@ -36,3 +36,79 @@ def extract_json_object(
 ) -> dict[str, Any] | None:
     data = extract_json_value(raw, expected_type=dict, predicate=predicate)
     return data if isinstance(data, dict) else None
+
+
+def _find_unescaped_quote_pos(candidate: str, exc: json.JSONDecodeError) -> int:
+    """Locate an unescaped inner double quote from a JSONDecodeError position."""
+    if exc.msg == "Expecting ',' delimiter":
+        if exc.pos < len(candidate) and candidate[exc.pos] == '"':
+            return exc.pos
+        if exc.pos > 0 and candidate[exc.pos - 1] == '"':
+            return exc.pos - 1
+    elif exc.msg in {
+        "Expecting property name enclosed in double quotes",
+        "Expecting value",
+    }:
+        cursor = exc.pos - 1
+        while cursor >= 0 and candidate[cursor].isspace():
+            cursor -= 1
+        if cursor >= 0 and candidate[cursor] == ",":
+            cursor -= 1
+            while cursor >= 0 and candidate[cursor].isspace():
+                cursor -= 1
+            if cursor >= 0 and candidate[cursor] == '"':
+                return cursor
+    return -1
+
+
+def repair_unescaped_json_quotes(
+    candidate: str,
+    *,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    max_repairs: int = 32,
+) -> dict[str, Any] | None:
+    """Limited repair for model JSON strings that leave inner double quotes unescaped."""
+    repaired = candidate
+    for _ in range(max_repairs + 1):
+        try:
+            data = json.loads(repaired, strict=False)
+            if not isinstance(data, dict):
+                return None
+            if predicate is not None and not predicate(data):
+                return None
+            return data
+        except json.JSONDecodeError as exc:
+            quote_pos = _find_unescaped_quote_pos(repaired, exc)
+            if quote_pos < 0:
+                return None
+            repaired = repaired[:quote_pos] + "\\" + repaired[quote_pos:]
+    return None
+
+
+def extract_json_object_with_repair(
+    raw: str,
+    *,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    max_repairs: int = 32,
+) -> dict[str, Any] | None:
+    """Extract a matching JSON object from model output, repairing unescaped inner quotes if needed."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    data = extract_json_object(text, predicate=predicate)
+    if data is not None:
+        return data
+    final_brace = text.rfind("}")
+    if final_brace < 0:
+        return None
+    for start, char in enumerate(text[:final_brace]):
+        if char != "{":
+            continue
+        data = repair_unescaped_json_quotes(
+            text[start:final_brace + 1],
+            predicate=predicate,
+            max_repairs=max_repairs,
+        )
+        if data is not None:
+            return data
+    return None

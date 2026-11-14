@@ -5908,7 +5908,7 @@ function onWhisperModeChange() {
 // ── 子页面 iframe 浮层逻辑 ──
 let currentSubPage = null;
 window.getCurrentConversationId = function() { return currentConvId || ''; };
-const _subPageNames = {'/':'主页','/settings':'设置','/memory':'记忆库','/diary':'日记本','/worldbook':'世界书','/schedule':'日程','/camera':'摄像头','/monitor-logs':'监控日志','/location':'定位','/heart-whispers':'心语','/wishes':'许愿池','/playground':'娱乐室','/playground/explore':'去外面逛逛','/billiards':'台球室','/spicy-board':'棋盘室','/reading':'共读室','/reading-classic':'陪伴阅读'};
+const _subPageNames = {'/':'主页','/settings':'设置','/memory':'记忆库','/diary':'日记本','/river':'河','/worldbook':'世界书','/schedule':'日程','/camera':'摄像头','/monitor-logs':'监控日志','/location':'定位','/heart-whispers':'心语','/wishes':'许愿池','/playground':'娱乐室','/playground/explore':'去外面逛逛','/billiards':'台球室','/spicy-board':'棋盘室','/reading':'共读室','/reading-classic':'陪伴阅读'};
 function parseSubPageColor(value) {
   if (!value || value === 'transparent') return null;
   const hexMatch = value.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);

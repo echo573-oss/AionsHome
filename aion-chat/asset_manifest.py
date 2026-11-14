@@ -59,6 +59,7 @@ _DOCUMENT_ROUTES = {
     "/heart-whispers": "heart-whispers.html",
     "/moments": "moments.html",
     "/diary": "diary.html",
+    "/river": "river.html",
     "/activity-logs": "activity-logs.html",
     "/family-dynamics": "family-dynamics.html",
     "/reading-classic": "reading.html",

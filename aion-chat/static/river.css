@@ -88,7 +88,33 @@ body[data-theme="dark"] .river-landscape { background:linear-gradient(180deg,#25
 .river-sources h4 { margin:13px 0 8px; font:600 11px system-ui,sans-serif; }
 .river-sources p { font:11px/1.8 system-ui,sans-serif; margin-top:16px; color:var(--rv-faint); }
 .river-source-line,.river-memory-line { display:block; width:100%; padding:12px; background:var(--rv-sidebar); border:1px solid var(--rv-line); border-radius:7px; margin:7px 0; font:12px/1.7 system-ui,sans-serif; overflow-wrap:anywhere; }
+.river-source-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.river-source-meta { color:var(--rv-faint); font-size:11px; }
+.river-source-snippet { margin-top:4px; color:var(--rv-muted); font-size:12px; line-height:1.6; }
+.river-source-link { display:inline-block; color:var(--rv-accent); text-decoration:none; font:11px system-ui,sans-serif; padding:2px 8px; border:1px solid var(--rv-line); border-radius:5px; background:var(--rv-paper); flex:none; }
+.river-source-link:hover { background:var(--rv-accent-soft); }
 .river-memory-line small { display:block; color:var(--rv-faint); margin-bottom:4px; }
+.river-origin-badge { display:inline-block; padding:1px 6px; border-radius:4px; background:var(--rv-accent-soft); color:var(--rv-accent); font:10px system-ui,sans-serif; margin-left:6px; vertical-align:middle; }
+.river-link-button { text-decoration:none; display:inline-flex; align-items:center; }
+.river-digest-modal { max-width:580px; }
+.river-digest-card { background:var(--rv-sidebar); border:1px solid var(--rv-line); border-radius:10px; padding:14px 16px; }
+.river-digest-switch { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; cursor:pointer; }
+.river-digest-switch strong { display:block; font:600 13px/1.5 system-ui,sans-serif; color:var(--rv-ink); }
+.river-digest-switch small { display:block; margin-top:4px; font:11px/1.6 system-ui,sans-serif; color:var(--rv-muted); }
+.river-digest-switch input { width:18px; height:18px; margin-top:2px; flex:none; accent-color:var(--rv-accent); }
+.river-digest-stats { margin-top:12px; padding-top:10px; border-top:1px solid var(--rv-line); font:11px/1.7 system-ui,sans-serif; color:var(--rv-muted); }
+.river-digest-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:16px 0 8px; }
+.river-digest-history { margin-top:14px; border-top:1px solid var(--rv-line); padding-top:14px; }
+.river-digest-history h3 { font:600 12px system-ui,sans-serif; color:var(--rv-muted); margin:0 0 10px; letter-spacing:.06em; }
+.river-digest-run { padding:11px 12px; border:1px solid var(--rv-line); background:var(--rv-sidebar); border-radius:8px; margin-bottom:8px; font:12px/1.6 system-ui,sans-serif; }
+.river-digest-run-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.river-digest-run-head time { font-size:11px; color:var(--rv-faint); }
+.river-digest-badge { display:inline-block; padding:2px 7px; border-radius:4px; font-size:10px; font-weight:600; background:var(--rv-paper); border:1px solid var(--rv-line); color:var(--rv-muted); }
+.river-digest-badge.written,.river-digest-badge.reflection_added { background:var(--rv-accent-soft); color:var(--rv-accent); border-color:transparent; }
+.river-digest-badge.error { color:#b05c50; border-color:#b05c5044; }
+.river-digest-run p { margin:5px 0 0; color:var(--rv-ink); font-size:12px; }
+.river-digest-run-link { margin-top:6px; padding:0; border:0; background:transparent; color:var(--rv-accent); font:12px system-ui,sans-serif; text-decoration:underline; }
+.river-digest-empty { color:var(--rv-faint); font:12px/1.7 system-ui,sans-serif; margin:4px 0; }
 .river-footer { margin-top:24px; color:var(--rv-faint); text-align:center; font:10px system-ui,sans-serif; letter-spacing:.08em; }
 .river-overlay { position:fixed; inset:0; display:flex; justify-content:center; align-items:center; z-index:220; padding:22px; background:#0b100ec2; backdrop-filter:blur(9px); }
 .river-overlay[hidden] { display:none; }
@@ -147,6 +173,7 @@ body[data-theme="dark"] .river-landscape { background:linear-gradient(180deg,#25
 @media(max-width:410px){
   .river-brand { display:none; }
   .river-switch { margin-right:auto; }
+  .river-top-actions button { padding:7px 9px; font-size:11px!important; }
   .river-form-row { grid-template-columns:1fr; gap:10px; }
 }
 @media(prefers-reduced-motion:reduce){.river-toast,.river-solid-button,.river-light-button,.river-outline-button{transition:none}}

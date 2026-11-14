@@ -12,6 +12,7 @@ from autonomy_niches import (
 )
 from autonomy_state import (
     ACTOR_IDS,
+    ACTOR_ONLY_ACTIONS,
     autonomy_status_payload,
     get_actor_config,
     update_actor_config,
@@ -49,7 +50,11 @@ def _actor(value: str) -> str:
 async def read_autonomy_status():
     payload = await autonomy_status_payload()
     payload["actions"] = [
-        {"key": key, "label": label}
+        {
+            "key": key,
+            "label": label,
+            **({"actors": list(ACTOR_ONLY_ACTIONS[key])} if key in ACTOR_ONLY_ACTIONS else {}),
+        }
         for key, label in ACTION_DEFS.items()
     ]
     return payload

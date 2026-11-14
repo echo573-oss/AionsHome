@@ -161,6 +161,20 @@ class AutonomyStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cam_check", autonomy_state.ACTION_IDS)
         self.assertNotIn("cam_check", config["actions"])
 
+    async def test_river_browse_is_aion_only_and_defaults_on_for_aion(self):
+        aion = await autonomy_state.get_actor_config("aion", db=self.db)
+        connor = await autonomy_state.get_actor_config("connor", db=self.db)
+        self.assertTrue(aion["actions"]["river_browse"])
+        self.assertFalse(connor["actions"]["river_browse"])
+
+        await autonomy_state.update_actor_config("connor", actions={"river_browse": True}, db=self.db)
+        connor_after = await autonomy_state.get_actor_config("connor", db=self.db)
+        self.assertFalse(connor_after["actions"]["river_browse"])
+
+        await autonomy_state.update_actor_config("aion", actions={"river_browse": False}, db=self.db)
+        aion_after = await autonomy_state.get_actor_config("aion", db=self.db)
+        self.assertFalse(aion_after["actions"]["river_browse"])
+
     async def test_valid_state_block_is_removed_and_decoded(self):
         raw = '正文\n<autonomy_state>{"state":"惦记着锅","facts":["锅还在蒸"],"next":{"after_minutes":30}}</autonomy_state>'
 

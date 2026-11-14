@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 from typing import Literal
+from urllib.parse import quote
 
 import aiosqlite
 from fastapi import APIRouter, HTTPException, Query
@@ -48,6 +49,50 @@ class RestoreWrite(BaseModel):
     expected_version: int = Field(ge=1)
 
 
+class ContinueRecentRequest(BaseModel):
+    days: int = Field(default=3, ge=1, le=14)
+
+
+async def ensure_river_tables(db):
+    """在指定数据库连接上确保《河》主表和修订历史表存在。"""
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS river_chapters (
+            id TEXT PRIMARY KEY,
+            source_key TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            subtitle TEXT NOT NULL DEFAULT '',
+            period_label TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            reflection TEXT NOT NULL DEFAULT '',
+            source_refs TEXT NOT NULL DEFAULT '[]',
+            memory_ids TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'draft',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+    await db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_river_source_key
+        ON river_chapters(source_key) WHERE source_key <> ''
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS river_revisions (
+            chapter_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            snapshot TEXT NOT NULL,
+            saved_at REAL NOT NULL,
+            PRIMARY KEY (chapter_id, version),
+            FOREIGN KEY (chapter_id) REFERENCES river_chapters(id) ON DELETE CASCADE
+        )
+    """)
+    await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_river_chapters_order
+        ON river_chapters(sort_order, created_at)
+    """)
+
+
 async def _ensure_schema():
     global _schema_ready
     if _schema_ready:
@@ -56,42 +101,7 @@ async def _ensure_schema():
         if _schema_ready:
             return
         async with get_db() as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS river_chapters (
-                    id TEXT PRIMARY KEY,
-                    source_key TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL,
-                    subtitle TEXT NOT NULL DEFAULT '',
-                    period_label TEXT NOT NULL DEFAULT '',
-                    content TEXT NOT NULL,
-                    reflection TEXT NOT NULL DEFAULT '',
-                    source_refs TEXT NOT NULL DEFAULT '[]',
-                    memory_ids TEXT NOT NULL DEFAULT '[]',
-                    status TEXT NOT NULL DEFAULT 'draft',
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL,
-                    version INTEGER NOT NULL DEFAULT 1
-                )
-            """)
-            await db.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_river_source_key
-                ON river_chapters(source_key) WHERE source_key <> ''
-            """)
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS river_revisions (
-                    chapter_id TEXT NOT NULL,
-                    version INTEGER NOT NULL,
-                    snapshot TEXT NOT NULL,
-                    saved_at REAL NOT NULL,
-                    PRIMARY KEY (chapter_id, version),
-                    FOREIGN KEY (chapter_id) REFERENCES river_chapters(id) ON DELETE CASCADE
-                )
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_river_chapters_order
-                ON river_chapters(sort_order, created_at)
-            """)
+            await ensure_river_tables(db)
             await db.commit()
         _schema_ready = True
 
@@ -149,6 +159,144 @@ async def _linked_memories(db, ids):
     )).fetchall()
     by_id = {row["id"]: dict(row) for row in rows}
     return [by_id.get(mid, {"id": mid, "missing": True}) for mid in ids]
+
+
+async def _table_exists(db, table_name: str) -> bool:
+    row = await (await db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)
+    )).fetchone()
+    return row is not None
+
+
+async def _resolve_source_links(db, refs: list[str]) -> list[dict]:
+    """把 private:/chatroom: 原文编号解析为可跳转链接与摘要，测试最小库缺表时安全降级。"""
+    if not refs:
+        return []
+
+    private_ids = []
+    chatroom_ids = []
+    for ref in refs:
+        text = str(ref or "").strip()
+        if text.startswith("private:") and len(text) > len("private:"):
+            private_ids.append(text.split(":", 1)[1])
+        elif text.startswith("chatroom:") and len(text) > len("chatroom:"):
+            chatroom_ids.append(text.split(":", 1)[1])
+
+    private_by_id = {}
+    if private_ids and await _table_exists(db, "messages"):
+        has_convs = await _table_exists(db, "conversations")
+        placeholders = ",".join("?" for _ in private_ids)
+        try:
+            if has_convs:
+                sql = (
+                    "SELECT m.id, m.conv_id, m.role, m.content, m.created_at, "
+                    "COALESCE(c.title, '') AS window_title "
+                    "FROM messages m LEFT JOIN conversations c ON c.id = m.conv_id "
+                    f"WHERE m.id IN ({placeholders})"
+                )
+            else:
+                sql = (
+                    "SELECT id, conv_id, role, content, created_at, '' AS window_title "
+                    f"FROM messages WHERE id IN ({placeholders})"
+                )
+            rows = await (await db.execute(sql, private_ids)).fetchall()
+            for r in rows:
+                d = dict(r)
+                conv_id = str(d.get("conv_id") or "")
+                msg_id = str(d.get("id") or "")
+                href = f"/chat?conv={quote(conv_id)}&msg={quote(msg_id)}" if conv_id and msg_id else ""
+                snippet = str(d.get("content") or "").strip().replace("\n", " ")[:120]
+                private_by_id[f"private:{msg_id}"] = {
+                    "ref": f"private:{msg_id}",
+                    "kind": "private",
+                    "window_id": conv_id,
+                    "window_title": d.get("window_title") or "私聊",
+                    "msg_id": msg_id,
+                    "sender": d.get("role") or "",
+                    "snippet": snippet,
+                    "created_at": d.get("created_at") or 0,
+                    "href": href,
+                    "available": bool(href),
+                }
+        except sqlite3.OperationalError:
+            pass
+
+    chatroom_by_id = {}
+    if chatroom_ids and await _table_exists(db, "chatroom_messages"):
+        has_rooms = await _table_exists(db, "chatroom_rooms")
+        placeholders = ",".join("?" for _ in chatroom_ids)
+        try:
+            if has_rooms:
+                sql = (
+                    "SELECT m.id, m.room_id, m.sender, m.content, m.created_at, "
+                    "COALESCE(r.title, '') AS window_title "
+                    "FROM chatroom_messages m LEFT JOIN chatroom_rooms r ON r.id = m.room_id "
+                    f"WHERE m.id IN ({placeholders})"
+                )
+            else:
+                sql = (
+                    "SELECT id, room_id, sender, content, created_at, '' AS window_title "
+                    f"FROM chatroom_messages WHERE id IN ({placeholders})"
+                )
+            rows = await (await db.execute(sql, chatroom_ids)).fetchall()
+            for r in rows:
+                d = dict(r)
+                room_id = str(d.get("room_id") or "")
+                msg_id = str(d.get("id") or "")
+                href = f"/chatroom?room={quote(room_id)}&msg={quote(msg_id)}" if room_id and msg_id else ""
+                snippet = str(d.get("content") or "").strip().replace("\n", " ")[:120]
+                chatroom_by_id[f"chatroom:{msg_id}"] = {
+                    "ref": f"chatroom:{msg_id}",
+                    "kind": "chatroom",
+                    "window_id": room_id,
+                    "window_title": d.get("window_title") or "群聊",
+                    "msg_id": msg_id,
+                    "sender": d.get("sender") or "",
+                    "snippet": snippet,
+                    "created_at": d.get("created_at") or 0,
+                    "href": href,
+                    "available": bool(href),
+                }
+        except sqlite3.OperationalError:
+            pass
+
+    links = []
+    for ref in refs:
+        text = str(ref or "").strip()
+        if not text:
+            continue
+        if text in private_by_id:
+            links.append(private_by_id[text])
+        elif text in chatroom_by_id:
+            links.append(chatroom_by_id[text])
+        elif text.startswith(("private:", "chatroom:")):
+            kind, msg_id = text.split(":", 1)
+            links.append({
+                "ref": text,
+                "kind": kind,
+                "window_id": "",
+                "window_title": "",
+                "msg_id": msg_id,
+                "sender": "",
+                "snippet": "",
+                "created_at": 0,
+                "href": "",
+                "available": False,
+            })
+        else:
+            links.append({
+                "ref": text,
+                "kind": "note",
+                "window_id": "",
+                "window_title": "",
+                "msg_id": "",
+                "sender": "",
+                "snippet": "",
+                "created_at": 0,
+                "href": "",
+                "available": False,
+            })
+    return links
 
 
 async def _notify(change, chapter_id):
@@ -245,6 +393,7 @@ async def get_chapter(chapter_id: str):
         db.row_factory = aiosqlite.Row
         item = await _find(db, chapter_id)
         item["linked_memories"] = await _linked_memories(db, item["memory_ids"])
+        item["source_links"] = await _resolve_source_links(db, item["source_refs"])
     return item
 
 
@@ -324,3 +473,38 @@ async def restore_chapter(chapter_id: str, body: RestoreWrite):
         "expected_version": body.expected_version,
     })
     return await update_chapter(chapter_id, write)
+
+
+@router.get("/digest/status")
+async def get_river_digest_status_route():
+    from river_digest import get_river_digest_status
+
+    return await get_river_digest_status()
+
+
+@router.post("/digest/sync")
+async def sync_digest_and_continue_river():
+    """先执行一次主私聊记忆整理（强制开启《河》评估），再返回联动状态。"""
+    from memory import manual_digest
+    from river_digest import get_river_digest_status
+
+    digest_result = await manual_digest(force_river=True)
+    status = await get_river_digest_status()
+    return {
+        **digest_result,
+        "river_status": status,
+    }
+
+
+@router.post("/digest/continue-recent")
+async def continue_river_from_recent_route(body: ContinueRecentRequest | None = None):
+    """基于最近数天已整理的聊天原文和记忆，手动触发一次《河》续写评估。"""
+    from river_digest import continue_river_from_recent, get_river_digest_status
+
+    days = body.days if body else 3
+    result = await continue_river_from_recent(days=days)
+    status = await get_river_digest_status()
+    return {
+        **result,
+        "river_status": status,
+    }

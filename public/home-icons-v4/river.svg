@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile-river" x2=".78" y2="1">
+      <stop stop-color="#e7eff1"/>
+      <stop offset="1" stop-color="#cfe0e4"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="32" fill="url(#tile-river)"/>
+  <svg x="19" y="19" width="90" height="90" viewBox="0 0 48 48" fill="none" color="#3e6170" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="24" cy="42" rx="14" ry="2" fill="currentColor" opacity=".12" stroke="none"/>
+    <path d="M9 34c5-5 10-5 15-10s9-5 15-10" stroke-width="2.1"/>
+    <path d="M8 38c7-6 12-5 18-10s10-5 14-9" stroke="#7aa3b2" stroke-width="1.45"/>
+    <path d="M11 26c4-3 8-3 12-7" stroke="#7aa3b2" stroke-width="1.25"/>
+    <path d="M18 19l5-8 6 8H18Z" fill="#f8fbfc" stroke-width="1.35"/>
+    <path d="M16 19h15l-3 4H19l-3-4Z" fill="#b7d2da" stroke-width="1.35"/>
+    <circle cx="34" cy="12" r="2.2" fill="#f6efe0" stroke-width="1.2"/>
+  </svg>
+</svg>

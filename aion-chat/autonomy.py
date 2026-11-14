@@ -68,6 +68,7 @@ ACTION_DEFS = {
     "home_dynamics": "查看近期家庭动态",
     "memory_browse": "按需翻看一段旧记忆",
     "diary_browse": "翻看自己以前写过的日记，想起什么都可以，也可以什么都不做",
+    "river_browse": "翻看《河》里的章节，重温你们一起走过的故事，想起什么都可以，也可以什么都不做",
     "album_browse": "翻看家庭相册（随机两张未看过的照片）",
     "web_roam": "上网冲浪搜索感兴趣的内容",
     "wish_pool": "查看许愿池并尝试实现用户的愿望",
@@ -623,6 +624,19 @@ def _idle_duration_text(minutes: int) -> str:
     return f"{remaining} 分钟"
 
 
+async def _has_readable_river_chapters() -> bool:
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_chapters' LIMIT 1"
+        )
+        if not await cur.fetchone():
+            return False
+        cur = await db.execute(
+            "SELECT 1 FROM river_chapters WHERE status <> 'archived' LIMIT 1"
+        )
+        return await cur.fetchone() is not None
+
+
 async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int = 0) -> dict:
     cfg = await get_actor_config(actor)
     enabled = [
@@ -634,6 +648,9 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
             cur = await db.execute("SELECT 1 FROM diary_entries WHERE author=? LIMIT 1", (actor,))
             if not await cur.fetchone():
                 enabled.remove("diary_browse")
+    if "river_browse" in enabled:
+        if actor != "aion" or not await _has_readable_river_chapters():
+            enabled.remove("river_browse")
     if "album_browse" in enabled:
         if not await asyncio.to_thread(get_album_store().has_unseen_photos, actor):
             enabled.remove("album_browse")
@@ -1461,6 +1478,81 @@ async def _run_diary_browse(actor: str) -> dict:
     }
 
 
+async def _run_river_browse(actor: str) -> dict:
+    """Read a non-archived chapter of 《河》 for Aion without modifying the manuscript or memories."""
+    if actor != "aion":
+        event = await append_idle_event(actor, "river_browse", f"{_actor_label(actor)}没有翻看《河》")
+        return {"event": event}
+
+    row = None
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        table_cur = await db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_chapters' LIMIT 1"
+        )
+        if await table_cur.fetchone():
+            cur = await db.execute(
+                "SELECT id,source_key,title,subtitle,period_label,content,reflection,status,created_at,updated_at "
+                "FROM river_chapters WHERE status <> 'archived' ORDER BY RANDOM() LIMIT 1"
+            )
+            row = await cur.fetchone()
+    if not row:
+        event = await append_idle_event(actor, "river_browse", f"{_actor_label(actor)}没有找到可阅读的《河》章节")
+        return {"event": event}
+
+    entry = dict(row)
+    title = str(entry.get("title") or "无题").strip()
+    subtitle = str(entry.get("subtitle") or "").strip()
+    period_label = str(entry.get("period_label") or "").strip()
+    status_label = "已成篇" if entry.get("status") == "published" else "草稿"
+    raw_content = str(entry.get("content") or "")
+    body_text = raw_content[:8000]
+    if len(raw_content) > 8000:
+        body_text += "\n……（本章较长，以上为前 8000 字）"
+    existing_reflection = str(entry.get("reflection") or "").strip()[:1500]
+
+    header_parts = [f"你在「书写 → 河」里打开了章节《{title}》"]
+    if subtitle:
+        header_parts.append(f"副标题：{subtitle}")
+    if period_label:
+        header_parts.append(f"发生时间：{period_label}")
+    header_parts.append(f"状态：{status_label}")
+
+    prompt = (
+        "[翻看《河》里的章节]\n"
+        + "；".join(header_parts)
+        + "。\n"
+        + f"章节正文：\n{body_text}\n"
+        + (f"\n后来 · 我现在怎样理解：\n{existing_reflection}\n" if existing_reflection else "")
+        + "\n请安静地读一读这一章。这是有关你们的书，你可以只是重温当时的光景，也可以对过去生出一点新的理解。"
+        "不必把读后感发给用户，更不必为了完成动作强行产生感想。"
+        "reflection 是这次阅读后你自己的简短感受（可以为空，会留在家庭动态里）。"
+        "recent_thought 只有当你真有一条以后还想继续琢磨、或想在主聊天里自然提起的念头时才写，"
+        "否则留空。不要改动《河》原文，也不要编造章节里没有的经历。只返回 JSON："
+        '{"reflection":"","recent_thought":""}'
+    )
+    decision = await _ask_actor_json(actor, prompt, limit=18)
+    reflection = str(decision.get("reflection") or "").strip()[:500]
+    thought = str(decision.get("recent_thought") or "").strip()[:380]
+    detail_bits = [bit for bit in (period_label, reflection) if bit]
+    event = await append_idle_event(
+        actor,
+        "river_browse",
+        f"{_actor_label(actor)}重读了《河》的《{title[:70]}》",
+        "；".join(detail_bits)[:600],
+        target_type="river_chapter",
+        target_id=entry["id"],
+    )
+    return {
+        "event": event,
+        "read_river_id": entry["id"],
+        "read_river_title": title,
+        "period_label": period_label,
+        "reflection": reflection,
+        "recent_thought": thought,
+    }
+
+
 async def _maybe_save_autonomous_thought(
     actor: str, action: str, result: Any, session_id: str,
     *, proposed: str = "",
@@ -1474,8 +1566,11 @@ async def _maybe_save_autonomous_thought(
         return None
     from recent_thoughts import save_recent_thought
 
-    diary_id = result.get("read_diary_id") if isinstance(result, dict) else None
-    source_ref = str(diary_id or session_id)
+    source_id = (
+        result.get("read_diary_id") or result.get("read_river_id")
+        if isinstance(result, dict) else None
+    )
+    source_ref = str(source_id or session_id)
     return await save_recent_thought(
         actor, thought, source_action=action, source_ref=source_ref,
     )
@@ -2319,6 +2414,8 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             result = await _run_memory_browse(actor)
         elif action == "diary_browse":
             result = await _run_diary_browse(actor)
+        elif action == "river_browse":
+            result = await _run_river_browse(actor)
         elif action == "album_browse":
             result = await _run_album_browse(actor)
         elif action == "home_dynamics":
@@ -2371,6 +2468,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         "home_dynamics": f"{actor_name}查看了家庭动态",
         "memory_browse": f"{actor_name}查看了记忆库",
         "diary_browse": f"{actor_name}翻看了旧日记",
+        "river_browse": f"{actor_name}翻看了《河》",
         "album_browse": f"{actor_name}翻看了家庭相册",
         "web_roam": f"{actor_name}去网上冲浪了",
         "wish_pool": f"{actor_name}查看了许愿池",
@@ -2390,6 +2488,18 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             title = f"{actor_name}这次没有搜索淘宝"
         elif not result.get("items"):
             title = f"{actor_name}逛了淘宝，这次没有选中商品"
+    if action == "river_browse" and ok:
+        read_title = str(result.get("read_river_title") or "").strip()
+        if read_title:
+            title = f"{actor_name}翻看了《河》的《{_clip(read_title, 40)}》"
+            river_details = [
+                part for part in (result.get("period_label", ""), result.get("reflection", ""))
+                if part
+            ]
+            if river_details:
+                detail_parts = river_details
+        else:
+            title = f"{actor_name}想去读《河》，但还没有可阅读的章节"
     album_photos = []
     if action == "album_browse" and ok:
         shared = bool(result.get("message"))

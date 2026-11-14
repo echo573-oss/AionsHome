@@ -21,13 +21,13 @@
     toastTimer = setTimeout(() => node.classList.remove("show"), 3300);
   }
 
-  async function request(method, path, payload) {
+  async function requestJson(url, method, payload) {
     const options = {method, credentials: "same-origin", headers: {"Accept": "application/json"}};
     if (payload !== undefined) {
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(payload);
     }
-    const response = await fetch(base + path, options);
+    const response = await fetch(url, options);
     let data;
     try { data = await response.json(); } catch (_) { data = {}; }
     if (!response.ok) {
@@ -39,6 +39,10 @@
       throw error;
     }
     return data;
+  }
+
+  function request(method, path, payload) {
+    return requestJson(base + path, method, payload);
   }
 
   function dateText(seconds) {
@@ -68,9 +72,13 @@
     button.append(element("span", "river-chapter-num", String(i + 1).padStart(2, "0")));
     const text = element("span");
     text.append(element("span", "river-chapter-name", chapter.title));
-    if (chapter.period_label || chapter.status === "archived") {
-      text.append(element("small", "river-chapter-period",
-        (chapter.period_label || "") + (chapter.status === "archived" ? " · 已归档" : "")));
+    const isDigest = String(chapter.source_key || "").startsWith("DIGEST-RIVER-");
+    if (chapter.period_label || isDigest || chapter.status === "archived") {
+      const parts = [];
+      if (chapter.period_label) parts.push(chapter.period_label);
+      if (isDigest) parts.push("记忆续写");
+      if (chapter.status === "archived") parts.push("已归档");
+      text.append(element("small", "river-chapter-period", parts.join(" · ")));
     }
     button.append(text);
     button.addEventListener("click", () => openChapter(chapter.id));
@@ -115,6 +123,13 @@
     drawSidebar();
   }
 
+  function dateTimeText(seconds) {
+    if (!seconds) return "";
+    const date = new Date(seconds * 1000);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toLocaleString("zh-CN", {year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"});
+  }
+
   function drawLinkedMemories(items) {
     const host = byId("linkedMemories");
     host.replaceChildren();
@@ -124,7 +139,14 @@
     }
     items.forEach(memory => {
       const entry = element("div", "river-memory-line");
-      entry.append(element("small", "", memory.id + (memory.archive_state === "cold" ? " · 已归档" : "")));
+      const head = element("div", "river-source-head");
+      head.append(element("small", "", memory.id + (memory.archive_state === "cold" ? " · 已归档" : "")));
+      if (!memory.missing) {
+        const jump = element("a", "river-source-link", "记忆库 ↗");
+        jump.href = "/memory?store=main";
+        head.append(jump);
+      }
+      entry.append(head);
       entry.append(element("div", "", memory.missing ? "原记忆已不存在或还未导入" : memory.content));
       host.append(entry);
     });
@@ -145,13 +167,36 @@
     byId("readerReflection").hidden = !hasReflection;
     byId("reflectionText").textContent = chapter.reflection;
     byId("archiveButton").textContent = chapter.status === "archived" ? "取消归档" : "归档";
+    const isDigest = String(chapter.source_key || "").startsWith("DIGEST-RIVER-");
     byId("readerFooter").textContent = "版本 " + chapter.version +
       "  ·  " + dateText(chapter.updated_at) + " 更新" +
-      (chapter.source_key ? "  ·  " + chapter.source_key : "");
+      (chapter.source_key ? "  ·  " + chapter.source_key : "") +
+      (isDigest ? "  ·  记忆自动续写" : "");
     const sourceRefs = byId("sourceRefs");
     sourceRefs.replaceChildren();
-    (chapter.source_refs || []).forEach(item => sourceRefs.append(element("div", "river-source-line", item)));
-    if (!(chapter.source_refs || []).length) sourceRefs.append(element("p", "", "暂未记录原文线索。"));
+    const links = Array.isArray(chapter.source_links) && chapter.source_links.length
+      ? chapter.source_links
+      : (chapter.source_refs || []).map(ref => ({ref, kind: "note", available: false}));
+    links.forEach(item => {
+      const box = element("div", "river-source-line");
+      if (item.available && item.href) {
+        const head = element("div", "river-source-head");
+        const metaText = (item.window_title || (item.kind === "chatroom" ? "群聊" : "私聊")) +
+          (item.created_at ? " · " + dateTimeText(item.created_at) : "") +
+          " · " + item.ref;
+        head.append(element("span", "river-source-meta", metaText));
+        const jump = element("a", "river-source-link", "打开对话 ↗");
+        jump.href = item.href;
+        jump.target = "_top";
+        head.append(jump);
+        box.append(head);
+        if (item.snippet) box.append(element("div", "river-source-snippet", item.snippet));
+      } else {
+        box.textContent = item.ref || "";
+      }
+      sourceRefs.append(box);
+    });
+    if (!links.length) sourceRefs.append(element("p", "", "暂未记录原文线索。"));
     drawLinkedMemories(chapter.linked_memories || []);
     byId("sourceCount").textContent =
       "(" + ((chapter.source_refs || []).length + (chapter.memory_ids || []).length) + ")";
@@ -251,6 +296,7 @@
     const values = {...current, status: next, expected_version: current.version};
     delete values.id;
     delete values.linked_memories;
+    delete values.source_links;
     delete values.created_at;
     delete values.updated_at;
     delete values.version;
@@ -374,11 +420,127 @@
     }
   }
 
+  let digestBusy = false;
+
+  const DECISION_LABELS = {
+    written: "新写草稿",
+    reflection_added: "追加后来",
+    skipped: "已跳过",
+    error: "调用失败",
+  };
+
+  function renderDigestStatus(status) {
+    byId("riverDigestToggle").checked = Boolean(status.enabled);
+    byId("digestStatusMeta").textContent =
+      "主记忆锚点：" + (status.anchor_label || "从未整理") +
+      " · 待整理新消息：" + (status.pending_count ?? 0) + " 条" +
+      " · 自动续写篇章：" + (status.digest_chapter_count ?? 0) + " 篇" +
+      " · 上次写入至：" + (status.last_written_label || "尚无续写记录");
+
+    const host = byId("digestRunsList");
+    host.replaceChildren();
+    const runs = Array.isArray(status.runs) ? status.runs : [];
+    if (!runs.length) {
+      host.append(element("p", "river-digest-empty", "还没有过记忆续写判断记录。开启上方开关后，每次整理主记忆时会自动评估。"));
+      return;
+    }
+    runs.forEach(run => {
+      const card = element("div", "river-digest-run");
+      const head = element("div", "river-digest-run-head");
+      const badge = element("span", "river-digest-badge " + (run.decision || "skipped"), DECISION_LABELS[run.decision] || run.decision || "已记录");
+      head.append(badge);
+      head.append(element("time", "", (run.mode === "recent" ? "近期补写 · " : "记忆整理 · ") + (run.created_label || dateTimeText(run.created_at))));
+      card.append(head);
+      if (run.reason) card.append(element("p", "", run.reason));
+      if (run.chapter_id) {
+        const jump = element("button", "river-digest-run-link", "打开《" + (run.chapter_title || "这一篇") + "》");
+        jump.type = "button";
+        jump.addEventListener("click", () => {
+          byId("digestOverlay").hidden = true;
+          refreshChapters(run.chapter_id).catch(() => openChapter(run.chapter_id));
+        });
+        card.append(jump);
+      }
+      host.append(card);
+    });
+  }
+
+  async function loadDigestStatus(quiet) {
+    try {
+      const status = await request("GET", "/digest/status");
+      renderDigestStatus(status);
+      return status;
+    } catch (error) {
+      if (!quiet) byId("digestRunFeedback").textContent = error.message;
+      throw error;
+    }
+  }
+
+  async function openDigestModal() {
+    byId("digestRunFeedback").textContent = "";
+    byId("digestOverlay").hidden = false;
+    try {
+      await loadDigestStatus(false);
+    } catch (_) {}
+  }
+
+  async function toggleRiverDigest(event) {
+    const checkbox = event.target;
+    const enabled = Boolean(checkbox.checked);
+    checkbox.disabled = true;
+    byId("digestRunFeedback").textContent = "";
+    try {
+      await requestJson("/api/capabilities/river_digest", "PUT", {enabled});
+      toast(enabled ? "已开启《河》自动续写" : "已暂停《河》自动续写");
+    } catch (error) {
+      checkbox.checked = !enabled;
+      byId("digestRunFeedback").textContent = error.message;
+    } finally {
+      checkbox.disabled = false;
+    }
+  }
+
+  async function runDigestAction(url, payload, runningLabel) {
+    if (digestBusy) return;
+    digestBusy = true;
+    const syncBtn = byId("digestSyncBtn");
+    const recentBtn = byId("digestRecentBtn");
+    syncBtn.disabled = true;
+    recentBtn.disabled = true;
+    byId("digestRunFeedback").textContent = runningLabel;
+    try {
+      const result = await request("POST", url, payload);
+      if (result.river_status) renderDigestStatus(result.river_status);
+      else await loadDigestStatus(true);
+      const createdId = (result.river_generation && result.river_generation.chapter_id) || result.chapter_id || "";
+      if (createdId || (result.river_generation && (result.river_generation.written || result.river_generation.reflection_added)) || result.written || result.reflection_added) {
+        await refreshChapters(createdId || undefined);
+      }
+      const msg = result.message || "处理完成";
+      byId("digestRunFeedback").textContent = msg;
+      toast(msg);
+    } catch (error) {
+      byId("digestRunFeedback").textContent = error.message;
+    } finally {
+      digestBusy = false;
+      syncBtn.disabled = false;
+      recentBtn.disabled = false;
+    }
+  }
+
   byId("chapterSearch").addEventListener("input", () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => refreshChapters().catch(e => toast(e.message)), 220);
   });
   byId("showArchived").addEventListener("change", () => refreshChapters().catch(e => toast(e.message)));
+  byId("digestButton").addEventListener("click", openDigestModal);
+  byId("closeDigest").addEventListener("click", () => { byId("digestOverlay").hidden = true; });
+  byId("riverDigestToggle").addEventListener("change", toggleRiverDigest);
+  byId("digestSyncBtn").addEventListener("click", () => runDigestAction("/digest/sync", undefined, "正在整理未总结消息并评估是否续写《河》，请稍候…"));
+  byId("digestRecentBtn").addEventListener("click", () => runDigestAction("/digest/continue-recent", {days: 3}, "正在重读最近三天对话并评估是否续写《河》，请稍候…"));
+  byId("digestOverlay").addEventListener("click", e => {
+    if (e.target === byId("digestOverlay")) byId("digestOverlay").hidden = true;
+  });
   byId("newButton").addEventListener("click", () => showEditor());
   byId("emptyNewButton").addEventListener("click", () => showEditor());
   byId("editButton").addEventListener("click", () => current && showEditor(current));
@@ -409,7 +571,8 @@
   });
   window.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
-    if (!byId("historyOverlay").hidden) byId("historyOverlay").hidden = true;
+    if (!byId("digestOverlay").hidden) byId("digestOverlay").hidden = true;
+    else if (!byId("historyOverlay").hidden) byId("historyOverlay").hidden = true;
     else if (!byId("editorOverlay").hidden) closeEditor(false);
   });
   window.addEventListener("beforeunload", event => {
@@ -418,5 +581,28 @@
       event.returnValue = "";
     }
   });
+  if (typeof connectRetainedPageWS === "function") {
+    connectRetainedPageWS(msg => {
+      if (!msg || !msg.type) return;
+      if (msg.type === "river_changed") {
+        if (!editorDirty || byId("editorOverlay").hidden) {
+          refreshChapters(msg.data && msg.data.id ? msg.data.id : undefined).catch(() => {});
+        }
+      } else if (msg.type === "river_digest_changed") {
+        if (!byId("digestOverlay").hidden) loadDigestStatus(true).catch(() => {});
+        const d = msg.data && msg.data.decision;
+        if (d === "written" || d === "reflection_added") {
+          toast("《河》新增了记忆续写：" + (msg.data.chapter_title || "新篇章"));
+        }
+      } else if (msg.type === "capability_config_changed" && msg.data && msg.data.key === "river_digest") {
+        byId("riverDigestToggle").checked = Boolean(msg.data.enabled);
+      }
+    }, {
+      reconcile: () => {
+        if (!editorDirty || byId("editorOverlay").hidden) refreshChapters().catch(() => {});
+        if (!byId("digestOverlay").hidden) loadDigestStatus(true).catch(() => {});
+      }
+    });
+  }
   refreshChapters().catch(error => toast("读取《河》失败：" + error.message));
 })();

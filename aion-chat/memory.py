@@ -1189,10 +1189,11 @@ async def _generate_digest_diary(
     }
 
 
-async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False) -> dict:
+async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force_river: bool = False) -> dict:
     """
     核心总结逻辑，manual_digest 和 auto_digest 共用。
     min_messages: 最低消息数阈值，0=不限制（手动），20=自动
+    force_river: 是否在总结完成后强制评估一次《河》续写（忽略 river_digest 开关）
     返回 { ok, message, new_memories_count, processed_messages }
     """
     from ai_providers import simple_ai_call
@@ -1306,6 +1307,7 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False) -> di
     groups = _split_into_groups(new_msgs)
     total_new = 0
     all_summaries = []
+    created_memories = []
     model_failure_detected = False
     digest_incomplete = False
 
@@ -1419,6 +1421,14 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False) -> di
             total_new += 1
             group_created += 1
             all_summaries.append(item["content"])
+            created_memories.append({
+                "id": mem_id,
+                "content": item["content"],
+                "type": item["memory_type"],
+                "source_message_ids": list(item["source_message_ids"]),
+                "source_start_ts": item["source_start_ts"],
+                "source_end_ts": item["source_end_ts"],
+            })
             # 登记 digest 已覆盖的来源消息，显式写入可据此避开重复。
             if item["source_message_ids"]:
                 try:
@@ -1613,9 +1623,62 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False) -> di
         except Exception as e:
             print(f"[digest] wish decision failed: {e}")
 
+    river_generation = {
+        "ok": True,
+        "decision": "skipped",
+        "written": False,
+        "reflection_added": False,
+        "skipped": True,
+        "chapter_id": "",
+        "chapter_title": "",
+        "message": "本轮未触发《河》续写",
+    }
+    if (
+        not model_failure_detected
+        and not digest_incomplete
+        and total_new > 0
+        and all_summaries
+        and followup_model_calls_allowed
+    ):
+        try:
+            from capabilities import is_capability_enabled
+
+            if force_river or is_capability_enabled("river_digest"):
+                from river_digest import maybe_continue_river_from_digest
+
+                river_generation = await maybe_continue_river_from_digest(
+                    batch_msgs=new_msgs,
+                    created_memories=created_memories,
+                    model_key=model_key,
+                    ai_name=ai_name,
+                    user_name=user_name,
+                    persona_block=persona_block,
+                )
+            else:
+                river_generation["message"] = "《河》自动续写未开启"
+        except Exception as e:
+            print(f"[digest] river continuation failed: {e}")
+            river_generation = {
+                "ok": False,
+                "decision": "error",
+                "written": False,
+                "reflection_added": False,
+                "skipped": False,
+                "chapter_id": "",
+                "chapter_title": "",
+                "message": f"《河》续写失败：{type(e).__name__}",
+            }
+
     result_message = f"总结完成：处理了 {len(new_msgs)} 条消息（{len(groups)} 组），生成了 {total_new} 条新记忆"
     if total_new > 0:
         result_message += f"；{diary_generation.get('message') or '日记阶段状态未知'}"
+    if (
+        river_generation.get("written")
+        or river_generation.get("reflection_added")
+        or river_generation.get("decision") == "error"
+        or (force_river and total_new > 0 and river_generation.get("message"))
+    ):
+        result_message += f"；{river_generation.get('message') or ''}"
     if model_failure_detected:
         result_message += "；记忆总结模型调用失败，锚点停在最后成功写入的分组，可稍后继续重试"
     if digest_incomplete:
@@ -1627,12 +1690,13 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False) -> di
         "processed_messages": len(new_msgs),
         "ai_wish_created": ai_wish_created,
         "diary_generation": diary_generation,
+        "river_generation": river_generation,
     }
 
 
-async def manual_digest() -> dict:
+async def manual_digest(*, force_river: bool = False) -> dict:
     """手动触发记忆总结（无最低条数限制）"""
-    return await _do_digest(min_messages=0, allow_ai_wishes=False)
+    return await _do_digest(min_messages=0, allow_ai_wishes=False, force_river=force_river)
 
 
 async def auto_digest() -> dict:
