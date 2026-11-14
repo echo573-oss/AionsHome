@@ -6,6 +6,7 @@
 <title>设置</title>
 <link rel="stylesheet" href="/static/common.css">
 <link rel="stylesheet" href="/static/image-anchors.css?v=20261022">
+<script src="/static/skin-loader.js?v=20261112"></script>
 <link rel="manifest" href="/manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#ff8359">
@@ -559,6 +560,20 @@ body[data-theme="light"] .transport-mode-btn.is-active {
       </div>
     </div>
 
+    <section class="settings-card" id="themeSkinQuickSection" style="padding:20px;margin-bottom:16px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+        <div>
+          <strong>🎨 主题与皮肤包</strong>
+          <p class="hint" id="activeThemeHint" style="margin-top:4px">当前保存的背景、桌面图标与头像已封存为基础主题，可随时切换或新建套图。</p>
+        </div>
+        <a href="/themes" class="action-btn primary" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;white-space:nowrap">打开皮肤工坊 →</a>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <select id="quickThemeSelect" class="form-input" style="flex:1;min-width:180px"></select>
+        <button type="button" class="action-btn secondary" id="quickThemeApplyBtn" onclick="applyQuickTheme()">切换这套皮肤</button>
+      </div>
+    </section>
+
     <a class="settings-card" href="/tts-test" style="display:block;padding:20px;color:var(--text);text-decoration:none;margin-bottom:16px">
       <strong>免费语音试听 →</strong>
       <p class="hint">直接试听文字，把喜欢的声音加入聊天和小剧场候选。</p>
@@ -1010,8 +1025,8 @@ body[data-theme="light"] .transport-mode-btn.is-active {
 
   </div>
 </div>
-<script src="/static/theme.js?v=theme-20260606"></script>
-<script src="/static/common.js"></script>
+<script src="/static/theme.js?v=20261112-skin"></script>
+<script src="/static/common.js?v=20261112-skin"></script>
 <script src="/static/local-voice.js?v=20261024"></script>
 <script src="/static/image-anchors.js?v=20261103"></script>
 <script src="/static/tts-loudness-settings.js"></script>
@@ -1635,6 +1650,59 @@ function setFloatingChatEnabled(enabled) {
 }
 document.addEventListener('visibilitychange', refreshFloatingChatStatus);
 window.addEventListener('focus', refreshFloatingChatStatus);
+</script>
+<script>
+async function loadQuickThemes() {
+  const select = document.getElementById('quickThemeSelect');
+  const hint = document.getElementById('activeThemeHint');
+  if (!select) return;
+  try {
+    const res = await fetch('/api/themes', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = Array.isArray(data.themes) ? data.themes : [];
+    const activeId = data.active_theme_id || '';
+    select.innerHTML = '';
+    let activeName = '';
+    list.forEach(t => {
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = t.is_active ? `${t.name}（使用中）` : t.name;
+      if (t.id === activeId) {
+        opt.selected = true;
+        activeName = t.name;
+      }
+      select.appendChild(opt);
+    });
+    if (hint && activeName) {
+      hint.textContent = `当前启用：「${activeName}」。可快速切换，或前往皮肤工坊编辑背景、图标、头像与导入导出主题包。`;
+    }
+  } catch (_) {}
+}
+
+async function applyQuickTheme() {
+  const select = document.getElementById('quickThemeSelect');
+  const btn = document.getElementById('quickThemeApplyBtn');
+  if (!select || !select.value) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/themes/${encodeURIComponent(select.value)}/activate`, {
+      method: 'POST',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || '切换失败');
+    if (data.active) window.AionSkin?.apply(data.active);
+    await loadQuickThemes();
+    showToast(`已切换到「${data.active?.name || '新皮肤'}」`);
+  } catch (err) {
+    showToast(err.message || '切换失败');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+window.addEventListener('aion-skin-changed', loadQuickThemes);
+loadQuickThemes();
 </script>
 </body>
 </html>

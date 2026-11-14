@@ -3223,10 +3223,10 @@ body::before {
   position: fixed;
   inset: 0;
   z-index: -3;
-  background: url('/public/chatroom-bg-dark.jpg') center / cover no-repeat;
+  background: var(--aion-skin-chatroom-bg-dark, url('/public/chatroom-bg-dark.jpg')) center / cover no-repeat;
 }
 body[data-theme="light"]::before {
-  background-image: url('/public/chatroom-bg-light.jpg');
+  background-image: var(--aion-skin-chatroom-bg-light, url('/public/chatroom-bg-light.jpg'));
 }
 body::after {
   content: "";
@@ -3277,13 +3277,13 @@ body[data-theme="light"] .chat-area {
   pointer-events: none;
   background:
     linear-gradient(180deg, rgba(38, 31, 27, 0.10), rgba(38, 31, 27, 0.22)),
-    url('/public/chatroom-bg-dark.jpg') center / cover no-repeat !important;
+    var(--aion-skin-chatroom-bg-dark, url('/public/chatroom-bg-dark.jpg')) center / cover no-repeat !important;
   opacity: 0.85 !important;
 }
 body[data-theme="light"] .chat-area::before {
   background:
     linear-gradient(180deg, rgba(255, 252, 247, 0.16), rgba(247, 243, 235, 0.08)),
-    url('/public/chatroom-bg-light.jpg') center / cover no-repeat !important;
+    var(--aion-skin-chatroom-bg-light, url('/public/chatroom-bg-light.jpg')) center / cover no-repeat !important;
   opacity: 0.88 !important;
 }
 .chat-header,

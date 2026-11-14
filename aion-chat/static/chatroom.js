@@ -139,6 +139,19 @@ const AVATARS = {
   connor: '/public/codexicon.png',
 };
 
+function getChatroomAvatar(sender) {
+  const fallback = AVATARS[sender] || AVATARS.user;
+  const roleKey = sender === 'aion' ? 'aion_group' : (sender === 'connor' ? 'connor' : 'user');
+  return window.AionSkin ? window.AionSkin.getAvatar(roleKey, fallback) : fallback;
+}
+
+window.addEventListener('aion-skin-changed', () => {
+  document.querySelectorAll('.avatar[data-pat-target]').forEach(img => {
+    const sender = img.getAttribute('data-pat-target');
+    if (sender) img.src = getChatroomAvatar(sender);
+  });
+});
+
 let crUserName = '我';
 let crAiName = 'AI';
 let crConnorName = '第二AI';
@@ -3471,7 +3484,7 @@ function msgHTML(m, nextMessage = null) {
   }
 
   const name = crName(sender);
-  const avatar = AVATARS[sender] || AVATARS.user;
+  const avatar = (typeof window !== 'undefined' ? window.AionSkin?.getAvatar(sender === 'aion' ? 'aion_group' : (sender === 'connor' ? 'connor' : 'user'), AVATARS[sender] || AVATARS.user) : null) || AVATARS[sender] || AVATARS.user;
   const isUser = sender === 'user';
   const originalRaw = m.content || '';
   const inlineToy = !isUser && window.SystemNoticeUI?.splitInlineToyCommands?.(originalRaw);
@@ -4121,7 +4134,7 @@ function startStreamingBubble(sender, id) {
   streamingText = '';
   streamingLookup = null;
   const name = crName(sender);
-  const avatar = AVATARS[sender] || AVATARS.user;
+  const avatar = (typeof window !== 'undefined' ? window.AionSkin?.getAvatar(sender === 'aion' ? 'aion_group' : (sender === 'connor' ? 'connor' : 'user'), AVATARS[sender] || AVATARS.user) : null) || AVATARS[sender] || AVATARS.user;
   const liveContentClass = sender === 'user' ? 'bubble markdown-body' : 'bubble ai-message-content markdown-body';
   const createdAt = Date.now() / 1000;
   const senderLine = crMsgSenderLineHtml(sender, name, id, { id, sender, created_at: createdAt }, { tts: false });
@@ -4238,7 +4251,7 @@ function endStreamingBubble(messageOrAttachments) {
   if (streamingBubble && (streamingText || lookup)) {
     const sender = streamRow?.classList.contains('connor') ? 'connor' : (streamRow?.classList.contains('aion') ? 'aion' : 'user');
     const name = crName(sender);
-    const avatar = AVATARS[sender] || AVATARS.user;
+    const avatar = (typeof window !== 'undefined' ? window.AionSkin?.getAvatar(sender === 'aion' ? 'aion_group' : (sender === 'connor' ? 'connor' : 'user'), AVATARS[sender] || AVATARS.user) : null) || AVATARS[sender] || AVATARS.user;
     const msgId = streamRow?.id?.startsWith('streaming-') ? streamRow.id.replace('streaming-', '') : '';
     const stack = streamingBubble.closest('.message-stack') || streamingBubble.closest('.msg-content');
     const items = crMessageContentItemsWithInlinePats(streamingText, sender === 'user', [], attachments);
@@ -6038,6 +6051,7 @@ function connectWS() {
       const data = JSON.parse(e.data);
       if (crNativeMessages?.observe(data) === false) return;
       if (data.type === 'generation_stopped') { _crControl.remoteStop(data.data); return; }
+      if (data.type === 'skin_changed') { window.AionSkin?.apply(data.data, { broadcast: false }); return; }
       if (!_crControl.accepts(data)) return;
       if (data.data?.room_id === currentRoom?.id
           && ['chatroom_msg_created', 'chatroom_msg_updated', 'chatroom_msg_deleted'].includes(data.type)) {

@@ -48,8 +48,34 @@
   });
   if (!window.applyAionTheme) window.applyAionTheme = applyTheme;
 
+  function applyCachedSkinVars() {
+    if (window.AionSkin) return;
+    try {
+      const raw = localStorage.getItem('aion_active_skin_v1');
+      if (!raw) return;
+      const skin = JSON.parse(raw);
+      const bg = skin && skin.backgrounds;
+      if (!bg || !document.documentElement) return;
+      const map = {
+        '--aion-skin-home-bg-light': bg.home_light,
+        '--aion-skin-home-bg-dark': bg.home_dark,
+        '--aion-skin-chat-bg-light': bg.chat_light,
+        '--aion-skin-chat-bg-dark': bg.chat_dark,
+        '--aion-skin-chatroom-bg-light': bg.chatroom_light,
+        '--aion-skin-chatroom-bg-dark': bg.chatroom_dark,
+      };
+      Object.entries(map).forEach(([cssVar, url]) => {
+        const val = String(url || '').trim();
+        if (val && !/[\r\n"'()\\]/.test(val)) {
+          document.documentElement.style.setProperty(cssVar, `url("${val}")`);
+        }
+      });
+    } catch (_) {}
+  }
+
   function initTheme() {
     ensureThemeStyles();
+    applyCachedSkinVars();
     applyTheme(initialTheme(), { persist: Boolean(localStorage.getItem(KEY)) });
   }
 

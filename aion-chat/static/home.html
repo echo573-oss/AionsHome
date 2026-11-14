@@ -11,6 +11,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#ff8359">
 <link rel="stylesheet" href="/static/home-popups.css?v=20260923">
+<script src="/static/skin-loader.js?v=20261112"></script>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 html, body { height: 100%; overflow: hidden; }
@@ -27,10 +28,13 @@ body[data-theme="dark"] { background: #06091f; }
   display: flex;
   flex-direction: column;
   position: relative;
-  background: url('/public/BackGround.png') center/cover no-repeat;
+  background-image: var(--aion-skin-home-bg-light, url('/public/BackGround.png'));
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
 }
 body[data-theme="dark"] .phone-screen {
-  background-image: url('/public/BackGroundN.png');
+  background-image: var(--aion-skin-home-bg-dark, url('/public/BackGroundN.png'));
 }
 body[data-theme="dark"] .phone-screen::after {
   content: "";
@@ -183,6 +187,7 @@ body[data-theme="dark"] .page-dot.active {
   object-fit: cover;
   display: block;
 }
+body[data-theme="dark"] .app-icon .icon-img img.is-svg-icon,
 body[data-theme="dark"] .app-icon .icon-img img:is([src^="/public/home-icons-v4/"], [src^="/public/kitchen-icon.svg"]) {
   filter: brightness(.9) saturate(.93);
 }
@@ -930,6 +935,9 @@ function appCellHTML(cell, cellIndex) {
 function appHTML(app, options = {}) {
   const disabled = !app.url;
   const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : '';
+  const skinKey = app.url === '/lounge-board' ? 'lounge-board' : app.id;
+  const iconSrc = window.AionSkin ? window.AionSkin.getHomeIcon(skinKey, app.icon) : app.icon;
+  const isSvg = String(iconSrc || '').split('?')[0].toLowerCase().endsWith('.svg');
   return `
     <button class="app-icon ${disabled ? 'disabled' : ''}"
        type="button"
@@ -938,7 +946,7 @@ function appHTML(app, options = {}) {
        data-grid-app="${options.grid ? '1' : '0'}"
        ${options.grid ? `data-cell="${options.cell}"` : ''}
        aria-label="${escapeAttr(app.name)}">
-      <div class="icon-img"><img src="${app.icon}" alt="${app.name}" draggable="false"><div class="badge-dot" ${badgeId}></div></div>
+      <div class="icon-img"><img class="${isSvg ? 'is-svg-icon' : ''}" src="${escapeAttr(iconSrc)}" alt="${escapeAttr(app.name)}" draggable="false"><div class="badge-dot" ${badgeId}></div></div>
       <span class="icon-label">${app.name}</span>
     </button>`;
 }
@@ -1387,7 +1395,8 @@ document.getElementById('pageDots').addEventListener('click', e => {
   if (dot) setCurrentPage(Number(dot.dataset.page));
 });
 window.addEventListener('resize', handleHomeResize);
-window.addEventListener('focus', requestLayoutSync);
+window.addEventListener('aion-skin-changed', () => renderApps());
+window.addEventListener('focus', () => { requestLayoutSync(); window.AionSkin?.refresh(); });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) requestLayoutSync();
 });

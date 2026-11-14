@@ -9,6 +9,7 @@
 <link rel="manifest" href="/manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#ff8359">
+<script src="/static/skin-loader.js?v=20261112"></script>
 <style>
 /* ── 整体布局 ── */
 .moments-list { flex:1; overflow-y:auto; max-height:calc(100dvh - 60px); padding:4px 0; scrollbar-width:none; }
@@ -405,10 +406,18 @@ function getAuthorName(author) {
 }
 
 function getAvatarUrl(author) {
-  if (author === 'user') return '/public/UserIcon.png';
-  if (author === 'aion') return '/public/AIIcon.png';
-  return '/public/codexicon.png';
+  const roleMap = { user: 'user', aion: 'aion_private', connor: 'connor' };
+  const fallback = author === 'user'
+    ? '/public/UserIcon.png'
+    : (author === 'aion' ? '/public/AIIcon.png' : '/public/codexicon.png');
+  return window.AionSkin ? window.AionSkin.getAvatar(roleMap[author] || 'connor', fallback) : fallback;
 }
+
+window.addEventListener('aion-skin-changed', () => {
+  if (typeof renderList === 'function' && Array.isArray(allMoments) && allMoments.length) {
+    renderList();
+  }
+});
 
 function relativeTime(ts) {
   const diff = Date.now() / 1000 - ts;

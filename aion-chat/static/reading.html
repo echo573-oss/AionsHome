@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/static/common.css">
 <link rel="stylesheet" href="/static/reading-speech.css">
 <link rel="stylesheet" href="/static/reading-companion.css?v=20261028-opaque-notes">
+<script src="/static/skin-loader.js?v=20261112"></script>
 <style>
 /* 与聊天窗口共用日间 / 夜间背景，跟随现有主题切换。 */
 body.reading-page { isolation: isolate; }
@@ -18,10 +19,10 @@ body.reading-page::before {
   pointer-events: none;
 }
 body.reading-page[data-theme="dark"]::before {
-  background: url('/public/chat-bg-dark.jpg') center/100% 100% no-repeat;
+  background: var(--aion-skin-chat-bg-dark, url('/public/chat-bg-dark.jpg')) center/100% 100% no-repeat;
 }
 body.reading-page[data-theme="light"]::before {
-  background: url('/public/chat-bg-light.jpg') center/100% 100% no-repeat;
+  background: var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg')) center/100% 100% no-repeat;
 }
 body.reading-page[data-theme="light"] {
   --bg: #f6f1e7;

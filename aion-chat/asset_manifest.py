@@ -39,6 +39,7 @@ _DOCUMENT_ROUTES = {
     "/": "home.html",
     "/chat": "chat.html",
     "/settings": "settings.html",
+    "/themes": "themes.html",
     "/tts-test": "tts-test.html",
     "/capabilities": "capabilities.html",
     "/toys": "whisper.html",

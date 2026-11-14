@@ -41,7 +41,7 @@ body[data-theme="dark"] .voice-call-overlay {
   background:
     linear-gradient(180deg, rgba(1, 4, 14, 0.45) 0%, rgba(1, 7, 23, 0.34) 52%, rgba(0, 2, 8, 0.62) 100%),
     radial-gradient(ellipse at 50% 36%, rgba(30, 117, 255, 0.20), transparent 42%),
-    url('/public/chat-bg-dark.jpg') center/100% 100% no-repeat,
+    var(--aion-skin-chat-bg-dark, url('/public/chat-bg-dark.jpg')) center/100% 100% no-repeat,
     #02040d;
 }
 
@@ -53,7 +53,7 @@ body[data-theme="light"] .voice-call-overlay {
   background:
     linear-gradient(180deg, rgba(247, 251, 255, 0.36) 0%, rgba(232, 245, 255, 0.28) 52%, rgba(246, 251, 255, 0.52) 100%),
     radial-gradient(circle at 50% 31%, rgba(121, 198, 255, 0.24), transparent 35%),
-    url('/public/chat-bg-light.jpg') center/100% 100% no-repeat,
+    var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg')) center/100% 100% no-repeat,
     #f7fbff;
 }
 

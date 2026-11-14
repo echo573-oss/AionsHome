@@ -48,7 +48,7 @@ body[data-theme="light"] .chat-area {
 body[data-theme="light"] .chat-area::before {
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 250, 247, 0.10)),
-    url('/public/chat-bg-light.jpg') center/100% 100% no-repeat;
+    var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg')) center/100% 100% no-repeat;
   opacity: 1;
 }
 

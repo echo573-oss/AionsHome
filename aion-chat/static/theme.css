@@ -282,7 +282,7 @@ body.theater-page::before {
   position: fixed;
   inset: 0;
   z-index: -3;
-  background: url('/public/chat-bg-dark.jpg') center/100% 100% no-repeat;
+  background: var(--aion-skin-chat-bg-dark, url('/public/chat-bg-dark.jpg')) center/100% 100% no-repeat;
 }
 body.theater-page::after {
   content: "";
@@ -366,7 +366,7 @@ body.theater-page[data-theme="light"] {
   color: var(--text);
 }
 body.theater-page[data-theme="light"]::before {
-  background: url('/public/chat-bg-light.jpg') center/100% 100% no-repeat;
+  background: var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg')) center/100% 100% no-repeat;
 }
 body.theater-page[data-theme="light"]::after {
   background:

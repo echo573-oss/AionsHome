@@ -20,9 +20,9 @@ button,input,select,textarea{font:inherit}button,a,summary,select{touch-action:m
 
 /* Share the home's sky, while leaving messages as uncluttered text. */
 body{isolation:isolate}
-.repair-room[data-theme]::before{content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;background:url('/public/chat-bg-dark.jpg') center/100% 100% no-repeat}
+.repair-room[data-theme]::before{content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;background:var(--aion-skin-chat-bg-dark, url('/public/chat-bg-dark.jpg')) center/100% 100% no-repeat}
 body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(180deg,rgba(4,7,25,.16),rgba(4,7,25,.30))}
-.repair-room[data-theme="light"]::before{background-image:url('/public/chat-bg-light.jpg')}
+.repair-room[data-theme="light"]::before{background-image:var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg'))}
 body[data-theme="light"]::after{background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(238,243,255,.18))}
 .repair-app{background:transparent}
 .repair-header,.composer{background:transparent;border-color:color-mix(in srgb,var(--border) 45%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}

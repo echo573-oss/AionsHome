@@ -9,6 +9,7 @@
 <link rel="manifest" href="/manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#ff8359">
+<script src="/static/skin-loader.js?v=20261112"></script>
 <style>
 .diary-tabs { display:flex; gap:6px; padding:0 0 10px; }
 .diary-tab { flex:1; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--surface2); color:var(--text2); font-size:13px; cursor:pointer; }
@@ -94,10 +95,10 @@ body::before {
   position: fixed;
   inset: 0;
   z-index: -3;
-  background: url('/public/chat-bg-dark.jpg') center/100% 100% no-repeat;
+  background: var(--aion-skin-chat-bg-dark, url('/public/chat-bg-dark.jpg')) center/100% 100% no-repeat;
 }
 body[data-theme="light"]::before {
-  background-image: url('/public/chat-bg-light.jpg');
+  background-image: var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg'));
 }
 body::after {
   content: "";

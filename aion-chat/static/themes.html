@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>主题与皮肤工坊</title>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/themes.css?v=20261112">
+<script src="/static/skin-loader.js?v=20261112"></script>
+<link rel="manifest" href="/manifest.json">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#ff8359">
+</head>
+<body data-theme="dark">
+<div class="sub-page themes-page">
+  <div class="top-bar">
+    <button class="back-btn" type="button" id="themesBackBtn" title="返回">⬅</button>
+    <h2>🎨 主题与皮肤工坊</h2>
+    <button class="theme-refresh-btn" type="button" id="themesRefreshBtn" title="刷新主题列表">↻ 刷新</button>
+  </div>
+
+  <div class="page-content themes-content">
+    <section class="themes-toolbar">
+      <div class="themes-intro">
+        <strong>整套视觉一键切换</strong>
+        <p class="hint">当前系统里的桌面背景、聊天背景、35 个桌面图标与角色头像已打包成独立主题；下次换美工或想换心情时，可新建/导入另一套并随时无损切回。</p>
+      </div>
+      <div class="themes-actions">
+        <button type="button" class="action-btn primary" id="newBlankThemeBtn">＋ 新建空白主题</button>
+        <button type="button" class="action-btn secondary" id="snapshotPublicBtn">📸 抓取当前网站资源存为主题</button>
+        <button type="button" class="action-btn secondary" id="importZipBtn">📦 导入主题包 (.zip)</button>
+      </div>
+    </section>
+
+    <section class="themes-section">
+      <div class="section-header-row">
+        <h3>已保存的主题包</h3>
+        <span class="hint" id="themeCountHint">加载中…</span>
+      </div>
+      <div class="themes-grid" id="themesGrid"></div>
+    </section>
+
+    <section class="themes-section editor-panel" id="themeEditorPanel" hidden>
+      <div class="editor-header-row">
+        <div>
+          <div class="editor-title-wrap">
+            <h3 id="editorTitle">编辑主题</h3>
+            <span class="theme-badge active" id="editorActiveBadge" hidden>使用中</span>
+            <span class="theme-badge builtin" id="editorBuiltinBadge" hidden>内置快照</span>
+          </div>
+          <p class="hint" id="editorBuiltinTip" hidden>提示：这是封存的原始套图，建议先点上方卡片的「复制一份」再修改，这样原版主题可随时切回。</p>
+        </div>
+        <div class="editor-header-actions">
+          <button type="button" class="action-btn primary" id="editorActivateBtn">启用这套主题</button>
+          <button type="button" class="action-btn secondary" id="editorExportBtn">导出 .zip</button>
+        </div>
+      </div>
+
+      <form class="editor-meta-form" id="editorMetaForm">
+        <div class="meta-field">
+          <label class="form-label" for="editorNameInput">主题名称</label>
+          <input class="form-input" id="editorNameInput" type="text" maxlength="60" placeholder="例如：手绘水彩风 v2" required>
+        </div>
+        <div class="meta-field meta-desc">
+          <label class="form-label" for="editorDescInput">备注说明（可选）</label>
+          <input class="form-input" id="editorDescInput" type="text" maxlength="240" placeholder="记录美工版本、配色灵感或适用场景">
+        </div>
+        <div class="meta-save-col">
+          <button type="submit" class="action-btn secondary" id="editorSaveMetaBtn">保存名称备注</button>
+        </div>
+      </form>
+
+      <div class="batch-upload-box" id="batchDropzone">
+        <div class="batch-upload-info">
+          <strong>⚡ 批量拖入或选择新美工图片（自动识别槽位）</strong>
+          <p class="hint">支持 PNG / JPG / WebP / GIF / SVG，可一次多选整套图标与背景。系统会根据文件名自动匹配（如 `BackGround.png`、`chatroom-bg-dark.jpg`、`日记本.png`、`chat.svg`、`AIIcon.png`、`funIcon_0005_聊天.png` 等）。</p>
+        </div>
+        <div class="batch-upload-actions">
+          <input type="file" id="batchFileInput" accept="image/*,.svg" multiple hidden>
+          <button type="button" class="action-btn primary" id="batchPickBtn">批量上传图片</button>
+        </div>
+      </div>
+      <div class="batch-result-box" id="batchResultBox" hidden></div>
+
+      <div class="slot-filter-bar">
+        <div class="slot-tabs" id="slotTabs">
+          <button type="button" class="slot-tab active" data-category="all">全部槽位</button>
+          <button type="button" class="slot-tab" data-category="backgrounds">背景图 (6)</button>
+          <button type="button" class="slot-tab" data-category="avatars">角色头像 (4)</button>
+          <button type="button" class="slot-tab" data-category="icons">桌面图标 (35)</button>
+        </div>
+        <label class="only-default-check">
+          <input type="checkbox" id="onlyDefaultFilter">
+          仅看默认兜底（未换图）
+        </label>
+      </div>
+
+      <div class="slots-container" id="slotsContainer"></div>
+    </section>
+  </div>
+</div>
+
+<!-- 新建主题弹窗 -->
+<div class="modal-overlay" id="createThemeModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="createModalTitle">
+    <div class="modal-head">
+      <h3 id="createModalTitle">新建主题</h3>
+      <button type="button" class="modal-close-btn" data-close-modal="createThemeModal">✕</button>
+    </div>
+    <form id="createThemeForm">
+      <input type="hidden" id="createModeInput" value="blank">
+      <input type="hidden" id="createSourceIdInput" value="">
+      <label class="form-label" for="createNameInput">主题名称</label>
+      <input class="form-input" id="createNameInput" type="text" maxlength="60" placeholder="例如：像素风 / 奶油手绘 v2" required>
+      <label class="form-label" for="createDescInput">备注说明（可选）</label>
+      <input class="form-input" id="createDescInput" type="text" maxlength="240" placeholder="记录这套皮肤的风格或美工来源">
+      <p class="hint modal-tip" id="createModeTip"></p>
+      <div class="btn-row">
+        <button type="button" class="btn-cancel" data-close-modal="createThemeModal">取消</button>
+        <button type="submit" class="btn-save" id="createSubmitBtn">创建主题</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 导入 ZIP 弹窗 -->
+<div class="modal-overlay" id="importZipModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+    <div class="modal-head">
+      <h3 id="importModalTitle">导入主题包 (.zip)</h3>
+      <button type="button" class="modal-close-btn" data-close-modal="importZipModal">✕</button>
+    </div>
+    <form id="importZipForm">
+      <label class="form-label" for="importZipFileInput">选择 ZIP 压缩包</label>
+      <input class="form-input" id="importZipFileInput" type="file" accept=".zip,application/zip" required>
+      <label class="form-label" for="importThemeNameInput">主题名称（可选，留空自动读取压缩包或时间）</label>
+      <input class="form-input" id="importThemeNameInput" type="text" maxlength="60" placeholder="例如：美工二期完整包">
+      <p class="hint modal-tip">支持导入之前从本页导出的完整主题 ZIP，也支持直接打包一堆背景和图标图片自动匹配生成主题。</p>
+      <div class="btn-row">
+        <button type="button" class="btn-cancel" data-close-modal="importZipModal">取消</button>
+        <button type="submit" class="btn-save" id="importSubmitBtn">开始导入</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="skin-toast" id="skinToast" hidden></div>
+
+<script src="/static/theme.js?v=20261112-skin"></script>
+<script src="/static/common.js?v=20261112-skin"></script>
+<script src="/static/themes.js?v=20261112"></script>
+</body>
+</html>

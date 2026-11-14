@@ -1270,10 +1270,10 @@ body::before {
   position: fixed;
   inset: 0;
   z-index: -3;
-  background: url('/public/chat-bg-dark.jpg') center/100% 100% no-repeat;
+  background: var(--aion-skin-chat-bg-dark, url('/public/chat-bg-dark.jpg')) center/100% 100% no-repeat;
 }
 body[data-theme="light"]::before {
-  background: url('/public/chat-bg-light.jpg') center/100% 100% no-repeat;
+  background: var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg')) center/100% 100% no-repeat;
 }
 body::after {
   content: "";
@@ -1401,13 +1401,13 @@ body[data-theme="light"] .chat-area {
   z-index: 0;
   background:
     linear-gradient(180deg, rgba(4, 7, 25, 0.08), rgba(4, 7, 25, 0.18)),
-    url('/public/chat-bg-dark.jpg') center/100% 100% no-repeat;
+    var(--aion-skin-chat-bg-dark, url('/public/chat-bg-dark.jpg')) center/100% 100% no-repeat;
   opacity: 0.78;
 }
 body[data-theme="light"] .chat-area::before {
   background:
     linear-gradient(180deg, rgba(255,255,255,0.18), rgba(238,243,255,0.08)),
-    url('/public/chat-bg-light.jpg') center/100% 100% no-repeat;
+    var(--aion-skin-chat-bg-light, url('/public/chat-bg-light.jpg')) center/100% 100% no-repeat;
   opacity: 0.86;
 }
 .sidebar-header {

@@ -1722,10 +1722,24 @@ function connectWS() {
   };
 }
 
+function getPrivateAvatarSrc(isUser) {
+  const fallback = isUser ? '/public/UserIcon.png' : '/public/AIIcon.png';
+  return window.AionSkin ? window.AionSkin.getAvatar(isUser ? 'user' : 'aion_private', fallback) : fallback;
+}
+
+window.addEventListener('aion-skin-changed', () => {
+  document.querySelectorAll('.msg-avatar[data-pat-target]').forEach(img => {
+    const role = img.getAttribute('data-pat-target');
+    if (role === 'user') img.src = getPrivateAvatarSrc(true);
+    else if (role === 'aion') img.src = getPrivateAvatarSrc(false);
+  });
+});
+
 function handleSync(msg) {
   if (window.aionPrivateNativeSync?.observe(msg) === false) return;
   if (['msg_created', 'msg_updated', 'msg_deleted'].includes(msg.type)) privateMessageRevision++;
   if (msg.type === 'system_log') { addSystemLog(msg.data); return; }
+  if (msg.type === 'skin_changed') { window.AionSkin?.apply(msg.data, { broadcast: false }); return; }
   if (msg.type === 'rps_updated') { window.AionRps?.onUpdate(msg.data); return; }
   if (msg.type === 'generation_stopped') { _chatControl.remoteStop(msg.data); return; }
   if (!_chatControl.accepts(msg)) return;
@@ -2199,7 +2213,10 @@ function renderPrivateMessageHTML(m) {
   }
   if (isEmptyMessage) contentHtml = `<div class="${isUser ? 'msg-bubble ' : 'private-ai-message-content '}empty-msg-bubble"></div>`;
   if (inlineToy?.noticeHtml) contentHtml += `<div class="system-notice">${inlineToy.noticeHtml}</div>`;
-  const avatarSrc = isUser ? '/public/UserIcon.png' : '/public/AIIcon.png';
+  const defaultAvatar = isUser ? '/public/UserIcon.png' : '/public/AIIcon.png';
+  const avatarSrc = (typeof window !== 'undefined' && window.AionSkin)
+    ? window.AionSkin.getAvatar(isUser ? 'user' : 'aion_private', defaultAvatar)
+    : defaultAvatar;
   const ttsBtn = !isUser ? `<button class="tts-replay-btn" onclick="replayTTS('${m.id}')" title="重听语音">🔊</button>` : '';
   const roleRow = `<div class="msg-role-row">${dotsLeft}<span class="msg-role-name">${escHtml(roleLabel)}</span><span class="msg-time">${time}</span>${dotsRight}${feedbackHtml}${ttsBtn}${starBadge}<div class="msg-menu" id="menu_${m.id}">${actionsHtml}</div></div>`;
   const avatar = `<div class="msg-avatar-col"><img class="msg-avatar" src="${avatarSrc}" alt="" data-pat-target="${isUser ? 'user' : 'aion'}" role="button" tabindex="0" title="双击拍拍" aria-label="双击拍拍" draggable="false"></div>`;

@@ -10,6 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#050923">
 <link rel="stylesheet" href="/static/image-anchors.css?v=20261022">
+<script src="/static/skin-loader.js?v=20261112"></script>
 <style>
 :root {
   --bg: #050923;
@@ -836,7 +837,10 @@ function renderMessages() {
     const isUser = m.role === 'user';
     const cls = isUser ? 'user' : 'assistant';
     const name = isUser ? '你' : '🎭';
-    const avatar = isUser ? '/public/UserIcon.png' : '/public/AIIcon.png';
+    const defaultAvatar = isUser ? '/public/UserIcon.png' : '/public/AIIcon.png';
+    const avatar = window.AionSkin
+      ? window.AionSkin.getAvatar(isUser ? 'user' : 'aion_private', defaultAvatar)
+      : defaultAvatar;
     const ts = m.created_at ? new Date(m.created_at * 1000) : null;
     const timeStr = ts ? `${ts.getHours().toString().padStart(2,'0')}:${ts.getMinutes().toString().padStart(2,'0')}` : '';
 

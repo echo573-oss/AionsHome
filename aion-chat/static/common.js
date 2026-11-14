@@ -272,6 +272,10 @@ function connectCommonWS(extraHandler, options = {}) {
       _securityAlertUi.then(ui => ui?.handleMessage(msg));
       return;
     }
+    if (msg.type === 'skin_changed') {
+      window.AionSkin?.apply(msg.data, { broadcast: false });
+      return;
+    }
     // 收到闹铃后交给 Home 展示。
     if (msg.type === "schedule_alarm") {
       showAlarmPopup(msg.data);
