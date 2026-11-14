@@ -3,7 +3,7 @@
 """
 
 from reply_timing import timed
-import json, time, struct, asyncio, uuid, os, threading
+import json, time, struct, asyncio, uuid, os, threading, re
 from typing import Optional
 from pathlib import Path
 
@@ -102,6 +102,65 @@ def get_chatroom_names() -> tuple[str, str, str]:
     ai_name = wb.get("ai_name") or "AI"
     connor_name = cfg.get("connor_name") or "第二AI"
     return user_name, ai_name, connor_name
+
+
+_MENTION_PREFIX_BLOCKED_RE = re.compile(r"[A-Za-z0-9_.+\-/]")
+_MENTION_ASCII_END_RE = re.compile(r"[A-Za-z0-9_]$")
+
+
+def resolve_group_mentioned_speakers(
+    text: str,
+    names: tuple[str, str, str] | None = None,
+) -> list[str]:
+    """解析群聊消息里通过 @名字 点名的 AI 角色，按出现顺序去重返回。"""
+    if not text or ("@" not in text and "＠" not in text):
+        return []
+
+    user_name, ai_name, connor_name = names or get_chatroom_names()
+    user_clean = str(user_name or "").strip()
+    ai_clean = str(ai_name or "").strip()
+    connor_clean = str(connor_name or "").strip()
+    if not ai_clean and not connor_clean:
+        return []
+    # 两个 AI 名字相同时无法区分点谁，退回默认群聊分发
+    if ai_clean and connor_clean and ai_clean.casefold() == connor_clean.casefold():
+        return []
+
+    candidates: list[tuple[str, str | None]] = []
+    if ai_clean:
+        candidates.append((ai_clean, "aion"))
+    if connor_clean:
+        candidates.append((connor_clean, "connor"))
+    if user_clean and user_clean.casefold() not in {ai_clean.casefold(), connor_clean.casefold()}:
+        # 让用户名参与最长前缀占位，避免 @用户名 被前缀同名的 AI 误匹配
+        candidates.append((user_clean, None))
+    candidates.sort(key=lambda item: (-len(item[0]), 0 if item[1] is not None else 1))
+
+    branch_targets: dict[str, str | None] = {}
+    branches: list[str] = []
+    for idx, (name, target) in enumerate(candidates):
+        group_name = f"m{idx}"
+        branch_targets[group_name] = target
+        trailing = (
+            r"(?![A-Za-z0-9_]|-[A-Za-z0-9]|\.[A-Za-z0-9])"
+            if _MENTION_ASCII_END_RE.search(name)
+            else r"(?!\.[A-Za-z0-9])"
+        )
+        branches.append(f"(?P<{group_name}>{re.escape(name)}){trailing}")
+
+    pattern = re.compile(rf"[@＠](?:{'|'.join(branches)})", flags=re.IGNORECASE)
+
+    speakers: list[str] = []
+    last_match_end = -1
+    for match in pattern.finditer(text):
+        start = match.start()
+        if start > 0 and start != last_match_end and _MENTION_PREFIX_BLOCKED_RE.match(text[start - 1]):
+            continue
+        last_match_end = match.end()
+        target = branch_targets.get(match.lastgroup or "")
+        if target and target not in speakers:
+            speakers.append(target)
+    return speakers
 
 
 def append_intimacy_prompt(

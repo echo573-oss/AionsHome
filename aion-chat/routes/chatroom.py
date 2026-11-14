@@ -31,7 +31,7 @@ from message_dedup import build_message_dedupe_key, reserve_message_ingress
 from sync_events import append_sync_event, attach_sync_seq, broadcast_synced
 from chatroom import (
     send_to_connor, check_connor_online, load_chatroom_config, save_chatroom_config,
-    get_chatroom_names,
+    get_chatroom_names, resolve_group_mentioned_speakers,
     build_aion_group_context, build_connor_group_context,
     build_connor_1v1_context, get_main_chat_recent, format_cross_context,
     recall_chatroom_memories, recall_main_chat_memories, save_chatroom_memory,
@@ -3725,6 +3725,73 @@ async def start_room_intimacy(room_id: str):
         raise HTTPException(status_code=409, detail=str(exc))
 
 
+async def _dispatch_group_reply(
+    room_id: str,
+    room: dict,
+    msgs: list[dict],
+    query_text: str,
+    model_key: str,
+    connor_model_key: str,
+    _q: asyncio.Queue,
+    context_limit: int,
+    *,
+    rps_actor: str | None = None,
+    tts_enabled: bool = False,
+    tts_aion_voice: str = "",
+    tts_connor_voice: str = "",
+    whisper_mode: bool = False,
+):
+    """群聊分支分发：猜拳定向 > 显式 @ 点名 > 手动模式跳过 > 默认双人回复。"""
+    if rps_actor == "aion":
+        await _reply_aion(
+            room_id, msgs, context_limit, query_text, model_key, _q,
+            tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
+            whisper_mode=whisper_mode,
+        )
+        return
+    if rps_actor:
+        await _reply_connor(
+            room_id, msgs, context_limit, query_text, _q,
+            connor_model_key=connor_model_key, tts_enabled=tts_enabled,
+            tts_voice=tts_connor_voice, whisper_mode=whisper_mode,
+        )
+        return
+
+    mentioned = resolve_group_mentioned_speakers(query_text, names=get_chatroom_names())
+    if mentioned == ["aion"]:
+        await _reply_aion(
+            room_id, msgs, context_limit, query_text, model_key, _q,
+            tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
+            whisper_mode=whisper_mode,
+        )
+        return
+    if mentioned == ["connor"]:
+        await _reply_connor(
+            room_id, msgs, context_limit, query_text, _q,
+            connor_model_key=connor_model_key, tts_enabled=tts_enabled,
+            tts_voice=tts_connor_voice, whisper_mode=whisper_mode,
+        )
+        return
+    if len(mentioned) == 2:
+        await _generate_group_replies(
+            room_id, room, msgs, model_key, connor_model_key, _q, context_limit,
+            tts_enabled=tts_enabled, tts_aion_voice=tts_aion_voice,
+            tts_connor_voice=tts_connor_voice, whisper_mode=whisper_mode,
+            first_responder=mentioned[0],
+        )
+        return
+
+    if _is_manual_group_reply_mode():
+        return
+
+    # 群聊：Aion 和 Connor 都回复
+    await _generate_group_replies(
+        room_id, room, msgs, model_key, connor_model_key, _q, context_limit,
+        tts_enabled=tts_enabled, tts_aion_voice=tts_aion_voice,
+        tts_connor_voice=tts_connor_voice, whisper_mode=whisper_mode,
+    )
+
+
 @router.post("/rooms/{room_id}/send")
 @cancellable("chatroom", _save_cancelled_reply)
 async def send_message(room_id: str, body: MsgSend):
@@ -3833,22 +3900,15 @@ async def send_message(room_id: str, body: MsgSend):
                                              connor_model_key=connor_model_key,
                                              tts_enabled=tts_enabled, tts_connor_voice=tts_connor_voice,
                                              whisper_mode=whisper_mode)
-            elif rps_actor:
-                if rps_actor == "aion":
-                    await _reply_aion(room_id, msgs, context_limit, body.content, model_key, _q,
-                                      tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
-                                      whisper_mode=whisper_mode)
-                else:
-                    await _reply_connor(room_id, msgs, context_limit, body.content, _q,
-                                        connor_model_key=connor_model_key, tts_enabled=tts_enabled,
-                                        tts_voice=tts_connor_voice, whisper_mode=whisper_mode)
-            elif _is_manual_group_reply_mode():
-                return
             else:
-                # 群聊：Aion 和 Connor 都回复
-                await _generate_group_replies(room_id, room, msgs, model_key, connor_model_key, _q, context_limit,
-                                              tts_enabled=tts_enabled, tts_aion_voice=tts_aion_voice, tts_connor_voice=tts_connor_voice,
-                                              whisper_mode=whisper_mode)
+                await _dispatch_group_reply(
+                    room_id, room, msgs, body.content, model_key, connor_model_key, _q, context_limit,
+                    rps_actor=rps_actor,
+                    tts_enabled=tts_enabled,
+                    tts_aion_voice=tts_aion_voice,
+                    tts_connor_voice=tts_connor_voice,
+                    whisper_mode=whisper_mode,
+                )
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -4117,11 +4177,9 @@ async def edit_resend_chatroom_message(msg_id: str, body: MsgEditResend):
                     tts_connor_voice=body.tts_connor_voice,
                     whisper_mode=body.whisper_mode,
                 )
-            elif _is_manual_group_reply_mode():
-                return
             else:
-                await _generate_group_replies(
-                    room_id, room, msgs, model_key, connor_model_key, _q, context_limit,
+                await _dispatch_group_reply(
+                    room_id, room, msgs, body.content, model_key, connor_model_key, _q, context_limit,
                     tts_enabled=body.tts_enabled,
                     tts_aion_voice=body.tts_aion_voice,
                     tts_connor_voice=body.tts_connor_voice,
@@ -4379,7 +4437,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
 
 
 @intimacy_generation_guard("room", "group")
-async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_key, _q, context_limit, *, tts_enabled=False, tts_aion_voice="", tts_connor_voice="", whisper_mode=False):
+async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_key, _q, context_limit, *, tts_enabled=False, tts_aion_voice="", tts_connor_voice="", whisper_mode=False, first_responder: str | None = None):
     """群聊回复：顺序执行，第二个 AI 能看到第一个的回复和工具执行结果"""
     query_text = msgs[-1]["content"] if msgs else ""
 
@@ -4416,15 +4474,17 @@ async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_k
     except Exception:
         pass
 
-    first_responder = digest.get("first_responder", "random")
-    if reply_order == "aion":
-        first_responder = "aion"
-    elif reply_order == "connor":
-        first_responder = "connor"
-    if first_responder not in ("aion", "connor"):
-        first_responder = random.choice(["aion", "connor"])
+    resolved_first = first_responder if first_responder in ("aion", "connor") else None
+    if resolved_first is None:
+        resolved_first = digest.get("first_responder", "random")
+        if reply_order == "aion":
+            resolved_first = "aion"
+        elif reply_order == "connor":
+            resolved_first = "connor"
+    if resolved_first not in ("aion", "connor"):
+        resolved_first = random.choice(["aion", "connor"])
 
-    if first_responder == "aion":
+    if resolved_first == "aion":
         digest = await _reply_aion(
             room_id, msgs, context_limit, query_text, model_key, _q,
             tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
