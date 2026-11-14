@@ -1760,6 +1760,7 @@ function handleSync(msg) {
     const c = conversations.find(c => c.id === data.id);
     if (c) { Object.assign(c, data); renderConvList(); }
     if (data.id === currentConvId && data.title) $("chatTitle").textContent = data.title;
+    if (data.id === currentConvId && data.model && $("modelSelect")) $("modelSelect").value = data.model;
     if (data.id === currentConvId && typeof data.include_group_messages === "boolean" && $("includeGroupToggle")) {
       $("includeGroupToggle").checked = data.include_group_messages;
     }
@@ -3090,7 +3091,10 @@ function playMusicOnline(songId) {
 // ── 对话 ──
 async function newConversation() {
   await privateModelReady;
-  const model = $("modelSelect").value;
+  const preferred = localStorage.getItem("aion_preferred_model");
+  const deprecated = typeof DEPRECATED_MODEL_PROVIDERS !== "undefined" ? DEPRECATED_MODEL_PROVIDERS : new Set(["gemini_cli"]);
+  const hasPreferred = preferred && Array.isArray(models) && models.some(m => m.key === preferred && !deprecated.has(m.provider));
+  const model = hasPreferred ? preferred : $("modelSelect").value;
   const today = new Date();
   const title = today.getFullYear() + '-' + String(today.getMonth()+1).padStart(2,'0') + '-' + String(today.getDate()).padStart(2,'0');
   const conv = await api("POST", "/api/conversations", { title, model });
@@ -3249,8 +3253,10 @@ async function delConv(id) {
 }
 
 async function changeModel() {
+  const model = $("modelSelect").value;
+  if (model) localStorage.setItem("aion_preferred_model", model);
   if (!currentConvId) return;
-  await api("PUT", `/api/conversations/${currentConvId}`, { model: $("modelSelect").value });
+  await api("PUT", `/api/conversations/${currentConvId}`, { model });
 }
 
 async function toggleIncludeGroupMessages() {

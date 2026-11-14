@@ -376,3 +376,50 @@ test('bootstrap requests start together and slow annotations do not block messag
   assert.equal(context.renderCount, rendersBeforeAnnotations);
   assert.deepEqual(context.appliedHints, [['heart', 'message'], ['memory', 'message']]);
 });
+
+test('changeModel persists preferred model and newConversation uses it instead of current select value', async () => {
+  const { context, requests, storage } = await runInit({
+    initialConversations: [{ id: 'old-conv', title: 'Old', model: 'ChatGPT-5.6-Sol' }],
+    lastConversationId: 'old-conv',
+    apiOverride(method, url) {
+      if (method === 'GET' && url === '/api/models') {
+        return [
+          { key: 'ChatGPT-5.6-Sol', provider: 'siwc' },
+          { key: 'Codex-5.6-Sol', provider: 'codex_cli' },
+        ];
+      }
+      if (method === 'PUT' && url.startsWith('/api/conversations/')) return { ok: true };
+    },
+  });
+
+  vm.runInContext(sourceBetween('async function changeModel()', 'async function renameConv('), context);
+  context.$('modelSelect').value = 'Codex-5.6-Sol';
+  await context.changeModel();
+  assert.equal(storage.get('aion_preferred_model'), 'Codex-5.6-Sol');
+
+  // 模拟页面停留在另一个旧模型对话上，然后点击新建对话
+  context.$('modelSelect').value = 'ChatGPT-5.6-Sol';
+  await context.newConversation();
+
+  const createReq = requests.find(r => r.method === 'POST' && r.url === '/api/conversations');
+  assert.equal(createReq.body.model, 'Codex-5.6-Sol');
+});
+
+test('newConversation falls back to modelSelect value when preferred model is unavailable', async () => {
+  const { context, requests, storage } = await runInit({
+    initialConversations: [{ id: 'old-conv', title: 'Old', model: 'ChatGPT-5.6-Sol' }],
+    lastConversationId: 'old-conv',
+    apiOverride(method, url) {
+      if (method === 'GET' && url === '/api/models') {
+        return [{ key: 'ChatGPT-5.6-Sol', provider: 'siwc' }];
+      }
+    },
+  });
+
+  storage.set('aion_preferred_model', 'Removed-Model');
+  context.$('modelSelect').value = 'ChatGPT-5.6-Sol';
+  await context.newConversation();
+
+  const createReq = requests.find(r => r.method === 'POST' && r.url === '/api/conversations');
+  assert.equal(createReq.body.model, 'ChatGPT-5.6-Sol');
+});
