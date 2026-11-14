@@ -644,6 +644,8 @@ async def init_db():
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_rooms_updated ON chatroom_rooms(updated_at DESC)")
         for col, defn in [
+            ("aion_model", "TEXT DEFAULT ''"),
+            ("connor_model", "TEXT DEFAULT ''"),
             ("include_cross_messages", "INTEGER NOT NULL DEFAULT 1"),
         ]:
             try:

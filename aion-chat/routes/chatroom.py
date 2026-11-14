@@ -2383,13 +2383,20 @@ def _collect_last_user_images(msgs: list[dict]) -> list[dict]:
     return []
 
 
-def _resolve_aion_model(model_key: str | None = None) -> str:
-    """群聊配置优先，避免旧页面把私聊模型带进群聊。"""
+def _resolve_aion_model(model_key: str | None = None, room: dict | None = None) -> str:
+    """优先使用房间独立保存的配置，再回退全局配置与请求参数，避免旧页面把私聊模型带进群聊。"""
+    room_model = ((room or {}).get("aion_model") or "").strip()
+    if room_model:
+        return room_model
     configured = (load_chatroom_config().get("aion_model") or "").strip()
     return configured or (model_key or "").strip() or DEFAULT_MODEL
 
 
-def _resolve_connor_model(model_key: str | None = None) -> str:
+def _resolve_connor_model(model_key: str | None = None, room: dict | None = None) -> str:
+    room_model = ((room or {}).get("connor_model") or "").strip()
+    if room_model and (room_model in MODELS or room_model != "Codex"):
+        return room_model
+
     requested = (model_key or "").strip()
     if requested and (requested != "Codex" or requested in MODELS):
         return requested
@@ -2405,9 +2412,22 @@ def _resolve_connor_model(model_key: str | None = None) -> str:
             return key
     if requested:
         return requested
+    if room_model:
+        return room_model
     if configured:
         return configured
     return "Codex"
+
+
+def _room_with_model_defaults(room: dict, cfg: dict | None = None) -> dict:
+    cfg = cfg if cfg is not None else load_chatroom_config()
+    if not (room.get("aion_model") or "").strip():
+        room["aion_model"] = (cfg.get("aion_model") or "").strip()
+    if not (room.get("connor_model") or "").strip():
+        room["connor_model"] = (cfg.get("connor_model") or "").strip() or "Codex"
+    raw_cross = room.get("include_cross_messages")
+    room["include_cross_messages"] = True if raw_cross is None else bool(raw_cross)
+    return room
 
 
 async def _stream_connor_model(messages: list[dict], model_key: str | None = None, meta: dict | None = None):
@@ -3040,16 +3060,18 @@ class ChatroomSettingsUpdate(ConfigUpdate):
     include_cross_messages: Optional[bool] = None
 
 
-def _apply_config_update(cfg: dict, body: ConfigUpdate) -> dict:
+def _apply_config_update(cfg: dict, body: ConfigUpdate, *, include_models: bool = True) -> dict:
     values = body.model_dump(exclude_none=True)
     allowed = {
         "connor_url", "connor_poll_interval", "connor_poll_timeout", "connor_name",
         "connor_persona", "connor_persona_sections", "connor_persona_evolution_enabled",
         "connor_persona_extra", "connor_persona_extra_enabled", "tts_enabled",
-        "tts_aion_voice", "tts_connor_voice", "connor_model", "aion_model",
+        "tts_aion_voice", "tts_connor_voice",
         "ambient_voice_enabled", "ambient_voice_wake_word", "ambient_voice_stop_word",
         "ambient_voice_min_chars", "ambient_voice_interval_seconds", "ambient_voice_cooldown_seconds",
     }
+    if include_models:
+        allowed.update({"connor_model", "aion_model"})
     for key in allowed:
         if key in values:
             cfg[key] = values[key]
@@ -3057,7 +3079,7 @@ def _apply_config_update(cfg: dict, body: ConfigUpdate) -> dict:
         cfg["connor_persona_sections"] = {}
     if body.reply_order in ("aion", "connor", "random", "manual"):
         cfg["reply_order"] = body.reply_order
-    if body.connor_model is not None:
+    if include_models and body.connor_model is not None:
         cfg["connor_model"] = body.connor_model or "Codex"
     if body.ambient_voice_wake_word is not None:
         cfg["ambient_voice_wake_word"] = (body.ambient_voice_wake_word or "").strip() or "现在立刻唤醒"
@@ -3077,10 +3099,11 @@ def _apply_config_update(cfg: dict, body: ConfigUpdate) -> dict:
 # ══════════════════════════════════════════════════
 
 def _public_chatroom_config(cfg: dict) -> dict:
-    from config import load_worldbook
+    from config import load_worldbook, SETTINGS
     wb = load_worldbook()
     return {
         **cfg,
+        "reasoning_effort": (SETTINGS.get("siwc_reasoning_effort") or "medium"),
         "connor_online": None,
         "ai_name": wb.get("ai_name", "AI"),
         "user_name": wb.get("user_name", "你"),
@@ -3197,6 +3220,7 @@ async def chatroom_upload(file: UploadFile = File(...)):
 
 @router.get("/rooms")
 async def list_rooms():
+    cfg = load_chatroom_config()
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
@@ -3207,7 +3231,7 @@ async def list_rooms():
         rows = await cur.fetchall()
         result = []
         for r in rows:
-            item = dict(r)
+            item = _room_with_model_defaults(dict(r), cfg)
             item["context_limit"] = item.get("context_minutes", 30)
             result.append(item)
         return result
@@ -3222,15 +3246,21 @@ async def get_room_settings(room_id: str):
         row = await cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="房间不存在")
-    room = dict(row)
+    cfg = load_chatroom_config()
+    room = _room_with_model_defaults(dict(row), cfg)
     room["context_limit"] = room.get("context_minutes", 30)
-    return {"room": room, "config": _public_chatroom_config(load_chatroom_config())}
+    public_cfg = _public_chatroom_config({
+        **cfg,
+        "aion_model": room["aion_model"],
+        "connor_model": room["connor_model"],
+    })
+    return {"room": room, "config": public_cfg}
 
 
 @router.patch("/rooms/{room_id}/settings")
 async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
     """Save all visible setting fields in one idempotent request."""
-    cfg = _apply_config_update(load_chatroom_config(), body)
+    cfg = _apply_config_update(load_chatroom_config(), body, include_models=False)
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT * FROM chatroom_rooms WHERE id=?", (room_id,))
@@ -3247,6 +3277,12 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         if body.ai_chat_rounds is not None:
             sets.append("ai_chat_rounds=?")
             values.append(_clamp_int(body.ai_chat_rounds, 1, 1, 20))
+        if body.aion_model is not None:
+            sets.append("aion_model=?")
+            values.append((body.aion_model or "").strip())
+        if body.connor_model is not None:
+            sets.append("connor_model=?")
+            values.append((body.connor_model or "").strip() or "Codex")
         if body.include_cross_messages is not None:
             sets.append("include_cross_messages=?")
             values.append(int(bool(body.include_cross_messages)))
@@ -3259,9 +3295,13 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         # write therefore rolls back the room update instead of reporting a
         # misleading partial success.
         cur = await db.execute("SELECT * FROM chatroom_rooms WHERE id=?", (room_id,))
-        room = dict(await cur.fetchone())
+        room = _room_with_model_defaults(dict(await cur.fetchone()), cfg)
         room["context_limit"] = room.get("context_minutes", 30)
-        public_cfg = _public_chatroom_config(cfg)
+        public_cfg = _public_chatroom_config({
+            **cfg,
+            "aion_model": room["aion_model"],
+            "connor_model": room["connor_model"],
+        })
         payload = {"room_id": room_id, "room": room, "config": public_cfg}
         sync_event = {"type": "chatroom_settings_updated", "data": payload}
         seq = await append_sync_event(db, sync_event)
@@ -3276,6 +3316,8 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         "context_limit": room.get("context_limit"),
         "context_minutes": room.get("context_minutes"),
         "ai_chat_rounds": room.get("ai_chat_rounds"),
+        "aion_model": room.get("aion_model"),
+        "connor_model": room.get("connor_model"),
         "include_cross_messages": room.get("include_cross_messages"),
     }}))
     return {"ok": True, **payload}
@@ -3285,19 +3327,23 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
 async def create_room(body: RoomCreate):
     now = time.time()
     room_id = f"cr_{int(now * 1000)}"
+    cfg = load_chatroom_config()
+    aion_model = (cfg.get("aion_model") or "").strip()
+    connor_model = (cfg.get("connor_model") or "").strip() or "Codex"
     include_cross_messages = bool(body.include_cross_messages)
 
     async with get_db() as db:
         await db.execute(
-            "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, include_cross_messages, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (room_id, body.title, body.type, "", "", int(include_cross_messages), now, now),
+            "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, aion_model, connor_model, include_cross_messages, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (room_id, body.title, body.type, "", "", aion_model, connor_model, int(include_cross_messages), now, now),
         )
         await db.commit()
 
     room = {
         "id": room_id, "title": body.title, "type": body.type,
         "aion_persona": "", "connor_persona": "",
+        "aion_model": aion_model, "connor_model": connor_model,
         "include_cross_messages": include_cross_messages,
         "context_limit": 30, "context_minutes": 30, "ai_chat_rounds": 1,
         "created_at": now, "updated_at": now, "message_count": 0,
@@ -3890,8 +3936,8 @@ async def send_message(room_id: str, body: MsgSend):
 
     room_type = room["type"]
     await record_chatroom_active(room_id, room_type)
-    model_key = _resolve_aion_model(body.model)
-    connor_model_key = _resolve_connor_model(body.connor_model)
+    model_key = _resolve_aion_model(body.model, room=room)
+    connor_model_key = _resolve_connor_model(body.connor_model, room=room)
 
     # ── 更新用户最后活跃窗口追踪 ──
     if room_type == "group":
@@ -3966,8 +4012,8 @@ async def reply_once(room_id: str, body: ReplyOnceTrigger):
 
     context_limit = room.get("context_minutes", 30)
     query_text = msgs[-1]["content"] if msgs else ""
-    model_key = _resolve_aion_model(body.model)
-    connor_model_key = _resolve_connor_model(body.connor_model)
+    model_key = _resolve_aion_model(body.model, room=room)
+    connor_model_key = _resolve_connor_model(body.connor_model, room=room)
 
     _q: asyncio.Queue = GenerationQueue()
 
@@ -4105,8 +4151,8 @@ async def ambient_voice_evaluate(room_id: str, body: AmbientVoiceEvaluate):
         speaker=speaker,
     )
     _AMBIENT_LAST_TRIGGER_BY_ROOM[room_id] = now
-    model_key = _resolve_aion_model(body.model)
-    connor_model_key = _resolve_connor_model(body.connor_model or cfg.get("connor_model"))
+    model_key = _resolve_aion_model(body.model, room=room)
+    connor_model_key = _resolve_connor_model(body.connor_model or cfg.get("connor_model"), room=room)
 
     spawn_generation_task(_run_ambient_voice_reply(
         room_id,
@@ -4175,8 +4221,8 @@ async def edit_resend_chatroom_message(msg_id: str, body: MsgEditResend):
 
     room_type = room["type"]
     await record_chatroom_active(room_id, room_type)
-    model_key = _resolve_aion_model(body.model)
-    connor_model_key = _resolve_connor_model(body.connor_model)
+    model_key = _resolve_aion_model(body.model, room=room)
+    connor_model_key = _resolve_connor_model(body.connor_model, room=room)
     context_limit = room.get("context_minutes", 30)
     if room_type == "group":
         cam.reset_patrol_timer()
@@ -4252,8 +4298,8 @@ async def regenerate_chatroom_message(msg_id: str, body: MsgRegenerate):
 
     context_limit = room.get("context_minutes", 30)
     query_text = msgs[-1]["content"] if msgs else ""
-    model_key = _resolve_aion_model(body.model)
-    connor_model_key = _resolve_connor_model(body.connor_model)
+    model_key = _resolve_aion_model(body.model, room=room)
+    connor_model_key = _resolve_connor_model(body.connor_model, room=room)
     _q: asyncio.Queue = GenerationQueue()
 
     async def _bg_generate():
@@ -4846,8 +4892,8 @@ async def trigger_ai_chat(room_id: str, body: AiChatTrigger):
         return {"error": "房间不存在"}
 
     max_rounds = body.rounds or room.get("ai_chat_rounds", 1)
-    model_key = _resolve_aion_model(body.model)
-    connor_model_key = _resolve_connor_model(body.connor_model)
+    model_key = _resolve_aion_model(body.model, room=room)
+    connor_model_key = _resolve_connor_model(body.connor_model, room=room)
     context_limit = room.get("context_minutes", 30)
     tts_enabled = body.tts_enabled
     tts_aion_voice = body.tts_aion_voice

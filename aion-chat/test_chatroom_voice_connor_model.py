@@ -151,6 +151,63 @@ class ChatroomVoiceConnorModelTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(resolved, "Codex-Sol")
 
+    async def test_patch_room_settings_keeps_models_isolated_per_room(self):
+        import database
+
+        await database.init_db()
+        base_cfg = {"aion_model": "Global-A", "connor_model": "Global-C", "reply_order": "random"}
+        saved_cfg = {}
+
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                ("room-a", "Room A", "group", "", "", 1.0, 1.0),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                ("room-b", "Room B", "connor_1v1", "", "", 1.0, 1.0),
+            )
+            await db.commit()
+
+        def fake_load():
+            return dict(saved_cfg or base_cfg)
+
+        def fake_save(cfg):
+            saved_cfg.clear()
+            saved_cfg.update(cfg)
+
+        with (
+            patch.object(chatroom_routes, "load_chatroom_config", side_effect=fake_load),
+            patch.object(chatroom_routes, "save_chatroom_config", side_effect=fake_save),
+        ):
+            await chatroom_routes.patch_room_settings(
+                "room-a",
+                chatroom_routes.ChatroomSettingsUpdate(aion_model="Model-A1", connor_model="Model-C1"),
+            )
+            await chatroom_routes.patch_room_settings(
+                "room-b",
+                chatroom_routes.ChatroomSettingsUpdate(aion_model="Model-A2", connor_model="Model-C2"),
+            )
+            settings_a = await chatroom_routes.get_room_settings("room-a")
+            settings_b = await chatroom_routes.get_room_settings("room-b")
+
+        self.assertEqual(settings_a["room"]["aion_model"], "Model-A1")
+        self.assertEqual(settings_a["room"]["connor_model"], "Model-C1")
+        self.assertEqual(settings_b["room"]["aion_model"], "Model-A2")
+        self.assertEqual(settings_b["room"]["connor_model"], "Model-C2")
+        self.assertEqual(saved_cfg["aion_model"], "Global-A")
+        self.assertEqual(saved_cfg["connor_model"], "Global-C")
+        self.assertEqual(
+            chatroom_routes._resolve_connor_model("Model-C2", room=settings_a["room"]),
+            "Model-C1",
+        )
+        self.assertEqual(
+            chatroom_routes._resolve_connor_model("Model-C1", room=settings_b["room"]),
+            "Model-C2",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

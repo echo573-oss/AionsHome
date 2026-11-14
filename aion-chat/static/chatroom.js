@@ -8,6 +8,8 @@ let isSending = false;
 let isAiChatting = false;
 let chatroomModel = '';
 let chatroomConnorModel = 'Codex';
+let chatroomDefaultModel = '';
+let chatroomDefaultConnorModel = '';
 let chatroomReplyOrder = 'random';
 let isReplyOnce = false;
 let chatroomModels = [];
@@ -2295,12 +2297,16 @@ async function fetchCurrentModel(configPromise) {
       return resp.json();
     }),
     Promise.resolve(configPromise || api('/config')).then(cfg => {
-      if (cfg?.connor_model && chatroomConnorModel === initial.connor) chatroomConnorModel = cfg.connor_model;
+      if (typeof chatroomDefaultModel !== 'undefined' && cfg?.aion_model) chatroomDefaultModel = cfg.aion_model;
+      if (typeof chatroomDefaultConnorModel !== 'undefined' && cfg?.connor_model) chatroomDefaultConnorModel = cfg.connor_model;
+      const activeRoom = typeof currentRoom !== 'undefined' ? currentRoom : null;
+      if (!activeRoom?.connor_model && cfg?.connor_model && chatroomConnorModel === initial.connor) chatroomConnorModel = cfg.connor_model;
       if (cfg?.reply_order && chatroomReplyOrder === initial.order) chatroomReplyOrder = cfg.reply_order;
       return cfg;
     }),
   ]);
-  if (chatroomModel === initial.aion) {
+  const activeRoom = typeof currentRoom !== 'undefined' ? currentRoom : null;
+  if (!activeRoom?.aion_model && chatroomModel === initial.aion) {
     const cfg = results[2].status === 'fulfilled' ? results[2].value : null;
     const convs = results[1].status === 'fulfilled' ? results[1].value : null;
     chatroomModel = cfg?.aion_model || (Array.isArray(convs) && convs[0]?.model) || initial.aion;
@@ -2313,7 +2319,11 @@ async function fetchCurrentModel(configPromise) {
 
 function renderModelOptions(selected) {
   const keys = chatroomModels.length ? chatroomModels.map(m => m.key) : [chatroomModel || 'Codex', 'Codex'];
-  return [...new Set(keys.filter(Boolean))].map(k => `<option value="${esc(k)}"${k === selected ? ' selected' : ''}>${esc(k)}</option>`).join('');
+  const uniqueKeys = [...new Set(keys.filter(Boolean))];
+  const normalizedSelected = uniqueKeys.includes(selected)
+    ? selected
+    : String(selected || '').replace(/\s*\((Low|Medium|High|XHigh|Max)\)\s*$/i, '');
+  return uniqueKeys.map(k => `<option value="${esc(k)}"${k === normalizedSelected ? ' selected' : ''}>${esc(k)}</option>`).join('');
 }
 
 function updateHeaderActions() {
@@ -2572,6 +2582,8 @@ async function selectRoom(roomId) {
     crCloseSystemLog();
   }
   currentRoom = room;
+  chatroomModel = room.aion_model || chatroomDefaultModel || chatroomModel;
+  chatroomConnorModel = room.connor_model || chatroomDefaultConnorModel || chatroomConnorModel;
   crApplyIntimacyState({
     enabled: crIntimacyEnabled(roomId),
     state: crIntimacyEnabled(roomId) ? 'armed' : 'off',
@@ -4721,12 +4733,15 @@ function crPopulateSettings(room, cfg = {}) {
 
   document.getElementById('setContextLimit').value = room.context_limit || room.context_minutes || 30;
   document.getElementById('setAiRounds').value = room.ai_chat_rounds || 1;
-  chatroomModel = cfg.aion_model || chatroomModel;
-  chatroomConnorModel = cfg.connor_model || chatroomConnorModel || 'Codex';
+  chatroomModel = room.aion_model || cfg.aion_model || chatroomModel;
+  chatroomConnorModel = room.connor_model || cfg.connor_model || chatroomConnorModel || 'Codex';
   document.getElementById('setAionModel').innerHTML = renderModelOptions(chatroomModel);
   document.getElementById('setConnorModel').innerHTML = renderModelOptions(chatroomConnorModel);
-  document.getElementById('setAionModel').value = chatroomModel || '';
-  document.getElementById('setConnorModel').value = chatroomConnorModel || 'Codex';
+  const effortEl = document.getElementById('setReasoningEffort');
+  if (effortEl) {
+    const effort = String(cfg.reasoning_effort || localStorage.getItem('aion_siwc_reasoning_effort') || 'medium').toLowerCase();
+    effortEl.value = ['low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium';
+  }
 
   document.getElementById('optAion').textContent = `${crAiName} 优先`;
   document.getElementById('optConnor').textContent = `${crConnorName} 优先`;
@@ -5326,6 +5341,7 @@ async function saveSettings() {
   const nextReplyOrder = document.getElementById('setReplyOrder').value || 'random';
   const nextAionModel = document.getElementById('setAionModel')?.value || chatroomModel;
   const nextConnorModel = document.getElementById('setConnorModel')?.value || chatroomConnorModel || 'Codex';
+  const nextReasoningEffort = document.getElementById('setReasoningEffort')?.value || '';
   const ambient = crAmbientReadInputs();
   const payload = {
       context_limit: parseInt(document.getElementById('setContextLimit').value) || 30,
@@ -5361,6 +5377,14 @@ async function saveSettings() {
 
     chatroomModel = result.config?.aion_model || nextAionModel;
     chatroomConnorModel = result.config?.connor_model || nextConnorModel;
+    if (nextReasoningEffort && ['low', 'medium', 'high', 'xhigh'].includes(nextReasoningEffort)) {
+      localStorage.setItem('aion_siwc_reasoning_effort', nextReasoningEffort);
+      await fetch('/api/settings/siwc_reasoning_effort', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reasoning_effort: nextReasoningEffort }),
+      }).catch(() => {});
+    }
     crTtsEnabled = !!(result.config?.tts_enabled ?? payload.tts_enabled);
     crTtsAionVoice = result.config?.tts_aion_voice ?? payload.tts_aion_voice;
     crTtsConnorVoice = result.config?.tts_connor_voice ?? payload.tts_connor_voice;
@@ -5901,11 +5925,15 @@ function renderEmptyChat() {
 function crApplySettingsSync(data) {
   const cfg = data?.config || null;
   const room = data?.room || null;
+  const targetRoomId = data?.room_id || room?.id || null;
+  const isCurrentRoom = !targetRoomId || targetRoomId === currentRoom?.id;
   if (cfg) {
     const wasTtsEnabled = crTtsEnabled;
     applyChatroomNames(cfg);
-    chatroomModel = cfg.aion_model || chatroomModel;
-    chatroomConnorModel = cfg.connor_model || chatroomConnorModel;
+    if (isCurrentRoom) {
+      chatroomModel = room?.aion_model || cfg.aion_model || chatroomModel;
+      chatroomConnorModel = room?.connor_model || cfg.connor_model || chatroomConnorModel;
+    }
     chatroomReplyOrder = cfg.reply_order || chatroomReplyOrder;
     crTtsEnabled = !!(cfg.tts_enabled ?? crTtsEnabled);
     crTtsAionVoice = cfg.tts_aion_voice ?? crTtsAionVoice;
