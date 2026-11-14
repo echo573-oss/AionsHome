@@ -654,7 +654,23 @@ def _is_ai_error_text(text: str) -> bool:
 def _conversation_dict(row) -> dict:
     data = dict(row)
     data["model"] = resolve_model_key(data.get("model"))
+    raw_group = data.get("include_group_messages")
+    data["include_group_messages"] = True if raw_group is None else bool(raw_group)
     return data
+
+
+async def _load_conv_runtime_settings(conv_id: str) -> tuple[str, bool]:
+    """读取会话的生效模型与是否合入群聊消息开关，兼容缺少新列的旧/测试表。"""
+    async with get_db() as db:
+        db.row_factory = __import__('aiosqlite').Row
+        cur = await db.execute("SELECT * FROM conversations WHERE id=?", (conv_id,))
+        conv = await cur.fetchone()
+    if not conv:
+        return resolve_model_key(DEFAULT_MODEL), True
+    data = dict(conv)
+    raw_group = data.get("include_group_messages")
+    include_group = True if raw_group is None else bool(raw_group)
+    return resolve_model_key(data.get("model") or DEFAULT_MODEL), include_group
 
 
 def _decode_message_attachments(raw: Any) -> list:
@@ -1224,10 +1240,12 @@ async def _start_private_lounge_visit(
 class ConvCreate(BaseModel):
     title: str = "新对话"
     model: str = DEFAULT_MODEL
+    include_group_messages: bool = True
 
 class ConvUpdate(BaseModel):
     title: Optional[str] = None
     model: Optional[str] = None
+    include_group_messages: Optional[bool] = None
 
 
 class IntimacyToggle(BaseModel):
@@ -1305,13 +1323,21 @@ async def create_conversation(body: ConvCreate):
     now = time.time()
     conv_id = f"conv_{int(now*1000)}"
     model = resolve_model_key(body.model)
+    include_group_messages = bool(body.include_group_messages)
     async with get_db() as db:
         await db.execute(
-            "INSERT INTO conversations (id, title, model, created_at, updated_at) VALUES (?,?,?,?,?)",
-            (conv_id, body.title, model, now, now)
+            "INSERT INTO conversations (id, title, model, include_group_messages, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+            (conv_id, body.title, model, int(include_group_messages), now, now)
         )
         await db.commit()
-    conv = {"id": conv_id, "title": body.title, "model": model, "created_at": now, "updated_at": now}
+    conv = {
+        "id": conv_id,
+        "title": body.title,
+        "model": model,
+        "include_group_messages": include_group_messages,
+        "created_at": now,
+        "updated_at": now,
+    }
     await manager.broadcast({"type": "conv_created", "data": conv})
     await export_conversation(conv_id)
     return conv
@@ -1319,17 +1345,28 @@ async def create_conversation(body: ConvCreate):
 @router.put("/api/conversations/{conv_id}")
 async def update_conversation(conv_id: str, body: ConvUpdate):
     model = resolve_model_key(body.model) if body.model is not None else None
-    async with get_db() as db:
-        if body.title is not None:
-            await db.execute("UPDATE conversations SET title=?, updated_at=? WHERE id=?",
-                             (body.title, time.time(), conv_id))
-        if model is not None:
-            await db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?",
-                             (model, time.time(), conv_id))
-        await db.commit()
+    now = time.time()
+    sets, values = [], []
+    if body.title is not None:
+        sets.append("title=?")
+        values.append(body.title)
+    if model is not None:
+        sets.append("model=?")
+        values.append(model)
+    if body.include_group_messages is not None:
+        sets.append("include_group_messages=?")
+        values.append(int(bool(body.include_group_messages)))
+    if sets:
+        sets.append("updated_at=?")
+        values.extend([now, conv_id])
+        async with get_db() as db:
+            await db.execute(f"UPDATE conversations SET {', '.join(sets)} WHERE id=?", values)
+            await db.commit()
     payload = body.dict(exclude_none=True)
     if model is not None:
         payload["model"] = model
+    if body.include_group_messages is not None:
+        payload["include_group_messages"] = bool(body.include_group_messages)
     await manager.broadcast({"type": "conv_updated", "data": {"id": conv_id, **payload}})
     await export_conversation(conv_id)
     return {"ok": True}
@@ -1722,14 +1759,12 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         await manager.broadcast({"type": "msg_deleted", "data": {"id": lm["id"], "conv_id": conv_id}})
 
     # 4. 重新构建上下文并调用 AI（复用 send_message 的逻辑）
-    async with get_db() as db:
-        db.row_factory = __import__('aiosqlite').Row
-        cur = await db.execute("SELECT model FROM conversations WHERE id=?", (conv_id,))
-        conv = await cur.fetchone()
-        model_key = resolve_model_key(conv["model"] if conv else DEFAULT_MODEL)
+    model_key, include_group = await _load_conv_runtime_settings(conv_id)
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
-    merged = await fetch_merged_timeline("aion", body.context_limit, conv_id=conv_id)
+    merged = await fetch_merged_timeline(
+        "aion", body.context_limit, conv_id=conv_id, include_group=include_group
+    )
     history = render_merged_timeline(merged, "aion", include_note=False)
 
     # 图片保留最近两轮用户上下文 + 语音消息处理
@@ -2364,14 +2399,12 @@ async def send_message(conv_id: str, body: MsgCreate):
         except (ValueError, Exception):
             pass
 
-    async with get_db() as db:
-        db.row_factory = __import__('aiosqlite').Row
-        cur = await db.execute("SELECT model FROM conversations WHERE id=?", (conv_id,))
-        conv = await cur.fetchone()
-        model_key = resolve_model_key(conv["model"] if conv else DEFAULT_MODEL)
+    model_key, include_group = await _load_conv_runtime_settings(conv_id)
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
-    merged = await fetch_merged_timeline("aion", body.context_limit, conv_id=conv_id)
+    merged = await fetch_merged_timeline(
+        "aion", body.context_limit, conv_id=conv_id, include_group=include_group
+    )
     history = render_merged_timeline(merged, "aion", include_note=False)
 
     # 图片保留发图当轮和后续一轮用户上下文
@@ -4040,14 +4073,12 @@ async def perform_activity_check(conv_id: str, model_key: str, n: int = 6):
 @router.post("/api/conversations/{conv_id}/regenerate")
 @cancellable("private", _save_cancelled_reply)
 async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode: bool = False, fast_mode: bool = False, temperature: Optional[float] = None, max_tokens: Optional[int] = None, tts_enabled: bool = False, tts_voice: str = ""):
-    async with get_db() as db:
-        db.row_factory = __import__('aiosqlite').Row
-        cur = await db.execute("SELECT model FROM conversations WHERE id=?", (conv_id,))
-        conv = await cur.fetchone()
-        model_key = resolve_model_key(conv["model"] if conv else DEFAULT_MODEL)
+    model_key, include_group = await _load_conv_runtime_settings(conv_id)
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
-    merged = await fetch_merged_timeline("aion", context_limit, conv_id=conv_id)
+    merged = await fetch_merged_timeline(
+        "aion", context_limit, conv_id=conv_id, include_group=include_group
+    )
     history = render_merged_timeline(merged, "aion", include_note=False)
     trigger_user = next((row for row in reversed(merged) if row.get("sender") == "user"), {})
     trigger_user_id = trigger_user.get("id") if trigger_user.get("source") == "private" else None

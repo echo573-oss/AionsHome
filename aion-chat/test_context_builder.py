@@ -139,12 +139,15 @@ class GroupWindowContinuityTest(unittest.IsolatedAsyncioTestCase):
                     "time_block": "test time", "memory_block": "", "digest_result": {},
                 })),
             ):
-                for build in (chatroom.build_aion_group_context, chatroom.build_connor_group_context,
-                              chatroom.build_connor_1v1_context):
+                for build, target_room in (
+                    (chatroom.build_aion_group_context, "new-group"),
+                    (chatroom.build_connor_group_context, "new-group"),
+                    (chatroom.build_connor_1v1_context, "private-room"),
+                ):
                     for limit in (4, 32):
                         with self.subTest(actor=build.__name__, limit=limit):
                             history, _ = await build(
-                                "new-group", [], context_limit=limit,
+                                target_room, [], context_limit=limit,
                                 query_text="Continue the previous conversation",
                             )
                             actual = [
@@ -218,3 +221,82 @@ class BoundedTimelineTest(unittest.IsolatedAsyncioTestCase):
                 # More equal-time visible rows than one page: no skips or duplicates.
                 tied = await cb.fetch_merged_timeline('connor', 90)
                 self.assertEqual([m['id'] for m in tied], [f'tie{i}' for i in range(10,100)])
+
+
+class Connor1v1IsolationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_connor_1v1_windows_are_isolated_while_keeping_group_timeline(self):
+        import chatroom
+        import context_builder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "connor_isolation.db"
+
+            @asynccontextmanager
+            async def connect():
+                async with aiosqlite.connect(db_path) as db:
+                    yield db
+
+            async with connect() as db:
+                await db.executescript("""
+                    CREATE TABLE messages (
+                        id TEXT, conv_id TEXT, role TEXT, content TEXT,
+                        created_at REAL, attachments TEXT
+                    );
+                    CREATE TABLE chatroom_rooms (id TEXT, type TEXT);
+                    CREATE TABLE chatroom_messages (
+                        id TEXT, room_id TEXT, sender TEXT, content TEXT,
+                        created_at REAL, attachments TEXT
+                    );
+                    INSERT INTO chatroom_rooms VALUES
+                        ('group-room', 'group'),
+                        ('connor-old', 'connor_1v1'),
+                        ('connor-new', 'connor_1v1');
+                    INSERT INTO messages VALUES
+                        ('main-1', 'main-conv', 'user', 'main-msg-1', 100, '[]');
+                    INSERT INTO chatroom_messages VALUES
+                        ('old-1', 'connor-old', 'user', 'connor-old-msg-1', 101, '[]'),
+                        ('old-2', 'connor-old', 'connor', 'connor-old-msg-2', 102, '[]'),
+                        ('grp-1', 'group-room', 'user', 'group-msg-1', 103, '[]'),
+                        ('new-1', 'connor-new', 'user', 'connor-new-msg-1', 104, '[]');
+                """)
+                await db.commit()
+
+            with (
+                patch.object(context_builder, "get_db", connect),
+                patch.object(context_builder, "load_trip_products", AsyncMock(return_value={})),
+                patch.object(chatroom, "load_worldbook", return_value={}),
+                patch.object(chatroom, "_read_connor_persona", return_value=""),
+                patch.object(chatroom, "build_context_segments", new=AsyncMock(return_value=[])),
+                patch.object(chatroom, "with_current_device_context", side_effect=lambda history, **kw: history),
+                patch.object(chatroom, "append_now_playing_state", new=AsyncMock()),
+                patch.object(chatroom, "append_intimacy_prompt"),
+                patch.object(chatroom, "build_memory_blocks", new=AsyncMock(return_value={
+                    "time_block": "test time", "memory_block": "", "digest_result": {},
+                })),
+            ):
+                new_only = await context_builder.fetch_merged_timeline("connor", 20, connor_room_id="connor-new")
+                self.assertEqual([m["id"] for m in new_only], ["grp-1", "new-1"])
+                self.assertEqual(
+                    await context_builder.count_merged_timeline("connor", connor_room_id="connor-new"),
+                    2,
+                )
+
+                old_only = await context_builder.fetch_merged_timeline("connor", 20, connor_room_id="connor-old")
+                self.assertEqual([m["id"] for m in old_only], ["old-1", "old-2", "grp-1"])
+
+                unscoped = await context_builder.fetch_merged_timeline("connor", 20)
+                self.assertEqual([m["id"] for m in unscoped], ["old-1", "old-2", "grp-1", "new-1"])
+
+                ctx_new, _ = await chatroom.build_connor_1v1_context("connor-new", [], context_limit=20, query_text="hi")
+                new_text = "\n".join(m["content"] for m in ctx_new if isinstance(m.get("content"), str))
+                self.assertIn("connor-new-msg-1", new_text)
+                self.assertIn("group-msg-1", new_text)
+                self.assertNotIn("connor-old-msg-1", new_text)
+                self.assertNotIn("connor-old-msg-2", new_text)
+                self.assertNotIn("main-msg-1", new_text)
+
+                ctx_group, _ = await chatroom.build_connor_group_context("group-room", [], context_limit=20, query_text="hi")
+                group_text = "\n".join(m["content"] for m in ctx_group if isinstance(m.get("content"), str))
+                self.assertIn("connor-old-msg-1", group_text)
+                self.assertIn("connor-new-msg-1", group_text)
+                self.assertIn("group-msg-1", group_text)

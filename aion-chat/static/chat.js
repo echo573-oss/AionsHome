@@ -1760,6 +1760,9 @@ function handleSync(msg) {
     const c = conversations.find(c => c.id === data.id);
     if (c) { Object.assign(c, data); renderConvList(); }
     if (data.id === currentConvId && data.title) $("chatTitle").textContent = data.title;
+    if (data.id === currentConvId && typeof data.include_group_messages === "boolean" && $("includeGroupToggle")) {
+      $("includeGroupToggle").checked = data.include_group_messages;
+    }
   } else if (type === "conv_deleted") {
     conversations = conversations.filter(c => c.id !== data.id);
     renderConvList();
@@ -3119,6 +3122,7 @@ async function selectConv(id) {
   if (conv) {
     $("chatTitle").textContent = conv.title;
     $("modelSelect").value = conv.model;
+    if ($("includeGroupToggle")) $("includeGroupToggle").checked = conv.include_group_messages !== false;
   }
   // Fetch annotations alongside messages, but don't hold the message view
   // behind two extra network round trips.
@@ -3247,6 +3251,15 @@ async function delConv(id) {
 async function changeModel() {
   if (!currentConvId) return;
   await api("PUT", `/api/conversations/${currentConvId}`, { model: $("modelSelect").value });
+}
+
+async function toggleIncludeGroupMessages() {
+  const el = $("includeGroupToggle");
+  if (!el || !currentConvId) return;
+  const include_group_messages = !!el.checked;
+  const conv = conversations.find(c => c.id === currentConvId);
+  if (conv) conv.include_group_messages = include_group_messages;
+  await api("PUT", `/api/conversations/${currentConvId}`, { include_group_messages });
 }
 
 async function renameConv(id) {

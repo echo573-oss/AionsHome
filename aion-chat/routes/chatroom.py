@@ -2752,6 +2752,7 @@ async def _run_ambient_voice_reply(
 class RoomCreate(BaseModel):
     title: str = "新聊天室"
     type: str = "group"  # "group" | "connor_1v1"
+    include_cross_messages: bool = True
 
 
 class RoomUpdate(BaseModel):
@@ -2761,6 +2762,7 @@ class RoomUpdate(BaseModel):
     # but the value is a message count, not minutes.
     context_minutes: Optional[int] = None
     ai_chat_rounds: Optional[int] = None
+    include_cross_messages: Optional[bool] = None
 
 
 class IntimacyToggle(BaseModel):
@@ -3035,6 +3037,7 @@ class ChatroomSettingsUpdate(ConfigUpdate):
     title: Optional[str] = None
     context_limit: Optional[int] = None
     ai_chat_rounds: Optional[int] = None
+    include_cross_messages: Optional[bool] = None
 
 
 def _apply_config_update(cfg: dict, body: ConfigUpdate) -> dict:
@@ -3244,6 +3247,9 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         if body.ai_chat_rounds is not None:
             sets.append("ai_chat_rounds=?")
             values.append(_clamp_int(body.ai_chat_rounds, 1, 1, 20))
+        if body.include_cross_messages is not None:
+            sets.append("include_cross_messages=?")
+            values.append(int(bool(body.include_cross_messages)))
         if sets:
             sets.append("updated_at=?")
             values.extend([time.time(), room_id])
@@ -3270,6 +3276,7 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         "context_limit": room.get("context_limit"),
         "context_minutes": room.get("context_minutes"),
         "ai_chat_rounds": room.get("ai_chat_rounds"),
+        "include_cross_messages": room.get("include_cross_messages"),
     }}))
     return {"ok": True, **payload}
 
@@ -3278,18 +3285,20 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
 async def create_room(body: RoomCreate):
     now = time.time()
     room_id = f"cr_{int(now * 1000)}"
+    include_cross_messages = bool(body.include_cross_messages)
 
     async with get_db() as db:
         await db.execute(
-            "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (room_id, body.title, body.type, "", "", now, now),
+            "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, include_cross_messages, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (room_id, body.title, body.type, "", "", int(include_cross_messages), now, now),
         )
         await db.commit()
 
     room = {
         "id": room_id, "title": body.title, "type": body.type,
         "aion_persona": "", "connor_persona": "",
+        "include_cross_messages": include_cross_messages,
         "context_limit": 30, "context_minutes": 30, "ai_chat_rounds": 1,
         "created_at": now, "updated_at": now, "message_count": 0,
     }
@@ -3310,6 +3319,9 @@ async def update_room(room_id: str, body: RoomUpdate):
         if context_limit is not None:
             sets.append("context_minutes=?")
             vals.append(context_limit)
+        if body.include_cross_messages is not None:
+            sets.append("include_cross_messages=?")
+            vals.append(int(bool(body.include_cross_messages)))
         if sets:
             sets.append("updated_at=?")
             vals.append(time.time())
@@ -3320,6 +3332,8 @@ async def update_room(room_id: str, body: RoomUpdate):
     if context_limit is not None:
         payload["context_limit"] = context_limit
         payload["context_minutes"] = context_limit
+    if body.include_cross_messages is not None:
+        payload["include_cross_messages"] = bool(body.include_cross_messages)
     await manager.broadcast({"type": "chatroom_room_updated", "data": payload})
     return {"ok": True}
 
@@ -3361,6 +3375,8 @@ async def get_room(room_id: str):
             return {"error": "房间不存在"}
         room = dict(row)
         room["context_limit"] = room.get("context_minutes", 30)
+        raw_cross = room.get("include_cross_messages")
+        room["include_cross_messages"] = True if raw_cross is None else bool(raw_cross)
         return room
 
 

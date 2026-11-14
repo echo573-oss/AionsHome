@@ -84,10 +84,15 @@ async def init_db():
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 model TEXT NOT NULL DEFAULT 'gemini-3-flash',
+                include_group_messages INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             )
         """)
+        try:
+            await db.execute("ALTER TABLE conversations ADD COLUMN include_group_messages INTEGER NOT NULL DEFAULT 1")
+        except Exception:
+            pass
         await db.execute("""
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -632,11 +637,19 @@ async def init_db():
                 connor_persona TEXT DEFAULT '',
                 context_minutes INTEGER DEFAULT 30,
                 ai_chat_rounds INTEGER DEFAULT 3,
+                include_cross_messages INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             )
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_rooms_updated ON chatroom_rooms(updated_at DESC)")
+        for col, defn in [
+            ("include_cross_messages", "INTEGER NOT NULL DEFAULT 1"),
+        ]:
+            try:
+                await db.execute(f"ALTER TABLE chatroom_rooms ADD COLUMN {col} {defn}")
+            except Exception:
+                pass
         # ── 聊天室消息表 ──
         await db.execute("""
             CREATE TABLE IF NOT EXISTS chatroom_messages (

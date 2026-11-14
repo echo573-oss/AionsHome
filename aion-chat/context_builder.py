@@ -767,30 +767,54 @@ def _merged_timeline_sources(
     *,
     conv_id: str = None,
     room_id: str = None,
+    connor_room_id: str = None,
+    include_group: bool = True,
+    include_private: bool = True,
     since_ts: float = None,
     until_ts: float = None,
 ) -> list[tuple[str, str, str, list[str], list]]:
     """Return the visible timeline sources and their bound filter parameters."""
     sources = []
 
-    if who == "aion":
-        conditions = ["role IN ('user','assistant','system')"]
+    if include_private:
+        if who == "aion":
+            conditions = ["role IN ('user','assistant','system')"]
+            params = []
+            if conv_id:
+                conditions.append("conv_id=?")
+                params.append(conv_id)
+            if since_ts is not None:
+                conditions.append("created_at >= ?")
+                params.append(since_ts)
+            if until_ts is not None:
+                conditions.append("created_at <= ?")
+                params.append(until_ts)
+            sources.append((
+                "private", "role", "FROM messages", conditions, params,
+            ))
+        elif who == "connor":
+            conditions = ["r.type = 'connor_1v1'"]
+            params = []
+            if connor_room_id:
+                conditions.append("m.room_id=?")
+                params.append(connor_room_id)
+            if since_ts is not None:
+                conditions.append("m.created_at >= ?")
+                params.append(since_ts)
+            if until_ts is not None:
+                conditions.append("m.created_at <= ?")
+                params.append(until_ts)
+            sources.append((
+                "private", "m.sender", "FROM chatroom_messages m "
+                "JOIN chatroom_rooms r ON r.id = m.room_id", conditions, params,
+            ))
+
+    if include_group:
+        conditions = ["r.type = 'group'"]
         params = []
-        if conv_id:
-            conditions.append("conv_id=?")
-            params.append(conv_id)
-        if since_ts is not None:
-            conditions.append("created_at >= ?")
-            params.append(since_ts)
-        if until_ts is not None:
-            conditions.append("created_at <= ?")
-            params.append(until_ts)
-        sources.append((
-            "private", "role", "FROM messages", conditions, params,
-        ))
-    elif who == "connor":
-        conditions = ["r.type = 'connor_1v1'"]
-        params = []
+        if room_id:
+            conditions.append("m.room_id=?")
+            params.append(room_id)
         if since_ts is not None:
             conditions.append("m.created_at >= ?")
             params.append(since_ts)
@@ -798,25 +822,9 @@ def _merged_timeline_sources(
             conditions.append("m.created_at <= ?")
             params.append(until_ts)
         sources.append((
-            "private", "m.sender", "FROM chatroom_messages m "
+            "group", "m.sender", "FROM chatroom_messages m "
             "JOIN chatroom_rooms r ON r.id = m.room_id", conditions, params,
         ))
-
-    conditions = ["r.type = 'group'"]
-    params = []
-    if room_id:
-        conditions.append("m.room_id=?")
-        params.append(room_id)
-    if since_ts is not None:
-        conditions.append("m.created_at >= ?")
-        params.append(since_ts)
-    if until_ts is not None:
-        conditions.append("m.created_at <= ?")
-        params.append(until_ts)
-    sources.append((
-        "group", "m.sender", "FROM chatroom_messages m "
-        "JOIN chatroom_rooms r ON r.id = m.room_id", conditions, params,
-    ))
     return sources
 
 
@@ -825,6 +833,9 @@ async def _load_model_visible_merged_timeline(
     *,
     conv_id: str = None,
     room_id: str = None,
+    connor_room_id: str = None,
+    include_group: bool = True,
+    include_private: bool = True,
     since_ts: float = None,
     until_ts: float = None,
     limit: int = None,
@@ -841,7 +852,8 @@ async def _load_model_visible_merged_timeline(
         # Keep both sources and all pages on the same SQLite read snapshot.
         await db.execute("BEGIN")
         for source, sender, from_sql, conditions, params in _merged_timeline_sources(
-            who, conv_id=conv_id, room_id=room_id,
+            who, conv_id=conv_id, room_id=room_id, connor_room_id=connor_room_id,
+            include_group=include_group, include_private=include_private,
             since_ts=since_ts, until_ts=until_ts,
         ):
             prefix = "" if from_sql == "FROM messages" else "m."
@@ -884,6 +896,9 @@ async def fetch_merged_timeline(
     *,
     conv_id: str = None,
     room_id: str = None,
+    connor_room_id: str = None,
+    include_group: bool = True,
+    include_private: bool = True,
     since_ts: float = None,
     until_ts: float = None,
 ) -> list[dict]:
@@ -900,6 +915,9 @@ async def fetch_merged_timeline(
         who,
         conv_id=conv_id,
         room_id=room_id,
+        connor_room_id=connor_room_id,
+        include_group=include_group,
+        include_private=include_private,
         since_ts=since_ts,
         until_ts=until_ts,
         limit=normalized_limit,
@@ -924,6 +942,9 @@ async def count_merged_timeline(
     *,
     conv_id: str = None,
     room_id: str = None,
+    connor_room_id: str = None,
+    include_group: bool = True,
+    include_private: bool = True,
     since_ts: float = None,
     until_ts: float = None,
 ) -> int:
@@ -933,6 +954,9 @@ async def count_merged_timeline(
             who,
             conv_id=conv_id,
             room_id=room_id,
+            connor_room_id=connor_room_id,
+            include_group=include_group,
+            include_private=include_private,
             since_ts=since_ts,
             until_ts=until_ts,
         )

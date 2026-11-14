@@ -206,6 +206,15 @@
       </div>
       <div class="cam-section">
         <div class="cam-toggle-row">
+          <span class="cam-toggle-label">加入群聊消息</span>
+          <label class="toggle-switch">
+            <input type="checkbox" id="includeGroupToggle" checked onchange="toggleIncludeGroupMessages()">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="cam-section">
+        <div class="cam-toggle-row">
           <span class="cam-toggle-label">亲密玩法 <span id="intimacySkillStatus" style="font-size:11px;color:var(--text3);margin-left:6px">关闭</span></span>
           <span class="intimacy-switch-actions">
             <button type="button" class="intimacy-preview-trigger" id="intimacyPreviewBtn" onclick="openIntimacyPreview()" title="预览本轮玩法" aria-label="预览本轮玩法" disabled>👁</button>

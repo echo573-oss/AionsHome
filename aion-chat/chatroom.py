@@ -1246,6 +1246,46 @@ async def append_now_playing_state(state: list) -> None:
         state.append(message)
 
 
+async def _fetch_group_timeline(
+    who: str,
+    room_id: str,
+    context_limit: int,
+    include_cross_messages: bool | None = None,
+) -> list[dict]:
+    """按群聊房间开关拉取跨窗口共享时间线或仅当前群聊房间消息。"""
+    cross_enabled = (
+        await _load_room_include_cross_messages(room_id)
+        if include_cross_messages is None
+        else bool(include_cross_messages)
+    )
+    if cross_enabled:
+        return await fetch_merged_timeline(who, context_limit)
+    return await fetch_merged_timeline(
+        who,
+        context_limit,
+        room_id=room_id,
+        include_private=False,
+    )
+
+
+async def _load_room_include_cross_messages(room_id: str) -> bool:
+    """读取房间是否合入跨窗口/群聊历史开关，兼容缺少新列的旧/测试表。"""
+    if not room_id:
+        return True
+    try:
+        import context_builder
+        async with context_builder.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM chatroom_rooms WHERE id=?", (room_id,))
+            row = await cur.fetchone()
+        if not row:
+            return True
+        raw = dict(row).get("include_cross_messages")
+        return True if raw is None else bool(raw)
+    except Exception:
+        return True
+
+
 @timed("aion_context")
 async def build_aion_group_context(
     room_id: str,
@@ -1258,6 +1298,7 @@ async def build_aion_group_context(
     include_kitchen: bool = False,
     digest_result: dict = None,
     whisper_mode: bool = False,
+    include_cross_messages: bool | None = None,
 ) -> list[dict]:
     """为 Aion 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。"""
@@ -1315,8 +1356,13 @@ async def build_aion_group_context(
     )
 
     # 3. 构建 recent_messages 用于本地前置路由
-    # 群聊窗口共享历史，合并所有群聊与该角色私聊后按配置取最新条数。
-    merged = await fetch_merged_timeline("aion", context_limit)
+    # 默认合并跨窗口历史，若房间关闭跨窗口开关则仅看当前群聊房间。
+    merged = await _fetch_group_timeline(
+        "aion",
+        room_id,
+        context_limit,
+        include_cross_messages=include_cross_messages,
+    )
 
     recent_for_digest = []
     for msg in merged[-6:]:
@@ -1379,6 +1425,7 @@ async def build_connor_group_context(
     include_kitchen: bool = False,
     digest_result: dict = None,
     whisper_mode: bool = False,
+    include_cross_messages: bool | None = None,
 ) -> list[dict]:
     """为 Connor 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。
@@ -1441,8 +1488,13 @@ async def build_connor_group_context(
     )
 
     # 2. 构建 recent_messages 用于本地前置路由
-    # 群聊窗口共享历史，合并所有群聊与该角色私聊后按配置取最新条数。
-    merged = await fetch_merged_timeline("connor", context_limit)
+    # 默认合并跨窗口历史，若房间关闭跨窗口开关则仅看当前群聊房间。
+    merged = await _fetch_group_timeline(
+        "connor",
+        room_id,
+        context_limit,
+        include_cross_messages=include_cross_messages,
+    )
 
     recent_for_digest = []
     for msg in merged[-6:]:
@@ -1517,6 +1569,7 @@ async def build_connor_1v1_context(
     include_kitchen: bool = False,
     digest_result: dict = None,
     whisper_mode: bool = False,
+    include_cross_messages: bool | None = None,
 ) -> tuple[list[dict], dict]:
     """为 Connor 1v1 聊天构建 messages 列表（含本地路由、背景浮现、原文追溯、附件图片）。
     返回 (messages, digest_result)。"""
@@ -1555,7 +1608,18 @@ async def build_connor_1v1_context(
         if message is not None:
             target.append(message)
 
-    merged = await fetch_merged_timeline("connor", context_limit)
+    include_group = (
+        await _load_room_include_cross_messages(room_id)
+        if include_cross_messages is None
+        else bool(include_cross_messages)
+    )
+    # 私聊窗口彼此隔离，按房间开关决定是否合并群聊时间线（对齐主私聊 conv_id 隔离语义）。
+    merged = await fetch_merged_timeline(
+        "connor",
+        context_limit,
+        connor_room_id=room_id,
+        include_group=include_group,
+    )
 
     # 时间线读法说明：紧挨着它描述的对话记录，不要隔着状态和资料两整块。
     transcript_note = render_transcript_note()
@@ -1613,10 +1677,15 @@ async def build_connor_1v1_context(
         if message is not None:
             data.append(message)
 
+    private_note = (
+        "下面的对话记录可能混合了私聊和群聊的内容，让你了解完整上下文。"
+        if include_group
+        else "当前窗口仅包含本次私聊的对话记录，未混入群聊消息。"
+    )
     instructions.append({"role": "system", "content": (
         "[私聊说明]\n"
         "你现在在和用户的私聊窗口中。\n"
-        "下面的对话记录可能混合了私聊和群聊的内容，让你了解完整上下文。"
+        f"{private_note}"
     ), "_ctx": CTX_RULES})
 
     # 统一时间线（合并 Connor 1v1 + 群聊消息，保留附件）
