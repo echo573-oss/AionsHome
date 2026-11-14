@@ -49,4 +49,24 @@ public class PushServiceStartPolicyTest {
         assertEquals("在线 ✨", PushServiceStartPolicy.keepAliveText(true));
         assertEquals("连接中...", PushServiceStartPolicy.keepAliveText(false));
     }
+
+    @Test
+    public void messageNotificationTitlePrefersConfiguredSenderNameWithEmojiPrefix() {
+        assertEquals("💬 陆沉",
+                PushServiceStartPolicy.messageNotificationTitle("陆沉", "connor", ""));
+        assertEquals("💬 echo",
+                PushServiceStartPolicy.messageNotificationTitle(" echo ", "aion", "AI"));
+        assertEquals("💬 Connor",
+                PushServiceStartPolicy.messageNotificationTitle("", "connor", ""));
+        assertEquals("💬 AI",
+                PushServiceStartPolicy.messageNotificationTitle(null, "", "AI"));
+    }
+
+    @Test
+    public void messageNotificationPreviewTruncatesBeyondHundredChars() {
+        String longText = new String(new char[105]).replace('\0', 'a');
+        String expected = new String(new char[100]).replace('\0', 'a') + "...";
+        assertEquals(expected, PushServiceStartPolicy.messageNotificationPreview(longText));
+        assertEquals("短消息", PushServiceStartPolicy.messageNotificationPreview("短消息"));
+    }
 }

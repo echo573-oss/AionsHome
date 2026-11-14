@@ -2655,28 +2655,17 @@ public class AionPushService extends Service {
                 }
                 case "msg_created": {
                     FloatingChatService.deliver("msg_created", data);
-                    if (data != null) {
-                        String role = data.optString("role", "");
-                        if ("assistant".equals(role)) {
-                            String c = data.optString("content", "");
-                            if (c.length() > 100) c = c.substring(0, 100) + "...";
-                            String sender = data.optString("sender", "AI");
-                            if (sender.isEmpty()) sender = "AI";
-                            else sender = sender.substring(0, 1).toUpperCase() + sender.substring(1);
-                            showNotif(CH_MESSAGE, "💬 " + sender, c, true);
-                        }
+                    if (data != null && "assistant".equals(optNonNullString(data, "role"))) {
+                        showIncomingAiMessageNotif(data, "AI");
                     }
                     break;
                 }
                 case "chatroom_msg_created": {
                     FloatingChatService.deliver("chatroom_msg_created", data);
                     if (data != null) {
-                        String sender = data.optString("sender", "");
+                        String sender = optNonNullString(data, "sender");
                         if (!"user".equals(sender) && !"system".equals(sender) && !sender.isEmpty()) {
-                            String c = data.optString("content", "");
-                            if (c.length() > 100) c = c.substring(0, 100) + "...";
-                            sender = sender.substring(0, 1).toUpperCase() + sender.substring(1);
-                            showNotif(CH_MESSAGE, "💬 " + sender, c, true);
+                            showIncomingAiMessageNotif(data, "");
                         }
                     }
                     break;
@@ -3084,6 +3073,23 @@ public class AionPushService extends Service {
             }
             try { player.release(); } catch (Exception ignored) {}
         }
+    }
+
+    private static String optNonNullString(JSONObject data, String key) {
+        if (data == null || data.isNull(key)) return "";
+        return data.optString(key, "");
+    }
+
+    private void showIncomingAiMessageNotif(JSONObject data, String fallbackSender) {
+        String title = PushServiceStartPolicy.messageNotificationTitle(
+                optNonNullString(data, "sender_name"),
+                optNonNullString(data, "sender"),
+                fallbackSender
+        );
+        String preview = PushServiceStartPolicy.messageNotificationPreview(
+                optNonNullString(data, "content")
+        );
+        showNotif(CH_MESSAGE, title, preview, true);
     }
 
     private void showNotif(String ch, String title, String text, boolean high) {

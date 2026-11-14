@@ -40,18 +40,45 @@ def _current_private_ai_name() -> str:
     return _clean_private_ai_name(wb.get("ai_name"))
 
 
-def _with_private_notification_sender(event: dict) -> dict:
-    if event.get("type") != "msg_created" or not isinstance(event.get("data"), dict):
+def _current_chatroom_ai_name(sender: str) -> str:
+    """Resolve the web-configured display name for a chatroom AI actor."""
+    clean_sender = (sender or "").strip().lower()
+    fallback = "第二AI" if clean_sender == "connor" else "AI"
+    try:
+        # Lazy import avoids a circular import because chatroom imports ws.manager.
+        from chatroom import get_chatroom_names
+
+        _user_name, ai_name, connor_name = get_chatroom_names()
+        raw_name = connor_name if clean_sender == "connor" else ai_name
+    except Exception:
+        raw_name = _current_private_ai_name() if clean_sender == "aion" else ""
+    return str(raw_name or "").strip() or fallback
+
+
+def _with_notification_sender(event: dict) -> dict:
+    """Attach configured AI display names to live message notifications."""
+    event_type = event.get("type")
+    if event_type not in ("msg_created", "chatroom_msg_created") or not isinstance(event.get("data"), dict):
         return dict(event)
 
     data = dict(event["data"])
     enriched = dict(event)
     enriched["data"] = data
-    if data.get("role") == "assistant":
-        sender_name = _current_private_ai_name()
-        data["sender"] = sender_name
-        data["sender_name"] = sender_name
+    if event_type == "msg_created":
+        if data.get("role") == "assistant":
+            sender_name = _current_private_ai_name()
+            data["sender"] = sender_name
+            data["sender_name"] = sender_name
+        return enriched
+
+    # Keep chatroom `sender` as the canonical role ID ("aion"/"connor") for web and floating UI.
+    sender = str(data.get("sender") or "").strip().lower()
+    if sender in ("aion", "connor") and not str(data.get("sender_name") or "").strip():
+        data["sender_name"] = _current_chatroom_ai_name(sender)
     return enriched
+
+
+_with_private_notification_sender = _with_notification_sender
 
 
 class ConnectionManager:
@@ -257,7 +284,7 @@ class ConnectionManager:
             data, autonomy_changed = await process_persona_message_event(data)
         except Exception as exc:
             log.warning("autonomy state event hook failed: %s", type(exc).__name__)
-        payload = _with_private_notification_sender(data)
+        payload = _with_notification_sender(data)
         if "sync_seq" not in payload:
             try:
                 from sync_events import attach_sync_seq, is_sync_event_type, persist_sync_event

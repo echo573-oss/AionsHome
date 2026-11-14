@@ -32,6 +32,31 @@ final class PushServiceStartPolicy {
         return connected ? "在线 ✨" : "连接中...";
     }
 
+    /** Resolve the notification title for incoming AI messages while preserving legacy fallbacks. */
+    static String messageNotificationTitle(
+            String senderName,
+            String sender,
+            String fallbackSender
+    ) {
+        String configured = senderName == null ? "" : senderName.trim();
+        if (!configured.isEmpty()) {
+            return "💬 " + configured;
+        }
+        String raw = sender == null ? "" : sender.trim();
+        if (raw.isEmpty()) {
+            raw = fallbackSender == null ? "" : fallbackSender.trim();
+        }
+        if (raw.isEmpty()) {
+            return "💬 AI";
+        }
+        return "💬 " + raw.substring(0, 1).toUpperCase() + raw.substring(1);
+    }
+
+    static String messageNotificationPreview(String content) {
+        String text = content == null ? "" : content;
+        return text.length() > 100 ? text.substring(0, 100) + "..." : text;
+    }
+
     private static boolean hasText(String value) {
         return value != null && !value.trim().isEmpty();
     }
