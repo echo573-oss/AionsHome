@@ -101,6 +101,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
   这不是改缓存策略——缓存策略本身别动（见下方"当前不要做的三件事"）。
   Android 端只有 `common.js` / `common.css` / `video-call.js` 有本地副本，
   `chat.js` / `chatroom.js` 等一律走服务端，bump 版本号即可让 App 拉到新版本。
+- **汇报用大白话简单说清楚**：每次功能更新或修改完成后向用户汇报时，用大白话简短说明「改了什么效果、需不需要重启/怎么用、测试结果」，少堆技术术语和冗长细节。
 
 ## 已知结构陷阱（动手前先确认路径）
 
