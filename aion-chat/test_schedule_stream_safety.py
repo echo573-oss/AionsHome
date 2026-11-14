@@ -68,6 +68,58 @@ class ScheduleStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("监督回复正文", spoken)
         self.assertNotIn('"choices"', spoken)
 
+    async def test_scheduled_messages_broadcast_without_expressive_autoplay(self):
+        import schedule
+        from contextlib import asynccontextmanager
+
+        class _Cursor:
+            async def fetchone(self):
+                return None
+
+            async def fetchall(self):
+                return []
+
+        class _Db:
+            row_factory = None
+
+            async def execute(self, sql, params=()):
+                return _Cursor()
+
+            async def commit(self):
+                return None
+
+        @asynccontextmanager
+        async def _fake_db():
+            yield _Db()
+
+        voice_att = [{"type": "expressive_voice", "status": "pending", "text": "早安"}]
+        broadcast = AsyncMock()
+        manager = schedule.ScheduleManager()
+
+        with (
+            patch.object(schedule, "get_db", side_effect=_fake_db),
+            patch.object(schedule.manager, "broadcast", new=broadcast),
+            patch.object(schedule, "with_band_vibration_attachment", new=AsyncMock(return_value=voice_att)),
+            patch("routes.files.export_conversation", new=AsyncMock()),
+        ):
+            await manager._save_to_private(
+                "conv-sched", "定时触发", "早安。", "sched-priv-1", "[]", voice_att
+            )
+            await manager._save_to_chatroom(
+                "room-sched", "connor", "定时触发", "早安。", "sched-cr-1", "[]", voice_att
+            )
+
+        msg_events = [
+            call for call in broadcast.await_args_list
+            if call.args[0]["type"] in {"msg_created", "chatroom_msg_created"}
+            and call.args[0]["data"]["id"] in {"sched-priv-1", "sched-cr-1"}
+        ]
+        self.assertEqual(len(msg_events), 2)
+        self.assertTrue(
+            all(call.kwargs.get("expressive_autoplay", False) is False for call in msg_events),
+            msg_events,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

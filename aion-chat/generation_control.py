@@ -253,10 +253,8 @@ def cancellable(surface, save_partial):
             if (surface, target, generation_id) in _active:
                 raise HTTPException(409, 'Generation already active')
             scope = Generation(surface, target, generation_id, save_partial)
-            scope.expressive_autoplay = function.__name__ in {
-                'send_message', 'edit_resend_message', 'regenerate_message',
-                'edit_resend_chatroom_message', 'regenerate_chatroom_message', 'reply_once',
-            }
+            # 主动语音默认仅生成并等待点击播放，不自动推流播报
+            scope.expressive_autoplay = False
             try:
                 return await scope.start(function(*args, **kwargs))
             except asyncio.CancelledError:

@@ -146,7 +146,7 @@ def start_message(event, manager, *, autoplay=False):
     if msg_id in _tasks:
         return
     scope = current_generation()
-    # Scheduled wakeups opt in explicitly; other passive publications stay manual.
+    # 默认等待用户点击语音气泡再播放，仅在显式要求时自动播报。
     autoplay = bool(autoplay or (scope and getattr(scope, 'expressive_autoplay', False)))
     task = spawn_generation_task(_produce(identity, dict(data), manager, autoplay))
     _tasks[msg_id] = task

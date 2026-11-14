@@ -264,6 +264,92 @@ class GenerationControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(broadcast.await_args.args[0]['type'], 'generation_stopped')
             await cancel_generation('private', 'conv', 'save-test')
 
+    async def test_cancellable_chat_endpoints_do_not_autoplay_expressive_voice(self):
+        import expressive_voice
+        app = FastAPI()
+        recorded = []
+
+        class _Cursor:
+            def __init__(self, row):
+                self._row = row
+
+            async def fetchone(self):
+                return self._row
+
+        class _Db:
+            async def execute(self, sql, params=()):
+                return _Cursor(('conv-1',) if 'FROM messages' in sql else ('room-1',))
+
+        @asynccontextmanager
+        async def _fake_get_db():
+            yield _Db()
+
+        async def _capture_expressive(route_name: str, surface: str, msg_id: str):
+            scope = current_generation()
+            recorded.append((route_name, scope.expressive_autoplay))
+            event_type = 'msg_created' if surface == 'private' else 'chatroom_msg_created'
+            payload = {
+                'id': msg_id,
+                'attachments': [{'type': 'expressive_voice', 'status': 'pending', 'text': '喂'}],
+            }
+            if surface == 'private':
+                payload.update({'conv_id': scope.target, 'role': 'assistant'})
+            else:
+                payload.update({'room_id': scope.target, 'sender': 'connor'})
+            expressive_voice.start_message({'type': event_type, 'data': payload}, AsyncMock())
+            await asyncio.sleep(0)
+            return {'ok': True}
+
+        @app.post('/private/{conv_id}/send')
+        @cancellable('private', AsyncMock(return_value=[]))
+        async def send_message(conv_id: str):
+            return await _capture_expressive('send_message', 'private', 'm-send')
+
+        @app.post('/private/msg/{msg_id}/edit')
+        @cancellable('private', AsyncMock(return_value=[]))
+        async def edit_resend_message(msg_id: str):
+            return await _capture_expressive('edit_resend_message', 'private', 'm-edit')
+
+        @app.post('/private/{conv_id}/regen')
+        @cancellable('private', AsyncMock(return_value=[]))
+        async def regenerate_message(conv_id: str):
+            return await _capture_expressive('regenerate_message', 'private', 'm-regen')
+
+        @app.post('/room/msg/{msg_id}/edit')
+        @cancellable('chatroom', AsyncMock(return_value=[]))
+        async def edit_resend_chatroom_message(msg_id: str):
+            return await _capture_expressive('edit_resend_chatroom_message', 'chatroom', 'm-cr-edit')
+
+        @app.post('/room/msg/{msg_id}/regen')
+        @cancellable('chatroom', AsyncMock(return_value=[]))
+        async def regenerate_chatroom_message(msg_id: str):
+            return await _capture_expressive('regenerate_chatroom_message', 'chatroom', 'm-cr-regen')
+
+        @app.post('/room/{room_id}/reply-once')
+        @cancellable('chatroom', AsyncMock(return_value=[]))
+        async def reply_once(room_id: str):
+            return await _capture_expressive('reply_once', 'chatroom', 'm-reply-once')
+
+        produce = AsyncMock()
+        paths = [
+            '/private/conv-1/send',
+            '/private/msg/u-1/edit',
+            '/private/conv-1/regen',
+            '/room/msg/u-2/edit',
+            '/room/msg/u-2/regen',
+            '/room/room-1/reply-once',
+        ]
+        with patch.object(expressive_voice, '_produce', new=produce), patch('database.get_db', side_effect=_fake_get_db):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                for path in paths:
+                    response = await client.post(path)
+                    self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(len(recorded), len(paths))
+        self.assertTrue(all(autoplay is False for _name, autoplay in recorded), recorded)
+        self.assertEqual(produce.await_count, len(paths))
+        self.assertTrue(all(call.args[3] is False for call in produce.await_args_list))
+
 
 if __name__ == '__main__':
     unittest.main()
