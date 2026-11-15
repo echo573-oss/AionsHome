@@ -55,6 +55,49 @@ MINIMAX_TTS_MODELS = {
     "speech-2.6-hd",
     "speech-2.6-turbo",
 }
+MINIMAX_VOICES_URL = "https://api.minimax.cn/v1/get_voice"
+# 官方预置音色清单变化很慢，缓存一小时，避免每次打开设置页都打接口。
+MINIMAX_SYSTEM_VOICES_TTL = 3600
+_minimax_system_voices_cache: dict = {"at": 0.0, "voices": []}
+
+
+async def list_minimax_system_voices(*, force: bool = False) -> list[dict]:
+    """读取 MiniMax 预置系统音色；接口不可用时返回空列表，不抛异常。"""
+    now = time.monotonic()
+    if not force and _minimax_system_voices_cache["voices"] and now - _minimax_system_voices_cache["at"] < MINIMAX_SYSTEM_VOICES_TTL:
+        return list(_minimax_system_voices_cache["voices"])
+    key = get_key("minimax")
+    if not key:
+        return []
+    try:
+        # api.minimax.cn 是国内域名，直连即可；不读环境代理，避免系统里
+        # 残留的 HTTP(S)_PROXY 指向已关闭的本地代理端口时连不上。
+        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+            resp = await client.post(
+                MINIMAX_VOICES_URL,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={"voice_type": "system"},
+            )
+        if resp.status_code != 200:
+            log.warning("MiniMax 音色列表 HTTP %s", resp.status_code)
+            return list(_minimax_system_voices_cache["voices"])
+        payload = resp.json()
+        base_resp = payload.get("base_resp") or {}
+        if base_resp.get("status_code") not in (None, 0):
+            log.warning("MiniMax 音色列表错误: %s %s", base_resp.get("status_code"), base_resp.get("status_msg"))
+            return list(_minimax_system_voices_cache["voices"])
+    except httpx.HTTPError as exc:
+        log.warning("MiniMax 音色列表连接失败: %s", exc)
+        return list(_minimax_system_voices_cache["voices"])
+    voices = []
+    for item in payload.get("system_voice") or []:
+        voice_id = str(item.get("voice_id") or "").strip()
+        if not voice_id:
+            continue
+        voices.append({"voice_id": voice_id, "voice_name": str(item.get("voice_name") or voice_id).strip()})
+    _minimax_system_voices_cache["voices"] = voices
+    _minimax_system_voices_cache["at"] = now
+    return list(voices)
 
 
 def _log_background_tts_failure(task: asyncio.Task):
@@ -355,7 +398,8 @@ async def _request_minimax_tts_audio(text: str, voice_id: str, *, seq: int | Non
 
     for attempt in range(3):
         try:
-            async with httpx.AsyncClient(timeout=60) as client:
+            # 与音色清单一致：走国内直连，不吃环境里的代理变量。
+            async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
                 resp = await client.post(
                     "https://api.minimax.cn/v1/t2a_v2",
                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},

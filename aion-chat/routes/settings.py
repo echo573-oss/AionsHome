@@ -14,7 +14,7 @@ from typing import Any, Dict, Optional, Literal
 import httpx
 
 from config import SETTINGS, save_settings, get_key, get_sentinel_config, load_worldbook, save_worldbook, load_chat_status, TTS_CACHE_DIR, TTS_CACHE_MAX_BYTES, THEATER_TTS_CACHE_DIR, normalize_custom_model_routes, normalize_model_transport_modes, normalize_sentinel_route, normalize_codex_verbosity, refresh_custom_models, iter_visible_models, resolve_model_transport_mode, model_supports_safe_live, get_siwc_base_url
-from tts import cleanup_tts_cache_dir, _request_tts_audio, EDGE_VOICES, MINIMAX_TTS_MODELS, MINIMAX_VOICE_PREFIX
+from tts import cleanup_tts_cache_dir, _request_tts_audio, list_minimax_system_voices, EDGE_VOICES, MINIMAX_TTS_MODELS, MINIMAX_VOICE_PREFIX
 from config import EXPRESSIVE_VOICE_DIR
 from ws import manager
 import elevenlabs_tts
@@ -268,7 +268,9 @@ async def update_settings(body: SettingsUpdate):
         SETTINGS['flowai_image_model'] = body.flowai_image_model
     if body.minimax_tts_model is not None and body.minimax_tts_model not in MINIMAX_TTS_MODELS:
         raise HTTPException(status_code=400, detail="MiniMax 语音模型无效")
-    minimax_voice_pattern = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{7,255}$")
+    # 官方音色 ID 形如 `male-qn-qingse`、`Chinese (Mandarin)_Gentleman`、
+    # `Cantonese_ProfessionalHost（M)`，含空格、圆括号和连字符。
+    minimax_voice_pattern = re.compile(r"^[A-Za-z][A-Za-z0-9 _.()（）\-]{7,255}$")
     for field, label in (
         ("minimax_aion_voice_id", "第一个 MiniMax 音色 ID"),
         ("minimax_connor_voice_id", "第二个 MiniMax 音色 ID"),
@@ -903,6 +905,15 @@ async def elevenlabs_voice_catalog():
         return {"voices": await elevenlabs_tts.list_voices()}
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from None
+
+
+@router.get("/api/tts/minimax-voices")
+async def minimax_voice_catalog():
+    """MiniMax 预置系统音色清单；未配置 Key 时返回空列表。"""
+    if not get_key("minimax"):
+        return {"voices": [], "error": "未配置 MiniMax Key"}
+    voices = await list_minimax_system_voices()
+    return {"voices": voices, "error": "" if voices else "MiniMax 音色列表暂时不可用，请稍后重试"}
 
 
 @router.get("/api/tts/edge-voices")

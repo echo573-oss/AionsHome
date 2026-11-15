@@ -601,8 +601,8 @@ body[data-theme="light"] .transport-mode-btn.is-active {
     <details class="settings-card">
       <summary>
         <div class="summary-title">
-          <strong>🎙 MiniMax 克隆语音</strong>
-          <span>独立订阅 Key 与两个克隆音色，不影响硅基流动和 Edge</span>
+          <strong>🎙 MiniMax 语音</strong>
+          <span>独立订阅 Key 与两个音色，可直接选官方系统音色，不影响硅基流动和 Edge</span>
         </div>
         <span class="summary-chevron">›</span>
       </summary>
@@ -623,12 +623,24 @@ body[data-theme="light"] .transport-mode-btn.is-active {
             </select>
           </div>
           <div class="field">
-            <label class="form-label" id="minimaxAionVoiceLabel" for="minimaxAionVoiceInput">AI 的克隆音色 ID</label>
-            <input class="form-input mono-input" type="text" id="minimaxAionVoiceInput" placeholder="粘贴第一个 voice_id" autocomplete="off">
+            <label class="form-label" id="minimaxAionVoiceLabel" for="minimaxAionVoiceSelect">AI 的音色</label>
+            <select class="form-input" id="minimaxAionVoiceSelect"></select>
+          </div>
+          <div class="field" id="minimaxAionManualField" hidden>
+            <label class="form-label" for="minimaxAionVoiceInput">AI 的音色 ID（手填）</label>
+            <input class="form-input mono-input" type="text" id="minimaxAionVoiceInput" placeholder="粘贴 voice_id" autocomplete="off">
           </div>
           <div class="field">
-            <label class="form-label" id="minimaxConnorVoiceLabel" for="minimaxConnorVoiceInput">第二 AI 的克隆音色 ID</label>
-            <input class="form-input mono-input" type="text" id="minimaxConnorVoiceInput" placeholder="粘贴第二个 voice_id" autocomplete="off">
+            <label class="form-label" id="minimaxConnorVoiceLabel" for="minimaxConnorVoiceSelect">第二 AI 的音色</label>
+            <select class="form-input" id="minimaxConnorVoiceSelect"></select>
+          </div>
+          <div class="field" id="minimaxConnorManualField" hidden>
+            <label class="form-label" for="minimaxConnorVoiceInput">第二 AI 的音色 ID（手填）</label>
+            <input class="form-input mono-input" type="text" id="minimaxConnorVoiceInput" placeholder="粘贴 voice_id" autocomplete="off">
+          </div>
+          <div class="field full">
+            <button class="action-btn" type="button" onclick="loadMiniMaxVoices()">加载全部官方音色</button>
+            <p class="hint" id="minimaxVoicesStatus" role="status">下拉里默认有 6 个常用音色；点按钮可拉取全部官方系统音色，克隆音色请选「自定义 voice_id」手填。</p>
           </div>
         </div>
       </div>
@@ -1395,10 +1407,11 @@ async function siwcContinueWithChatGPT() {
   $("elevenAionLabel").textContent = (s.minimax_aion_name || "AI") + " 的主动语音音色";
   $("elevenConnorLabel").textContent = (s.minimax_connor_name || "第二 AI") + " 的主动语音音色";
   $("minimaxTtsModelInput").value = s.minimax_tts_model || "speech-2.8-hd";
-  $("minimaxAionVoiceInput").value = s.minimax_aion_voice_id || "";
-  $("minimaxConnorVoiceInput").value = s.minimax_connor_voice_id || "";
-  $("minimaxAionVoiceLabel").textContent = (s.minimax_aion_name || "AI") + " 的克隆音色 ID";
-  $("minimaxConnorVoiceLabel").textContent = (s.minimax_connor_name || "第二 AI") + " 的克隆音色 ID";
+  initMiniMaxVoicePickers();
+  applyMiniMaxVoice("aion", s.minimax_aion_voice_id || "");
+  applyMiniMaxVoice("connor", s.minimax_connor_voice_id || "");
+  $("minimaxAionVoiceLabel").textContent = (s.minimax_aion_name || "AI") + " 的音色";
+  $("minimaxConnorVoiceLabel").textContent = (s.minimax_connor_name || "第二 AI") + " 的音色";
   $("tavilyApiKeyInput").value = s.tavily_api_key || "";
   $("neteaseMusicUInput").value = s.netease_music_u || "";
   $("codexInstructionsEnabledInput").checked = s.codex_instructions_enabled !== false;
@@ -1417,6 +1430,119 @@ async function siwcContinueWithChatGPT() {
   refreshFloatingChatStatus();
   refreshMediaCacheStatus();
 })();
+
+const MINIMAX_VOICE_PRESETS = [
+  {id: "Chinese (Mandarin)_Gentleman", name: "温润男声（场景向）"},
+  {id: "lengdan_xiongzhang", name: "冷淡学长（生活向）"},
+  {id: "Chinese (Mandarin)_Unrestrained_Young_Man", name: "不羁青年（场景向）"},
+  {id: "Chinese (Mandarin)_Sincere_Adult", name: "真诚青年（场景向）"},
+  {id: "male-qn-jingying", name: "精英青年（基础）"},
+  {id: "English_Gentle-voiced_man", name: "温柔男声（英语）"}
+];
+const MINIMAX_VOICE_CUSTOM = "__custom__";
+const minimaxVoiceState = {aion: "", connor: ""};
+
+function minimaxVoiceFields(role) {
+  return role === "connor"
+    ? {select: "minimaxConnorVoiceSelect", input: "minimaxConnorVoiceInput", field: "minimaxConnorManualField"}
+    : {select: "minimaxAionVoiceSelect", input: "minimaxAionVoiceInput", field: "minimaxAionManualField"};
+}
+
+function fillMiniMaxVoiceSelect(select) {
+  select.replaceChildren();
+  const none = document.createElement("option");
+  none.value = ""; none.textContent = "— 不使用 MiniMax —";
+  select.append(none);
+  const presets = document.createElement("optgroup");
+  presets.label = "常用音色";
+  for (const preset of MINIMAX_VOICE_PRESETS) {
+    const option = document.createElement("option");
+    option.value = preset.id; option.textContent = preset.name;
+    presets.append(option);
+  }
+  select.append(presets);
+  const all = document.createElement("optgroup");
+  all.label = "全部系统音色"; all.id = select.id + "All";
+  select.append(all);
+  const custom = document.createElement("option");
+  custom.value = MINIMAX_VOICE_CUSTOM; custom.textContent = "自定义 voice_id…";
+  custom.id = select.id + "Custom";
+  select.append(custom);
+}
+
+function minimaxVoiceSyncManual(role) {
+  const ids = minimaxVoiceFields(role);
+  const select = $(ids.select);
+  const field = $(ids.field);
+  if (field) field.hidden = select.value !== MINIMAX_VOICE_CUSTOM;
+}
+
+function applyMiniMaxVoice(role, value) {
+  const ids = minimaxVoiceFields(role);
+  const select = $(ids.select);
+  if (!select) return;
+  const clean = (value || "").trim();
+  minimaxVoiceState[role] = clean;
+  $(ids.input).value = clean;
+  const known = Array.prototype.some.call(select.options, (option) => option.value === clean);
+  select.value = clean && known ? clean : (clean ? MINIMAX_VOICE_CUSTOM : "");
+  minimaxVoiceSyncManual(role);
+}
+
+function minimaxVoiceValue(role) {
+  const ids = minimaxVoiceFields(role);
+  const select = $(ids.select);
+  if (select.value === MINIMAX_VOICE_CUSTOM) return $(ids.input).value.trim();
+  return select.value.trim();
+}
+
+function initMiniMaxVoicePickers() {
+  for (const role of ["aion", "connor"]) {
+    const ids = minimaxVoiceFields(role);
+    const select = $(ids.select);
+    if (!select || select.dataset.ready) continue;
+    fillMiniMaxVoiceSelect(select);
+    select.dataset.ready = "1";
+    select.addEventListener("change", () => {
+      if (select.value !== MINIMAX_VOICE_CUSTOM) {
+        const option = select.options[select.selectedIndex];
+        if (option && option.value) $(ids.input).value = option.value;
+        minimaxVoiceState[role] = select.value;
+      }
+      minimaxVoiceSyncManual(role);
+    });
+  }
+}
+
+async function loadMiniMaxVoices() {
+  const status = $("minimaxVoicesStatus");
+  if (status) status.textContent = "正在加载 MiniMax 音色清单…";
+  try {
+    const data = await api("GET", "/api/tts/minimax-voices", undefined, {timeoutMs: 40000});
+    const voices = data.voices || [];
+    for (const role of ["aion", "connor"]) {
+      const ids = minimaxVoiceFields(role);
+      const select = $(ids.select);
+      const custom = document.getElementById(select.id + "Custom");
+      const stale = document.getElementById(select.id + "All");
+      if (stale) stale.remove();
+      const group = document.createElement("optgroup");
+      group.label = "全部系统音色"; group.id = select.id + "All";
+      for (const voice of voices) {
+        const option = document.createElement("option");
+        option.value = voice.voice_id; option.textContent = voice.voice_name;
+        group.append(option);
+      }
+      select.insertBefore(group, custom || null);
+    }
+    for (const role of ["aion", "connor"]) applyMiniMaxVoice(role, minimaxVoiceState[role]);
+    if (status) status.textContent = voices.length
+      ? `已加载 ${voices.length} 个官方系统音色。克隆音色请选「自定义 voice_id」手填。`
+      : (data.error || "MiniMax 音色列表暂时不可用，请稍后重试");
+  } catch (err) {
+    if (status) status.textContent = (err && err.message) || "音色加载失败";
+  }
+}
 
 function elevenSettings() {
   return {elevenlabs_tts_key: $("elevenKey").value.trim(), elevenlabs_tts_model: $("elevenModel").value,
@@ -1506,8 +1632,8 @@ async function saveSettings() {
     minimax_tts_key: $("minimaxTtsKeyInput").value.trim(),
     ...elevenSettings(),
     minimax_tts_model: $("minimaxTtsModelInput").value,
-    minimax_aion_voice_id: $("minimaxAionVoiceInput").value.trim(),
-    minimax_connor_voice_id: $("minimaxConnorVoiceInput").value.trim(),
+    minimax_aion_voice_id: minimaxVoiceValue("aion"),
+    minimax_connor_voice_id: minimaxVoiceValue("connor"),
     tavily_api_key: $("tavilyApiKeyInput").value.trim(),
     netease_music_u: $("neteaseMusicUInput").value.trim(),
     codex_instructions_enabled: $("codexInstructionsEnabledInput").checked,

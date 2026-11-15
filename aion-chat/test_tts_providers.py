@@ -150,10 +150,86 @@ class TTSProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, b"minimax-mp3")
         self.assertEqual(post.call_args.args[0], "https://api.minimax.cn/v1/t2a_v2")
         self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer plan-key")
+        # 国内域名直连，不吃环境里的代理变量
+        self.assertIs(client.call_args.kwargs["trust_env"], False)
         body = post.call_args.kwargs["json"]
         self.assertEqual(body["model"], "speech-2.6-hd")
         self.assertEqual(body["voice_setting"]["voice_id"], "CloneVoice001")
         self.assertEqual(body["output_format"], "hex")
+
+    async def test_minimax_system_voice_list_parses_and_caches(self):
+        cache = {"at": 0.0, "voices": []}
+        with patch("tts.get_key", return_value="plan-key"), \
+             patch.object(tts, "_minimax_system_voices_cache", cache), \
+             patch.object(tts.httpx, "AsyncClient") as client:
+            post = client.return_value.__aenter__.return_value.post
+            post.return_value.status_code = 200
+            post.return_value.json = Mock(return_value={
+                "system_voice": [
+                    {"voice_id": "male-qn-qingse", "voice_name": "青涩青年音色"},
+                    {"voice_id": "Chinese (Mandarin)_Gentleman", "voice_name": "温润男声"},
+                    {"voice_id": "", "voice_name": "无效"},
+                ],
+                "base_resp": {"status_code": 0, "status_msg": "success"},
+            })
+            voices = await tts.list_minimax_system_voices()
+            again = await tts.list_minimax_system_voices()
+
+        self.assertEqual(voices, [
+            {"voice_id": "male-qn-qingse", "voice_name": "青涩青年音色"},
+            {"voice_id": "Chinese (Mandarin)_Gentleman", "voice_name": "温润男声"},
+        ])
+        # 第二次命中缓存，不再打接口
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_args.kwargs["json"], {"voice_type": "system"})
+        self.assertIs(client.call_args.kwargs["trust_env"], False)
+        self.assertEqual(again, voices)
+
+    async def test_minimax_system_voice_list_survives_missing_key_and_api_error(self):
+        cache = {"at": 0.0, "voices": []}
+        with patch("tts.get_key", return_value=""), \
+             patch.object(tts, "_minimax_system_voices_cache", cache):
+            self.assertEqual(await tts.list_minimax_system_voices(), [])
+
+        with patch("tts.get_key", return_value="plan-key"), \
+             patch.object(tts, "_minimax_system_voices_cache", cache), \
+             patch.object(tts.httpx, "AsyncClient") as client:
+            post = client.return_value.__aenter__.return_value.post
+            post.return_value.status_code = 200
+            post.return_value.json = Mock(return_value={
+                "base_resp": {"status_code": 2013, "status_msg": "invalid params"},
+            })
+            self.assertEqual(await tts.list_minimax_system_voices(), [])
+
+    async def test_minimax_voice_catalog_endpoint_exposes_system_voices(self):
+        with patch.object(settings, "get_key", return_value="plan-key"), \
+             patch.object(settings, "list_minimax_system_voices", new_callable=AsyncMock,
+                          return_value=[{"voice_id": "male-qn-qingse", "voice_name": "青涩青年音色"}]) as fetch:
+            result = await settings.minimax_voice_catalog()
+        self.assertEqual(result["voices"], [{"voice_id": "male-qn-qingse", "voice_name": "青涩青年音色"}])
+        self.assertEqual(result["error"], "")
+        fetch.assert_awaited_once()
+
+        with patch.object(settings, "get_key", return_value=""):
+            empty = await settings.minimax_voice_catalog()
+        self.assertEqual(empty["voices"], [])
+        self.assertTrue(empty["error"])
+
+    async def test_minimax_voice_id_accepts_official_spacing_and_brackets(self):
+        configured = {}
+        update = settings.SettingsUpdate(
+            minimax_aion_voice_id="Chinese (Mandarin)_Gentleman",
+            minimax_connor_voice_id="Cantonese_ProfessionalHost（M)",
+        )
+        with patch.object(settings, "SETTINGS", configured), patch.object(settings, "save_settings"):
+            result = await settings.update_settings(update)
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(configured["minimax_aion_voice_id"], "Chinese (Mandarin)_Gentleman")
+        self.assertEqual(configured["minimax_connor_voice_id"], "Cantonese_ProfessionalHost（M)")
+
+        with patch.object(settings, "SETTINGS", {}), patch.object(settings, "save_settings"):
+            with self.assertRaises(settings.HTTPException):
+                await settings.update_settings(settings.SettingsUpdate(minimax_aion_voice_id="<script>"))
 
 
 if __name__ == "__main__":
