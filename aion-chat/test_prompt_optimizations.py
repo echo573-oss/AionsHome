@@ -34,10 +34,19 @@ class PromptOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不要模仿或输出任何 <meta> 标签", block)
 
     def test_expressive_voice_prompt_allows_chinese_and_english(self):
-        self.assertIn("中英文皆可", expressive_voice.PROMPT)
-        self.assertIn("[sighs]", expressive_voice.PROMPT)
-        self.assertNotIn("优先用英语", expressive_voice.PROMPT)
-        self.assertNotIn("soft moan", expressive_voice.PROMPT)
+        self.assertIn("中英文皆可", expressive_voice.PROMPT_ELEVENLABS)
+        self.assertIn("[sighs]", expressive_voice.PROMPT_ELEVENLABS)
+        self.assertNotIn("优先用英语", expressive_voice.PROMPT_ELEVENLABS)
+        self.assertNotIn("soft moan", expressive_voice.PROMPT_ELEVENLABS)
+
+    def test_each_expressive_voice_line_gets_its_own_prompt(self):
+        with patch.dict(expressive_voice.SETTINGS, {"expressive_voice_provider": "elevenlabs"}):
+            self.assertEqual(expressive_voice.prompt(), expressive_voice.PROMPT_ELEVENLABS)
+        with patch.dict(expressive_voice.SETTINGS, {"expressive_voice_provider": "minimax"}):
+            self.assertEqual(expressive_voice.prompt(), expressive_voice.PROMPT_MINIMAX)
+        # MiniMax 那条必须教圆括号语气词，否则模型写的指导会被丢掉
+        self.assertIn("(sighs)", expressive_voice.PROMPT_MINIMAX)
+        self.assertNotIn("[breathy]", expressive_voice.PROMPT_MINIMAX)
 
     async def test_capability_items_trimmed_and_neutralized(self):
         with (

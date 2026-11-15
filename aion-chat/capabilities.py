@@ -630,8 +630,8 @@ async def build_capability_prompt_items(
     toy_profiles.capture_permission(legacy_enabled=whisper_mode and _active("toy"))
     abilities: list[str] = []
     if _active("expressive_voice"):
-        from expressive_voice import PROMPT
-        abilities.append(PROMPT)
+        from expressive_voice import prompt as expressive_voice_prompt
+        abilities.append(expressive_voice_prompt())
     from svakom_ai import capture_permission, reference_strength_prompt, PROMPT as SVAKOM_PROMPT
     if capture_permission(excluded="svakom" in excluded_capabilities):
         abilities.append(SVAKOM_PROMPT + '\n' + reference_strength_prompt())

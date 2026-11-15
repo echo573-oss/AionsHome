@@ -55,6 +55,15 @@ _MINIMAX_EMOTION_MAP = {
 }
 # MiniMax 的语气词标签只在 speech-2.8 系列生效，旧模型只能整体情绪。
 _MINIMAX_TAG_MODELS = {"speech-2.8-hd", "speech-2.8-turbo"}
+# MiniMax 原生认的圆括号语气词，原样保留。
+_MINIMAX_NATIVE_TAGS = set(_MINIMAX_TAG_MAP.values())
+# 各模型支持的 emotion：speech-2.8 明确不支持 whisper（接口返回 2013）。
+_MINIMAX_EMOTION_SUPPORT = {
+    "speech-2.8-hd": {"happy", "sad", "angry", "fearful", "disgusted", "surprised", "calm", "fluent"},
+    "speech-2.8-turbo": {"happy", "sad", "angry", "fearful", "disgusted", "surprised", "calm", "fluent"},
+    "speech-2.6-hd": {"happy", "sad", "angry", "fearful", "disgusted", "surprised", "calm", "fluent", "whisper"},
+    "speech-2.6-turbo": {"happy", "sad", "angry", "fearful", "disgusted", "surprised", "calm", "fluent", "whisper"},
+}
 
 
 def archive_legacy_audio():
@@ -72,11 +81,23 @@ def archive_legacy_audio():
     return copied
 
 LIMIT = 500
-PROMPT = (
+# 两条线路各用各的提示词：模型要按当前线路的原生语法写表演指导，
+# 否则 MiniMax 认不出方括号标签，那段指导会被丢掉。
+PROMPT_ELEVENLABS = (
     '想亲口说时，用 [语音]…[/语音]，台词中英文皆可，正文不重复。在 [] 里自由写英文表演指导，可在同一条里随台词换，'
     '如 [breathy] 修饰接下来的说话声，轻笑 [chuckles] 或轻叹 [sighs] 单独放在实际出声处。'
     f'自然说可不加标签。每条语音的指导和台词合计尽量控制在 300 字符以内，最多 {LIMIT} 字符。'
 )
+PROMPT_MINIMAX = (
+    '想亲口说时，用 [语音]…[/语音]，台词中英文皆可，正文不重复。在台词里插入圆括号语气词，语音会照着演出来：'
+    '(laughs) 笑声、(chuckle) 轻笑、(sighs) 叹气、(breath) 换气、(pant) 喘气、(gasps) 倒吸气、'
+    '(coughs) 咳嗽、(groans) 呻吟、(clear-throat) 清嗓子、(inhale) 吸气、(exhale) 呼气、'
+    '(sniffs) 吸鼻子、(snorts) 喷鼻息、(humming) 哼唱、(hissing) 嘶嘶声、(emm) 嗯、'
+    '(lip-smacking) 咂嘴、(burps) 打嗝、(sneezes) 喷嚏。'
+    '同一条里可以随台词换，把标签放在实际出声处。'
+    f'自然说可不加标签。每条语音的指导和台词合计尽量控制在 300 字符以内，最多 {LIMIT} 字符。'
+)
+PROMPT = PROMPT_ELEVENLABS
 
 
 def enabled():
@@ -88,6 +109,22 @@ def provider() -> str:
     """主动语音使用的线路：elevenlabs（默认）或 minimax。"""
     value = str(SETTINGS.get('expressive_voice_provider') or '').strip().lower()
     return value if value in PROVIDERS else PROVIDER_ELEVENLABS
+
+
+def prompt() -> str:
+    """当前线路对应的主动语音提示词。"""
+    if provider() != PROVIDER_MINIMAX:
+        return PROMPT_ELEVENLABS
+    # whisper 只有 speech-2.6 支持，2.8 会直接报错，所以别教模型写它。
+    from tts import minimax_tts_model
+    if "whisper" not in minimax_emotions(minimax_tts_model()):
+        return PROMPT_MINIMAX
+    return PROMPT_MINIMAX + ' 轻声说话可以用 (whispers) 标在整条前面。'
+
+
+def minimax_emotions(model: str) -> set[str]:
+    """该模型支持的 emotion 取值。"""
+    return set(_MINIMAX_EMOTION_SUPPORT.get(model, _MINIMAX_EMOTION_SUPPORT["speech-2.8-hd"]))
 
 
 def voice_for(sender: str) -> str:
@@ -110,28 +147,41 @@ def missing_hint() -> str:
 
 
 def translate_minimax_directives(text: str, *, model: str = "") -> tuple[str, str | None]:
-    """把方括号表演指导翻译成 MiniMax 语气词标签。
+    """把表演指导整理成 MiniMax 认得的形态。
 
-    - 能对应官方语气词的转成圆括号标签；
-    - 只能整体表达的（whisper 之类）转成整体情绪；
-    - 认不出来的直接丢弃，避免把英文单词念出来；
+    - 方括号（ElevenLabs 写法、历史消息）转成官方圆括号语气词；
+    - 圆括号里的英文：官方语气词原样保留，情绪词转成整体情绪，其余丢弃，
+      免得 MiniMax 把不认识的英文单词念出来；
     - 非 speech-2.8 模型不支持语气词标签，指导一律丢弃。
     """
     emotion = None
     supports_tags = (model or "") in _MINIMAX_TAG_MODELS
+    supported_emotions = minimax_emotions(model)
 
-    def _replace(match):
+    def _bracket(match):
         nonlocal emotion
         key = re.sub(r"[\s_]+", "-", match.group(1).strip().lower())
         tag = _MINIMAX_TAG_MAP.get(key)
         if tag and supports_tags:
             return f"({tag})"
         mapped = _MINIMAX_EMOTION_MAP.get(key)
-        if mapped and emotion is None:
+        if mapped and mapped in supported_emotions and emotion is None:
             emotion = mapped
         return ""
 
-    return re.sub(r"\[([^\[\]]{1,40})\]", _replace, text).strip(), emotion
+    def _round(match):
+        nonlocal emotion
+        key = re.sub(r"[\s_]+", "-", match.group(1).strip().lower())
+        if key in _MINIMAX_NATIVE_TAGS:
+            return match.group(0) if supports_tags else ""
+        mapped = _MINIMAX_EMOTION_MAP.get(key)
+        if mapped and mapped in supported_emotions and emotion is None:
+            emotion = mapped
+        return ""
+
+    text = re.sub(r"\[([^\[\]]{1,40})\]", _bracket, text)
+    text = re.sub(r"\(([A-Za-z][A-Za-z \-]{0,30})\)", _round, text)
+    return text.strip(), emotion
 
 
 def extract(text):

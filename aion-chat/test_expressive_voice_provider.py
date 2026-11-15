@@ -21,7 +21,7 @@ class DirectiveTranslationTests(unittest.TestCase):
 
     def test_unknown_tags_are_dropped_and_whispers_becomes_emotion(self):
         text, emotion = voice.translate_minimax_directives(
-            "[soft moan] 嗯…[whispers]晚安", model="speech-2.8-hd")
+            "[soft moan] 嗯…[whispers]晚安", model="speech-2.6-hd")
         self.assertEqual(text, "嗯…晚安")
         self.assertEqual(emotion, "whisper")
 
@@ -33,6 +33,35 @@ class DirectiveTranslationTests(unittest.TestCase):
     def test_plain_text_is_untouched(self):
         text, emotion = voice.translate_minimax_directives("只是普通一句话。", model="speech-2.8-hd")
         self.assertEqual(text, "只是普通一句话。")
+        self.assertIsNone(emotion)
+
+    def test_native_round_bracket_tags_are_kept(self):
+        text, emotion = voice.translate_minimax_directives("(sighs)唉。(laughs)我一直在。", model="speech-2.8-hd")
+        self.assertEqual(text, "(sighs)唉。(laughs)我一直在。")
+        self.assertIsNone(emotion)
+
+    def test_round_bracket_whisper_becomes_emotion(self):
+        text, emotion = voice.translate_minimax_directives("(whispers)晚安。", model="speech-2.6-hd")
+        self.assertEqual(text, "晚安。")
+        self.assertEqual(emotion, "whisper")
+
+    def test_whisper_is_dropped_on_models_that_reject_it(self):
+        # speech-2.8 的接口明确返回 2013 不支持 whisper
+        text, emotion = voice.translate_minimax_directives("(whispers)晚安。", model="speech-2.8-hd")
+        self.assertEqual(text, "晚安。")
+        self.assertIsNone(emotion)
+
+    def test_minimax_prompt_does_not_teach_unsupported_whisper(self):
+        with patch.dict(voice.SETTINGS, {"expressive_voice_provider": "minimax"}), \
+             patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.8-hd"}):
+            self.assertNotIn("(whispers)", voice.prompt())
+        with patch.dict(voice.SETTINGS, {"expressive_voice_provider": "minimax"}), \
+             patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.6-hd"}):
+            self.assertIn("(whispers)", voice.prompt())
+
+    def test_unknown_english_parenthesis_is_dropped_but_chinese_stays(self):
+        text, emotion = voice.translate_minimax_directives("(soft moan)嗯…(笑)", model="speech-2.8-hd")
+        self.assertEqual(text, "嗯…(笑)")
         self.assertIsNone(emotion)
 
 
@@ -151,7 +180,7 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.object(voice, "get_key", return_value="fixture"), \
              patch.dict(voice.SETTINGS, {"expressive_voice_provider": "minimax",
                                          "minimax_aion_voice_id": "male-qn-qingse"}), \
-             patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.8-hd"}), \
+             patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.6-hd"}), \
              patch.object(tts, "_request_minimax_tts_audio", new_callable=AsyncMock,
                           return_value=b"mp3") as synth:
             await voice.prepare_message(event)
@@ -159,6 +188,20 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(synth.await_args.args[0], "晚安。")
         self.assertEqual(synth.await_args.kwargs["emotion"], "whisper")
+
+    async def test_minimax_line_never_sends_whisper_to_speech_28(self):
+        event = await self._message("[whispers]晚安。")
+        with patch.object(voice, "enabled", return_value=True), \
+             patch.object(voice, "get_key", return_value="fixture"), \
+             patch.dict(voice.SETTINGS, {"expressive_voice_provider": "minimax",
+                                         "minimax_aion_voice_id": "male-qn-qingse"}), \
+             patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.8-hd"}), \
+             patch.object(tts, "_request_minimax_tts_audio", new_callable=AsyncMock,
+                          return_value=b"mp3") as synth:
+            await voice.prepare_message(event)
+            await voice._produce(("messages", "aion"), event["data"], AsyncMock(), False)
+
+        self.assertIsNone(synth.await_args.kwargs["emotion"])
 
     async def test_minimax_line_without_key_stays_unavailable(self):
         event = await self._message("[breathy]先歇一会儿。")
