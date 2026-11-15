@@ -194,6 +194,12 @@
         <option value="high">高</option>
         <option value="xhigh">更高</option>
       </select>
+      <label id="codexVerbosityLabel" for="codexVerbositySelect">Codex 输出详略</label>
+      <select id="codexVerbositySelect" onchange="syncCodexVerbosity()" style="width:100%;margin-bottom:10px">
+        <option value="low">简洁（low）</option>
+        <option value="medium">适中（medium）</option>
+        <option value="high" selected>详细（high）</option>
+      </select>
       <label for="tempSlider">模型温度</label>
       <p class="config-setting-hint" id="temperatureHint">仅部分功能和模型线路使用。普通聊天与 SIWC 线路不会使用此值。</p>
       <div class="slider-row">
@@ -530,7 +536,7 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/kitchen-cards.js?v=20261103-lookup3"></script>
 <script src="/static/music-presence.js?v=20261111-music-presence"></script>
 <script src="/static/syslog-filter.js?v=20261114-syslog-filter"></script>
-<script src="/static/chat.js?v=20261114-syslog-filter"></script>
+<script src="/static/chat.js?v=20261114-codex-verbosity"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=1">
 <script src="/static/mcp-approval.js?v=1"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'private', scope_id:window.getCurrentConversationId?.() || ''}));</script>

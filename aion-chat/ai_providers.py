@@ -36,7 +36,7 @@ from context_blocks import (
 import httpx
 import tempfile
 
-from config import get_key, MODELS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, SCREENSHOTS_DIR, SETTINGS, get_sentinel_config, DATA_DIR, resolve_model_key, is_model_deprecated, get_siwc_base_url
+from config import get_key, MODELS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, SCREENSHOTS_DIR, SETTINGS, get_sentinel_config, DATA_DIR, resolve_model_key, is_model_deprecated, get_siwc_base_url, normalize_codex_verbosity
 from codex_app_server import (
     CodexAppServerEvent,
     build_codex_app_server_command,
@@ -1726,13 +1726,22 @@ def _build_codex_chat_command(
     model: str,
     image_paths=None,
     reasoning_effort: str | None = None,
+    verbosity: str | None = None,
+    reasoning_summary: str | None = None,
 ) -> list[str]:
     effort_val = _normalize_codex_reasoning_effort(
         reasoning_effort if reasoning_effort is not None else SETTINGS.get("siwc_reasoning_effort")
     )
+    verbosity_val = normalize_codex_verbosity(
+        verbosity if verbosity is not None else SETTINGS.get("codex_verbosity")
+    )
+    summary_val = _codex_reasoning_summary(
+        {"codex_reasoning_summary": reasoning_summary} if reasoning_summary is not None else None
+    )
     overrides = [
-        'model_verbosity="high"',
+        f'model_verbosity="{verbosity_val}"',
         f'model_reasoning_effort="{effort_val}"',
+        f'model_reasoning_summary="{summary_val}"',
         f"model_instructions_file={json.dumps(str(_CODEX_COMPANION_INSTRUCTIONS_FILE), ensure_ascii=False)}",
         f"model_catalog_json={json.dumps(str(Path(_CODEX_CHAT_HOME) / 'companion-models.json'), ensure_ascii=False)}",
         f"developer_instructions={json.dumps(_CODEX_CHAT_DEVELOPER_INSTRUCTIONS, ensure_ascii=False)}",
@@ -1881,7 +1890,8 @@ def _apply_codex_usage_meta(meta: dict | None, usage: dict | None) -> None:
 @logged_ai_call("codex_cli")
 async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                          temperature: float | None = None, max_tokens: int | None = None,
-                         reasoning_effort: str | None = None):
+                         reasoning_effort: str | None = None,
+                         verbosity: str | None = None):
     """通过请求级 Codex App Server 会话增量返回正文与可读推理摘要。"""
     image_paths = _collect_cli_image_paths(messages)
     prompt = _build_cli_prompt(messages, include_image_refs=False)
@@ -1897,6 +1907,12 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
 
     effort = reasoning_effort or (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
     effort_norm = _normalize_codex_reasoning_effort(effort)
+    verbosity_norm = normalize_codex_verbosity(
+        verbosity
+        or (meta.get("model_verbosity") if meta else None)
+        or (meta.get("codex_verbosity") if meta else None)
+        or SETTINGS.get("codex_verbosity")
+    )
     reasoning_summary_val = _codex_reasoning_summary()
 
     cmd = _build_codex_chat_command(
@@ -1906,6 +1922,8 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         model,
         image_paths=image_paths,
         reasoning_effort=effort,
+        verbosity=verbosity_norm,
+        reasoning_summary=reasoning_summary_val,
     )
     cli_version = await get_cli_version("codex_cli", [node, get_codex_script(), "--version"])
     record_runtime_info(
@@ -1923,7 +1941,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
     record_generation_params(
         actual_sent={
             "reasoning_effort": effort_norm,
-            "model_verbosity": "high",
+            "model_verbosity": verbosity_norm,
             "reasoning_summary": reasoning_summary_val,
         },
         unsupported=("temperature", "top_p", "max_tokens", "seed"),
@@ -2478,7 +2496,14 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
                 yield chunk
         elif cfg["provider"] == "codex_cli":
             codex_effort = (call_meta and call_meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
-            async for chunk in call_codex_cli(normalized, cfg["model"], call_meta, temperature, max_tokens, reasoning_effort=codex_effort):
+            codex_verbosity = (
+                (call_meta and (call_meta.get("model_verbosity") or call_meta.get("codex_verbosity")))
+                or SETTINGS.get("codex_verbosity")
+            )
+            async for chunk in call_codex_cli(
+                normalized, cfg["model"], call_meta, temperature, max_tokens,
+                reasoning_effort=codex_effort, verbosity=codex_verbosity,
+            ):
                 yield chunk
         elif cfg["provider"] == "siwc":
             async for chunk in call_siwc(normalized, cfg["model"], call_meta, temperature, max_tokens, request_timeout=request_timeout):

@@ -5049,6 +5049,8 @@ function crCurrentSettingsConfig() {
     ambient_voice_min_chars: crAmbientMinChars,
     ambient_voice_interval_seconds: crAmbientIntervalSec,
     ambient_voice_cooldown_seconds: crAmbientCooldownSec,
+    reasoning_effort: localStorage.getItem('aion_siwc_reasoning_effort') || 'medium',
+    codex_verbosity: localStorage.getItem('aion_codex_verbosity') || 'high',
   };
 }
 
@@ -5073,6 +5075,11 @@ function crPopulateSettings(room, cfg = {}) {
   if (effortEl) {
     const effort = String(cfg.reasoning_effort || localStorage.getItem('aion_siwc_reasoning_effort') || 'medium').toLowerCase();
     effortEl.value = ['low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium';
+  }
+  const verbosityEl = document.getElementById('setCodexVerbosity');
+  if (verbosityEl) {
+    const verbosity = String(cfg.codex_verbosity || localStorage.getItem('aion_codex_verbosity') || 'high').toLowerCase();
+    verbosityEl.value = ['low', 'medium', 'high'].includes(verbosity) ? verbosity : 'high';
   }
 
   document.getElementById('optAion').textContent = `${crAiName} 优先`;
@@ -5674,6 +5681,7 @@ async function saveSettings() {
   const nextAionModel = document.getElementById('setAionModel')?.value || chatroomModel;
   const nextConnorModel = document.getElementById('setConnorModel')?.value || chatroomConnorModel || 'Codex';
   const nextReasoningEffort = document.getElementById('setReasoningEffort')?.value || '';
+  const nextCodexVerbosity = document.getElementById('setCodexVerbosity')?.value || '';
   const ambient = crAmbientReadInputs();
   const payload = {
       context_limit: parseInt(document.getElementById('setContextLimit').value) || 30,
@@ -5715,6 +5723,15 @@ async function saveSettings() {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reasoning_effort: nextReasoningEffort }),
+      }).catch(() => {});
+    }
+    if (nextCodexVerbosity && ['low', 'medium', 'high'].includes(nextCodexVerbosity)) {
+      localStorage.setItem('aion_codex_verbosity', nextCodexVerbosity);
+      if (result.config) result.config.codex_verbosity = nextCodexVerbosity;
+      await fetch('/api/settings/codex_verbosity', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ codex_verbosity: nextCodexVerbosity }),
       }).catch(() => {});
     }
     crTtsEnabled = !!(result.config?.tts_enabled ?? payload.tts_enabled);

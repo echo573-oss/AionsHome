@@ -193,6 +193,12 @@ async function init() {
       effortSelect.value = 'medium';
     }
   }
+  const savedCodexVerbosity = localStorage.getItem('aion_codex_verbosity');
+  const verbositySelect = document.getElementById('codexVerbositySelect');
+  if (verbositySelect) {
+    verbositySelect.value = ['low', 'medium', 'high'].includes(savedCodexVerbosity) ? savedCodexVerbosity : 'high';
+  }
+  if (typeof refreshCodexVerbosityFromServer === 'function') refreshCodexVerbosityFromServer();
   if (savedTemp) { $("tempSlider").value = savedTemp; $("tempValue").textContent = savedTemp; }
   // 恢复最大回复长度设置
   const savedMaxTokens = localStorage.getItem('aion_max_tokens');
@@ -296,6 +302,7 @@ function toggleConfig(e) {
   $("configPopup").classList.toggle("show");
   if ($('configPopup').classList.contains('show')) {
     refreshTTSVoices();
+    refreshCodexVerbosityFromServer();
     if (currentConvId) syncPrivateIntimacy(currentConvId);
   }
 }
@@ -448,6 +455,33 @@ async function rerollIntimacyPreview() {
 
 // 同步温度到后端 settings
 
+const CODEX_VERBOSITY_LEVELS = ["low", "medium", "high"];
+let _codexVerbositySyncSeq = 0;
+
+function normalizeCodexVerbosityValue(value) {
+  const v = String(value || "").trim().toLowerCase();
+  return CODEX_VERBOSITY_LEVELS.includes(v) ? v : "high";
+}
+
+function applyCodexVerbosityUi(value) {
+  const el = document.getElementById("codexVerbositySelect");
+  if (!el) return;
+  el.value = normalizeCodexVerbosityValue(value);
+}
+
+async function refreshCodexVerbosityFromServer() {
+  const seq = ++_codexVerbositySyncSeq;
+  try {
+    const s = await api("GET", "/api/settings");
+    if (!s || seq !== _codexVerbositySyncSeq) return;
+    const v = normalizeCodexVerbosityValue(s.codex_verbosity);
+    localStorage.setItem("aion_codex_verbosity", v);
+    applyCodexVerbosityUi(v);
+  } catch (e) {
+    // 保留本地缓存或默认值
+  }
+}
+
 async function syncSiwcEffort() {
   const el = document.getElementById("siwcEffortSelect");
   if (!el) return;
@@ -457,6 +491,20 @@ async function syncSiwcEffort() {
     await api("PUT", "/api/settings/siwc_reasoning_effort", { reasoning_effort: v });
   } catch (e) {
     console.warn("syncSiwcEffort failed", e);
+  }
+}
+
+async function syncCodexVerbosity() {
+  const el = document.getElementById("codexVerbositySelect");
+  if (!el) return;
+  ++_codexVerbositySyncSeq;
+  const v = normalizeCodexVerbosityValue(el.value);
+  el.value = v;
+  localStorage.setItem("aion_codex_verbosity", v);
+  try {
+    await api("PUT", "/api/settings/codex_verbosity", { codex_verbosity: v });
+  } catch (e) {
+    console.warn("syncCodexVerbosity failed", e);
   }
 }
 

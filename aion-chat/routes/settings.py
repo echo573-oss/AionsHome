@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional, Literal
 
 import httpx
 
-from config import SETTINGS, save_settings, get_key, get_sentinel_config, load_worldbook, save_worldbook, load_chat_status, TTS_CACHE_DIR, TTS_CACHE_MAX_BYTES, THEATER_TTS_CACHE_DIR, normalize_custom_model_routes, normalize_model_transport_modes, normalize_sentinel_route, refresh_custom_models, iter_visible_models, resolve_model_transport_mode, model_supports_safe_live, get_siwc_base_url
+from config import SETTINGS, save_settings, get_key, get_sentinel_config, load_worldbook, save_worldbook, load_chat_status, TTS_CACHE_DIR, TTS_CACHE_MAX_BYTES, THEATER_TTS_CACHE_DIR, normalize_custom_model_routes, normalize_model_transport_modes, normalize_sentinel_route, normalize_codex_verbosity, refresh_custom_models, iter_visible_models, resolve_model_transport_mode, model_supports_safe_live, get_siwc_base_url
 from tts import cleanup_tts_cache_dir, _request_tts_audio, EDGE_VOICES, MINIMAX_TTS_MODELS, MINIMAX_VOICE_PREFIX
 from config import EXPRESSIVE_VOICE_DIR
 from ws import manager
@@ -94,6 +94,7 @@ class SettingsUpdate(BaseModel):
     model_transport_modes: Optional[Dict[str, str]] = None
     codex_instructions_enabled: Optional[bool] = None
     codex_instructions_path: Optional[str] = None
+    codex_verbosity: Optional[str] = None
 
 class HomeLayoutUpdate(BaseModel):
     version: Optional[int] = 2
@@ -177,6 +178,7 @@ async def get_settings():
         "siwc_base_url": get_siwc_base_url(),
         "siwc_usage_url": "https://chatgpt.com/settings/usage",
         "siwc_reasoning_effort": (SETTINGS.get("siwc_reasoning_effort") or "medium"),
+        "codex_verbosity": normalize_codex_verbosity(SETTINGS.get("codex_verbosity")),
         "gemini_key_masked": mask(SETTINGS.get("gemini_key", "")),
         "siliconflow_key_masked": mask(SETTINGS.get("siliconflow_key", "")),
         "minimax_tts_key_masked": mask(SETTINGS.get("minimax_tts_key", "")),
@@ -295,6 +297,8 @@ async def update_settings(body: SettingsUpdate):
         SETTINGS["codex_instructions_enabled"] = bool(body.codex_instructions_enabled)
     if body.codex_instructions_path is not None:
         SETTINGS["codex_instructions_path"] = body.codex_instructions_path.strip()
+    if body.codex_verbosity is not None:
+        SETTINGS["codex_verbosity"] = normalize_codex_verbosity(body.codex_verbosity)
     if body.model_transport_modes is not None:
         SETTINGS["model_transport_modes"] = normalize_model_transport_modes(body.model_transport_modes)
     if body.netease_music_u is not None:
@@ -325,6 +329,9 @@ class TempUpdate(BaseModel):
 class SiwcEffortUpdate(BaseModel):
     reasoning_effort: str = "medium"
 
+class CodexVerbosityUpdate(BaseModel):
+    codex_verbosity: str = "high"
+
 @router.put("/api/settings/temperature")
 async def update_temperature(body: TempUpdate):
     SETTINGS["temperature"] = body.temperature
@@ -342,6 +349,14 @@ async def update_siwc_reasoning_effort(body: SiwcEffortUpdate):
     SETTINGS["siwc_reasoning_effort"] = effort
     save_settings(SETTINGS)
     return {"ok": True, "siwc_reasoning_effort": effort}
+
+
+@router.put("/api/settings/codex_verbosity")
+async def update_codex_verbosity(body: CodexVerbosityUpdate):
+    verbosity = normalize_codex_verbosity(body.codex_verbosity)
+    SETTINGS["codex_verbosity"] = verbosity
+    save_settings(SETTINGS)
+    return {"ok": True, "codex_verbosity": verbosity}
 # ── 视频通话开关 ──────────────────────────────────
 @router.get("/api/settings/video-call")
 async def get_video_call_setting():

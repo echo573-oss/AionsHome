@@ -3501,11 +3501,12 @@ def _apply_config_update(cfg: dict, body: ConfigUpdate, *, include_models: bool 
 # ══════════════════════════════════════════════════
 
 def _public_chatroom_config(cfg: dict) -> dict:
-    from config import load_worldbook, SETTINGS
+    from config import load_worldbook, SETTINGS, normalize_codex_verbosity
     wb = load_worldbook()
     return {
         **cfg,
         "reasoning_effort": (SETTINGS.get("siwc_reasoning_effort") or "medium"),
+        "codex_verbosity": normalize_codex_verbosity(SETTINGS.get("codex_verbosity")),
         "connor_online": None,
         "ai_name": wb.get("ai_name", "AI"),
         "user_name": wb.get("user_name", "你"),

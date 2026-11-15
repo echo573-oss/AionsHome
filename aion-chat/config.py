@@ -95,11 +95,21 @@ def save_settings(data: dict):
 SETTINGS = load_settings()
 
 SENTINEL_ROUTES = {"original", "codex_luna"}
+CODEX_VERBOSITY_LEVELS = ("low", "medium", "high")
 
 
 def normalize_sentinel_route(value) -> str:
     route = str(value or "original").strip().lower()
     return route if route in SENTINEL_ROUTES else "original"
+
+
+def normalize_codex_verbosity(value, default: str = "high") -> str:
+    """将 Codex 输出详略度归一化为 low/medium/high，默认保持 high。"""
+    fallback = str(default or "high").strip().lower()
+    if fallback not in CODEX_VERBOSITY_LEVELS:
+        fallback = "high"
+    verbosity = str(value or "").strip().lower()
+    return verbosity if verbosity in CODEX_VERBOSITY_LEVELS else fallback
 
 def get_key(provider: str) -> str:
     if provider == "elevenlabs":
