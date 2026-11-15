@@ -128,7 +128,7 @@ THEATER_ITEM_PATTERN = re.compile(r'\[剧场道具[：:]([^\]]+)\]')
 _SYSTEM_MSG_CONTEXT_KEYWORDS = ('查看了监控', '搜索了', '点歌', '点了一首', '推荐了', '查看了动态', '视频通话', '本条为微信消息')
 from context_builder import (
     fetch_merged_timeline, render_merged_timeline, build_health_summary,
-    build_context_segments, render_transcript_note,
+    build_context_segments, render_transcript_note, append_message_meta,
     WISH_CMD_PATTERN, _build_recall_query, strip_tool_commands,
     BAND_VIBRATE_CMD_PATTERN,
 )
@@ -136,6 +136,7 @@ from context_blocks import (
     CTX_MEMORY,
     CTX_RULES,
     CTX_RUNTIME,
+    CTX_TRANSCRIPT,
     DATA_KINDS,
     INSTRUCTION_KINDS,
     STATE_KINDS,
@@ -3852,6 +3853,80 @@ async def _web_search_sys_msg(
     await manager.broadcast({"type": "msg_created", "data": msg})
 
 
+async def _build_private_followup_messages(
+    conv_id: str,
+    model_key: str,
+    wb: dict,
+    prompt_text: str,
+    *,
+    excluded_capabilities: set[str] | None = None,
+    recent_limit: int = 6,
+) -> list[dict]:
+    """构建私聊工具二次回复的完整 3 通道上下文（人设 + 能力/状态/资料 + 带标签历史 + 本次触发指令）。"""
+    import aiosqlite
+
+    user_name = wb.get("user_name", "用户")
+    ai_name = wb.get("ai_name", "AI")
+
+    messages: list[dict] = build_persona_prefix(
+        wb,
+        persona_title=f"[系统设定 - {ai_name}人设]",
+        user_title=f"[系统设定 - {user_name}信息]",
+        codex_instructions=load_codex_custom_instructions(),
+    )
+    ability_segments = await build_context_segments(
+        user_name,
+        model_key=model_key,
+        excluded_capabilities=excluded_capabilities,
+    )
+    messages.extend(channel_messages(ability_segments))
+
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT role, content, attachments, created_at FROM messages "
+            "WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT ?",
+            (conv_id, recent_limit),
+        )
+        rows = await cur.fetchall()
+
+    recent: list[dict] = []
+    for r in reversed(rows):
+        _c = r["content"]
+        try:
+            _atts = json.loads(r["attachments"] or "[]") if r["attachments"] else []
+        except Exception:
+            _atts = []
+        for _a in _atts:
+            if isinstance(_a, dict) and _a.get("type") == "voice" and _a.get("transcript"):
+                _orig = _c.strip() if _c else ""
+                _c = f"[语音消息] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
+            elif isinstance(_a, dict) and _a.get("type") == "video_clip" and _a.get("transcript"):
+                _orig = _c.strip() if _c else ""
+                _c = f"[视频通话] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
+        speaker = ai_name if r["role"] == "assistant" else user_name
+        labeled = f"历史消息 - {speaker}：{_c or ''}"
+        try:
+            created_at = r["created_at"]
+        except Exception:
+            created_at = None
+        recent.append({
+            "role": "user",
+            "content": append_message_meta(labeled, created_at, "私聊"),
+            "attachments": [],
+            "_ctx": CTX_TRANSCRIPT,
+        })
+
+    if recent:
+        transcript_note = render_transcript_note()
+        if transcript_note is not None:
+            messages.append(transcript_note)
+        messages.extend(recent)
+
+    messages.append({"role": "user", "content": prompt_text})
+    return messages
+
+
 async def perform_web_search_check(
     conv_id: str,
     model_key: str,
@@ -3894,38 +3969,6 @@ async def perform_web_search_check(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
-
-    prefix = build_persona_prefix(
-        wb,
-        persona_title=f"[系统设定 - {ai_name}人设]",
-        user_title=f"[系统设定 - {user_name}信息]",
-        codex_instructions=load_codex_custom_instructions(),
-    )
-
-    import aiosqlite
-    async with get_db() as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT role, content, attachments FROM messages WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 6",
-            (conv_id,),
-        )
-        rows = await cur.fetchall()
-    recent = []
-    for r in reversed(rows):
-        _c = r["content"]
-        try:
-            _atts = json.loads(r["attachments"] or "[]") if r["attachments"] else []
-        except Exception:
-            _atts = []
-        for _a in _atts:
-            if isinstance(_a, dict) and _a.get("type") == "voice" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[语音消息] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-            elif isinstance(_a, dict) and _a.get("type") == "video_clip" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[视频通话] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-        recent.append({"role": r["role"], "content": _c, "attachments": []})
 
     web_prompt = (
         f"你刚才为了回答{user_name}发起了联网搜索或网页读取，系统已经完成。以下是结果：\n\n"
@@ -3936,7 +3979,13 @@ async def perform_web_search_check(
         "「简短答案」只是搜索引擎给的线索，不是你要输出的答案；请以来源内容为准，用自己的话和口吻说。"
         f"{followup_web_verification_hint(remaining_rounds)}"
     )
-    messages = prefix + recent + [{"role": "user", "content": web_prompt}]
+    messages = await _build_private_followup_messages(
+        conv_id,
+        model_key,
+        wb,
+        web_prompt,
+        excluded_capabilities={"web_search"} if remaining_rounds <= 0 else None,
+    )
 
     msg_id = f"msg_{int(time.time()*1000)}_web_reply"
     web_tts = None
@@ -4090,38 +4139,6 @@ async def perform_weather_check(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
-
-    prefix = build_persona_prefix(
-        wb,
-        persona_title=f"[系统设定 - {ai_name}人设]",
-        user_title=f"[系统设定 - {user_name}信息]",
-        codex_instructions=load_codex_custom_instructions(),
-    )
-
-    import aiosqlite
-    async with get_db() as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT role, content, attachments FROM messages WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 6",
-            (conv_id,),
-        )
-        rows = await cur.fetchall()
-    recent = []
-    for r in reversed(rows):
-        _c = r["content"]
-        try:
-            _atts = json.loads(r["attachments"] or "[]") if r["attachments"] else []
-        except Exception:
-            _atts = []
-        for _a in _atts:
-            if isinstance(_a, dict) and _a.get("type") == "voice" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[语音消息] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-            elif isinstance(_a, dict) and _a.get("type") == "video_clip" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[视频通话] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-        recent.append({"role": r["role"], "content": _c, "attachments": []})
 
     weather_prompt = (
         f"你刚才为了回答{user_name}发起了高德天气查询，系统已经完成。以下是结果：\n\n"
@@ -4129,7 +4146,13 @@ async def perform_weather_check(
         f"请根据这些结构化天气数据自然回答{user_name}（直接报出实时温度和天气情况，不要写成报告）。"
         "如果高德未查到海外城市，可改用 [WEB_SEARCH:...] 查询；否则不要再次输出 [WEATHER:...]。"
     )
-    messages = prefix + recent + [{"role": "user", "content": weather_prompt}]
+    messages = await _build_private_followup_messages(
+        conv_id,
+        model_key,
+        wb,
+        weather_prompt,
+        excluded_capabilities={"weather_search"},
+    )
 
     msg_id = f"msg_{int(time.time()*1000)}_weather_reply"
     weather_tts = None
@@ -4317,38 +4340,6 @@ async def perform_poi_check(
     user_name = wb.get("user_name", "用户")
     ai_name = wb.get("ai_name", "AI")
 
-    prefix = build_persona_prefix(
-        wb,
-        persona_title=f"[系统设定 - {ai_name}人设]",
-        user_title=f"[系统设定 - {user_name}信息]",
-        codex_instructions=load_codex_custom_instructions(),
-    )
-
-    # 获取最近对话上下文
-    import aiosqlite
-    async with get_db() as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT role, content, attachments FROM messages WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 6",
-            (conv_id,)
-        )
-        rows = await cur.fetchall()
-    recent = []
-    for r in reversed(rows):
-        _c = r["content"]
-        try:
-            _atts = json.loads(r["attachments"] or "[]") if r["attachments"] else []
-        except Exception:
-            _atts = []
-        for _a in _atts:
-            if isinstance(_a, dict) and _a.get("type") == "voice" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[语音消息] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-            elif isinstance(_a, dict) and _a.get("type") == "video_clip" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[视频通话] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-        recent.append({"role": r["role"], "content": _c, "attachments": []})
-
     loc_prompt = format_location_for_prompt()
     poi_prompt = (
         f"你刚才想帮{user_name}搜索周边信息，以下是系统根据{user_name}最新实时坐标搜索到的结果：\n\n"
@@ -4356,9 +4347,13 @@ async def perform_poi_check(
         f"{loc_prompt}\n\n"
         f"请根据搜索结果，自然地向{user_name}推荐或回答。不需要再说\"让我帮你搜一下\"之类的话，直接根据结果回复即可。"
     )
-    messages = prefix + recent + [
-        {"role": "user", "content": poi_prompt}
-    ]
+    messages = await _build_private_followup_messages(
+        conv_id,
+        model_key,
+        wb,
+        poi_prompt,
+        excluded_capabilities={"poi_search"},
+    )
 
     # 预生成 msg_id + TTS
     msg_id = f"msg_{int(time.time()*1000)}_poi"
@@ -4472,37 +4467,6 @@ async def perform_activity_check(
     except Exception:
         heart_rate_block = ""
 
-    prefix = build_persona_prefix(
-        wb,
-        persona_title=f"[系统设定 - {ai_name}人设]",
-        user_title=f"[系统设定 - {user_name}信息]",
-        codex_instructions=load_codex_custom_instructions(),
-    )
-
-    import aiosqlite
-    async with get_db() as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT role, content, attachments FROM messages WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 6",
-            (conv_id,)
-        )
-        rows = await cur.fetchall()
-    recent = []
-    for r in reversed(rows):
-        _c = r["content"]
-        try:
-            _atts = json.loads(r["attachments"] or "[]") if r["attachments"] else []
-        except Exception:
-            _atts = []
-        for _a in _atts:
-            if isinstance(_a, dict) and _a.get("type") == "voice" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[语音消息] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-            elif isinstance(_a, dict) and _a.get("type") == "video_clip" and _a.get("transcript"):
-                _orig = _c.strip() if _c else ""
-                _c = f"[视频通话] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-        recent.append({"role": r["role"], "content": _c, "attachments": []})
-
     activity_prompt = (
         f"你刚才想了解{user_name}最近在干什么，以下是系统采集到的{user_name}过去{minutes}分钟的设备使用动态（每10分钟一条摘要）：\n\n"
         f"【设备活动动态】\n{summary_text}"
@@ -4510,9 +4474,13 @@ async def perform_activity_check(
         f"{heart_rate_block}\n\n"
         f"请根据这些动态信息、心率摘要和上下文，自然地和{user_name}聊聊。不需要再说\"让我看看\"之类的话，直接根据动态内容回应即可。"
     )
-    messages = prefix + recent + [
-        {"role": "user", "content": activity_prompt}
-    ]
+    messages = await _build_private_followup_messages(
+        conv_id,
+        model_key,
+        wb,
+        activity_prompt,
+        excluded_capabilities={"activity_check"},
+    )
 
     # 预生成 msg_id + TTS
     msg_id = f"msg_{int(time.time()*1000)}_ac"

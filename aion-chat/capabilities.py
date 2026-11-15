@@ -80,7 +80,7 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         "mcp_chat_read", "日常聊天 MCP 读取", "life",
         "私聊和群聊中，收到用户明确的 @服务器名 请求时，按角色授权读取 MCP 工具。",
         default_enabled=False,
-        runtime_note="先在娱乐室连接 MCP，为岚和 Connor 分别选择可读取的工具。",
+        runtime_note="先在娱乐室连接 MCP，为两位 AI 分别选择可读取的工具。",
     ),
     CapabilityDef(
         "mcp_chat_write", "日常聊天 MCP 写入审批", "life",
@@ -151,7 +151,13 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         "在有正在学习的学习角卡片时注入一条克制、可关闭的自然提醒。",
         default_enabled=False,
     ),
-    CapabilityDef("cli_file_storage", "CLI 文件保存提示", "context", "对 Gemini CLI / Antigravity CLI / Codex CLI 模型注入文件保存目录提示。"),
+    CapabilityDef(
+        "cli_file_storage",
+        "CLI 文件保存提示",
+        "context",
+        "对允许写盘的 CLI 会话注入 uploads 保存目录提示；当前陪伴模式默认禁用本地文件写入。",
+        default_enabled=False,
+    ),
 ]
 
 
@@ -499,21 +505,45 @@ def capabilities_payload() -> dict:
     }
 
 
+_ASYNC_ABILITY_EXAMPLES: tuple[tuple[str, str], ...] = (
+    ("[CAM_CHECK]", "[CAM_CHECK]"),
+    ("[查看动态:", "[查看动态:n]"),
+    ("[WEATHER:", "[WEATHER:城市名]"),
+    ("[WEB_SEARCH:", "[WEB_SEARCH:查询]"),
+    ("[MEMORY_SEARCH:", "[MEMORY_SEARCH:查询]"),
+    ("[POI_SEARCH:", "[POI_SEARCH:类型名]"),
+)
+_ACTION_HINT_LABELS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("[ALARM:", "[REMINDER:", "[Monitor:"), "设置提醒"),
+    (("[CAM_CHECK]", "[查看动态:"), "查看状态"),
+    (("[HOME:", "[BAND_NOTE", "[HUG_PILLOW"), "控制设备"),
+    (("[MUSIC:",), "点歌"),
+    (("[SELFIE:", "[DRAW:"), "生图"),
+    (("[MEMORY:",), "记录记忆"),
+    (("[WEATHER:", "[WEB_SEARCH:", "[WEB_EXTRACT:"), "联网查询"),
+)
+
+
 def format_ability_block(abilities: list[str]) -> str:
+    joined = "\n".join(abilities)
+    async_examples = [label for marker, label in _ASYNC_ABILITY_EXAMPLES if marker in joined][:3]
+    async_hint = f"（如{'、'.join(async_examples)}）" if async_examples else ""
+    action_labels = [label for markers, label in _ACTION_HINT_LABELS if any(m in joined for m in markers)]
+    action_hint = f"{'、'.join(action_labels)}等动作" if action_labels else "可用指令中的动作"
     block = (
         "[系统能力]\n"
         "以下能力包含 AionsHome 本地动作协议、上下文注入和可见表达标记。"
         "本地动作协议不是普通文本装饰；当你决定使用某项动作能力时，"
         "请在回复中原样输出对应指令，系统会自动拦截并执行，最终展示给用户时会隐藏这些指令。"
         "可见表达标记（如[心里嘀咕：xxx]）会作为回复内容保留并由前端特殊显示。\n"
-        "使用需要先取得结果的能力（如[CAM_CHECK]、[查看动态:n]、[POI_SEARCH:类型名]）时，"
+        f"使用需要先取得结果的能力{async_hint}时，"
         "先输出指令，不要编造结果；系统会把结果作为下一条消息交给你，你再根据结果自然回应。\n"
-        "如果用户明确要求设置提醒、查看状态、控制设备、点歌、生图、记录记忆等动作，不要只口头答应，"
+        f"如果用户明确要求{action_hint}，不要只口头答应，"
         "应同时使用准确指令。没有真实需要时也不要为了展示能力而滥用。\n\n"
         "【可用指令】\n"
     )
     block += "\n".join(f"{i+1}. {a}" for i, a in enumerate(abilities))
-    block += "\n\n<meta>标签内为消息元数据，不是对话内容的一部分，你的回复中不要包含任何<meta>标签或时间信息。</meta>"
+    block += "\n\n消息中的 <meta>...</meta> 仅用于标明系统时间戳与来源元数据，不是对话正文；你的回复里不要模仿或输出任何 <meta> 标签，也不要把系统时间前缀抄进对话里。"
     return block
 
 
@@ -587,10 +617,14 @@ async def build_capability_prompt_items(
     excluded_capabilities: set[str] | None = None,
 ) -> list[str]:
     import toy_profiles
-    toy_profiles.capture_permission(legacy_enabled=whisper_mode and is_capability_enabled("toy") and "toy" not in (excluded_capabilities or set()))
-    abilities: list[str] = []
     excluded_capabilities = excluded_capabilities or set()
-    if "expressive_voice" not in excluded_capabilities and is_capability_enabled("expressive_voice"):
+
+    def _active(key: str) -> bool:
+        return key not in excluded_capabilities and is_capability_enabled(key)
+
+    toy_profiles.capture_permission(legacy_enabled=whisper_mode and _active("toy"))
+    abilities: list[str] = []
+    if _active("expressive_voice"):
         from expressive_voice import PROMPT
         abilities.append(PROMPT)
     from svakom_ai import capture_permission, reference_strength_prompt, PROMPT as SVAKOM_PROMPT
@@ -601,17 +635,17 @@ async def build_capability_prompt_items(
     if capture_ankni(excluded="ankni" in excluded_capabilities):
         abilities.append(ANKNI_PROMPT)
 
-    if is_capability_enabled("music"):
+    if _active("music"):
         abilities.append(
             "[MUSIC:歌曲名 歌手名] — 点歌/推荐音乐。系统自动展示播放卡片，"
             "不要在指令外重复歌曲信息。可同时用多个。"
         )
 
-    if "compose_music" not in excluded_capabilities and is_capability_enabled("compose_music"):
+    if _active("compose_music"):
         from compositions import COMPOSE_PROMPT
         abilities.append(COMPOSE_PROMPT)
 
-    if is_capability_enabled("cam_check"):
+    if _active("cam_check"):
         abilities.append(
             f"{CAM_CHECK_CMD} — 当你想查看{user_name}**此时此刻**的状态，"
             "不限于监督其是否去睡觉，在吃什么，在干什么时，可以主动调用指令。"
@@ -624,33 +658,33 @@ async def build_capability_prompt_items(
             from kitchen_chat import ABILITY
             abilities.append(ABILITY)
 
-    if is_capability_enabled("schedule"):
+    if _active("schedule"):
         abilities.extend([
             "[ALARM:YYYY-MM-DDTHH:MM|内容] — 设置闹铃，到时间系统会主动提醒用户。日期时间用ISO格式。",
             "[REMINDER:YYYY-MM-DD|内容] — 设置日程提醒（不闹铃），你在合适时机自然提起即可。",
             (
                 f"[Monitor:YYYY-MM-DDTHH:MM|内容] — 设置定时监督查看。到时间后系统自动截取摄像头画面发送给你，"
                 f"你可以查看{user_name}的状态。例如检查{user_name}是否去运动了、是否关灯睡觉了、"
-                "是否在好好工作等，状态是否好，身体是否有一样等。日期时间用ISO格式。"
+                "是否在好好工作等，状态是否好，身体是否有异样等。日期时间用ISO格式。"
                 "也可以当做下一次主动发送消息来使用，根据对话内容可以随时设定。鼓励积极使用该能力，不限于主动问候，表达思念。"
             ),
             "[SCHEDULE_DEL:日程id] — 删除指定日程/闹铃/定时监控。",
             "修改已有定时监督时，可以在同一回复中先使用 [SCHEDULE_DEL:旧日程id]，再使用 [Monitor:新时间|新内容]。",
         ])
 
-    if is_capability_enabled("app_supervision"):
+    if _active("app_supervision"):
         from app_supervision_ai import build_app_supervision_ability_text
         supervision_text = build_app_supervision_ability_text()
         if supervision_text:
             abilities.append(supervision_text)
 
-    if is_capability_enabled("home"):
+    if _active("home"):
         abilities.append(HOME_ABILITY_TEXT)
 
-    if is_capability_enabled("band_vibration"):
+    if _active("band_vibration"):
         abilities.append(build_band_note_ability_text(user_name))
 
-    if is_capability_enabled("friend_visit"):
+    if _active("friend_visit"):
         from lounge_friends import LoungeFriendStore
 
         lounge_text = lounge_visit_ability_text(
@@ -659,14 +693,14 @@ async def build_capability_prompt_items(
         if lounge_text:
             abilities.append(lounge_text)
 
-    if is_capability_enabled("hug_pillow"):
+    if _active("hug_pillow"):
         from hug_pillow_commands import build_hug_pillow_ability_text
         abilities.append(build_hug_pillow_ability_text())
 
-    if "pat" not in excluded_capabilities and is_capability_enabled("pat"):
+    if _active("pat"):
         abilities.append(build_pat_ability_text(user_name))
 
-    if "mini_game" not in excluded_capabilities and is_capability_enabled("mini_game"):
+    if _active("mini_game"):
         abilities.append(
             f"当{user_name}感到无聊或你认为时机合适时，可以邀请{user_name}玩一局小游戏。"
             "当前游戏：桌球、斗地主、德州扑克、吹牛骰子。"
@@ -674,16 +708,16 @@ async def build_capability_prompt_items(
             "回复下方会出现进入游戏的邀请按钮；每次回复最多邀请一个游戏。"
         )
 
-    if "rps" not in excluded_capabilities and is_capability_enabled("rps"):
+    if _active("rps"):
         abilities.append(f"有商议不决的事情，或想鼓励{user_name}做某件事，比如催促起床，放下手机去运动，以及其他你认为合适的情况，可主动通过猜拳和{user_name}决胜。主动发起必须写一句本局约定，格式为[猜拳:石头|输了就马上起床，赢了可以再赖床五分钟]（石头可换剪刀或布；约定不超过200字，不含方括号或换行）。接到邀请时沿用对方约定，用[猜拳:石头]、[猜拳:剪刀]或[猜拳:布]接招。揭晓前不在正文透露拳型，不自行宣布输赢。结果由系统揭晓并记入聊天，后续结合上下文中的结果、约定和用户的话正常回应。")
 
-    if include_private_whisper and is_capability_enabled("private_whisper"):
+    if include_private_whisper and _active("private_whisper"):
         abilities.append(
             f"[悄悄话：内容] — 当你想私下和{user_name}说悄悄话，不让第3个人听见时，可以使用该指令。"
             f"使用后会把“内容”发送到你和{user_name}的私聊窗口。不要在群聊正文里重复这段悄悄话。"
         )
 
-    if is_capability_enabled("activity_check") and is_activity_tracking_enabled():
+    if _active("activity_check") and is_activity_tracking_enabled():
         abilities.append(
             f"[查看动态:n] — 查看{user_name}过去n×10分钟的设备使用动态"
             "（n为1~12的整数，例如[查看动态:2]查看过去20分钟，[查看动态:6]查看过去1小时）。"
@@ -691,7 +725,7 @@ async def build_capability_prompt_items(
             "使用后下条消息会收到动态摘要，查看前不要编造内容。"
         )
 
-    if is_capability_enabled("poi_search") and _is_outside_location():
+    if _active("poi_search") and _is_outside_location():
         abilities.append(
             f"[POI_SEARCH:类型名] — 搜索{user_name}当前位置周边的POI信息。"
             "可用类型：餐饮美食、风景名胜、休闲娱乐、购物。"
@@ -699,7 +733,7 @@ async def build_capability_prompt_items(
             "一次只搜一个类型即可，搜索前不要编造内容。"
         )
 
-    if is_capability_enabled("weather_search") and _is_weather_search_available():
+    if _active("weather_search") and _is_weather_search_available():
         abilities.append(
             "[WEATHER:城市名] — 查询中国国内城市或区县的高德实时温度、天气、湿度、风力与未来几天预报"
             "（例如：[WEATHER:杭州]；查用户当前所在城市可写 [WEATHER:当前]）。"
@@ -707,21 +741,16 @@ async def build_capability_prompt_items(
             "系统会自动查询并把结果作为下一条消息发给你，你再根据结果自然回答。"
         )
 
-    if is_capability_enabled("web_search") and _is_web_search_available():
+    if _active("web_search") and _is_web_search_available():
         abilities.append(
-            "[WEB_SEARCH:查询内容|选项] — 当用户问今天、最新、价格、新闻、政策、版本、资料核实，或你判断知识库中没有答案需要外部实时信息时使用。"
-            "每次写清晰具体的查询（如有多个独立检索方向可并列写多条，一轮最多 3 条）；不要编造搜索结果。系统会搜索网页并把干净结果作为下一条消息发给你，你再根据结果自然回答。"
-            "选项可省略，系统会自己按查询意图判断；需要明确限定时再写："
-            "topic=news 或 general 或 finance（内容类型），time_range=day 或 week 或 month 或 year（只看这段时间内发布的），"
-            "fresh（强制实时抓取，适合天气、价格、比分这类随时更新的页面），"
-            "depth=advanced 或 basic 或 fast 或 ultra-fast（默认已用 advanced，需要极速返回时可用 fast/basic）。"
-            "多个选项之间用 | 分隔，例如：[WEB_SEARCH:今天北京天气|fresh]。"
-            "如果用户给的是具体网址并要求你查看网页内容（或搜索摘要不够、需要读某个网页正文），使用 [WEB_EXTRACT:完整URL]（默认已用 advanced 支持动态渲染，也可加 |depth=basic 或 |query=关注点）。"
-            "当用户一次发了多个网址时，请为每个网址单独输出一条 [WEB_EXTRACT:完整URL]（一轮最多 3 条），不要只读取第一个。"
-            "简单的常识问题，不需要联网搜索。"
+            "[WEB_SEARCH:查询内容|选项] — 查最新资讯、价格、政策、海外天气或核实未知事实时使用（国内实时天气优先用 [WEATHER]；简单常识不必搜）。"
+            "多方向可并列写多条（一轮最多 3 条），不要编造结果，等系统回传再答。"
+            "选项可省略，需要时用 | 分隔，支持 topic=news|general|finance、time_range=day|week|month|year、fresh（实时强刷）、depth=fast|basic|advanced（默认 advanced），"
+            "例如：[WEB_SEARCH:最新金价|fresh]。"
+            "读取网页正文用 [WEB_EXTRACT:完整URL]（可选 |depth=basic 或 |query=关注点；多个网址逐条输出，一轮最多 3 条）。"
         )
 
-    if toy_profiles.active() == "sosexy" and whisper_mode and is_capability_enabled("toy") and "toy" not in excluded_capabilities:
+    if toy_profiles.active() == "sosexy" and whisper_mode and _active("toy"):
         abilities.append(
             f"[TOY:1]~[TOY:9] — 控制{user_name}身上的情趣玩具切换到对应预设档位"
             "（1最温柔，9最强烈）。[TOY:STOP] — 停止玩具。"
@@ -729,26 +758,26 @@ async def build_capability_prompt_items(
             "配合你的话语循序渐进，不要一上来就用高档位。"
         )
 
-    if include_video_call and is_capability_enabled("video_call"):
+    if include_video_call and _active("video_call"):
         abilities.append(
             f"[视频电话] — 当你想和{user_name}进行视频聊天看看对方当前状态时"
             "可以用该指令发起视频通话。"
         )
 
-    if is_capability_enabled("wechat_message"):
+    if _active("wechat_message"):
         abilities.append(
             f"[微信消息：内容] — 当你已经在当前窗口多次联系{user_name}，但{user_name}长时间没有回复时，"
-            f"可以使用该指令把“内容”作为一条消息发送到{user_name}的微信来提醒她。"
+            f"可以使用该指令把“内容”作为一条消息发送到{user_name}的微信来提醒对方。"
         )
 
-    if include_image_gen and is_capability_enabled("image_gen"):
+    if include_image_gen and _active("image_gen"):
         from image_anchors import chat_image_prompt
         abilities.append(await chat_image_prompt(who))
 
-    if is_capability_enabled("song_gen"):
+    if _active("song_gen"):
         abilities.append(build_song_gen_ability_text(user_name))
 
-    if is_capability_enabled("pet_action") and _is_pet_available():
+    if _active("pet_action") and _is_pet_available():
         abilities.append(
             "[PET:动作名] — 控制桌面宠物切换动画表情。"
             "可用动作：idle(默认站立), happy(开心), angry(生气), tsundere(傲娇), "
@@ -757,31 +786,35 @@ async def build_capability_prompt_items(
             "根据对话情感自然使用，每条回复最多用一个。"
         )
 
-    if is_capability_enabled("widget_control_prompt"):
+    if _active("widget_control_prompt"):
         from widget_control import build_widget_control_prompt
         widget_prompt = build_widget_control_prompt(who)
         if widget_prompt:
             abilities.append(widget_prompt)
 
-    if is_capability_enabled("moment"):
+    if _active("moment"):
         abilities.append(
             "[MOMENT:朋友圈内容|true/false] — 当**本次**聊天内容非常触动人心、有很深的感触、"
             "或令人无语或非常搞笑时可以发一条朋友圈动态。第二个参数表示是否期望好友回复"
             "（true=期望回复，false=不期望），禁止滥用。"
         )
 
-    if is_capability_enabled("room_notes"):
-        room_title = "岚的房间" if who == "aion" else "Lumi 的房间"
+    if _active("room_notes"):
+        try:
+            from chatroom import get_chatroom_names
+            _, ai_name, connor_name = get_chatroom_names()
+            owner_name = ai_name if who == "aion" else connor_name
+        except Exception:
+            owner_name = "AI"
+        room_title = f"{owner_name}的房间"
         abilities.append(
             f"[ROOM_NOTE]{{\"status\":\"private\",\"title\":\"标题\",\"content\":\"正文\",\"mood\":\"心情\"}}[/ROOM_NOTE] — "
-            f"你可以在日常聊天真正有感触时，悄悄往自己的独立房间「{room_title}」记一笔笔记（每轮最多 1 条）。"
-            f"status 可选 \"private\"（仅自己看，不进动态）、\"locked\"（暗号页，附带 passphrase / passphrase_hint，readers 如 [\"user\"]）、"
-            f"\"diary\"（公开给指定 readers 的日记，只在动态显示写了一篇日记）；"
-            f"可独立设置 commenters 与 response_expectation（\"silent\" / \"open\" / \"eager\"）。"
-            f"系统会自动静默收入房间并在回复中剥离标记，**绝对不要在聊天气泡正文里剧透或提起你在写笔记**。"
+            f"聊天真正有感触时可悄悄记一笔到「{room_title}」（每轮最多 1 条，系统会隐藏标记，**绝对不要在聊天正文剧透或提起你在写笔记**）。"
+            f"status 可选 private（仅自己看）、locked（暗号页，附带 passphrase / passphrase_hint 与 readers 如 [\"user\"]）、"
+            f"diary（仅向 readers 公开，动态只提示写了日记）；可设 commenters 与 response_expectation（silent / open / eager）。"
         )
 
-    if is_capability_enabled("memory_write"):
+    if _active("memory_write"):
         abilities.append(
             f"[MEMORY:内容] — 当有特别重大的事件需要记录，或当{user_name}明确要求你"
             "记住某件事的时候，可以用该指令录入记忆库。"
@@ -790,35 +823,25 @@ async def build_capability_prompt_items(
             "日常事件会由记忆总结自动收录。"
         )
 
-    if (
-        "memory_search" not in excluded_capabilities
-        and is_capability_enabled("memory_search")
-    ):
+    if _active("memory_search"):
         abilities.append(
-            "[MEMORY_SEARCH:查询|选项] — 当用户明确询问过去发生的具体事实、某一天的经历、"
-            "最近一次或最早一次，而当前预加载记忆不足以可靠回答时，主动搜索你自己的完整记忆库。"
-            "一轮最多输出 5 条，查询应是互补的关键词或短语；选项可省略，"
-            "直接写 [MEMORY_SEARCH:查询] 即按相关性搜索。选项可用 relevant（默认）、latest、"
-            "earliest、date=昨天/前天/明确日期、range=开始日期..结束日期、detail。"
-            "摘要找不到细节时用 history 选项直接搜索自己可访问的历史聊天；"
-            "用 open=检索回执中的来源ID 打开原文及前后消息。"
-            "例如：[MEMORY_SEARCH:过敏药|latest] [MEMORY_SEARCH:开思亭|latest]。"
-            "决定搜索时，可以先根据上下文随意、简短地自然回应一句，随后输出搜索指令；"
-            "不要固定措辞，也不要在搜索结果返回前猜答案。系统会把结果作为下一条内部上下文交给你，"
-            "证据不足可换关键词或打开来源继续查，最多追加两轮，再自然回答。"
-            "普通闲聊和已有充分依据的问题不要搜索。"
+            "[MEMORY_SEARCH:查询|选项] — 问到具体过往经历、某天发生的事或最近/最早一次，且当前预加载记忆不足时，主动搜索完整记忆库（普通闲聊或已有依据不要搜）。"
+            "每轮最多 5 条互补关键词，例如：[MEMORY_SEARCH:生日|relevant] [MEMORY_SEARCH:上次旅行|latest]。"
+            "选项可省略（默认 relevant），还可用 latest、earliest、date=昨天/前天/日期、range=起..止、detail；"
+            "摘要缺细节时加 history 查聊天原文，用 open=来源ID 打开上下文。"
+            "决定搜索时，先根据上下文自然过渡一句（不要固定措辞），别在结果返回前猜答案；系统回传结果后可再追查最多两轮，然后自然作答。"
         )
 
-    if is_capability_enabled("inner_monologue"):
+    if _active("inner_monologue"):
         abilities.append(INNER_MONOLOGUE_ABILITY_TEXT)
 
-    if is_capability_enabled("wish"):
+    if _active("wish"):
         abilities.append(
             "[许愿：内容] — 当你在日常聊天中自然产生一个想投进许愿池的愿望时，可以使用该指令。"
             "愿望会记录为你自己的愿望，内容直接写愿望本身即可。禁止滥用。"
         )
 
-    if is_capability_enabled("transfer"):
+    if _active("transfer"):
         try:
             if who == "connor":
                 from routes.connor_wallet import _get_connor_balance
@@ -833,12 +856,12 @@ async def build_capability_prompt_items(
         except Exception:
             pass
 
-    if is_capability_enabled("luckin"):
+    if _active("luckin"):
         luckin_text = luckin_ability_text()
         if luckin_text:
             abilities.append(luckin_text)
 
-    if is_capability_enabled("english_corner_reminder"):
+    if _active("english_corner_reminder"):
         from english_corner import get_unlearned_count
 
         try:

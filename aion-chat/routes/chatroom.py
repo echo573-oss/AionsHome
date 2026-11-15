@@ -42,6 +42,7 @@ from sync_events import append_sync_event, attach_sync_seq, broadcast_synced
 from chatroom import (
     send_to_connor, check_connor_online, load_chatroom_config, save_chatroom_config,
     get_chatroom_names, resolve_group_mentioned_speakers,
+    append_intimacy_prompt, append_now_playing_state,
     build_aion_group_context, build_connor_group_context,
     build_connor_1v1_context, get_main_chat_recent, format_cross_context,
     recall_chatroom_memories, recall_main_chat_memories, save_chatroom_memory,
@@ -56,8 +57,10 @@ from context_builder import (
     WISH_CMD_PATTERN,
     append_message_meta,
     build_context_segments,
+    render_transcript_note,
 )
 from context_blocks import (
+    CTX_RULES,
     build_persona_prefix,
     channel_messages,
 )
@@ -1665,11 +1668,6 @@ async def _chatroom_cam_check(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
-
-    # 获取聊天室最近消息作为上下文
-    _, msgs = await _load_room_and_messages(room_id, limit=10)
-    recent = _render_recent_room_messages_for_ai(msgs)
 
     cam_prompt = (
         f"你刚才想看看{user_name}在干什么，这是系统抓取的实时监控画面。"
@@ -1682,19 +1680,16 @@ async def _chatroom_cam_check(
     if image_result.no_image_context:
         cam_prompt += image_result.no_image_context
 
-    prefix_msgs = build_persona_prefix(
+    messages = await _build_chatroom_followup_messages(
+        room_id,
+        sender,
+        model_key,
         wb,
-        persona_title=f"[系统设定 - {ai_name}人设]",
-        user_title=f"[系统设定 - {user_name}信息]",
-        codex_instructions=load_codex_custom_instructions() if sender == "aion" else "",
-        include_ai_persona=(sender == "aion"),
-        include_system_prompt=False,
+        cam_prompt,
+        excluded_capabilities={"cam_check"},
     )
-
-    cam_message = {"role": "user", "content": cam_prompt}
-    if fname:
-        cam_message["attachments"] = [f"/screenshots/{fname}"]
-    messages = prefix_msgs + recent + [cam_message]
+    if fname and messages:
+        messages[-1]["attachments"] = [f"/screenshots/{fname}"]
 
     full_text = ""
     tts_from_model = True
@@ -1752,6 +1747,88 @@ async def _chatroom_cam_check(
     print(f"[CHATROOM_CAM_CHECK] {sender} 查看监控完成, room={room_id}")
 
 
+async def _build_chatroom_followup_messages(
+    room_id: str,
+    sender: str,
+    model_key: str,
+    wb: dict,
+    prompt_text: str,
+    *,
+    excluded_capabilities: set[str] | None = None,
+    recent_limit: int = 10,
+    profile_query: str = "",
+) -> list[dict]:
+    """构建聊天室工具二次回复的完整 3 通道上下文（按发言者切换人设 + 能力/状态/资料 + 场景说明 + 聊天室记录 + 本次触发指令）。"""
+    actor = _memory_actor_for_speaker(sender)
+    user_name, ai_name, connor_name = get_chatroom_names()
+    room, msgs = await _load_room_and_messages(room_id, limit=recent_limit)
+    is_group = ((room or {}).get("type") == "group")
+
+    if actor == "connor":
+        from chatroom import _read_connor_persona
+
+        connor_persona = _read_connor_persona()
+        prefix_msgs = build_persona_prefix(
+            wb,
+            persona_title=f"[系统设定 - {connor_name}人设]",
+            user_title=f"[系统设定 - {user_name}信息]",
+            persona_text=connor_persona,
+            include_ai_persona=False,
+            include_system_prompt=False,
+        )
+    else:
+        prefix_msgs = build_persona_prefix(
+            wb,
+            persona_title=f"[系统设定 - {ai_name}人设]",
+            user_title=f"[系统设定 - {user_name}信息]",
+            codex_instructions=load_codex_custom_instructions(),
+            include_system_prompt=is_group,
+        )
+
+    ability_segments = await build_context_segments(
+        user_name,
+        who=actor,
+        model_key=model_key,
+        include_private_whisper=is_group,
+        excluded_capabilities=excluded_capabilities,
+        profile_query=profile_query,
+    )
+    prefix_msgs.extend(channel_messages(ability_segments))
+    await append_now_playing_state(prefix_msgs)
+    append_intimacy_prompt(
+        prefix_msgs,
+        room_id,
+        "group" if is_group else "private",
+        actor,
+        (user_name, ai_name, connor_name),
+    )
+
+    if is_group:
+        other_name = connor_name if actor == "aion" else ai_name
+        self_name = ai_name if actor == "aion" else connor_name
+        prefix_msgs.append({"role": "system", "content": (
+            "[群聊说明]\n"
+            f"你现在在一个三人群聊中，参与者：用户（{user_name}）、你（{self_name}）、{other_name}。\n"
+            "只表达你自己的视角和反应，前面的人已经说过的观点或做过的回答不要重复，也不替对方总结或补充工具调用。\n"
+            "回复时直接说话即可，不需要加前缀标记。"
+        ), "_ctx": CTX_RULES})
+    else:
+        prefix_msgs.append({"role": "system", "content": (
+            "[私聊说明]\n"
+            "你现在在和用户的私聊窗口中。"
+        ), "_ctx": CTX_RULES})
+
+    recent = _render_recent_room_messages_for_ai(msgs)
+    if recent:
+        transcript_note = render_transcript_note()
+        if transcript_note is not None:
+            prefix_msgs.append(transcript_note)
+        prefix_msgs.extend(recent)
+
+    prefix_msgs.append({"role": "user", "content": prompt_text})
+    return prefix_msgs
+
+
 async def _chatroom_activity_check(
     room_id: str,
     sender: str,
@@ -1787,12 +1864,7 @@ async def _chatroom_activity_check(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
     minutes = n * 10
-
-    # 获取聊天室最近消息作为上下文
-    _, msgs = await _load_room_and_messages(room_id, limit=10)
-    recent = _render_recent_room_messages_for_ai(msgs)
 
     activity_prompt = (
         f"你刚才想了解{user_name}最近在干什么，以下是系统采集到的{user_name}过去{minutes}分钟的设备使用动态（每10分钟一条摘要）：\n\n"
@@ -1800,17 +1872,14 @@ async def _chatroom_activity_check(
         f"请根据这些动态信息，自然地和{user_name}聊聊。不需要再说\"让我看看\"之类的话，直接根据动态内容回应即可。"
     )
 
-    # 构建 prompt
-    prefix_msgs = build_persona_prefix(
+    messages = await _build_chatroom_followup_messages(
+        room_id,
+        sender,
+        model_key,
         wb,
-        persona_title=f"[系统设定 - {ai_name}人设]",
-        user_title=f"[系统设定 - {user_name}信息]",
-        codex_instructions=load_codex_custom_instructions() if sender == "aion" else "",
-        include_ai_persona=(sender == "aion"),
-        include_system_prompt=False,
+        activity_prompt,
+        excluded_capabilities={"activity_check"},
     )
-
-    messages = prefix_msgs + recent + [{"role": "user", "content": activity_prompt}]
 
     full_text = ""
     tts_from_model = True
@@ -1947,7 +2016,6 @@ async def _chatroom_poi_check(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
     loc_prompt = format_location_for_prompt()
     poi_prompt = (
         f"你刚才想帮{user_name}搜索周边信息，以下是系统根据{user_name}最新实时坐标搜索到的结果：\n\n"
@@ -1956,20 +2024,14 @@ async def _chatroom_poi_check(
         f"请根据搜索结果，自然地向{user_name}推荐或回答。不需要再说\"让我帮你搜一下\"之类的话，直接根据结果回复即可。"
     )
 
-    _, msgs = await _load_room_and_messages(room_id, limit=10)
-    recent = _render_recent_room_messages_for_ai(msgs)
-
-    prefix_msgs = build_persona_prefix(
+    messages = await _build_chatroom_followup_messages(
+        room_id,
+        sender,
+        model_key,
         wb,
-        persona_title=f"[系统设定 - {ai_name}人设]",
-        user_title=f"[系统设定 - {user_name}信息]",
-        codex_instructions=load_codex_custom_instructions() if sender == "aion" else "",
-        include_ai_persona=(sender == "aion"),
-        include_user_persona=False,
-        include_system_prompt=False,
+        poi_prompt,
+        excluded_capabilities={"poi_search"},
     )
-
-    messages = prefix_msgs + recent + [{"role": "user", "content": poi_prompt}]
 
     full_text = ""
     tts_from_model = True
@@ -2062,33 +2124,7 @@ async def _chatroom_web_search(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
     sender_label = _name_for_identity(sender)
-
-    _, msgs = await _load_room_and_messages(room_id, limit=10)
-    recent = _render_recent_room_messages_for_ai(msgs)
-
-    if sender == "connor":
-        from chatroom import _read_connor_persona
-
-        connor_persona = _read_connor_persona()
-        # Connor 人设原文不带标题
-        prefix_msgs = build_persona_prefix(
-            wb,
-            persona_title="",
-            user_title=f"[系统设定 - {user_name}信息]",
-            persona_text=connor_persona,
-            include_ai_persona=False,
-            include_system_prompt=False,
-        )
-    else:
-        prefix_msgs = build_persona_prefix(
-            wb,
-            persona_title=f"[系统设定 - {ai_name}人设]",
-            user_title=f"[系统设定 - {user_name}信息]",
-            codex_instructions=load_codex_custom_instructions(),
-            include_system_prompt=False,
-        )
 
     web_prompt = (
         f"{sender_label}刚才为了回答{user_name}发起了联网搜索或网页读取，系统已经完成。以下是结果：\n\n"
@@ -2099,7 +2135,14 @@ async def _chatroom_web_search(
         "「简短答案」只是搜索引擎给的线索，不是你要输出的答案；请以来源内容为准，用自己的话和口吻说。"
         f"{followup_web_verification_hint(remaining_rounds)}"
     )
-    messages = prefix_msgs + recent + [{"role": "user", "content": web_prompt}]
+    messages = await _build_chatroom_followup_messages(
+        room_id,
+        sender,
+        model_key,
+        wb,
+        web_prompt,
+        excluded_capabilities={"web_search"} if remaining_rounds <= 0 else None,
+    )
 
     full_text = ""
     tts_from_model = True
@@ -2210,32 +2253,7 @@ async def _chatroom_weather_search(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
     sender_label = _name_for_identity(sender)
-
-    _, msgs = await _load_room_and_messages(room_id, limit=10)
-    recent = _render_recent_room_messages_for_ai(msgs)
-
-    if sender == "connor":
-        from chatroom import _read_connor_persona
-
-        connor_persona = _read_connor_persona()
-        prefix_msgs = build_persona_prefix(
-            wb,
-            persona_title="",
-            user_title=f"[系统设定 - {user_name}信息]",
-            persona_text=connor_persona,
-            include_ai_persona=False,
-            include_system_prompt=False,
-        )
-    else:
-        prefix_msgs = build_persona_prefix(
-            wb,
-            persona_title=f"[系统设定 - {ai_name}人设]",
-            user_title=f"[系统设定 - {user_name}信息]",
-            codex_instructions=load_codex_custom_instructions(),
-            include_system_prompt=False,
-        )
 
     weather_prompt = (
         f"{sender_label}刚才为了回答{user_name}发起了高德天气查询，系统已经完成。以下是结果：\n\n"
@@ -2243,7 +2261,14 @@ async def _chatroom_weather_search(
         f"请以{sender_label}自己的口吻，根据这些结构化天气数据自然回答{user_name}（直接报出实时温度和天气情况，不要写成报告）。"
         "如果高德未查到海外城市，可改用 [WEB_SEARCH:...] 查询；否则不要再次输出 [WEATHER:...]。"
     )
-    messages = prefix_msgs + recent + [{"role": "user", "content": weather_prompt}]
+    messages = await _build_chatroom_followup_messages(
+        room_id,
+        sender,
+        model_key,
+        wb,
+        weather_prompt,
+        excluded_capabilities={"weather_search"},
+    )
 
     full_text = ""
     tts_from_model = True
@@ -2340,45 +2365,22 @@ async def _chatroom_memory_search(
 
     wb = load_worldbook()
     user_name = wb.get("user_name", "用户")
-    ai_name = wb.get("ai_name", "AI")
     sender_label = _name_for_identity(actor)
-    if actor == "connor":
-        from chatroom import _read_connor_persona
-        connor_persona = _read_connor_persona()
-        # Connor 人设原文不带标题
-        prefix_msgs = build_persona_prefix(
-            wb,
-            persona_title="",
-            user_title=f"[系统设定 - {user_name}信息]",
-            persona_text=connor_persona,
-            include_ai_persona=False,
-            include_system_prompt=False,
-        )
-    else:
-        prefix_msgs = build_persona_prefix(
-            wb,
-            persona_title=f"[系统设定 - {ai_name}人设]",
-            user_title=f"[系统设定 - {user_name}信息]",
-            codex_instructions=load_codex_custom_instructions(),
-            include_system_prompt=False,
-        )
-    ability_segments = await build_context_segments(
-        user_name,
-        who=actor,
-        model_key=model_key,
-        excluded_capabilities={"memory_search"},
-        profile_query=original_question,
-    )
-    prefix_msgs.extend(channel_messages(ability_segments))
-    _, msgs = await _load_room_and_messages(room_id, limit=10)
-    recent = _render_recent_room_messages_for_ai(msgs)
     memory_prompt = (
         f"{sender_label}刚才为了回答{user_name}的这个原始问题而翻找了自己的记忆：\n"
         f"{original_question[:1000]}\n\n{memory_context}\n\n"
         f"请以{sender_label}自己的口吻直接、自然地回答{user_name}。不要写成检索报告；"
         "如果证据不足或冲突就坦白说明，需要继续核实时按后续检索指引查找。"
     )
-    messages = prefix_msgs + recent + [{"role": "user", "content": memory_prompt}]
+    messages = await _build_chatroom_followup_messages(
+        room_id,
+        sender,
+        model_key,
+        wb,
+        memory_prompt,
+        excluded_capabilities={"memory_search"},
+        profile_query=original_question,
+    )
 
     full_text = ""
     tts_from_model = True
@@ -5380,6 +5382,7 @@ async def trigger_ai_chat(room_id: str, body: AiChatTrigger):
             digest = None
             reply_order = load_chatroom_config().get("reply_order", "random")
             for round_num in range(max_rounds):
+                digest = None
                 await _q.put({"type": "round_start", "round": round_num + 1, "total": max_rounds})
 
                 query_text = msgs[-1]["content"] if msgs else ""

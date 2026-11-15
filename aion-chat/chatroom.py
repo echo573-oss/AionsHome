@@ -377,7 +377,13 @@ def _build_connor_messages(prompt: str) -> list[dict]:
     return messages
 
 
-async def stream_connor_cli(prompt: str = None, *, messages: list[dict] = None, meta: dict | None = None):
+async def stream_connor_cli(
+    prompt: str = None,
+    *,
+    messages: list[dict] = None,
+    meta: dict | None = None,
+    include_device_context: bool = True,
+):
     """流式调用 Codex CLI 获取 Connor 回复，yield text chunks 和 CLI_STATUS_PREFIX 状态。
     可传入纯文本 prompt（旧方式）或完整 messages 列表（保留附件图片）。"""
     if messages is None:
@@ -393,7 +399,8 @@ async def stream_connor_cli(prompt: str = None, *, messages: list[dict] = None, 
             for m in messages
         ):
             messages = [{"role": "system", "content": persona}] + messages
-    messages = with_current_device_context(messages)
+    if include_device_context:
+        messages = with_current_device_context(messages)
     messages = apply_prompt_cache_layout(messages)
     codex_model = (MODELS.get("Codex") or {}).get("model", "")
     async for chunk in call_codex_cli(messages, codex_model, meta):
@@ -405,6 +412,7 @@ async def simple_connor_cli_call(
     model_key: str | None = None,
     *,
     trace_label: str = "chatroom_connor_call",
+    include_device_context: bool = True,
 ) -> Optional[str]:
     """非流式调用 Connor 模型，根据 connor_model 配置选择 Codex CLI 或 stream_ai"""
     if model_key is None:
@@ -413,7 +421,7 @@ async def simple_connor_cli_call(
     model_key = (model_key or "Codex").strip() or "Codex"
     full_text = ""
     if model_key == "Codex":
-        async for chunk in stream_connor_cli(prompt):
+        async for chunk in stream_connor_cli(prompt, include_device_context=include_device_context):
             if not chunk.startswith(CLI_STATUS_PREFIX):
                 full_text += chunk
     else:
@@ -423,7 +431,7 @@ async def simple_connor_cli_call(
             messages,
             model_key,
             trace_label=trace_label,
-            include_device_context=True,
+            include_device_context=include_device_context,
         )
     return full_text.strip() or None
 
@@ -988,6 +996,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 prompt_text,
                 model_key,
                 trace_label="chatroom_digest_summary",
+                include_device_context=False,
             )
         except Exception as e:
             print(f"[chatroom_digest] 总结失败，保留锚点: {type(e).__name__}: {e}")
@@ -1125,7 +1134,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 f"你拥有自己的独立房间「{connor_name} 的房间」。整理完记忆后，你可以决定要不要写 0 到 3 篇房间笔记"
                 f"（放入 room_notes 数组；可以同时写不同状态的多篇，例如一篇给{user_name}看的 diary，和一篇只给自己看的 private；都不写则留空数组 []）。\n"
                 f"字段：status (\"diary\" / \"locked\" / \"private\"), title, content, mood, "
-                f"readers（如 [\"user\"]，若邀岚则加 \"aion\"；private 为 []）, "
+                f"readers（如 [\"user\"]，若邀{ai_name}则加 \"aion\"；private 为 []）, "
                 f"commenters（如 [\"user\"] 或 []）, response_expectation (\"silent\" / \"open\" / \"eager\"), "
                 f"passphrase / passphrase_hint（仅 locked 填写，hint 别直接剧透暗号）。\n"
                 f"只写确有感触的内容，不凑流水账、不重复今天已写过的笔记。\n"
@@ -1148,6 +1157,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 diary_prompt,
                 model_key,
                 trace_label="chatroom_digest_diary",
+                include_device_context=False,
             )
 
             from diary import normalize_diary_payload, parse_diary_payload, publish_ai_moment
@@ -1197,6 +1207,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                     prompt,
                     model_key,
                     trace_label="chatroom_digest_wish",
+                    include_device_context=False,
                 )
 
             from wish_pool import maybe_create_ai_digest_wish
@@ -1378,12 +1389,6 @@ async def build_aion_group_context(
         (user_name, ai_name, connor_name),
     )
 
-    instructions = with_current_device_context(
-        instructions,
-        insert_at=len(instructions),
-        existing_context=state,
-    )
-
     # 3. 构建 recent_messages 用于本地前置路由
     # 默认合并跨窗口历史，若房间关闭跨窗口开关则仅看当前群聊房间。
     merged = await _fetch_group_timeline(
@@ -1424,6 +1429,7 @@ async def build_aion_group_context(
         "[群聊说明]\n"
         f"你现在在一个三人群聊中，参与者：用户（{user_name}）、你（{ai_name}）、{connor_name}。\n"
         f"{connor_name} 是另一个 AI 伴侣。请自然地参与群聊对话，可以回应用户也可以和 {connor_name} 交流。\n"
+        "只表达你自己的视角和反应，前面的人已经说过的观点或做过的回答不要重复，也不替对方总结或补充工具调用。\n"
         "回复时直接说话即可，不需要加前缀标记自己的身份。"
     ), "_ctx": CTX_RULES})
 
@@ -1472,12 +1478,11 @@ async def build_connor_group_context(
     connor_full_persona = _read_connor_persona()
     instructions = build_persona_prefix(
         wb,
-        persona_title="[系统设定 - 你的角色设定]",
+        persona_title=f"[系统设定 - {connor_name}人设]",
         user_title=f"[系统设定 - {user_name}信息]",
         persona_text=connor_full_persona,
         include_system_prompt=False,
     )
-    data: list[dict] = []
 
     # 1. 注入系统能力、运行时状态与外部资料
     segments = await build_context_segments(
@@ -1508,12 +1513,6 @@ async def build_connor_group_context(
         "group",
         "connor",
         (user_name, ai_name, connor_name),
-    )
-
-    instructions = with_current_device_context(
-        instructions,
-        insert_at=len(instructions),
-        existing_context=state,
     )
 
     # 2. 构建 recent_messages 用于本地前置路由
@@ -1568,6 +1567,7 @@ async def build_connor_group_context(
         "[群聊说明]\n"
         f"你现在在一个三人群聊中，参与者：用户（{user_name}）、{ai_name}（另一个AI）、你（{connor_name}）。\n"
         f"请自然地参与群聊对话，可以回应用户也可以和 {ai_name} 交流。\n"
+        "只表达你自己的视角和反应，前面的人已经说过的观点或做过的回答不要重复，也不替对方总结或补充工具调用。\n"
         "回复时直接说话即可，不需要加前缀标记。"
     ), "_ctx": CTX_RULES})
 
@@ -1615,12 +1615,11 @@ async def build_connor_1v1_context(
     connor_full_persona = _read_connor_persona()
     instructions = build_persona_prefix(
         wb,
-        persona_title="[你的角色设定]",
-        user_title=f"[{user_name}信息]",
+        persona_title=f"[系统设定 - {connor_name}人设]",
+        user_title=f"[系统设定 - {user_name}信息]",
         persona_text=connor_full_persona,
         include_system_prompt=False,
     )
-    data: list[dict] = []
 
     segments = await build_context_segments(
         user_name, who="connor", whisper_mode=whisper_mode,
@@ -1659,12 +1658,6 @@ async def build_connor_1v1_context(
         "private",
         "connor",
         (user_name, ai_name, connor_name),
-    )
-
-    instructions = with_current_device_context(
-        instructions,
-        insert_at=len(instructions),
-        existing_context=state,
     )
 
     # 构建 recent_messages 用于本地前置路由
