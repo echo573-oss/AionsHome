@@ -260,6 +260,41 @@ class ChatroomStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
                 remaining = await chatroom_routes.list_messages("room", limit=50, before=None)
                 self.assertEqual([msg["id"] for msg in remaining], ["user"])
 
+    async def test_connor_1v1_regenerate_routes_to_private_reply_not_group(self):
+        async with aiosqlite.connect(":memory:") as db:
+            await db.executescript("""
+                CREATE TABLE chatroom_rooms (id TEXT, type TEXT, updated_at REAL);
+                CREATE TABLE chatroom_messages (
+                    id TEXT, room_id TEXT, sender TEXT, content TEXT,
+                    attachments TEXT, reasoning_content TEXT, created_at REAL
+                );
+                INSERT INTO chatroom_rooms VALUES ('room_1v1', 'connor_1v1', 0);
+                INSERT INTO chatroom_messages VALUES ('u1', 'room_1v1', 'user', 'hello', '[]', '', 1);
+                INSERT INTO chatroom_messages VALUES ('c1', 'room_1v1', 'connor', 'old reply', '[]', '', 2);
+            """)
+
+            @asynccontextmanager
+            async def get_db():
+                yield db
+
+            with (
+                patch.object(chatroom_routes, "get_db", get_db),
+                patch.object(chatroom_routes, "broadcast_synced", new=AsyncMock()),
+                patch.object(chatroom_routes, "_generate_connor_reply", new=AsyncMock()) as gen_1v1,
+                patch.object(chatroom_routes, "_reply_connor", new=AsyncMock()) as group_connor,
+                patch.object(chatroom_routes, "_reply_aion", new=AsyncMock()) as aion,
+            ):
+                response = await chatroom_routes.regenerate_chatroom_message.__wrapped__(
+                    "c1", chatroom_routes.MsgRegenerate(),
+                )
+                async for _ in response.body_iterator:
+                    pass
+                gen_1v1.assert_awaited_once()
+                group_connor.assert_not_awaited()
+                aion.assert_not_awaited()
+                self.assertEqual(gen_1v1.call_args.args[0], "room_1v1")
+                self.assertEqual(gen_1v1.call_args.args[1]["type"], "connor_1v1")
+
     async def test_provider_error_is_not_a_successful_reply_or_spoken(self):
         error = '{"error":{"message":"upstream timeout","type":"server_error"}}'
         async def stream(*args):

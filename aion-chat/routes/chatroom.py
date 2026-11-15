@@ -4714,6 +4714,14 @@ async def regenerate_chatroom_message(msg_id: str, body: MsgRegenerate):
                     tts_voice=body.tts_aion_voice,
                     whisper_mode=body.whisper_mode,
                 )
+            elif room.get("type") == "connor_1v1":
+                await _generate_connor_reply(
+                    room_id, room, msgs, _q, context_limit,
+                    connor_model_key=connor_model_key,
+                    tts_enabled=body.tts_enabled,
+                    tts_connor_voice=body.tts_connor_voice,
+                    whisper_mode=body.whisper_mode,
+                )
             else:
                 await _reply_connor(
                     room_id, msgs, context_limit, query_text, _q,
