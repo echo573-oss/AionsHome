@@ -45,7 +45,11 @@ from config import BASE_DIR, DATA_DIR, PUBLIC_DIR, UPLOADS_DIR, ALBUM_IMAGES_DIR
 from database import init_db, get_db
 from active_window_state import restore_active_windows
 from ws import manager
-from system_logs import router as system_logs_router
+from system_logs import (
+    init_and_migrate_archive,
+    router as system_logs_router,
+    stop_archive_worker,
+)
 from security_access import SecurityAccessMiddleware, SecurityAccessService
 from camera import cam
 from voice import voice
@@ -183,6 +187,17 @@ async def _auto_digest_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    try:
+        archive_init = await asyncio.to_thread(init_and_migrate_archive)
+        if archive_init.get("newly_migrated") or archive_init.get("total_archived"):
+            print(
+                "[system_logs_archive] 初始化完成："
+                f"新迁移 {archive_init.get('newly_migrated', 0)} 条，"
+                f"累计归档 {archive_init.get('total_archived', 0)} 条，"
+                f"校验 {'通过' if archive_init.get('verified') else '异常'}"
+            )
+    except Exception:
+        logging.getLogger(__name__).exception("System log archive initialization skipped")
     from image_anchors import migrate_anchor_images
     await migrate_anchor_images()
     from expressive_voice import archive_legacy_audio
@@ -305,6 +320,10 @@ async def lifespan(app: FastAPI):
             voice.stop()
             cam.close_camera()
         finally:
+            try:
+                await asyncio.to_thread(stop_archive_worker, 5.0)
+            except Exception:
+                pass
             try:
                 from codex_app_server import close_codex_sessions
                 await close_codex_sessions()

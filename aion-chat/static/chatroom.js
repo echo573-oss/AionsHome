@@ -2306,15 +2306,119 @@ function crFormatToolExecutionsForCopy(list, lines) {
   lines.push(parts.join('\n'));
 }
 
+function crBuildRedactionSectionHtml(d) {
+  const info = d && d.redaction_info && typeof d.redaction_info === 'object' ? d.redaction_info : null;
+  if (!d || (!d.redacted && !(info && info.count > 0))) return '';
+  const count = (info && info.count) || 0;
+  const rules = Array.isArray(info?.rules) && info.rules.length ? info.rules.join('、') : 'unknown';
+  const fields = Array.isArray(info?.fields) && info.fields.length ? info.fields.join('、') : 'unknown';
+  return `<details class="syslog-section"><summary class="syslog-section-summary">🔒 敏感信息已脱敏（${count} 处）</summary><div class="syslog-section-body syslog-kv-grid"><div class="syslog-kv-row"><span class="syslog-kv-k">脱敏命中规则</span><span class="syslog-kv-v">${_crSysEsc(rules)}</span></div><div class="syslog-kv-row"><span class="syslog-kv-k">脱敏字段</span><span class="syslog-kv-v">${_crSysEsc(fields)}</span></div></div></details>`;
+}
+
+function crBuildReasoningSectionHtml(reasoning) {
+  if (!reasoning || typeof reasoning !== 'string') return '';
+  return `<details class="syslog-section"><summary class="syslog-section-summary">💭 思考 / 推理过程（${reasoning.length} 字符）</summary><div class="syslog-section-body"><pre class="syslog-tool-pre">${_crSysEsc(reasoning)}</pre></div></details>`;
+}
+
+function crBuildOutputSectionHtml(d) {
+  if (!d || typeof d !== 'object') return '';
+  const rawOut = typeof d.output_text === 'string' ? d.output_text : '';
+  const finalOut = typeof d.final_output === 'string' ? d.final_output : '';
+  const hasOutData = d.output_data !== undefined && d.output_data !== null && d.output_data !== '';
+  if (!rawOut && !finalOut && !hasOutData) return '';
+  const blocks = [];
+  if (rawOut) {
+    blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">模型原始输出 (${rawOut.length} 字符)</div><pre class="syslog-tool-pre">${_crSysEsc(rawOut)}</pre></div>`);
+  }
+  if (finalOut && finalOut !== rawOut) {
+    blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">最终呈现输出 (${finalOut.length} 字符)</div><pre class="syslog-tool-pre">${_crSysEsc(finalOut)}</pre></div>`);
+  }
+  if (hasOutData) {
+    const dataStr = _crSysJson(d.output_data);
+    if (dataStr && dataStr !== rawOut && dataStr !== finalOut) {
+      blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">结构化输出数据</div><pre class="syslog-tool-pre">${_crSysEsc(dataStr)}</pre></div>`);
+    }
+  }
+  if (!blocks.length) return '';
+  const primaryLen = (finalOut || rawOut || '').length;
+  const badge = primaryLen ? `（${primaryLen} 字符）` : '';
+  return `<details class="syslog-section"><summary class="syslog-section-summary">📤 模型最终输出${badge}</summary><div class="syslog-section-body">${blocks.join('')}</div></details>`;
+}
+
+function crBuildSystemLogDetailHtml(d) {
+  if (!d || typeof d !== 'object') return '';
+  const isError = !!d.has_error;
+  const mems = Array.isArray(d.recalled_memories) ? d.recalled_memories : [];
+  let detailHtml = '';
+
+  if (isError && d.error_text) {
+    detailHtml += `<div style="color:#f44336;margin-bottom:8px;word-break:break-all;">⚠️ ${esc(d.error_text)}</div>`;
+  }
+  if (d.log_kind === 'ambient_voice') {
+    if (d.ambient_source) detailHtml += `<div class="debug-recall-keywords">🎙️ 音源: ${esc(d.ambient_source)}</div>`;
+    if (d.ambient_topic) detailHtml += `<div class="debug-recall-keywords">📌 话题: ${esc(d.ambient_topic)}</div>`;
+    if (d.ambient_reason) detailHtml += `<div class="debug-recall-keywords">💬 原因: ${esc(d.ambient_reason)}</div>`;
+    if (d.ambient_summary) detailHtml += `<div class="debug-recall-query">${esc(d.ambient_summary)}</div>`;
+  }
+  detailHtml += crBuildTokenDetailHtml(d.usage);
+  detailHtml += crBuildRuntimeInfoSectionHtml(d.runtime_info);
+  detailHtml += crBuildGenerationParamsSectionHtml(d.generation_params);
+  detailHtml += crBuildToolExecutionsSectionHtml(d.tool_executions);
+  detailHtml += crBuildRedactionSectionHtml(d);
+  if (d.is_search_needed !== undefined) {
+    const searchTag = d.is_search_needed ? '<span style="color:#4caf50">✅ 需要搜索</span>' : '<span style="color:#ff9800">⏭️ 无需搜索</span>';
+    detailHtml += `<div class="debug-recall-keywords">前置哨兵判断: ${searchTag}</div>`;
+  }
+  if (d.recall_topic) {
+    detailHtml += `<div class="debug-recall-keywords">📌 话题: <span style="color:#4fc3f7">${esc(d.recall_topic)}</span></div>`;
+  }
+  if (d.recall_keywords) {
+    detailHtml += `<div class="debug-recall-keywords">🏷️ 关键词: ${esc(d.recall_keywords)}</div>`;
+  }
+  if (d.recall_query) {
+    detailHtml += `<h4>🔍 向量匹配查询</h4><div class="debug-recall-query">${esc(d.recall_query)}</div>`;
+  }
+  const top6 = Array.isArray(d.debug_top6) ? d.debug_top6 : [];
+  if (top6.length) {
+    const topItems = top6.map(m => {
+      const score = Number(m.score || 0);
+      const passed = score >= 0.45;
+      return `<div class="debug-mem-item ${passed ? '' : 'below-threshold'}"><span class="score">${crFixed(score)}</span><span class="score-detail">vec:${crFixed(m.vec_sim, 3)} kw:${crFixed(m.kw_score, 3)} imp:${crFixed(m.importance, 2)}</span><span class="content">${esc(m.content || '')}</span>${!passed ? '<span class="threshold-tag">未达标</span>' : ''}</div>`;
+    }).join('');
+    detailHtml += `<h4>📊 记忆库 Top6 得分 (阈值 0.45)</h4>${topItems}`;
+  }
+  if (mems.length) {
+    const memItems = mems.map(m => `<div class="debug-mem-item"><span class="score">${crFixed(m.score)}</span><span class="type">${esc(m.type || '')}</span><span class="content">${esc(m.content || '')}</span></div>`).join('');
+    detailHtml += `<h4>🧠 实际召回记忆 (${mems.length} 条)</h4>${memItems}`;
+  }
+  const prompts = Array.isArray(d.prompt_messages) ? d.prompt_messages : [];
+  if (prompts.length) {
+    const pmItems = prompts.map(m => {
+      const roleCls = m.role === 'user' ? 'user' : 'assistant';
+      return `<div class="debug-prompt-item"><span class="debug-prompt-role ${roleCls}">[${esc(m.role || '')}]</span> <span class="debug-prompt-text">${esc(m.content || '')}</span></div>`;
+    }).join('');
+    detailHtml += `<h4>📝 ${crPromptLabel(d)} (${d.prompt_count || prompts.length} 条)</h4><div class="debug-prompt-list">${pmItems}</div>`;
+  }
+  detailHtml += crBuildReasoningSectionHtml(d.reasoning_content);
+  detailHtml += crBuildOutputSectionHtml(d);
+  return detailHtml;
+}
+
 function crFormatSystemLogForCopy(d) {
   const lines = [];
   lines.push(`[${d._ts || ''}] ${crLogTitle(d)}`);
+  if (d.conv_id) lines.push(`对话 ID: ${d.conv_id}`);
+  if (d.room_id) lines.push(`聊天室 ID: ${d.room_id}`);
   if (d.source) lines.push(`来源: ${d.source}`);
   if (d.status) lines.push(`状态: ${crSystemLogStatus(d.status)}`);
   if (d.duration_seconds != null) lines.push(`耗时: ${d.duration_seconds} 秒`);
   crFormatRuntimeInfoForCopy(d.runtime_info, lines);
   crFormatGenerationParamsForCopy(d.generation_params, lines);
   crFormatToolExecutionsForCopy(d.tool_executions, lines);
+  if (d.redacted || (d.redaction_info && d.redaction_info.count)) {
+    const info = d.redaction_info || {};
+    lines.push(`脱敏标记: 已脱敏 ${info.count || 0} 处 | 规则: ${(info.rules || []).join(', ') || 'unknown'} | 字段: ${(info.fields || []).join(', ') || 'unknown'}`);
+  }
   if (d.usage) lines.push(`Token 用量: ${JSON.stringify(d.usage)}`);
   if (d.has_error && d.error_text) lines.push(`错误: ${d.error_text}`);
   if (d.log_kind === 'ambient_voice') {
@@ -2343,6 +2447,23 @@ function crFormatSystemLogForCopy(d) {
     d.prompt_messages.forEach((m, i) => {
       lines.push(`--- ${i + 1}. ${m.role || ''} ---\n${m.content || ''}`);
     });
+  }
+  if (d.reasoning_content) {
+    lines.push(`思考 / 推理过程:\n${d.reasoning_content}`);
+  }
+  if (d.output_text) {
+    lines.push(`模型最终输出:\n${d.output_text}`);
+  } else if (d.final_output) {
+    lines.push(`模型最终输出:\n${d.final_output}`);
+  }
+  if (d.final_output && d.output_text && d.final_output !== d.output_text) {
+    lines.push(`最终呈现输出:\n${d.final_output}`);
+  }
+  if (d.output_data !== undefined && d.output_data !== null && d.output_data !== '') {
+    const dataText = _crSysJson(d.output_data);
+    if (dataText && dataText !== d.output_text && dataText !== d.final_output) {
+      lines.push(`结构化输出数据:\n${dataText}`);
+    }
   }
   return lines.join('\n\n');
 }
@@ -2491,56 +2612,15 @@ function crRenderSystemLogList() {
     const mems = Array.isArray(d.recalled_memories) ? d.recalled_memories : [];
     const memText = mems.length ? `🧠 召回 ${mems.length} 条记忆` : '🧠 无相关记忆';
     const memCls = mems.length ? 'cr-syslog-mem' : 'cr-syslog-mem none';
-    let detailHtml = '';
-
-    if (isError && d.error_text) {
-      detailHtml += `<div style="color:#f44336;margin-bottom:8px;word-break:break-all;">⚠️ ${esc(d.error_text)}</div>`;
-    }
-    detailHtml += crBuildTokenDetailHtml(d.usage);
-    detailHtml += crBuildRuntimeInfoSectionHtml(d.runtime_info);
-    detailHtml += crBuildGenerationParamsSectionHtml(d.generation_params);
-    detailHtml += crBuildToolExecutionsSectionHtml(d.tool_executions);
-    if (d.is_search_needed !== undefined) {
-      const searchTag = d.is_search_needed ? '<span style="color:#4caf50">✅ 需要搜索</span>' : '<span style="color:#ff9800">⏭️ 无需搜索</span>';
-      detailHtml += `<div class="debug-recall-keywords">前置哨兵判断: ${searchTag}</div>`;
-    }
-    if (d.recall_topic) {
-      detailHtml += `<div class="debug-recall-keywords">📌 话题: <span style="color:#4fc3f7">${esc(d.recall_topic)}</span></div>`;
-    }
-    if (d.recall_keywords) {
-      detailHtml += `<div class="debug-recall-keywords">🏷️ 关键词: ${esc(d.recall_keywords)}</div>`;
-    }
-    if (d.recall_query) {
-      detailHtml += `<h4>🔍 向量匹配查询</h4><div class="debug-recall-query">${esc(d.recall_query)}</div>`;
-    }
-    const top6 = Array.isArray(d.debug_top6) ? d.debug_top6 : [];
-    if (top6.length) {
-      const topItems = top6.map(m => {
-        const score = Number(m.score || 0);
-        const passed = score >= 0.45;
-        return `<div class="debug-mem-item ${passed ? '' : 'below-threshold'}"><span class="score">${crFixed(score)}</span><span class="score-detail">vec:${crFixed(m.vec_sim, 3)} kw:${crFixed(m.kw_score, 3)} imp:${crFixed(m.importance, 2)}</span><span class="content">${esc(m.content || '')}</span>${!passed ? '<span class="threshold-tag">未达标</span>' : ''}</div>`;
-      }).join('');
-      detailHtml += `<h4>📊 记忆库 Top6 得分 (阈值 0.45)</h4>${topItems}`;
-    }
-    if (mems.length) {
-      const memItems = mems.map(m => `<div class="debug-mem-item"><span class="score">${crFixed(m.score)}</span><span class="type">${esc(m.type || '')}</span><span class="content">${esc(m.content || '')}</span></div>`).join('');
-      detailHtml += `<h4>🧠 实际召回记忆 (${mems.length} 条)</h4>${memItems}`;
-    }
-    const prompts = Array.isArray(d.prompt_messages) ? d.prompt_messages : [];
-    if (prompts.length) {
-      const pmItems = prompts.map(m => {
-        const roleCls = m.role === 'user' ? 'user' : 'assistant';
-        return `<div class="debug-prompt-item"><span class="debug-prompt-role ${roleCls}">[${esc(m.role || '')}]</span> <span class="debug-prompt-text">${esc(m.content || '')}</span></div>`;
-      }).join('');
-      detailHtml += `<h4>📝 ${crPromptLabel(d)} (${d.prompt_count || prompts.length} 条)</h4><div class="debug-prompt-list">${pmItems}</div>`;
-    }
-
+    const detailHtml = crBuildSystemLogDetailHtml(d);
     const hasDetail = detailHtml.length > 0;
     const errorTag = isError ? '<span class="cr-syslog-error-tag">❌ 错误</span>' : '';
+    const redactedTag = d.redacted ? '<span class="cr-syslog-redacted-tag">🔒 已脱敏</span>' : '';
     const entryCls = isError ? 'cr-syslog-entry error-entry' : 'cr-syslog-entry';
     return `<div class="${entryCls}">
       <span class="cr-syslog-time">${d._ts}</span>
       ${errorTag}
+      ${redactedTag}
       <span class="cr-syslog-model">📦 ${esc(crLogTitle(d))}</span>
       ${d.source ? `<span class="cr-syslog-mem">${esc(d.source)}</span>` : ''}
       ${d.status ? `<span class="cr-syslog-mem">${esc(crSystemLogStatus(d.status))}${d.duration_seconds != null ? ` · ${d.duration_seconds} 秒` : ''}</span>` : ''}
@@ -2568,6 +2648,9 @@ async function crOpenSystemLog() {
   _crMarkErrorsRead(crSystemLogs);
   crSysLogHasUnreadError = false;
   document.getElementById('crSysLogBtn')?.classList?.remove('cr-syslog-btn-flash');
+  if (typeof SysLogArchive !== 'undefined' && typeof SysLogArchive.onOpen === 'function') {
+    SysLogArchive.onOpen('chatroom', { defaultRoomId: currentRoom?.id || '' });
+  }
   crRenderSystemLogList();
   document.getElementById('crSysLogModal')?.classList?.add('show');
   if (!currentRoom) return;
@@ -2601,6 +2684,16 @@ async function crClearSystemLog() {
   crSysLogHasUnreadError = false;
   document.getElementById('crSysLogBtn')?.classList.remove('cr-syslog-btn-flash');
   crRenderSystemLogList();
+}
+
+if (typeof SysLogArchive !== 'undefined' && typeof SysLogArchive.registerHost === 'function') {
+  SysLogArchive.registerHost('chatroom', {
+    renderDetailHtml: d => crBuildSystemLogDetailHtml(d),
+    formatForCopy: d => crFormatSystemLogForCopy(d),
+    formatStatus: s => crSystemLogStatus(s),
+    toast: msg => (typeof toast === 'function' ? toast(msg) : undefined),
+    getDefaultRoomId: () => currentRoom?.id || '',
+  });
 }
 
 async function fetchChatroomModels() {

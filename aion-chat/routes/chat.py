@@ -1909,7 +1909,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
-    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id}
+    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
 
     _q: asyncio.Queue = GenerationQueue()
 
@@ -2323,8 +2323,10 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             debug_data = {
                 "type": "debug",
                 "model": model_key,
+                "conv_id": conv_id,
                 "msg_id": ai_msg_id,
                 "turn_id": turn_id,
+                "final_output": full_text,
                 "recall_keywords": recall_keywords_str,
                 "recall_query": recall_query,
                 "recall_topic": topic,
@@ -2660,7 +2662,7 @@ async def send_message(conv_id: str, body: MsgCreate):
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
-    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id}
+    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
 
     # ── 后台任务 + SSE 转发：AI 生成和保存在后台任务中完成，即使客户端断开也不丢失 ──
     _q: asyncio.Queue = GenerationQueue()
@@ -3137,8 +3139,10 @@ async def send_message(conv_id: str, body: MsgCreate):
             debug_data = {
                 "type": "debug",
                 "model": model_key,
+                "conv_id": conv_id,
                 "msg_id": ai_msg_id,
                 "turn_id": turn_id,
+                "final_output": full_text,
                 "recall_keywords": recall_keywords_str,
                 "recall_query": recall_query,
                 "recall_topic": topic,
@@ -3765,6 +3769,7 @@ async def perform_private_memory_search(
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
         "_msg_id": msg_id,
+        "_conv_id": conv_id,
     }
     async def generate_search_reply(search_messages):
         nonlocal full_text
@@ -3946,6 +3951,7 @@ async def perform_web_search_check(
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
         "_msg_id": msg_id,
+        "_conv_id": conv_id,
     }
     try:
         _temp = SETTINGS.get("temperature")
@@ -4138,6 +4144,7 @@ async def perform_weather_check(
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
         "_msg_id": msg_id,
+        "_conv_id": conv_id,
     }
     try:
         _temp = SETTINGS.get("temperature")
@@ -4366,6 +4373,7 @@ async def perform_poi_check(
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
         "_msg_id": msg_id,
+        "_conv_id": conv_id,
     }
     try:
         _temp = SETTINGS.get("temperature")
@@ -4530,6 +4538,7 @@ async def perform_activity_check(
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
         "_msg_id": msg_id,
+        "_conv_id": conv_id,
     }
     try:
         _temp = SETTINGS.get("temperature")
@@ -4747,7 +4756,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
-    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id}
+    usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
 
     # ── 后台任务 + SSE 转发：AI 生成和保存在后台任务中完成，即使客户端断开也不丢失 ──
     _q: asyncio.Queue = GenerationQueue()
@@ -5170,8 +5179,10 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             debug_data = {
                 "type": "debug",
                 "model": model_key,
+                "conv_id": conv_id,
                 "msg_id": ai_msg_id,
                 "turn_id": turn_id,
+                "final_output": full_text,
                 "recall_keywords": recall_keywords_str,
                 "recall_query": recall_query,
                 "recall_topic": topic,

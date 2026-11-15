@@ -571,3 +571,173 @@ test('system log type filters in private chat and chatroom modals', async () => 
   assert.doesNotMatch(crCopiedText, /argon/);
   assert.equal(crToasts.at(-1), '已复制当前筛选的系统日志');
 });
+
+test('private & chatroom render and copy output_text, reasoning_content, and redaction markers', () => {
+  const sysLogList = { innerHTML: '' };
+  const sysLogCount = { textContent: '' };
+  const priv = {
+    systemLogs: [],
+    sysLogHasUnreadError: false,
+    Date, Math, console,
+    escHtml: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    api: async () => [],
+    localStorage: { getItem: () => null, setItem: () => {} },
+    $: id => ({ sysLogList, sysLogCount }[id] || null),
+    document: { getElementById: () => null },
+  };
+  vm.createContext(priv);
+  vm.runInContext(source.slice(source.indexOf('// ── 系统日志 ──'), source.indexOf('// ── 星标消息 ──')), priv);
+
+  const sample = {
+    log_id: 'phase2_out_1',
+    conv_id: 'conv_main',
+    model: 'gpt-out',
+    status: 'success',
+    started_at: 200,
+    redacted: true,
+    redaction_info: { count: 2, rules: ['bearer', 'url_query_key'], fields: ['prompt_messages[0].content', 'runtime_info.endpoint'] },
+    reasoning_content: '内部推理步骤',
+    output_text: '原始输出正文',
+    final_output: '最终呈现正文',
+    prompt_messages: [{ role: 'user', content: 'hi' }],
+  };
+  priv.addSystemLog(sample);
+  priv.renderSystemLogList();
+  assert.match(sysLogList.innerHTML, /已脱敏/);
+  assert.match(sysLogList.innerHTML, /敏感信息已脱敏（2 处）/);
+  assert.match(sysLogList.innerHTML, /思考 \/ 推理过程/);
+  assert.match(sysLogList.innerHTML, /模型最终输出/);
+  assert.match(sysLogList.innerHTML, /最终呈现正文/);
+  const copied = priv._formatSystemLogForCopy(priv.systemLogs[0]);
+  assert.match(copied, /对话 ID: conv_main/);
+  assert.match(copied, /脱敏标记: 已脱敏 2 处/);
+  assert.match(copied, /内部推理步骤/);
+  assert.match(copied, /最终呈现正文/);
+
+  const roomSource = fs.readFileSync(`${__dirname}/static/chatroom.js`, 'utf8');
+  const crList = { innerHTML: '', querySelectorAll: () => [] };
+  const crCount = {};
+  const room = {
+    crSystemLogs: [], crMsgDebugData: {}, crLogLoadVersion: 0, crSysLogHasUnreadError: false,
+    currentRoom: { id: 'group' }, crName: () => 'Connor',
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    Date, Math, console,
+    document: { getElementById: id => ({ crSysLogList: crList, crSysLogCount: crCount })[id] },
+    fetch: async () => ({ ok: true, json: async () => [] }),
+    toast() {},
+  };
+  vm.createContext(room);
+  vm.runInContext(roomSource.slice(roomSource.indexOf('function crHandleDebug('), roomSource.indexOf('async function fetchChatroomModels()')), room);
+  room.crAddSystemLog({ ...sample, log_id: 'cr_out_1', room_id: 'group' });
+  room.crRenderSystemLogList();
+  assert.match(crList.innerHTML, /敏感信息已脱敏（2 处）/);
+  assert.match(crList.innerHTML, /模型最终输出/);
+  const crCopy = room.crFormatSystemLogForCopy(room.crSystemLogs[0]);
+  assert.match(crCopy, /脱敏标记: 已脱敏 2 处/);
+  assert.match(crCopy, /最终呈现正文/);
+});
+
+test('SysLogArchive builds filter queries, exports, renders legacy unknown fields, and uses DOM confirmation without window.prompt', async () => {
+  const archiveSource = fs.readFileSync(`${__dirname}/static/syslog-archive.js`, 'utf8');
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: c => set.add(c),
+      remove: c => set.delete(c),
+      toggle: (c, force) => (force === undefined ? (set.has(c) ? (set.delete(c), false) : (set.add(c), true)) : (force ? (set.add(c), true) : (set.delete(c), false))),
+      contains: c => set.has(c),
+    };
+  };
+  const elements = {
+    sysLogModeTabs: { querySelectorAll: () => [] },
+    sysLogCachePane: { classList: makeClassList(), style: {} },
+    sysLogArchivePane: { classList: makeClassList(), style: {}, innerHTML: '', addEventListener() {} },
+    sysLogCacheActions: { classList: makeClassList(), style: {} },
+    sysLogArchiveActions: { classList: makeClassList(), style: {} },
+  };
+  const fetchCalls = [];
+  const ctx = {
+    console, Date, Math, URLSearchParams, Set, WeakSet,
+    document: { getElementById: id => elements[id] || null },
+    fetch: async (url) => {
+      fetchCalls.push(url);
+      if (url.startsWith('/api/system-logs/archive/filters')) {
+        return {
+          ok: true,
+          json: async () => ({
+            conversations: [{ id: 'c1', title: '日常' }],
+            rooms: [{ id: 'r1', title: '小家客厅' }],
+            providers: ['openai'],
+            models: ['gpt-x'],
+            statuses: ['success', 'error'],
+            categories: ['chat'],
+            tools: ['notes.search'],
+            tool_statuses: ['success', 'error'],
+            meta: { total_archived: 273, coverage_start_ts: 1794310406.5, pending_outbox: 0 },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              log_id: 'old_273',
+              started_at: 1794310406.5,
+              scope: 'private',
+              provider: 'unknown',
+              model: 'legacy-model',
+              status: 'success',
+              has_error: false,
+              tool_count: 0,
+              tool_names: [],
+              has_runtime_info: false,
+              has_generation_params: false,
+            },
+          ],
+          total: 273,
+          page: 1,
+          page_size: 20,
+          total_pages: 14,
+          meta: { total_archived: 273, coverage_start_ts: 1794310406.5, pending_outbox: 0 },
+        }),
+      };
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(archiveSource, ctx);
+  const Arc = ctx.SysLogArchive;
+
+  const qs = Arc.buildQueryParams({ scope: 'private', conv_id: 'c1', tool_name: 'notes.search', tool_status: 'error', q: '超时' }, { page: 2, page_size: 50 }).toString();
+  assert.match(qs, /page=2/);
+  assert.match(qs, /page_size=50/);
+  assert.match(qs, /conv_id=c1/);
+  assert.match(qs, /tool_name=notes\.search/);
+  assert.match(qs, /tool_status=error/);
+
+  const expUrl = Arc.buildExportUrl('jsonl', { provider: 'openai', model: 'gpt-x' });
+  assert.match(expUrl, /^\/api\/system-logs\/archive\/export\?/);
+  assert.match(expUrl, /format=jsonl/);
+  assert.doesNotMatch(expUrl, /page=/);
+
+  const detailHtml = Arc.renderDetailHtml({ log_id: 'old_273', model: 'legacy-model', started_at: 1794310406.5 }, { scope: 'private' }, null);
+  assert.match(detailHtml, /历史记录缺失字段/);
+  assert.match(detailHtml, /model_version.*unknown/);
+  assert.match(detailHtml, /原始完整 JSON/);
+
+  await Arc.switchMode('private', 'archive');
+  assert.equal(elements.sysLogCachePane.classList.contains('is-hidden'), true);
+  assert.equal(elements.sysLogArchivePane.classList.contains('is-hidden'), false);
+  assert.match(elements.sysLogArchivePane.innerHTML, /累计归档 <strong>273<\/strong> 条/);
+  assert.match(elements.sysLogArchivePane.innerHTML, /历史格式\(含 unknown\)/);
+  assert.match(elements.sysLogArchivePane.innerHTML, /导出 JSONL/);
+  assert.doesNotMatch(archiveSource, /window\.prompt|\bprompt\s*\(/);
+
+  // Confirm inline clear confirmation panel renders CLEAR_ARCHIVE requirement
+  const state = Arc.getState('private');
+  state.confirmClearOpen = true;
+  const clearHtml = Arc.renderArchivePaneHtml('private', state);
+  assert.match(clearHtml, /CLEAR_ARCHIVE/);
+  assert.ok(fetchCalls.some(u => u.includes('/api/system-logs/archive/filters')));
+  assert.ok(fetchCalls.some(u => u.includes('/api/system-logs/archive?page=1&page_size=20')));
+});

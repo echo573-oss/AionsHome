@@ -870,5 +870,405 @@ class SystemLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(enriched["category"], "chat")
 
 
+class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.log_db = self.folder / "system_logs.db"
+        self.archive_db = self.folder / "system_logs_archive.db"
+        db = patch.object(system_logs, "LOG_DB_PATH", self.log_db)
+        db.start()
+        self.addCleanup(db.stop)
+        adb = patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db)
+        adb.start()
+        self.addCleanup(adb.stop)
+        broadcast = patch.object(system_logs, "_broadcast", new=AsyncMock())
+        broadcast.start()
+        self.addCleanup(broadcast.stop)
+        self.addCleanup(lambda: __import__("system_logs_archive").stop_archive_worker(2.0))
+
+    async def test_new_log_async_tool_and_enrich_survive_cache_eviction_and_clear(self):
+        import contextlib
+        import system_logs_archive as arc
+
+        @system_logs.logged_ai_call("openai_compat")
+        async def _fake_call(messages, model, meta=None):
+            tid = meta["system_log_id"]
+            rec = system_logs.build_tool_execution(
+                mechanism="mcp",
+                tool_name="notes.search",
+                arguments={"q": "coffee"},
+                status="pending",
+                log_id=tid,
+            )
+            system_logs.record_tool_execution(rec, log_id=tid)
+            await system_logs.update_tool_execution(
+                tid,
+                rec["call_id"],
+                status="success",
+                result={"hits": ["dark roast"]},
+                duration_ms=18,
+                publish=False,
+            )
+            meta["reasoning_content"] = "先想一下咖啡偏好"
+            return "这是最终回复"
+
+        meta = {"_conv_id": "conv_alpha", "_msg_id": "msg_100"}
+        await _fake_call([{"role": "user", "content": "查一下我喜欢的咖啡"}], "gpt-test", meta=meta)
+        target_id = meta["system_log_id"]
+
+        detail = arc.get_archive_log_detail(target_id)
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["conv_id"], "conv_alpha")
+        self.assertEqual(detail["output_text"], "这是最终回复")
+        self.assertEqual(detail["reasoning_content"], "先想一下咖啡偏好")
+        self.assertEqual(detail["tool_executions"][0]["status"], "success")
+        self.assertEqual(detail["tool_executions"][0]["result"]["hits"], ["dark roast"])
+
+        # 写满并超出两处各 100 条缓存（时间晚于原始日志），验证旧缓存淘汰后长期档案仍保留，且迟到更新仍能回写档案
+        import time as _time
+        base_ts = max(_time.time(), float(detail.get("started_at") or 0.0)) + 10.0
+        for i in range(105):
+            system_logs.save_log({"log_id": f"priv_fill_{i}", "started_at": base_ts + i, "status": "success"})
+        for i in range(105):
+            system_logs.save_log({"log_id": f"room_fill_{i}", "room_id": "room_g", "started_at": base_ts + 1000.0 + i, "status": "success"})
+
+        with contextlib.closing(sqlite3.connect(str(self.log_db))) as con:
+            priv_cnt = con.execute("SELECT COUNT(*) FROM logs WHERE room IS NULL").fetchone()[0]
+            room_cnt = con.execute("SELECT COUNT(*) FROM logs WHERE room = 'room_g'").fetchone()[0]
+            in_cache = con.execute("SELECT COUNT(*) FROM logs WHERE id = ?", (target_id,)).fetchone()[0]
+        self.assertEqual(priv_cnt, 100)
+        self.assertEqual(room_cnt, 100)
+        self.assertEqual(in_cache, 0, "原始日志应已从 100 条缓存淘汰")
+
+        # 缓存淘汰后再次更新工具与 enrich_debug
+        await system_logs.update_tool_execution(
+            target_id,
+            detail["tool_executions"][0]["call_id"],
+            status="success",
+            result={"hits": ["dark roast", "latte"]},
+            duration_ms=25,
+            publish=False,
+        )
+        system_logs.enrich_debug({
+            "usage": {"system_log_id": target_id},
+            "conv_id": "conv_alpha",
+            "final_output": "整理后的最终回复",
+            "recalled_memories": [{"score": 0.91, "type": "preference", "content": "黑咖啡"}],
+        })
+
+        after_evict = arc.get_archive_log_detail(target_id)
+        self.assertEqual(after_evict["final_output"], "整理后的最终回复")
+        self.assertEqual(after_evict["tool_executions"][0]["result"]["hits"], ["dark roast", "latte"])
+        self.assertEqual(len(after_evict["recalled_memories"]), 1)
+
+        with contextlib.closing(sqlite3.connect(str(self.log_db))) as con:
+            re_added = con.execute("SELECT COUNT(*) FROM logs WHERE id = ?", (target_id,)).fetchone()[0]
+        self.assertEqual(re_added, 0, "迟到更新档案不应把已淘汰日志塞回 100 条缓存")
+
+        # 重复写入同一 log_id 不得产生重复归档
+        system_logs.save_log({**after_evict, "output_text": "重复写入更新"})
+        arc.flush_archive_outbox()
+        with contextlib.closing(sqlite3.connect(str(self.archive_db))) as con:
+            dup_cnt = con.execute("SELECT COUNT(*) FROM log_archive WHERE id = ?", (target_id,)).fetchone()[0]
+            total_arc = con.execute("SELECT COUNT(*) FROM log_archive").fetchone()[0]
+        self.assertEqual(dup_cnt, 1)
+        self.assertEqual(total_arc, 211)
+
+        # 清空缓存路由只清缓存，不动长期档案
+        app = FastAPI()
+        app.include_router(system_logs.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            del_res = await client.delete("/api/system-logs")
+            self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(len(system_logs.list_logs()), 0)
+        still_there = arc.get_archive_log_detail(target_id)
+        self.assertIsNotNone(still_there)
+
+    async def test_persistent_outbox_crash_recovery_and_restart_worker(self):
+        import contextlib
+        import system_logs_archive as arc
+
+        system_logs.save_log({
+            "log_id": "crash_pending_1",
+            "model": "gpt-crash",
+            "started_at": 1700000100.0,
+            "status": "success",
+            "prompt_messages": [{"role": "user", "content": "未及归档前掉电"}],
+            "output_text": "掉电前结果",
+        })
+        # 归档库尚未消费前，Outbox 必须已持久化任务
+        self.assertFalse(self.archive_db.exists())
+        with contextlib.closing(sqlite3.connect(str(self.log_db))) as con:
+            pending = con.execute("SELECT COUNT(*) FROM log_archive_outbox WHERE log_id = 'crash_pending_1'").fetchone()[0]
+        self.assertGreaterEqual(pending, 1)
+
+        # 模拟重启初始化 + 后台消费恢复
+        summary = arc.init_and_migrate_archive(start_worker=False)
+        self.assertTrue(summary["verified"])
+        detail = arc.get_archive_log_detail("crash_pending_1")
+        self.assertEqual(detail["output_text"], "掉电前结果")
+        with contextlib.closing(sqlite3.connect(str(self.log_db))) as con:
+            remaining = con.execute("SELECT COUNT(*) FROM log_archive_outbox").fetchone()[0]
+        self.assertEqual(remaining, 0)
+
+        # 再测后台工作线程异步落盘（模拟重启后继续运行）
+        system_logs.save_log({
+            "log_id": "worker_live_2",
+            "model": "gpt-live",
+            "started_at": 1700000200.0,
+            "status": "success",
+        })
+        arc.start_archive_worker()
+        try:
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while asyncio.get_running_loop().time() < deadline:
+                with contextlib.closing(sqlite3.connect(str(self.log_db))) as con:
+                    rem = con.execute("SELECT COUNT(*) FROM log_archive_outbox").fetchone()[0]
+                if rem == 0:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            arc.stop_archive_worker(2.0)
+        self.assertIsNotNone(arc.get_archive_log_detail("worker_live_2"))
+
+    async def test_historical_migration_idempotency_and_unknown_preservation(self):
+        import system_logs_archive as arc
+
+        # 直接往旧缓存表灌入“第一阶段之前”的历史行（缺少 runtime_info / generation_params / tool_executions）
+        legacy_payload = {
+            "log_id": "legacy_273_1",
+            "model": "gemini-old",
+            "started_at": 1794310406.5,
+            "finished_at": 1794310408.5,
+            "duration_seconds": 2.0,
+            "status": "success",
+            "prompt_messages": [{"role": "user", "content": "历史消息原文"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
+        phase1_payload = {
+            "log_id": "phase1_273_2",
+            "model": "gpt-new",
+            "started_at": 1794644144.5,
+            "status": "success",
+            "runtime_info": {"provider": "openai", "model_version": "unknown"},
+            "generation_params": {"fields": {"temperature": {"status": "sent", "value": 0.7}}},
+            "tool_executions": [],
+        }
+        with arc.connect_cache(self.log_db) as con:
+            con.execute(
+                "INSERT INTO logs (id, started, payload, room) VALUES (?,?,?,?)",
+                ("legacy_273_1", legacy_payload["started_at"], json.dumps(legacy_payload, ensure_ascii=False), None),
+            )
+            con.execute(
+                "INSERT INTO logs (id, started, payload, room) VALUES (?,?,?,?)",
+                ("phase1_273_2", phase1_payload["started_at"], json.dumps(phase1_payload, ensure_ascii=False), "room_h"),
+            )
+
+        res1 = arc.migrate_cache_logs_to_archive()
+        self.assertTrue(res1["verified"])
+        self.assertEqual(res1["newly_migrated"], 2)
+        self.assertEqual(res1["already_archived"], 0)
+        self.assertEqual(res1["coverage_start_ts"], 1794310406.5)
+
+        # 重复执行幂等，不产生重复
+        res2 = arc.migrate_cache_logs_to_archive()
+        self.assertTrue(res2["verified"])
+        self.assertEqual(res2["newly_migrated"], 0)
+        self.assertEqual(res2["already_archived"], 2)
+        self.assertEqual(res2["total_archived"], 2)
+
+        # 验证历史行保持原样，不伪造 runtime_info/generation_params；查询摘要元数据显式为 unknown
+        got_legacy = arc.get_archive_log_detail("legacy_273_1")
+        self.assertEqual(got_legacy, legacy_payload)
+        self.assertNotIn("runtime_info", got_legacy)
+        self.assertNotIn("generation_params", got_legacy)
+
+        listing = arc.query_archive_logs()
+        by_id = {it["log_id"]: it for it in listing["items"]}
+        self.assertEqual(by_id["legacy_273_1"]["provider"], "unknown")
+        self.assertFalse(by_id["legacy_273_1"]["has_runtime_info"])
+        self.assertFalse(by_id["legacy_273_1"]["has_generation_params"])
+
+    async def test_redaction_accuracy_marks_secrets_without_harming_normal_chat(self):
+        import system_logs_archive as arc
+
+        entry = {
+            "log_id": "redact_check_1",
+            "model": "gpt-sec",
+            "started_at": 1700001000.0,
+            "status": "success",
+            "runtime_info": {
+                "provider": "openai",
+                "endpoint": "https://api.example.com/v1/chat?api_key=my_url_secret_999&mode=chat",
+            },
+            "prompt_messages": [
+                {"role": "user", "content": "Authorization: Bearer sk-secret-abcdef123456 还有 Bearer tok_real_9876543210"}
+            ],
+            "output_text": "normal chat about api_key 是怎么配置的 and the ring bearer walked past stop_token=</s> total_tokens=42",
+        }
+        system_logs.save_log(entry)
+        saved = arc.get_archive_log_detail("redact_check_1")
+        self.assertTrue(saved.get("redacted"))
+        self.assertGreaterEqual(saved["redaction_info"]["count"], 2)
+        self.assertNotIn("my_url_secret_999", saved["runtime_info"]["endpoint"])
+        self.assertNotIn("sk-secret-abcdef123456", saved["prompt_messages"][0]["content"])
+        self.assertNotIn("tok_real_9876543210", saved["prompt_messages"][0]["content"])
+
+        # 纯正常对话不得误脱敏，也不打脱敏标记
+        clean_entry = {
+            "log_id": "redact_clean_2",
+            "model": "gpt-sec",
+            "started_at": 1700001100.0,
+            "status": "success",
+            "prompt_messages": [
+                {
+                    "role": "user",
+                    "content": 'Yesterday the ring bearer held a token of friendship; "total_tokens": 500, "stop_token": "</s>", 请问 api_key 是什么？',
+                }
+            ],
+            "output_text": "bearer tokens and page_token=abc are explained cleanly.",
+        }
+        system_logs.save_log(clean_entry)
+        saved_clean = arc.get_archive_log_detail("redact_clean_2")
+        self.assertFalse(saved_clean.get("redacted"))
+        self.assertEqual(saved_clean["prompt_messages"][0]["content"], clean_entry["prompt_messages"][0]["content"])
+        self.assertEqual(saved_clean["output_text"], clean_entry["output_text"])
+
+    async def test_archive_api_search_pagination_detail_export_and_confirmed_delete(self):
+        app = FastAPI()
+        app.include_router(system_logs.router)
+
+        rows = [
+            {
+                "log_id": "q_1",
+                "started_at": 1700000100.0,
+                "finished_at": 1700000102.0,
+                "duration_seconds": 2.0,
+                "conv_id": "c_one",
+                "model": "claude-test",
+                "source": "routes.chat.chat_stream",
+                "status": "success",
+                "runtime_info": {"provider": "anthropic", "model_id": "claude-test"},
+                "generation_params": {"actual_sent": {"temperature": 0.3}},
+                "tool_executions": [{"tool_name": "memory_write", "status": "success"}],
+                "prompt_messages": [{"role": "user", "content": "hello one"}],
+                "output_text": "nested output one",
+            },
+            {
+                "log_id": "q_2",
+                "started_at": 1700000200.0,
+                "finished_at": 1700000203.0,
+                "duration_seconds": 3.0,
+                "room_id": "room_vip",
+                "model": "gemini-test",
+                "source": "routes.chatroom._stream_connor_model",
+                "status": "error",
+                "has_error": True,
+                "error_text": "tool timeout failure",
+                "runtime_info": {"provider": "antigravity_cli", "model_id": "gemini-test"},
+                "tool_executions": [{"tool_name": "browser.open", "status": "error", "error": "timeout"}],
+                "prompt_messages": [{"role": "user", "content": "open page"}],
+            },
+            {
+                "log_id": "q_3",
+                "started_at": 1700000300.0,
+                "conv_id": "c_two",
+                "model": "claude-test",
+                "status": "success",
+                "runtime_info": {"provider": "anthropic", "model_id": "claude-test"},
+                "tool_executions": [{"tool_name": "browser.open", "status": "success"}],
+                "output_text": "ok page",
+            },
+        ]
+        for r in rows:
+            system_logs.save_log(r)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            filters = (await client.get("/api/system-logs/archive/filters")).json()
+            self.assertIn("anthropic", filters["providers"])
+            self.assertIn("browser.open", filters["tools"])
+            self.assertEqual(filters["meta"]["total_archived"], 3)
+
+            # 分页：page_size=2 第 1 页 2 条，第 2 页 1 条
+            p1 = (await client.get("/api/system-logs/archive", params={"page": 1, "page_size": 2})).json()
+            p2 = (await client.get("/api/system-logs/archive", params={"page": 2, "page_size": 2})).json()
+            self.assertEqual([x["log_id"] for x in p1["items"]], ["q_3", "q_2"])
+            self.assertEqual([x["log_id"] for x in p2["items"]], ["q_1"])
+            self.assertEqual(p1["total"], 3)
+            self.assertEqual(p1["total_pages"], 2)
+
+            # 按时间、工具名称+执行状态、模型、聊天室筛选
+            by_tool = (await client.get("/api/system-logs/archive", params={"tool_name": "browser.open", "tool_status": "error"})).json()
+            self.assertEqual([x["log_id"] for x in by_tool["items"]], ["q_2"])
+
+            by_time_conv = (await client.get("/api/system-logs/archive", params={"start_ts": 1700000050, "end_ts": 1700000150, "conv_id": "c_one"})).json()
+            self.assertEqual([x["log_id"] for x in by_time_conv["items"]], ["q_1"])
+
+            # 单条运行现场完整详情
+            detail_resp = await client.get("/api/system-logs/archive/q_1")
+            self.assertEqual(detail_resp.status_code, 200)
+            self.assertEqual(detail_resp.json()["generation_params"]["actual_sent"]["temperature"], 0.3)
+
+            # JSON 与 JSONL 导出保留完整嵌套结构
+            exp_json = (await client.get("/api/system-logs/archive/export", params={"format": "json", "provider": "anthropic"})).json()
+            self.assertEqual(len(exp_json), 2)
+            self.assertEqual({x["log_id"] for x in exp_json}, {"q_1", "q_3"})
+            q1_exported = next(x for x in exp_json if x["log_id"] == "q_1")
+            self.assertEqual(q1_exported["prompt_messages"][0]["content"], "hello one")
+
+            exp_jsonl_text = (await client.get("/api/system-logs/archive/export", params={"format": "jsonl", "room_id": "room_vip"})).text
+            jsonl_objs = [json.loads(line) for line in exp_jsonl_text.strip().splitlines() if line.strip()]
+            self.assertEqual(len(jsonl_objs), 1)
+            self.assertEqual(jsonl_objs[0]["tool_executions"][0]["error"], "timeout")
+
+            # 删除/清空必须先确认
+            self.assertEqual((await client.delete("/api/system-logs/archive/q_1")).status_code, 400)
+            self.assertEqual((await client.delete("/api/system-logs/archive/q_1", params={"confirm": "true"})).status_code, 200)
+            self.assertEqual((await client.get("/api/system-logs/archive/q_1")).status_code, 404)
+
+            self.assertEqual((await client.delete("/api/system-logs/archive", params={"confirm": "true", "confirm_phrase": "WRONG"})).status_code, 400)
+            cleared = (await client.delete("/api/system-logs/archive", params={"confirm": "true", "confirm_phrase": "CLEAR_ARCHIVE"})).json()
+            self.assertEqual(cleared["deleted"], 2)
+            after_clear = (await client.get("/api/system-logs/archive")).json()
+            self.assertEqual(after_clear["total"], 0)
+
+    async def test_large_log_does_not_block_async_event_loop(self):
+        import system_logs_archive as arc
+
+        big_text = "大型运行现场正文-" * 40000  # > 600KB
+
+        @system_logs.logged_ai_call("openai_compat")
+        async def _slow_large_call(messages, model, meta=None):
+            await asyncio.sleep(0.02)
+            return big_text
+
+        ticks = 0
+        stop_ticking = False
+
+        async def _heartbeat():
+            nonlocal ticks
+            while not stop_ticking:
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        arc.start_archive_worker()
+        meta = {"_conv_id": "conv_big"}
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            await _slow_large_call([{"role": "user", "content": big_text}], "gpt-big", meta=meta)
+            await asyncio.sleep(0.08)
+        finally:
+            stop_ticking = True
+            await hb
+            arc.stop_archive_worker(2.0)
+
+        self.assertGreaterEqual(ticks, 3, "大型日志落盘与归档期间协程事件循环应保持正常调度")
+        saved = arc.get_archive_log_detail(meta["system_log_id"])
+        self.assertIsNotNone(saved)
+        self.assertEqual(len(saved["output_text"]), len(big_text))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2921,15 +2921,108 @@ function _formatToolExecutionsForCopy(list, lines) {
   lines.push(parts.join('\n'));
 }
 
+function _buildRedactionSectionHtml(d) {
+  const info = d && d.redaction_info && typeof d.redaction_info === 'object' ? d.redaction_info : null;
+  if (!d || (!d.redacted && !(info && info.count > 0))) return '';
+  const count = (info && info.count) || 0;
+  const rules = Array.isArray(info?.rules) && info.rules.length ? info.rules.join('、') : 'unknown';
+  const fields = Array.isArray(info?.fields) && info.fields.length ? info.fields.join('、') : 'unknown';
+  return `<details class="syslog-section"><summary class="syslog-section-summary">🔒 敏感信息已脱敏（${count} 处）</summary><div class="syslog-section-body syslog-kv-grid"><div class="syslog-kv-row"><span class="syslog-kv-k">脱敏命中规则</span><span class="syslog-kv-v">${_sysEsc(rules)}</span></div><div class="syslog-kv-row"><span class="syslog-kv-k">脱敏字段</span><span class="syslog-kv-v">${_sysEsc(fields)}</span></div></div></details>`;
+}
+
+function _buildReasoningSectionHtml(reasoning) {
+  if (!reasoning || typeof reasoning !== 'string') return '';
+  return `<details class="syslog-section"><summary class="syslog-section-summary">💭 思考 / 推理过程（${reasoning.length} 字符）</summary><div class="syslog-section-body"><pre class="syslog-tool-pre">${_sysEsc(reasoning)}</pre></div></details>`;
+}
+
+function _buildOutputSectionHtml(d) {
+  if (!d || typeof d !== 'object') return '';
+  const rawOut = typeof d.output_text === 'string' ? d.output_text : '';
+  const finalOut = typeof d.final_output === 'string' ? d.final_output : '';
+  const hasOutData = d.output_data !== undefined && d.output_data !== null && d.output_data !== '';
+  if (!rawOut && !finalOut && !hasOutData) return '';
+  const blocks = [];
+  if (rawOut) {
+    blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">模型原始输出 (${rawOut.length} 字符)</div><pre class="syslog-tool-pre">${_sysEsc(rawOut)}</pre></div>`);
+  }
+  if (finalOut && finalOut !== rawOut) {
+    blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">最终呈现输出 (${finalOut.length} 字符)</div><pre class="syslog-tool-pre">${_sysEsc(finalOut)}</pre></div>`);
+  }
+  if (hasOutData) {
+    const dataStr = _sysJson(d.output_data);
+    if (dataStr && dataStr !== rawOut && dataStr !== finalOut) {
+      blocks.push(`<div class="syslog-tool-block"><div class="syslog-tool-lbl">结构化输出数据</div><pre class="syslog-tool-pre">${_sysEsc(dataStr)}</pre></div>`);
+    }
+  }
+  if (!blocks.length) return '';
+  const primaryLen = (finalOut || rawOut || '').length;
+  const badge = primaryLen ? `（${primaryLen} 字符）` : '';
+  return `<details class="syslog-section"><summary class="syslog-section-summary">📤 模型最终输出${badge}</summary><div class="syslog-section-body">${blocks.join('')}</div></details>`;
+}
+
+function _buildSystemLogDetailHtml(d) {
+  if (!d || typeof d !== 'object') return '';
+  const u = d.usage;
+  const isError = d.has_error;
+  let detailHtml = '';
+  if (isError && d.error_text) {
+    detailHtml += `<div style="color:#f44336;margin-bottom:8px;word-break:break-all;">⚠️ ${escHtml(d.error_text)}</div>`;
+  }
+  detailHtml += _buildTokenDetailHtml(u);
+  detailHtml += _buildRuntimeInfoSectionHtml(d.runtime_info);
+  detailHtml += _buildGenerationParamsSectionHtml(d.generation_params);
+  detailHtml += _buildToolExecutionsSectionHtml(d.tool_executions);
+  detailHtml += _buildRedactionSectionHtml(d);
+  if (d.is_search_needed !== undefined) {
+    const searchTag = d.is_search_needed ? '<span style="color:#4caf50">✅ 需要搜索</span>' : '<span style="color:#ff9800">⏭️ 无需搜索</span>';
+    detailHtml += `<div class="debug-recall-keywords">即时哨兵判断: ${searchTag}</div>`;
+  }
+  if (d.recall_topic) {
+    detailHtml += `<div class="debug-recall-keywords">📌 话题: <span style="color:#4fc3f7">${escHtml(d.recall_topic)}</span></div>`;
+  }
+  if (d.recall_keywords) {
+    detailHtml += `<div class="debug-recall-keywords">🏷️ 关键词: ${escHtml(d.recall_keywords)}</div>`;
+  }
+  if (d.recall_query) {
+    detailHtml += `<h4>🔍 向量匹配查询</h4><div class="debug-recall-query">${escHtml(d.recall_query)}</div>`;
+  }
+  if (d.debug_top6 && d.debug_top6.length > 0) {
+    const topItems = d.debug_top6.map((m, i) => {
+      const passed = m.score >= 0.45;
+      return `<div class="debug-mem-item ${passed ? '' : 'below-threshold'}"><span class="score">${m.score.toFixed(4)}</span><span class="score-detail">vec:${m.vec_sim.toFixed(3)} kw:${m.kw_score.toFixed(3)} imp:${m.importance.toFixed(2)}</span><span class="content">${escHtml(m.content)}</span>${!passed ? '<span class="threshold-tag">未达标</span>' : ''}</div>`;
+    }).join('');
+    detailHtml += `<h4>📊 记忆库 Top6 得分 (阈值 0.45)</h4>${topItems}`;
+  }
+  if (d.recalled_memories && d.recalled_memories.length > 0) {
+    const memItems = d.recalled_memories.map(m => `<div class="debug-mem-item"><span class="score">${m.score.toFixed(4)}</span><span class="type">${escHtml(m.type)}</span><span class="content">${escHtml(m.content)}</span></div>`).join('');
+    detailHtml += `<h4>🧠 实际召回记忆 (${d.recalled_memories.length} 条)</h4>${memItems}`;
+  }
+  if (d.prompt_messages && d.prompt_messages.length > 0) {
+    const pmItems = d.prompt_messages.map(m => {
+      const roleCls = m.role === 'user' ? 'user' : 'assistant';
+      return `<div class="debug-prompt-item"><span class="debug-prompt-role ${roleCls}">[${escHtml(m.role)}]</span> <span class="debug-prompt-text">${escHtml(m.content)}</span></div>`;
+    }).join('');
+    detailHtml += `<h4>📝 完整 Prompt (${d.prompt_count || d.prompt_messages.length} 条)</h4><div class="debug-prompt-list">${pmItems}</div>`;
+  }
+  detailHtml += _buildReasoningSectionHtml(d.reasoning_content);
+  detailHtml += _buildOutputSectionHtml(d);
+  return detailHtml;
+}
+
 function _formatSystemLogForCopy(d) {
   const lines = [];
   lines.push(`[${d._ts || ''}] ${d.model || '?'}`);
+  if (d.conv_id) lines.push(`对话 ID: ${d.conv_id}`);
   if (d.source) lines.push(`来源: ${d.source}`);
   if (d.status) lines.push(`状态: ${systemLogStatus(d.status)}`);
   if (d.duration_seconds != null) lines.push(`耗时: ${d.duration_seconds} 秒`);
   _formatRuntimeInfoForCopy(d.runtime_info, lines);
   _formatGenerationParamsForCopy(d.generation_params, lines);
   _formatToolExecutionsForCopy(d.tool_executions, lines);
+  if (d.redacted || (d.redaction_info && d.redaction_info.count)) {
+    const info = d.redaction_info || {};
+    lines.push(`脱敏标记: 已脱敏 ${info.count || 0} 处 | 规则: ${(info.rules || []).join(', ') || 'unknown'} | 字段: ${(info.fields || []).join(', ') || 'unknown'}`);
+  }
   if (d.usage) lines.push(`Token 用量: ${JSON.stringify(d.usage)}`);
   if (d.has_error && d.error_text) lines.push(`错误: ${d.error_text}`);
   if (d.recall_topic) lines.push(`话题: ${d.recall_topic}`);
@@ -2952,6 +3045,23 @@ function _formatSystemLogForCopy(d) {
     d.prompt_messages.forEach((m, i) => {
       lines.push(`--- ${i + 1}. ${m.role} ---\n${m.content || ''}`);
     });
+  }
+  if (d.reasoning_content) {
+    lines.push(`思考 / 推理过程:\n${d.reasoning_content}`);
+  }
+  if (d.output_text) {
+    lines.push(`模型最终输出:\n${d.output_text}`);
+  } else if (d.final_output) {
+    lines.push(`模型最终输出:\n${d.final_output}`);
+  }
+  if (d.final_output && d.output_text && d.final_output !== d.output_text) {
+    lines.push(`最终呈现输出:\n${d.final_output}`);
+  }
+  if (d.output_data !== undefined && d.output_data !== null && d.output_data !== '') {
+    const dataText = _sysJson(d.output_data);
+    if (dataText && dataText !== d.output_text && dataText !== d.final_output) {
+      lines.push(`结构化输出数据:\n${dataText}`);
+    }
   }
   return lines.join('\n\n');
 }
@@ -3015,57 +3125,15 @@ function renderSystemLogList() {
     const memText = memCount > 0 ? `🧠 召回 ${memCount} 条记忆` : '🧠 无相关记忆';
     const memCls = memCount > 0 ? 'syslog-mem' : 'syslog-mem none';
     const detailId = 'sd_' + d._id;
-    // 详情内容
-    let detailHtml = '';
-    // 错误信息
-    if (isError && d.error_text) {
-      detailHtml += `<div style="color:#f44336;margin-bottom:8px;word-break:break-all;">⚠️ ${escHtml(d.error_text)}</div>`;
-    }
-    // Token 详情（服务器原始数据）
-    detailHtml += _buildTokenDetailHtml(u);
-    detailHtml += _buildRuntimeInfoSectionHtml(d.runtime_info);
-    detailHtml += _buildGenerationParamsSectionHtml(d.generation_params);
-    detailHtml += _buildToolExecutionsSectionHtml(d.tool_executions);
-    // 即时哨兵结果
-    if (d.is_search_needed !== undefined) {
-      const searchTag = d.is_search_needed ? '<span style="color:#4caf50">✅ 需要搜索</span>' : '<span style="color:#ff9800">⏭️ 无需搜索</span>';
-      detailHtml += `<div class="debug-recall-keywords">即时哨兵判断: ${searchTag}</div>`;
-    }
-    if (d.recall_topic) {
-      detailHtml += `<div class="debug-recall-keywords">📌 话题: <span style="color:#4fc3f7">${escHtml(d.recall_topic)}</span></div>`;
-    }
-    if (d.recall_keywords) {
-      detailHtml += `<div class="debug-recall-keywords">🏷️ 关键词: ${escHtml(d.recall_keywords)}</div>`;
-    }
-    // 向量匹配查询句
-    if (d.recall_query) {
-      detailHtml += `<h4>🔍 向量匹配查询</h4><div class="debug-recall-query">${escHtml(d.recall_query)}</div>`;
-    }
-    // 得分最高的 Top6（含未达标）
-    if (d.debug_top6 && d.debug_top6.length > 0) {
-      const topItems = d.debug_top6.map((m, i) => {
-        const passed = m.score >= 0.45;
-        return `<div class="debug-mem-item ${passed ? '' : 'below-threshold'}"><span class="score">${m.score.toFixed(4)}</span><span class="score-detail">vec:${m.vec_sim.toFixed(3)} kw:${m.kw_score.toFixed(3)} imp:${m.importance.toFixed(2)}</span><span class="content">${escHtml(m.content)}</span>${!passed ? '<span class="threshold-tag">未达标</span>' : ''}</div>`;
-      }).join('');
-      detailHtml += `<h4>📊 记忆库 Top6 得分 (阈值 0.45)</h4>${topItems}`;
-    }
-    if (d.recalled_memories && d.recalled_memories.length > 0) {
-      const memItems = d.recalled_memories.map(m => `<div class="debug-mem-item"><span class="score">${m.score.toFixed(4)}</span><span class="type">${escHtml(m.type)}</span><span class="content">${escHtml(m.content)}</span></div>`).join('');
-      detailHtml += `<h4>🧠 实际召回记忆 (${d.recalled_memories.length} 条)</h4>${memItems}`;
-    }
-    if (d.prompt_messages && d.prompt_messages.length > 0) {
-      const pmItems = d.prompt_messages.map(m => {
-        const roleCls = m.role === 'user' ? 'user' : 'assistant';
-        return `<div class="debug-prompt-item"><span class="debug-prompt-role ${roleCls}">[${escHtml(m.role)}]</span> <span class="debug-prompt-text">${escHtml(m.content)}</span></div>`;
-      }).join('');
-      detailHtml += `<h4>📝 完整 Prompt (${d.prompt_count || d.prompt_messages.length} 条)</h4><div class="debug-prompt-list">${pmItems}</div>`;
-    }
+    const detailHtml = _buildSystemLogDetailHtml(d);
     const hasDetail = detailHtml.length > 0;
     const errorTag = isError ? '<span class="syslog-error-tag">❌ 错误</span>' : '';
+    const redactedTag = d.redacted ? '<span class="syslog-redacted-tag">🔒 已脱敏</span>' : '';
     const entryCls = isError ? 'syslog-entry error-entry' : 'syslog-entry';
     return `<div class="${entryCls}">
       <span class="syslog-time">${d._ts}</span>
       ${errorTag}
+      ${redactedTag}
       <span class="syslog-model">📦 ${escHtml(d.model || '?')}</span>
       ${d.source ? `<span class="syslog-mem">${escHtml(d.source)}</span>` : ''}
       ${d.status ? `<span class="syslog-mem">${escHtml(systemLogStatus(d.status))}${d.duration_seconds != null ? ` · ${d.duration_seconds} 秒` : ''}</span>` : ''}
@@ -3093,6 +3161,9 @@ function openSystemLog() {
   // 清除红色闪烁，并记录当前错误已读，避免刷新列表或切回标签页时重新闪红
   _markSystemLogErrorsRead(systemLogs);
   _syncSystemLogUnreadState();
+  if (typeof SysLogArchive !== 'undefined' && typeof SysLogArchive.onOpen === 'function') {
+    SysLogArchive.onOpen('private');
+  }
   renderSystemLogList();
   $("sysLogModal")?.classList?.add("show");
   return loadSystemLogs({ markRead: true });
@@ -3112,6 +3183,15 @@ async function clearSystemLog() {
   saveLocalSystemLogs();
   _syncSystemLogUnreadState();
   renderSystemLogList();
+}
+
+if (typeof SysLogArchive !== 'undefined' && typeof SysLogArchive.registerHost === 'function') {
+  SysLogArchive.registerHost('private', {
+    renderDetailHtml: d => _buildSystemLogDetailHtml(d),
+    formatForCopy: d => _formatSystemLogForCopy(d),
+    formatStatus: s => systemLogStatus(s),
+    toast: msg => (typeof showToast === 'function' ? showToast(msg) : (typeof alert === 'function' ? alert(msg) : undefined)),
+  });
 }
 
 // ── 星标消息 ──

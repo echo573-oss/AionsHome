@@ -569,6 +569,7 @@ async def run_instruction(req: RunRequest):
                     "_model_key": req.model or model_cfg.get("model"),
                     "_round_index": round_i + 1,
                     "_turn_id": pg_turn_id,
+                    "_conv_id": req.conv_id,
                 }
 
                 try:

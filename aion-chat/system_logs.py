@@ -9,6 +9,7 @@ import platform
 import re
 import sqlite3
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -18,8 +19,36 @@ from contextvars import ContextVar
 
 from fastapi import APIRouter, HTTPException
 from config import BASE_DIR, DB_PATH
+from system_logs_archive import (
+    archive_snapshot_guard,
+    clear_archive_logs,
+    delete_archive_log,
+    drain_outbox,
+    enqueue_outbox_task,
+    ensure_outbox_table,
+    flush_archive_outbox,
+    get_archive_filter_options,
+    get_archive_log_detail,
+    init_and_migrate_archive,
+    merge_redaction_events,
+    migrate_cache_logs_to_archive,
+    notify_outbox_worker,
+    query_archive_logs,
+    read_base_entry_from_outbox_or_archive,
+    register_archive_routes,
+    resolve_archive_db_path,
+    sanitize_endpoint_url_with_meta,
+    sanitize_entry_for_storage,
+    sanitize_text_with_meta,
+    sanitize_value_with_meta,
+    start_archive_worker,
+    stop_archive_worker,
+)
 
 LOG_DB_PATH = DB_PATH.with_name("system_logs.db")
+LOG_ARCHIVE_DB_PATH = DB_PATH.with_name("system_logs_archive.db")
+_DEFAULT_LOG_DB_PATH = LOG_DB_PATH
+_DEFAULT_LOG_ARCHIVE_DB_PATH = LOG_ARCHIVE_DB_PATH
 LIMIT = 100          # 每个分组各自保留的日志条数（私聊一组，每个聊天室房间各一组）
 MAX_RAW_COMMAND_CHARS = 2000
 MAX_TOOL_ARGS_CHARS = 2000
@@ -30,6 +59,9 @@ STANDARD_GENERATION_PARAMS = ("temperature", "top_p", "max_tokens", "reasoning_e
 log = logging.getLogger(__name__)
 _active_call = ContextVar("system_log_call", default=None)
 _tool_collector: ContextVar[list | None] = ContextVar("system_log_tool_collector", default=None)
+_redaction_sink: ContextVar[list | None] = ContextVar("system_log_redaction_sink", default=None)
+_REDACTION_HINT_LOCK = threading.Lock()
+_PENDING_REDACTION_HINTS: dict[str, list[tuple[str, str]]] = {}
 _UNSET = object()
 _active_room_id: ContextVar = ContextVar("system_log_room_id", default=_UNSET)
 _active_category: ContextVar = ContextVar("system_log_category", default=_UNSET)
@@ -40,95 +72,91 @@ _SENTINEL_PROVIDERS = frozenset({"codex_sentinel", "sentinel_text", "sentinel_vi
 _CLI_VERSION_CACHE: dict[str, str] = {}
 router = APIRouter()
 
-_SENSITIVE_KEYS = frozenset({
-    "api_key", "apikey", "authorization", "access_token", "refresh_token",
-    "secret", "client_secret", "password", "passwd", "private_key",
-    "token", "x-api-key", "x_api_key", "credentials", "amap_key",
-})
-_SENSITIVE_QUERY_KEYS = frozenset({
-    "key", "api_key", "apikey", "token", "access_token", "refresh_token",
-    "auth", "authorization", "secret", "password", "signature", "sig",
-})
-_URL_QUERY_SECRET_RE = re.compile(
-    r"([?&](?:key|api_key|apikey|token|access_token|refresh_token|auth|authorization|secret|password|signature|sig)=)([^&\s\"'<>]+)",
-    re.I,
-)
-_BEARER_RE = re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]{6,})", re.I)
-_KEY_PREFIX_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]{10,}|ghp_[A-Za-z0-9]{10,})")
+
+def _record_redaction_events(events: list[tuple[str, str]], *, field_hint: str = "") -> None:
+    if not events:
+        return
+    normalized = [
+        (rule, field_hint or path or "text")
+        for rule, path in events
+        if rule
+    ]
+    if not normalized:
+        return
+    sink = _redaction_sink.get()
+    if sink is not None:
+        sink.extend(normalized)
+        return
+    entry = _active_call.get()
+    if isinstance(entry, dict):
+        entry.setdefault("_redactions", []).extend(normalized)
 
 
-def sanitize_log_text(value: object) -> str:
-    """对日志文本中的 URL 查询密钥、Bearer Token 和常见 API Key 前缀做脱敏。"""
-    text = str(value if value is not None else "")
-    if not text:
-        return ""
-    text = _URL_QUERY_SECRET_RE.sub(r"\1***", text)
-    text = _BEARER_RE.sub(r"\1***", text)
-    text = _KEY_PREFIX_RE.sub("***", text)
-    return text
+def _stash_redaction_hints(key: str | None, events: list[tuple[str, str]]) -> None:
+    if not key or not events:
+        return
+    with _REDACTION_HINT_LOCK:
+        _PENDING_REDACTION_HINTS.setdefault(key, []).extend(events)
+        while len(_PENDING_REDACTION_HINTS) > 512:
+            oldest = next(iter(_PENDING_REDACTION_HINTS))
+            _PENDING_REDACTION_HINTS.pop(oldest, None)
 
 
-def sanitize_endpoint_url(url: object) -> str:
+def _consume_entry_redaction_hints(entry: dict) -> None:
+    if not isinstance(entry, dict):
+        return
+    lookup_keys: list[str] = []
+    if entry.get("log_id"):
+        lookup_keys.append(f"log:{entry['log_id']}")
+    for rec in entry.get("tool_executions") or []:
+        if isinstance(rec, dict) and rec.get("call_id"):
+            lookup_keys.append(f"call:{rec['call_id']}")
+    if not lookup_keys:
+        return
+    collected: list[tuple[str, str]] = []
+    with _REDACTION_HINT_LOCK:
+        for k in lookup_keys:
+            items = _PENDING_REDACTION_HINTS.pop(k, None)
+            if items:
+                collected.extend(items)
+    if collected:
+        merge_redaction_events(entry, collected)
+
+
+def sanitize_log_text(value: object, *, field_hint: str = "") -> str:
+    """对日志文本中的 URL 查询密钥、Bearer Token、API Key 前缀与显式凭证做精确脱敏。"""
+    cleaned, rules = sanitize_text_with_meta(value)
+    if rules:
+        _record_redaction_events([(r, field_hint or "text") for r in rules])
+    return cleaned
+
+
+def sanitize_endpoint_url(url: object, *, field_hint: str = "runtime_info.endpoint") -> str:
     """脱敏接口 URL 中的查询参数密钥与用户名密码。"""
-    raw = str(url or "").strip()
-    if not raw:
-        return "unavailable"
-    try:
-        parsed = urllib.parse.urlsplit(raw)
-        if parsed.scheme and parsed.netloc:
-            netloc = parsed.netloc
-            if "@" in netloc:
-                netloc = "***@" + netloc.split("@", 1)[1]
-            if parsed.query:
-                pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-                redacted = [
-                    (k, "***" if k.lower() in _SENSITIVE_QUERY_KEYS else sanitize_log_text(v))
-                    for k, v in pairs
-                ]
-                query = urllib.parse.urlencode(redacted)
-            else:
-                query = ""
-            return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
-    except Exception:
-        pass
-    return sanitize_log_text(raw)
+    cleaned, rules = sanitize_endpoint_url_with_meta(url)
+    if rules:
+        _record_redaction_events([(r, field_hint or "runtime_info.endpoint") for r in rules])
+    return cleaned
 
 
-def sanitize_log_value(value):
-    """递归清洗字典、列表和字符串中的敏感凭证字段。"""
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return sanitize_log_text(value)
-    if isinstance(value, dict):
-        cleaned = {}
-        for k, v in value.items():
-            key_str = str(k)
-            lowered = key_str.strip().lower().replace("-", "_")
-            if lowered in _SENSITIVE_KEYS or lowered.endswith(
-                ("_api_key", "_token", "_secret", "_password")
-            ):
-                cleaned[key_str] = "***" if v not in (None, "") else v
-            elif lowered in ("url", "endpoint", "base_url") and isinstance(v, str):
-                cleaned[key_str] = sanitize_endpoint_url(v)
-            else:
-                cleaned[key_str] = sanitize_log_value(v)
-        return cleaned
-    if isinstance(value, (list, tuple)):
-        return [sanitize_log_value(item) for item in value]
-    return sanitize_log_text(value)
+def sanitize_log_value(value, *, field_hint: str = ""):
+    """递归清洗字典、列表和字符串中的敏感凭证字段，并保留脱敏事件标记。"""
+    cleaned, events = sanitize_value_with_meta(value, path=field_hint)
+    if events:
+        _record_redaction_events(events)
+    return cleaned
 
 
-def truncate_log_value(value, *, max_chars: int = MAX_TOOL_RESULT_CHARS) -> tuple[object, bool, int | None]:
+def truncate_log_value(value, *, max_chars: int = MAX_TOOL_RESULT_CHARS, field_hint: str = "") -> tuple[object, bool, int | None]:
     """先脱敏再按字符预算截断，超限时明确返回截断标记与原始字符数。"""
-    sanitized = sanitize_log_value(value)
+    sanitized = sanitize_log_value(value, field_hint=field_hint)
     if sanitized is None:
         return None, False, None
     if isinstance(sanitized, (dict, list)):
         try:
             serialized = json.dumps(sanitized, ensure_ascii=False, default=str)
         except Exception:
-            serialized = sanitize_log_text(sanitized)
+            serialized = sanitize_log_text(sanitized, field_hint=field_hint)
         total_len = len(serialized)
         if total_len <= max_chars:
             return sanitized, False, None
@@ -413,19 +441,45 @@ def build_tool_execution(
     else:
         duration_ms = round(max(0.0, float(duration_ms)), 2)
 
-    raw_val, raw_truncated, raw_orig = truncate_log_value(raw_command, max_chars=MAX_RAW_COMMAND_CHARS)
-    args_val, args_truncated, args_orig = truncate_log_value(arguments, max_chars=MAX_TOOL_ARGS_CHARS)
-    res_val, res_truncated, res_orig = truncate_log_value(result, max_chars=MAX_TOOL_RESULT_CHARS)
-    err_val, err_truncated, _ = truncate_log_value(error, max_chars=MAX_ERROR_CHARS) if error else (None, False, None)
+    resolved_call_id = str(call_id or f"tc_{uuid.uuid4().hex[:12]}")
+    sink: list[tuple[str, str]] = []
+    token = _redaction_sink.set(sink)
+    try:
+        raw_val, raw_truncated, raw_orig = truncate_log_value(
+            raw_command, max_chars=MAX_RAW_COMMAND_CHARS, field_hint="tool_executions.raw_command"
+        )
+        args_val, args_truncated, args_orig = truncate_log_value(
+            arguments, max_chars=MAX_TOOL_ARGS_CHARS, field_hint="tool_executions.arguments"
+        )
+        res_val, res_truncated, res_orig = truncate_log_value(
+            result, max_chars=MAX_TOOL_RESULT_CHARS, field_hint="tool_executions.result"
+        )
+        err_val, err_truncated, _ = (
+            truncate_log_value(error, max_chars=MAX_ERROR_CHARS, field_hint="tool_executions.error")
+            if error else (None, False, None)
+        )
+        clean_tool_name = sanitize_log_text(tool_name or "unknown", field_hint="tool_executions.tool_name")
+        clean_parsed_action = sanitize_log_text(
+            parsed_action or tool_name or "unknown", field_hint="tool_executions.parsed_action"
+        )
+        clean_extra = sanitize_log_value(extra, field_hint="tool_executions.extra") if extra else None
+    finally:
+        _redaction_sink.reset(token)
+
+    if sink:
+        _record_redaction_events(sink)
+        _stash_redaction_hints(f"call:{resolved_call_id}", sink)
+        if log_id:
+            _stash_redaction_hints(f"log:{log_id}", sink)
 
     record = {
-        "call_id": str(call_id or f"tc_{uuid.uuid4().hex[:12]}"),
+        "call_id": resolved_call_id,
         "sequence": int(sequence) if sequence is not None else None,
         "mechanism": str(mechanism or "unknown"),
-        "tool_name": sanitize_log_text(tool_name or "unknown"),
+        "tool_name": clean_tool_name,
         "raw_command": raw_val if raw_val is not None else "",
         "raw_truncated": raw_truncated,
-        "parsed_action": sanitize_log_text(parsed_action or tool_name or "unknown"),
+        "parsed_action": clean_parsed_action,
         "arguments": args_val,
         "arguments_truncated": args_truncated,
         "arguments_original_chars": args_orig,
@@ -445,8 +499,8 @@ def build_tool_execution(
     }
     if raw_truncated and raw_orig is not None:
         record["raw_original_chars"] = raw_orig
-    if extra:
-        record["extra"] = sanitize_log_value(extra)
+    if clean_extra:
+        record["extra"] = clean_extra
     return record
 
 
@@ -479,20 +533,55 @@ def _merge_tool_records(existing: list[dict], incoming: list[dict]) -> list[dict
 def _patch_log_entry(log_id: str, updater) -> dict | None:
     if not log_id:
         return None
+    updated_entry: dict | None = None
     with _connect() as db:
         row = db.execute("SELECT payload FROM logs WHERE id = ?", (log_id,)).fetchone()
-        if not row:
-            return None
-        saved = json.loads(row[0])
-        updated = updater(saved)
-        if not isinstance(updated, dict):
-            return None
-        room = updated.get("room_id") or None
-        db.execute(
-            "UPDATE logs SET payload = ?, room = ? WHERE id = ?",
-            (json.dumps(updated, ensure_ascii=False, default=str), room, log_id),
-        )
-        return updated
+        if row:
+            saved = json.loads(row[0])
+            sink: list[tuple[str, str]] = []
+            token = _redaction_sink.set(sink)
+            try:
+                updated = updater(saved)
+            finally:
+                _redaction_sink.reset(token)
+            if not isinstance(updated, dict):
+                return None
+            if sink:
+                merge_redaction_events(updated, sink)
+            _consume_entry_redaction_hints(updated)
+            sanitize_entry_for_storage(updated)
+            room = updated.get("room_id") or None
+            payload_json = json.dumps(updated, ensure_ascii=False, default=str)
+            db.execute("UPDATE logs SET payload = ?, room = ? WHERE id = ?", (payload_json, room, log_id))
+            enqueue_outbox_task(db, log_id, payload_json, op="upsert")
+            updated_entry = updated
+    if updated_entry is not None:
+        notify_outbox_worker(log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path())
+        return updated_entry
+
+    # 条目已从 100 条热缓存淘汰或清空时，直接从 Outbox/长期归档读取基线并投递 Outbox 更新，不回填热缓存
+    archived_saved = read_base_entry_from_outbox_or_archive(
+        log_id, log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path()
+    )
+    if not isinstance(archived_saved, dict):
+        return None
+    sink = []
+    token = _redaction_sink.set(sink)
+    try:
+        updated = updater(archived_saved)
+    finally:
+        _redaction_sink.reset(token)
+    if not isinstance(updated, dict):
+        return None
+    if sink:
+        merge_redaction_events(updated, sink)
+    _consume_entry_redaction_hints(updated)
+    sanitize_entry_for_storage(updated)
+    payload_json = json.dumps(updated, ensure_ascii=False, default=str)
+    with _connect() as db:
+        enqueue_outbox_task(db, log_id, payload_json, op="upsert")
+    notify_outbox_worker(log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path())
+    return updated
 
 
 def record_tool_execution(record: dict, *, log_id: str | None = None) -> dict | None:
@@ -767,11 +856,12 @@ def classify_log_category(
 
 @contextmanager
 def _connect():
-    db = sqlite3.connect(LOG_DB_PATH, timeout=5)
+    db = sqlite3.connect(LOG_DB_PATH, timeout=10)
     try:
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS logs (id TEXT PRIMARY KEY, started REAL, payload TEXT)")
             _ensure_room_column(db)
+            ensure_outbox_table(db)
             yield db
     finally:
         db.close()
@@ -793,13 +883,20 @@ def _ensure_room_column(db):
 
 
 def save_log(entry):
+    if isinstance(entry, dict):
+        _consume_entry_redaction_hints(entry)
+        sanitize_entry_for_storage(entry)
     room = entry.get("room_id") or None
+    payload_json = json.dumps(entry, ensure_ascii=False, default=str)
     with _connect() as db:
-        db.execute("INSERT OR REPLACE INTO logs (id, started, payload, room) VALUES (?, ?, ?, ?)",
-                   (entry["log_id"], entry["started_at"], json.dumps(entry, ensure_ascii=False, default=str),
-                    room))
+        db.execute(
+            "INSERT OR REPLACE INTO logs (id, started, payload, room) VALUES (?, ?, ?, ?)",
+            (entry["log_id"], entry["started_at"], payload_json, room),
+        )
+        # 在同一 SQLite 事务内先持久化 Outbox，再执行 100 条热缓存淘汰，防止崩溃丢归档
+        enqueue_outbox_task(db, entry["log_id"], payload_json, op="upsert")
         # 按 room 分组裁剪：私聊（room 为空）一组，每个聊天室房间各一组，
-        # 每组各自保留最近 LIMIT 条，互不挤占。
+        # 每组各自保留最近 LIMIT 条，互不挤占；仅裁剪热缓存表 logs，不影响 Outbox 与长期归档。
         db.execute(
             "DELETE FROM logs WHERE id NOT IN ("
             "  SELECT id FROM ("
@@ -807,6 +904,7 @@ def save_log(entry):
             "      PARTITION BY room ORDER BY started DESC"
             "    ) AS rn FROM logs"
             "  ) WHERE rn <= ?)", (LIMIT,))
+    notify_outbox_worker(log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path())
 
 
 def _normalize_scope(scope: str | None) -> str | None:
@@ -875,45 +973,70 @@ def clear_logs(room_id: str | None = None, scope: str | None = None):
     return {"ok": True}
 
 
+def _merge_enriched_entry(saved: dict, details: dict, log_id: str) -> dict:
+    entry = {**saved, **details, "log_id": log_id}
+    if "usage" in saved:
+        entry["usage"] = saved["usage"]
+    if "model" in saved:
+        if details.get("model") and not entry.get("model_key"):
+            entry["model_key"] = details.get("model")
+        entry["model"] = saved["model"]
+    if saved.get("generation_params") is not None:
+        entry["generation_params"] = saved["generation_params"]
+    if saved.get("runtime_info") is not None:
+        entry["runtime_info"] = saved["runtime_info"]
+    entry["tool_executions"] = _merge_tool_records(
+        saved.get("tool_executions") or [],
+        details.get("tool_executions") or [],
+    )
+    if entry.get("category") not in LOG_CATEGORIES or (
+        str(entry.get("source") or "").startswith("kitchen_chat.")
+        and entry.get("category") == "other"
+        and (entry.get("type") == "debug" or entry.get("actor") or entry.get("msg_id") or entry.get("turn_id"))
+    ):
+        entry["category"] = classify_log_category(entry, ignore_existing=True)
+    _consume_entry_redaction_hints(entry)
+    sanitize_entry_for_storage(entry)
+    return entry
+
+
 def enrich_debug(data):
     """Attach the existing chat-only recall details to the underlying call."""
     log_id = data.get("log_id") or (data.get("usage") or {}).get("system_log_id")
     if not log_id:
         return data
+    details = {k: v for k, v in data.items() if k not in ("prompt_messages", "prompt_count")}
+    updated_entry: dict | None = None
     with _connect() as db:
         row = db.execute("SELECT payload FROM logs WHERE id = ?", (log_id,)).fetchone()
-        details = {k:v for k,v in data.items() if k not in ("prompt_messages","prompt_count")}
-        if not row:
-            result = {**details, "log_id": log_id}
-            if result.get("category") not in LOG_CATEGORIES:
-                result["category"] = classify_log_category(result)
-            return result
-        saved = json.loads(row[0])
-        entry = {**saved, **details, "log_id": log_id}
-        if "usage" in saved:
-            entry["usage"] = saved["usage"]
-        if "model" in saved:
-            if data.get("model") and not entry.get("model_key"):
-                entry["model_key"] = data.get("model")
-            entry["model"] = saved["model"]
-        if saved.get("generation_params") is not None:
-            entry["generation_params"] = saved["generation_params"]
-        if saved.get("runtime_info") is not None:
-            entry["runtime_info"] = saved["runtime_info"]
-        entry["tool_executions"] = _merge_tool_records(
-            saved.get("tool_executions") or [],
-            details.get("tool_executions") or [],
-        )
-        if entry.get("category") not in LOG_CATEGORIES or (
-            str(entry.get("source") or "").startswith("kitchen_chat.")
-            and entry.get("category") == "other"
-            and (entry.get("type") == "debug" or entry.get("actor") or entry.get("msg_id") or entry.get("turn_id"))
-        ):
-            entry["category"] = classify_log_category(entry, ignore_existing=True)
-        room = entry.get("room_id") or None
-        db.execute("UPDATE logs SET payload = ?, room = ? WHERE id = ?",
-                   (json.dumps(entry, ensure_ascii=False, default=str), room, log_id))
-    return entry
+        if row:
+            saved = json.loads(row[0])
+            entry = _merge_enriched_entry(saved, details, log_id)
+            room = entry.get("room_id") or None
+            payload_json = json.dumps(entry, ensure_ascii=False, default=str)
+            db.execute("UPDATE logs SET payload = ?, room = ? WHERE id = ?", (payload_json, room, log_id))
+            enqueue_outbox_task(db, log_id, payload_json, op="upsert")
+            updated_entry = entry
+    if updated_entry is not None:
+        notify_outbox_worker(log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path())
+        return updated_entry
+
+    # 热缓存中找不到时，继续尝试从 Outbox 或长期归档合并并投递更新
+    archived_saved = read_base_entry_from_outbox_or_archive(
+        log_id, log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path()
+    )
+    if isinstance(archived_saved, dict):
+        entry = _merge_enriched_entry(archived_saved, details, log_id)
+        payload_json = json.dumps(entry, ensure_ascii=False, default=str)
+        with _connect() as db:
+            enqueue_outbox_task(db, log_id, payload_json, op="upsert")
+        notify_outbox_worker(log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path())
+        return entry
+
+    result = {**details, "log_id": log_id}
+    if result.get("category") not in LOG_CATEGORIES:
+        result["category"] = classify_log_category(result)
+    return result
 
 
 async def emit_chat_debug(queue, payload, manager):
@@ -927,7 +1050,7 @@ async def emit_chat_debug(queue, payload, manager):
 
 def _prompt_messages(messages):
     result = []
-    for m in messages:
+    for idx, m in enumerate(messages):
         content = m.get("content", m.get("parts", ""))
         if isinstance(content, list):
             parts = []
@@ -940,7 +1063,8 @@ def _prompt_messages(messages):
                     kind = part.get("type") or (part.get("inline_data") or {}).get("mime_type") or "media"
                     parts.append(f"[附件：{kind}]")
             content = "\n".join(parts)
-        result.append({"role":m.get("role",""), "content":str(content)})
+        clean_content = sanitize_log_text(content, field_hint=f"prompt_messages[{idx}].content")
+        result.append({"role":m.get("role",""), "content":clean_content})
     return result
 
 
@@ -978,12 +1102,23 @@ async def _broadcast(entry):
 
 async def _publish(entry):
     # Diagnostics must never prevent the original AI call or mask its error.
+    snapshot = copy.deepcopy(entry) if isinstance(entry, dict) else entry
     try:
-        save_log(entry)
+        try:
+            await asyncio.shield(asyncio.to_thread(save_log, snapshot))
+        except asyncio.CancelledError:
+            save_log(snapshot)
+            raise
+        finally:
+            if isinstance(entry, dict) and isinstance(snapshot, dict) and snapshot.get("redacted"):
+                entry["redacted"] = True
+                entry["redaction_info"] = snapshot.get("redaction_info")
+    except asyncio.CancelledError:
+        raise
     except Exception:
         log.exception("Unable to save AI system log")
     try:
-        await _broadcast(entry)
+        await _broadcast(snapshot)
     except Exception:
         log.exception("Unable to broadcast AI system log")
 
@@ -1082,18 +1217,26 @@ def logged_ai_call(provider, *, model=None):
                     ("parent_log_id", "_parent_log_id"),
                     ("round_index", "_round_index"),
                     ("msg_id", "_msg_id"),
+                    ("conv_id", "_conv_id"),
                 ):
                     if meta.get(meta_key) is not None:
                         entry[link_key] = meta[meta_key]
                 if meta.get("_room_log"):
                     meta["_call_number"] = meta.get("_call_number",0) + 1
                     entry.update(meta["_room_log"], call_number=meta["_call_number"])
+            if not entry.get("room_id") and not entry.get("conv_id"):
+                from generation_control import current_generation
+                generation = current_generation()
+                if generation and generation.surface in ("private", "chat") and generation.target:
+                    entry["conv_id"] = str(generation.target)
             entry["category"] = _resolve_entry_category(entry, stack_sources=stack_sources, meta=meta)
             return bound, entry, meta
 
-        async def finish(entry, meta, status, error=""):
+        async def finish(entry, meta, status, error="", *, output_text=None, output_result=None):
             if error:
-                clean_err, err_truncated, _ = truncate_log_value(error, max_chars=MAX_ERROR_CHARS)
+                clean_err, err_truncated, _ = truncate_log_value(
+                    error, max_chars=MAX_ERROR_CHARS, field_hint="error_text"
+                )
             else:
                 clean_err, err_truncated = None, False
             entry.update(status=status, has_error=status in ("error", "cancelled"),
@@ -1103,9 +1246,25 @@ def logged_ai_call(provider, *, model=None):
             entry["duration_seconds"] = round(entry["finished_at"] - entry["started_at"], 3)
             if meta is not None:
                 entry["usage"] = {k: v for k, v in meta.items() if not k.startswith("_") and k not in ("system_log_id", "reasoning_content")} or None
-                for link_key, meta_key in (("turn_id", "_turn_id"), ("msg_id", "_msg_id")):
+                for link_key, meta_key in (("turn_id", "_turn_id"), ("msg_id", "_msg_id"), ("conv_id", "_conv_id")):
                     if not entry.get(link_key) and meta.get(meta_key) is not None:
                         entry[link_key] = meta[meta_key]
+                if meta.get("reasoning_content"):
+                    entry["reasoning_content"] = sanitize_log_text(
+                        meta["reasoning_content"], field_hint="reasoning_content"
+                    )
+            if output_text is not None:
+                entry["output_text"] = sanitize_log_text(output_text, field_hint="output_text")
+            elif output_result is not None:
+                if isinstance(output_result, str):
+                    entry["output_text"] = sanitize_log_text(output_result, field_hint="output_text")
+                elif isinstance(output_result, dict):
+                    cleaned_out = sanitize_log_value(output_result, field_hint="output_data")
+                    entry["output_data"] = cleaned_out
+                    if isinstance(cleaned_out.get("content"), str):
+                        entry["output_text"] = cleaned_out["content"]
+                else:
+                    entry["output_text"] = sanitize_log_text(output_result, field_hint="output_text")
             if entry.get("runtime_info") is None:
                 env_extra = (meta.get("_model_cfg_meta") if isinstance(meta, dict) else None) or None
                 entry["runtime_info"] = build_runtime_info(
@@ -1117,9 +1276,11 @@ def logged_ai_call(provider, *, model=None):
                 )
             elif isinstance(meta, dict) and isinstance(meta.get("_model_cfg_meta"), dict):
                 entry["runtime_info"]["environment"] = {
-                    **sanitize_log_value(meta["_model_cfg_meta"]),
+                    **sanitize_log_value(meta["_model_cfg_meta"], field_hint="runtime_info.environment"),
                     **(entry["runtime_info"].get("environment") or {}),
                 }
+            _consume_entry_redaction_hints(entry)
+            sanitize_entry_for_storage(entry)
             try:
                 await _publish(entry)
             except asyncio.CancelledError:
@@ -1131,6 +1292,7 @@ def logged_ai_call(provider, *, model=None):
             async def stream(*args, **kwargs):
                 bound, entry, meta = prepare(args, kwargs)
                 status, error = "success", ""
+                output_parts: list[str] = []
                 generator = func(*bound.args, **bound.kwargs)
                 try:
                     await _publish(entry)
@@ -1142,8 +1304,11 @@ def logged_ai_call(provider, *, model=None):
                             break
                         finally:
                             _active_call.reset(token)
-                        if isinstance(chunk, str) and re.match(r"^\[[^\]\n]*(?:错误|error)[^\]\n]*\]", chunk, re.I):
-                            status, error = "error", chunk
+                        if isinstance(chunk, str):
+                            if re.match(r"^\[[^\]\n]*(?:错误|error)[^\]\n]*\]", chunk, re.I):
+                                status, error = "error", chunk
+                            if not chunk.startswith("\x00CLI_STATUS:"):
+                                output_parts.append(chunk)
                         yield chunk
                 except (asyncio.CancelledError, GeneratorExit):
                     status, error = "cancelled", "调用已中断"
@@ -1155,7 +1320,8 @@ def logged_ai_call(provider, *, model=None):
                     try:
                         await generator.aclose()
                     finally:
-                        await finish(entry, meta, status, error)
+                        captured_output = "".join(output_parts) if output_parts else None
+                        await finish(entry, meta, status, error, output_text=captured_output)
             return stream
 
         @wraps(func)
@@ -1165,6 +1331,7 @@ def logged_ai_call(provider, *, model=None):
             if (bound.arguments.get("scfg") or {}).get("provider") == "codex":
                 return await func(*bound.args, **bound.kwargs)
             status, error = "success", ""
+            result = None
             token = _active_call.set(entry)
             try:
                 await _publish(entry)
@@ -1180,6 +1347,9 @@ def logged_ai_call(provider, *, model=None):
                 raise
             finally:
                 _active_call.reset(token)
-                await finish(entry, meta, status, error)
+                await finish(entry, meta, status, error, output_result=result)
         return call
     return decorate
+
+
+register_archive_routes(router)
