@@ -7,11 +7,13 @@ import os
 import re
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 AGENT_NAME = 'home-companion'
@@ -110,13 +112,40 @@ def _process_options():
     return {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
 
 
+def _is_proxy_reachable(proxy_url: str, timeout: float = 0.2) -> bool:
+    """Return False when a loopback proxy URL points to a closed local port."""
+    try:
+        parsed = urlparse(str(proxy_url or '').strip())
+        host = (parsed.hostname or '').strip().lower()
+        port = parsed.port
+    except ValueError:
+        return True
+    if host not in {'127.0.0.1', 'localhost', '::1'} or not port:
+        return True
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _cli_env():
     env = {**os.environ, 'NO_COLOR': '1'}
+    proxy_keys = ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy')
     proxy = env.get('AION_AGY_PROXY', '').strip()
-    if proxy:
-        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'):
+    if proxy and _is_proxy_reachable(proxy):
+        for key in proxy_keys:
             env[key] = proxy
+    else:
+        for key in proxy_keys:
+            existing = env.get(key, '').strip()
+            if existing and not _is_proxy_reachable(existing):
+                env.pop(key, None)
     return env
+
+
+def catalog_needs_refresh(ttl: float = 300.0) -> bool:
+    return not _catalog or (time.monotonic() - _catalog_time >= ttl)
 
 
 def parse_model_catalog(text):
@@ -247,13 +276,17 @@ def _merge_cli_error(cli_error, stderr_buffer) -> str:
         stderr_text = str(stderr_buffer[-1] if stderr_buffer else "").strip()
     detail = extract_error_line(stderr_text)
     if not detail:
-        return primary
-    if not primary:
-        return detail
-    # stderr 的那行通常含完整 URL，CLI 的 error 是它的截断版——直接用更完整的
-    if len(detail) >= len(primary):
-        return detail
-    return f"{primary} | {detail}"
+        merged = primary
+    elif not primary:
+        merged = detail
+    elif len(detail) >= len(primary):
+        # stderr 的那行通常含完整 URL，CLI 的 error 是它的截断版——直接用更完整的
+        merged = detail
+    else:
+        merged = f"{primary} | {detail}"
+    if "not recognized as a known model" in merged.lower() and "拉取模型目录" not in merged:
+        merged += "（通常因 agy 启动时联网拉取模型目录超时或代理不可达导致，请检查网络/代理后重试）"
+    return merged
 
 
 def _resolve_agent_path(raw, workspace) -> str:
@@ -320,11 +353,17 @@ async def stream_chat(binary, prompt, model, workspace=CHAT_WORKSPACE, timeout='
             shutil.copyfile(source, target)
             staged.append(str(target.resolve()))
             attachment_list += f'\n音频{index}：{target.resolve()}'
-        prompt = ('[System Instruction]\nThe user supplied these image/audio attachments. '
-                  'Use view_file to inspect these attachments before answering; do not read other files. '
-                  'Listen to the original audio, including tone and non-speech sounds; transcription is only a reference. '
-                  'Do not include internal file paths or file links in your reply.\n'
-                  + attachment_list + '\n\n' + prompt)
+        attachment_header = (
+            'The user supplied these image/audio attachments. '
+            'Use view_file to inspect these attachments before answering; do not read other files. '
+            'Listen to the original audio, including tone and non-speech sounds; transcription is only a reference. '
+            'Do not include internal file paths or file links in your reply.\n'
+            + attachment_list
+        )
+        if prompt.startswith('[System Instruction]\n'):
+            prompt = '[System Instruction]\n' + attachment_header + '\n\n' + prompt[len('[System Instruction]\n'):]
+        else:
+            prompt = '[System Instruction]\n' + attachment_header + '\n\n' + prompt
         async for event in _stream_chat(binary, prompt, model, workspace, timeout,
                                        agent=VISION_AGENT_NAME, attachment_paths=tuple(staged), effort=effort):
             yield event

@@ -1497,6 +1497,41 @@ async def call_gemini_cli(messages: list, model: str, meta: dict | None = None,
 
 # ── Antigravity CLI ───────────────────────────────
 
+def _resolve_antigravity_cli_target(
+    model: str,
+    effort: str | None,
+    catalog: list[dict] | None,
+) -> tuple[str, str | None]:
+    """Map base AGY model + effort to a catalog-supported slug when agy uses effort suffixes."""
+    model_str = str(model or "").strip()
+    effort_norm = str(effort or "").strip().lower()
+    if not model_str or effort_norm not in {"low", "medium", "high", "xhigh", "max"}:
+        return model_str, effort
+    if re.search(r"-(low|medium|high|xhigh|max)$", model_str.lower()):
+        return model_str, effort
+    slugs = [str(item.get("model") or "").strip() for item in (catalog or ()) if isinstance(item, dict)]
+    slug_set = {s for s in slugs if s}
+    if not slug_set or model_str in slug_set:
+        return model_str, effort
+
+    exact = f"{model_str}-{effort_norm}"
+    if exact in slug_set:
+        return exact, None
+
+    fallback_order = {
+        "max": ("xhigh", "high", "medium", "low"),
+        "xhigh": ("high", "medium", "low", "max"),
+        "high": ("xhigh", "medium", "low", "max"),
+        "medium": ("low", "high", "xhigh", "max"),
+        "low": ("medium", "high", "xhigh", "max"),
+    }.get(effort_norm, ("medium", "high", "low"))
+    for candidate_effort in fallback_order:
+        candidate = f"{model_str}-{candidate_effort}"
+        if candidate in slug_set:
+            return candidate, None
+    return model_str, effort
+
+
 @logged_ai_call("antigravity_cli")
 async def call_antigravity_cli(messages: list, model: str, meta: dict | None = None,
                                temperature: float | None = None, max_tokens: int | None = None,
@@ -1524,12 +1559,21 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
     prompt = _build_cli_prompt(prompt_messages, include_image_refs=False, include_audio_refs=False)
     yield f"{CLI_STATUS_PREFIX}正在回复🚀…"
     agy_effort = effort or (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
-    cli_version = await get_cli_version("antigravity_cli", [binary, "--version"])
-    has_media = bool(image_paths or audio_paths)
-    agent_name = antigravity_cli.VISION_AGENT_NAME if has_media else antigravity_cli.AGENT_NAME
     effort_norm = str(agy_effort).strip().lower() if agy_effort else ""
     effort_valid = effort_norm in {"low", "medium", "high", "xhigh", "max"}
     effort_in_slug = bool(model and re.search(r"-(low|medium|high|xhigh|max)$", str(model).strip().lower()))
+    if effort_valid and not effort_in_slug:
+        try:
+            catalog = await antigravity_cli.discover_models()
+        except Exception:
+            catalog = ()
+        model, agy_effort = _resolve_antigravity_cli_target(model, agy_effort, catalog)
+        effort_norm = str(agy_effort).strip().lower() if agy_effort else ""
+        effort_valid = effort_norm in {"low", "medium", "high", "xhigh", "max"}
+        effort_in_slug = bool(model and re.search(r"-(low|medium|high|xhigh|max)$", str(model).strip().lower()))
+    cli_version = await get_cli_version("antigravity_cli", [binary, "--version"])
+    has_media = bool(image_paths or audio_paths)
+    agent_name = antigravity_cli.VISION_AGENT_NAME if has_media else antigravity_cli.AGENT_NAME
     actual_sent_effort = effort_norm if (effort_valid and not effort_in_slug) else None
     effort_note = None
     if effort_in_slug:

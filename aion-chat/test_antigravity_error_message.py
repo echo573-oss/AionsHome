@@ -73,6 +73,14 @@ class MergeCliErrorTests(unittest.TestCase):
         merged = _merge_cli_error("error: token source", [stderr])
         self.assertIn("not logged into Antigravity", merged)
 
+    def test_adds_catalog_hint_when_model_unrecognized(self):
+        merged = _merge_cli_error(
+            'invalid model selection (--model "gemini-4-hydrogen-medium" --effort ""): '
+            'model gemini-4-hydrogen-medium is not recognized as a known model or custom model in settings',
+            [],
+        )
+        self.assertIn("拉取模型目录超时或代理不可达", merged)
+
 
 if __name__ == "__main__":
     unittest.main()

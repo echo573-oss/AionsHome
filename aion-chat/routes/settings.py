@@ -2,6 +2,7 @@
 设置、世界书、模型列表、TTS 路由
 """
 
+import asyncio
 import json
 import re
 
@@ -18,27 +19,59 @@ from config import EXPRESSIVE_VOICE_DIR
 from ws import manager
 import elevenlabs_tts
 import antigravity_cli
-from config import replace_antigravity_models
+from config import ANTIGRAVITY_MODELS, replace_antigravity_models
 from asr import ASR_FIELDS, normalize_asr_settings
 
 router = APIRouter()
 
 RELAY_MODEL_PROVIDERS = {"aipro", "custom_openai"}
+_antigravity_refresh_task: Optional[asyncio.Task] = None
+
+
+def _apply_antigravity_catalog(catalog: list[dict]) -> None:
+    if not catalog:
+        return
+    replace_antigravity_models({
+        f"AGY · {item['name']}": {
+            "provider": "antigravity_cli", "model": item["model"],
+            # config 根据官方模型系列补齐 vision / audio 能力。
+        }
+        for item in catalog
+    }, persist=True)
+
+
+async def _refresh_antigravity_models() -> None:
+    try:
+        catalog = await antigravity_cli.discover_models()
+        _apply_antigravity_catalog(catalog)
+    except (antigravity_cli.AntigravityError, OSError, TimeoutError) as error:
+        print(f"[AGY models] {error}")
+
+
+def _schedule_antigravity_refresh() -> None:
+    global _antigravity_refresh_task
+    if _antigravity_refresh_task is not None and not _antigravity_refresh_task.done():
+        return
+    task = asyncio.create_task(_refresh_antigravity_models())
+    _antigravity_refresh_task = task
+
+    def _clear_task(done_task: asyncio.Task) -> None:
+        global _antigravity_refresh_task
+        if _antigravity_refresh_task is done_task:
+            _antigravity_refresh_task = None
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_clear_task)
+
 
 # ── 模型列表 ──────────────────────────────────────
 @router.get("/api/models")
-async def list_models():
-    try:
-        catalog = await antigravity_cli.discover_models()
-        replace_antigravity_models({
-            f"AGY · {item['name']}": {
-                "provider": "antigravity_cli", "model": item["model"],
-                # config 根据官方模型系列补齐 vision / audio 能力。
-            }
-            for item in catalog
-        }, persist=True)
-    except (antigravity_cli.AntigravityError, OSError, TimeoutError) as error:
-        print(f"[AGY models] {error}")
+async def list_models(refresh: bool = False):
+    if refresh or not ANTIGRAVITY_MODELS:
+        await _refresh_antigravity_models()
+    elif antigravity_cli.catalog_needs_refresh():
+        _schedule_antigravity_refresh()
     rows = [
         {
             "key": k,

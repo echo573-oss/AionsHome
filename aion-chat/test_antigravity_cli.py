@@ -652,6 +652,87 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(agy.AntigravityError, error):
                     _ = [event async for event in agy.stream_chat('agy.exe', 'hello', '', Path(directory))]
 
+    async def test_base_model_with_effort_resolves_to_catalog_suffixed_slug(self):
+        import ai_providers
+
+        seen = {}
+
+        async def stream(binary, prompt, model, **kwargs):
+            seen['model'] = model
+            seen['effort'] = kwargs.get('effort')
+            yield {'kind': 'text', 'text': '正常'}
+
+        catalog = [
+            {'model': 'gemini-4-argon-low', 'name': 'Gemini 4 Argon (Low)'},
+            {'model': 'gemini-4-argon-medium', 'name': 'Gemini 4 Argon (Medium)'},
+            {'model': 'gemini-4-argon-high', 'name': 'Gemini 4 Argon (High)'},
+        ]
+        with patch.object(ai_providers, '_find_antigravity_binary', return_value='agy.exe'), patch.object(
+            agy, 'discover_models', AsyncMock(return_value=catalog)
+        ), patch.object(agy, 'stream_chat', stream):
+            chunks = [chunk async for chunk in ai_providers.call_antigravity_cli(
+                [{'role': 'user', 'content': '你好'}], 'gemini-4-argon', effort='low'
+            )]
+        self.assertIn('正常', chunks)
+        self.assertEqual(seen, {'model': 'gemini-4-argon-low', 'effort': None})
+
+    def test_cli_env_drops_unreachable_loopback_proxy_and_keeps_live_one(self):
+        import socket
+
+        with socket.socket() as dead_sock:
+            dead_sock.bind(('127.0.0.1', 0))
+            closed_port = dead_sock.getsockname()[1]
+        with socket.socket() as live_sock:
+            live_sock.bind(('127.0.0.1', 0))
+            live_sock.listen(1)
+            open_port = live_sock.getsockname()[1]
+
+            with patch.dict(os.environ, {
+                'AION_AGY_PROXY': f'http://127.0.0.1:{closed_port}',
+                'HTTP_PROXY': f'http://127.0.0.1:{closed_port}',
+                'HTTPS_PROXY': f'http://127.0.0.1:{closed_port}',
+            }, clear=False):
+                env_closed = agy._cli_env()
+                self.assertNotIn('HTTP_PROXY', env_closed)
+                self.assertNotIn('HTTPS_PROXY', env_closed)
+
+            with patch.dict(os.environ, {
+                'AION_AGY_PROXY': f'http://127.0.0.1:{open_port}',
+            }, clear=False):
+                env_open = agy._cli_env()
+                self.assertEqual(env_open['HTTP_PROXY'], f'http://127.0.0.1:{open_port}')
+                self.assertEqual(env_open['HTTPS_PROXY'], f'http://127.0.0.1:{open_port}')
+
+    async def test_list_models_returns_cached_immediately_and_refreshes_in_background(self):
+        import config
+        from routes import settings
+
+        before = dict(config.ANTIGRAVITY_MODELS)
+        gate = asyncio.Event()
+        refreshed = [{'model': 'gemini-4-hydrogen-high', 'name': 'Gemini 4 Hydrogen (High)'}]
+
+        async def slow_discover():
+            await gate.wait()
+            return refreshed
+
+        try:
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                config, 'ANTIGRAVITY_MODELS_PATH', Path(directory) / 'models.json'
+            ), patch.object(agy, '_catalog', []), patch.object(agy, '_catalog_time', 0.0), patch.object(
+                agy, 'discover_models', side_effect=slow_discover
+            ):
+                config.replace_antigravity_models({
+                    'AGY · Gemini 4 Argon (Medium)': {'provider': 'antigravity_cli', 'model': 'gemini-4-argon-medium'}
+                })
+                rows = await asyncio.wait_for(settings.list_models(), timeout=0.5)
+                self.assertIn('AGY · Gemini 4 Argon', {row['key'] for row in rows})
+                gate.set()
+                if settings._antigravity_refresh_task is not None:
+                    await settings._antigravity_refresh_task
+                self.assertIn('AGY · Gemini 4 Hydrogen', config.ANTIGRAVITY_MODELS)
+        finally:
+            config.replace_antigravity_models(before)
+
 
 if __name__ == '__main__':
     unittest.main()
