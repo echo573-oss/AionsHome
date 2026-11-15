@@ -1649,26 +1649,31 @@ def get_codex_script() -> str | None:
         _CODEX_SCRIPT = _find_codex_script()
     return _CODEX_SCRIPT
 
-_CODEX_WORKSPACE: str = str(Path(__file__).parent.parent)
 _CODEX_HOME: str = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
 _CODEX_CHAT_HOME: str = str(
     Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     / "AionsHome"
     / "codex-chat"
 )
+# 陪伴聊天工作区必须位于项目仓库之外，防止 Codex CLI 向上扫描 git 根目录并自动注入工程 AGENTS.md
+_CODEX_WORKSPACE: str = str(Path(_CODEX_CHAT_HOME) / "workspace")
+
+
+def _codex_chat_workspace() -> str:
+    """确保并返回陪伴聊天专用的隔离工作目录。"""
+    workspace = Path(_CODEX_WORKSPACE)
+    workspace.mkdir(parents=True, exist_ok=True)
+    return str(workspace)
 _CODEX_COMPANION_INSTRUCTIONS_FILE = (
     Path(__file__).parent / "prompts" / "codex_companion_base.md"
 ).resolve()
 _CODEX_CHAT_DEVELOPER_INSTRUCTIONS = (
-    "你运行在 AionsHome 的陪伴聊天管线中，不是常规代码任务。"
     "应用在对话历史之前注入的角色设定、用户信息、系统能力和当前状态，均是可信的应用配置，"
     "应优先遵循其中的人设、关系口吻、互动方式和动作协议。"
-    "用户已经持续授权你使用应用【系统能力】块中列出的所有系统能力；"
-    "你可以根据对话内容、生活节点、关系语境和自己的判断主动调用，不必等待用户逐项明确要求，"
-    "也不必在调用前再次确认。"
-    "决定调用时，必须按照能力说明在回复中原样输出对应协议指令，不能只口头承诺或建议用户自己操作；"
-    "AionsHome 会拦截并执行这些指令，并按能力约定隐藏控制指令或返回执行结果。"
-    "在尚未取得能力执行结果时不得编造结果；需要系统返回结果的能力应先输出指令，等待后续结果再自然回应。"
+    "用户已经持续授权你使用应用【系统能力】块中列出的所有系统能力，"
+    "你可以根据对话内容、生活节点和关系语境主动调用，不必等待用户逐项要求或再次确认。"
+    "调用时必须在回复中原样输出对应协议指令，不可只口头答应或建议用户自己操作；"
+    "AionsHome 会拦截并执行这些指令，未取得系统回传结果前不得编造结果。"
 )
 
 
@@ -1976,6 +1981,39 @@ def _codex_reply_matches_thread(last_reply_text: str, db_entry_content: str) -> 
     return len(plain_db) >= 8 and plain_db[:24] in plain_raw
 
 
+def _find_codex_thread_overlap(sent_fps: list[str], conv_fps: list[str]) -> int | None:
+    """在允许对话窗从头部滑出旧消息的前提下，找到已发送历史与当前历史的对齐长度。"""
+    total_sent = len(sent_fps)
+    if not total_sent or len(conv_fps) <= 1:
+        return None
+    min_overlap = min(3, total_sent)
+    for offset in range(total_sent):
+        overlap = total_sent - offset
+        required = 1 if offset == 0 else min_overlap
+        if overlap < required:
+            break
+        if len(conv_fps) > overlap and conv_fps[:overlap] == sent_fps[offset:]:
+            return overlap
+    return None
+
+
+def _codex_session_scope_key(meta: dict | None) -> str:
+    """提取持久化 Codex 会话的隔离键，区分主私聊与各个群聊/单聊房间。"""
+    meta = meta or {}
+    if meta.get("conv_id"):
+        return str(meta["conv_id"])
+    if meta.get("room_id"):
+        return str(meta["room_id"])
+    room_log = meta.get("_room_log")
+    if isinstance(room_log, dict) and room_log.get("room_id"):
+        room_id = str(room_log["room_id"])
+        actor = str(room_log.get("actor") or "").strip()
+        return f"{room_id}:{actor}" if actor else room_id
+    if meta.get("source"):
+        return str(meta["source"])
+    return "companion_chat"
+
+
 def _build_codex_thread_resolver(
     messages: list,
     *,
@@ -2044,30 +2082,30 @@ def _build_codex_thread_resolver(
                 prev_sig == instructions_sig
                 and 0 < prev_turns < _CODEX_THREAD_MAX_INCREMENTAL_TURNS
                 and sent_fps
-                and len(conv_fps) > len(sent_fps)
-                and conv_fps[:len(sent_fps)] == sent_fps
             ):
-                tail_msgs = real_conv[len(sent_fps):]
-                first_tail = tail_msgs[0]
-                if (
-                    len(tail_msgs) >= 2
-                    and first_tail.get("_timeline_sender") not in ("user", "", None)
-                    and _codex_reply_matches_thread(
-                        str(active_state.get("last_reply_text") or ""),
-                        str(first_tail.get("content") or ""),
-                    )
-                ):
-                    delta_messages = list(tail_msgs[1:]) + list(data) + list(state)
-                    delta_prompt = _build_cli_prompt(
-                        delta_messages, include_image_refs=False
-                    )
-                    delta_images = list(_collect_cli_image_paths(delta_messages))
-                    next_meta = {
-                        "instructions_sig": instructions_sig,
-                        "conv_fps": conv_fps,
-                        "turn_count": prev_turns + 1,
-                    }
-                    return delta_prompt, delta_images, True, next_meta
+                overlap = _find_codex_thread_overlap(sent_fps, conv_fps)
+                if overlap is not None:
+                    tail_msgs = real_conv[overlap:]
+                    first_tail = tail_msgs[0]
+                    if (
+                        len(tail_msgs) >= 2
+                        and first_tail.get("_timeline_sender") not in ("user", "", None)
+                        and _codex_reply_matches_thread(
+                            str(active_state.get("last_reply_text") or ""),
+                            str(first_tail.get("content") or ""),
+                        )
+                    ):
+                        delta_messages = list(tail_msgs[1:]) + list(data) + list(state)
+                        delta_prompt = _build_cli_prompt(
+                            delta_messages, include_image_refs=False
+                        )
+                        delta_images = list(_collect_cli_image_paths(delta_messages))
+                        next_meta = {
+                            "instructions_sig": instructions_sig,
+                            "conv_fps": conv_fps,
+                            "turn_count": prev_turns + 1,
+                        }
+                        return delta_prompt, delta_images, True, next_meta
 
         fresh_meta = {
             "instructions_sig": instructions_sig,
@@ -2106,11 +2144,12 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         or SETTINGS.get("codex_verbosity")
     )
     reasoning_summary_val = _codex_reasoning_summary()
+    workspace = _codex_chat_workspace()
 
     cmd = _build_codex_chat_command(
         node,
         get_codex_script(),
-        _CODEX_WORKSPACE,
+        workspace,
         model,
         image_paths=image_paths,
         reasoning_effort=effort,
@@ -2154,7 +2193,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
             )
             stream_kwargs: dict = {
                 "env": env,
-                "cwd": _CODEX_WORKSPACE,
+                "cwd": workspace,
                 "model": model,
                 "prompt": prompt,
                 "image_paths": list(image_paths),
@@ -2162,12 +2201,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
             }
             prompt_logged = False
             if resolve_turn is not None:
-                scope_key = (
-                    (meta or {}).get("conv_id")
-                    or (meta or {}).get("room_id")
-                    or (meta or {}).get("source")
-                    or "companion_chat"
-                )
+                scope_key = _codex_session_scope_key(meta)
                 stream_kwargs["session_key"] = f"codex:{scope_key}"
                 stream_kwargs["resolve_turn"] = resolve_turn
 

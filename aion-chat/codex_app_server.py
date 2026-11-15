@@ -514,7 +514,7 @@ class _CodexSessionWorker:
 class _CodexSessionPool:
     """Tracks persistent App Server workers by logical session key."""
 
-    def __init__(self, max_workers: int = 2):
+    def __init__(self, max_workers: int = 3):
         self._max_workers = max(1, int(max_workers))
         self._workers: dict[str, _CodexSessionWorker] = {}
 

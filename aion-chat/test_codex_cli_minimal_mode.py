@@ -182,8 +182,9 @@ class CodexCliMinimalModeTests(unittest.TestCase):
             from codex_chat_profile import prepare_chat_model_catalog
             prepare_chat_model_catalog(Path(tmpdir), "node", script)
             with patch.object(ai_providers, "_CODEX_CHAT_HOME", tmpdir):
+                workspace = ai_providers._codex_chat_workspace()
                 command = ai_providers._build_codex_chat_command(
-                    "node", script, ai_providers._CODEX_WORKSPACE, "",
+                    "node", script, workspace, "",
                 )
                 ai_providers._build_codex_chat_environment()
             command = command[:-2] + ["debug", "prompt-input", "hello"]
@@ -196,7 +197,7 @@ class CodexCliMinimalModeTests(unittest.TestCase):
             }
             completed = subprocess.run(
                 command,
-                cwd=ai_providers._CODEX_WORKSPACE,
+                cwd=workspace,
                 env=env,
                 capture_output=True,
                 check=True,
@@ -211,6 +212,13 @@ class CodexCliMinimalModeTests(unittest.TestCase):
         )
         self.assertNotIn("primary agent in a team of agents", prompt_text)
         self.assertNotIn("Do not spawn sub-agents unless", prompt_text)
+        self.assertNotIn("AionsHome 工程协作说明", prompt_text)
+        self.assertNotIn("AGENTS.md instructions for", prompt_text)
+
+    def test_companion_workspace_is_outside_repository_tree(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        workspace = Path(ai_providers._CODEX_WORKSPACE).resolve(strict=False)
+        self.assertFalse(workspace.is_relative_to(repo_root))
 
     def test_companion_base_prompt_is_short_generic_and_non_coding(self):
         text = ai_providers._CODEX_COMPANION_INSTRUCTIONS_FILE.read_text(
@@ -353,6 +361,35 @@ class CodexCliMinimalModeAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta["completion_tokens"], 7)
         self.assertEqual(meta["raw"]["completion_tokens_details"]["reasoning_tokens"], 3)
 
+    async def test_call_codex_cli_passes_created_isolated_workspace_as_cwd(self):
+        captured = {}
+
+        async def fake_stream(_command, **kwargs):
+            captured["cwd"] = kwargs.get("cwd")
+            yield CodexAppServerEvent("text_delta", text="ok")
+            yield CodexAppServerEvent("completed")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            isolated = Path(tmpdir) / "nested" / "workspace"
+            with (
+                patch.object(ai_providers, "_CODEX_SCRIPT", "codex.js"),
+                patch.object(ai_providers, "_CODEX_WORKSPACE", str(isolated)),
+                patch.object(ai_providers, "_CODEX_COMPANION_INSTRUCTIONS_FILE", Path(__file__)),
+                patch.object(ai_providers, "stream_codex_app_server", fake_stream),
+                patch.object(ai_providers, "_build_codex_chat_environment", return_value={}),
+            ):
+                chunks = [
+                    chunk
+                    async for chunk in ai_providers.call_codex_cli(
+                        [{"role": "user", "content": "hello"}],
+                        "gpt-5.6-sol",
+                    )
+                ]
+
+            self.assertEqual(chunks, ["ok"])
+            self.assertEqual(captured["cwd"], str(isolated))
+            self.assertTrue(isolated.is_dir())
+
 
 class CodexRuntimeConfigTests(unittest.TestCase):
     def test_reasoning_summary_is_configurable_with_safe_auto_fallback(self):
@@ -488,6 +525,95 @@ class CodexRuntimeConfigTests(unittest.TestCase):
                 model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
             )
             self.assertIsNone(res_off)
+
+    def test_thread_resolver_keeps_reuse_when_window_trims_head_in_group_chat(self):
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        def build_msgs(conv, mem="群记1", state="时间: 19:38"):
+            raw = [
+                context_message(CTX_PERSONA, "你是岚"),
+                context_message(CTX_RUNTIME, state),
+                context_message(CTX_MEMORY, mem),
+                context_message(CTX_TRANSCRIPT, "[历史记录说明] 群聊读法"),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        base_conv = [
+            {"role": "user", "content": "历史消息 - Lumi：第一句\n<meta>发送时间：19:00</meta>", "_timeline_sender": "connor"},
+            {"role": "user", "content": "历史消息 - 岚：第二句\n<meta>发送时间：19:01</meta>", "_timeline_sender": "assistant"},
+            {"role": "user", "content": "历史消息 - 知：第三句\n<meta>发送时间：19:02</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - Lumi：第四句\n<meta>发送时间：19:03</meta>", "_timeline_sender": "connor"},
+            {"role": "user", "content": "历史消息 - 岚：第五句\n<meta>发送时间：19:04</meta>", "_timeline_sender": "assistant"},
+            {"role": "user", "content": "历史消息 - 知：第六句\n<meta>发送时间：19:05</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "当前用户消息 - 知：合法无聊权那句\n<meta>发送时间：19:38</meta>", "_timeline_sender": "user"},
+        ]
+        m1 = build_msgs(base_conv)
+        p1 = ai_providers._build_cli_prompt(m1, include_image_refs=False)
+        with patch("capabilities.is_capability_enabled", return_value=True):
+            res1 = ai_providers._build_codex_thread_resolver(
+                m1, full_prompt=p1, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="low", reasoning_summary="auto",
+            )
+            _, _, reused1, state1 = res1(None)
+            self.assertFalse(reused1)
+            active = {**state1, "last_reply_text": "对，我还认这句。合法无聊权。"}
+
+            # 滑窗从头部裁掉最旧 2 条，同时尾部追加 Aion 上轮回复 + Lumi 发言 + 知的新消息
+            trimmed_conv = [
+                *base_conv[2:-1],
+                {"role": "user", "content": "历史消息 - 知：合法无聊权那句\n<meta>发送时间：19:38</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：对，我还认这句。合法无聊权。\n<meta>发送时间：19:38</meta>", "_timeline_sender": "assistant"},
+                {"role": "user", "content": "历史消息 - Lumi：我也来插一句。\n<meta>发送时间：19:38</meta>", "_timeline_sender": "connor"},
+                {"role": "user", "content": "当前用户消息 - 知：你们两个都靠不住\n<meta>发送时间：19:41</meta>", "_timeline_sender": "user"},
+            ]
+            m2 = build_msgs(trimmed_conv, mem="群记2", state="时间: 19:41")
+            p2 = ai_providers._build_cli_prompt(m2, include_image_refs=False)
+            res2 = ai_providers._build_codex_thread_resolver(
+                m2, full_prompt=p2, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="low", reasoning_summary="auto",
+            )
+            delta2, _, reused2, state2 = res2(active)
+            self.assertTrue(reused2)
+            self.assertEqual(state2["turn_count"], 2)
+            self.assertNotIn("[System Instruction]", delta2)
+            self.assertNotIn("历史消息 - 知：第三句", delta2)
+            self.assertIn("我也来插一句", delta2)
+            self.assertIn("你们两个都靠不住", delta2)
+
+            # 如果中途编辑了窗口内的某条消息，即便头部也裁掉，依然必须重置
+            edited_conv = [dict(m) for m in trimmed_conv]
+            edited_conv[1] = {"role": "user", "content": "历史消息 - Lumi：第四句（被编辑）\n<meta>发送时间：19:03</meta>", "_timeline_sender": "connor"}
+            m_edit = build_msgs(edited_conv, mem="群记2", state="时间: 19:41")
+            res_edit = ai_providers._build_codex_thread_resolver(
+                m_edit, full_prompt="FULL_EDIT", full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="low", reasoning_summary="auto",
+            )
+            prompt_e, _, reused_e, _ = res_edit(active)
+            self.assertFalse(reused_e)
+            self.assertEqual(prompt_e, "FULL_EDIT")
+
+    def test_codex_session_scope_key_separates_private_and_room_actors(self):
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({"conv_id": "conv_lan_raw_0019", "source": "kitchen_chat"}),
+            "conv_lan_raw_0019",
+        )
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({
+                "_room_log": {"room_id": "cr_1794561933983", "actor": "aion"},
+                "source": "kitchen_chat",
+            }),
+            "cr_1794561933983:aion",
+        )
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({
+                "_room_log": {"room_id": "cr_1794014848502", "actor": "connor"},
+            }),
+            "cr_1794014848502:connor",
+        )
 
 
 if __name__ == "__main__":
