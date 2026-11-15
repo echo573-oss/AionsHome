@@ -89,6 +89,26 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
             ).status_code,
         )
 
+    async def test_lumi_thought_is_separate_in_chatroom_store(self):
+        res = self.client.post(
+            '/api/memory-library/chatroom',
+            json={'content': 'Lumi 想记住的长期念头', 'memory_kind': 'lumi_thought'},
+        )
+        self.assertEqual(res.status_code, 200)
+        thought_id = res.json()['id']
+        thought = self.client.get('/api/memory-library/chatroom?kind=lumi_thought').json()
+        self.assertEqual([row['id'] for row in thought['items']], [thought_id])
+        self.assertEqual(thought['items'][0]['memory_kind'], 'lumi_thought')
+        long_term = self.client.get('/api/memory-library/chatroom?kind=long_term').json()
+        self.assertNotIn(thought_id, [row['id'] for row in long_term['items']])
+        self.assertEqual(
+            400,
+            self.client.post(
+                '/api/memory-library/main',
+                json={'content': '不是主库的记忆', 'memory_kind': 'lumi_thought'},
+            ).status_code,
+        )
+
     async def test_large_library_returns_only_requested_page_without_vectors(self):
         async with self.connect() as db:
             await db.executemany('INSERT INTO memories (id,content,embedding) VALUES (?,?,?)',

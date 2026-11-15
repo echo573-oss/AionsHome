@@ -300,3 +300,59 @@ class Connor1v1IsolationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("connor-old-msg-1", group_text)
                 self.assertIn("connor-new-msg-1", group_text)
                 self.assertIn("group-msg-1", group_text)
+
+
+class RecentThoughtsInjectionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_build_context_segments_injects_recent_thoughts_as_runtime_state(self):
+        import context_builder
+        import recent_thoughts
+        from context_blocks import CTX_RUNTIME, segments_to_messages
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "thoughts.db"
+            connect = lambda: aiosqlite.connect(db_path)
+            with (
+                patch.object(recent_thoughts, "get_db", connect),
+                patch.object(recent_thoughts, "_broadcast_recent_thoughts_changed", AsyncMock()),
+                patch.object(context_builder, "build_capability_prompt_items", AsyncMock(return_value=[])),
+                patch.object(context_builder, "is_capability_enabled", return_value=False),
+                patch.object(context_builder, "get_device_context_for_prompt", return_value=""),
+                patch.object(context_builder, "build_cli_file_storage_text", return_value=""),
+                patch.object(context_builder, "load_trip_products", AsyncMock(return_value={})),
+            ):
+                await recent_thoughts.save_recent_thought(
+                    "aion", "昨晚听见风吹窗帘，想周末找时间整理那盒旧磁带。", source_action="album_browse"
+                )
+                await recent_thoughts.save_recent_thought(
+                    "connor", "昨天在相册里看见一只很像小橘的猫，下次想聊聊它。", source_action="album_browse"
+                )
+
+                segs_aion = await context_builder.build_context_segments(
+                    "用户", who="aion", excluded_capabilities={"post_sentinel"}
+                )
+                runtime_aion = [s for s in segs_aion if s.kind == CTX_RUNTIME]
+                joined_aion = "\n".join(s.body for s in runtime_aion)
+                self.assertIn("[你近期留在心里的想法]", joined_aion)
+                self.assertIn("旧磁带", joined_aion)
+                self.assertNotIn("小橘", joined_aion)
+                # 通过统一通道渲染后，以「当前状态」而非系统指令注入
+                rendered_aion = "\n".join(m["content"] for m in segments_to_messages(runtime_aion))
+                self.assertIn("当前状态", rendered_aion)
+
+                segs_connor = await context_builder.build_context_segments(
+                    "用户", who="connor", excluded_capabilities={"post_sentinel"}
+                )
+                joined_connor = "\n".join(s.body for s in segs_connor if s.kind == CTX_RUNTIME)
+                self.assertIn("小橘", joined_connor)
+                self.assertNotIn("旧磁带", joined_connor)
+
+                # 私密模式或显式排除 recent_thoughts 时不应注入
+                segs_whisper = await context_builder.build_context_segments(
+                    "用户", who="aion", whisper_mode=True, excluded_capabilities={"post_sentinel"}
+                )
+                self.assertNotIn("旧磁带", "\n".join(s.body for s in segs_whisper))
+
+                segs_excluded = await context_builder.build_context_segments(
+                    "用户", who="aion", excluded_capabilities={"post_sentinel", "recent_thoughts"}
+                )
+                self.assertNotIn("旧磁带", "\n".join(s.body for s in segs_excluded))

@@ -18,7 +18,7 @@ from autonomy_state import (
     update_actor_config,
 )
 from ws import manager
-from recent_thoughts import list_recent_thoughts, archive_recent_thought
+from recent_thoughts import list_recent_thoughts, archive_recent_thought, promote_recent_thought
 
 
 router = APIRouter(prefix="/api/idle-autonomy", tags=["idle-autonomy"])
@@ -37,6 +37,13 @@ class NicheCardUpdate(BaseModel):
 
 class RelationshipDateUpdate(BaseModel):
     started_on: date
+
+
+class RecentThoughtPromoteBody(BaseModel):
+    target: str = "memory_card"
+    content: str = ""
+    title: str = ""
+    keywords: str = ""
 
 
 def _actor(value: str) -> str:
@@ -73,6 +80,29 @@ async def dismiss_recent_thought(thought_id: str, actor: str = "aion"):
         raise HTTPException(status_code=404, detail="thought not found")
     await manager.broadcast({"type": "recent_thoughts_changed", "data": {"actor": actor}})
     return {"ok": True, "id": thought_id}
+
+
+@router.post("/recent-thoughts/{thought_id}/promote")
+async def promote_recent_thought_endpoint(
+    thought_id: str,
+    body: RecentThoughtPromoteBody,
+    actor: str = "aion",
+):
+    actor = _actor(actor)
+    target = str(body.target or "memory_card").strip().lower()
+    if target not in ("memory_card", "private_note"):
+        raise HTTPException(status_code=422, detail="invalid promote target")
+    result = await promote_recent_thought(
+        actor,
+        thought_id,
+        target=target,
+        content=body.content,
+        title=body.title,
+        keywords=body.keywords,
+    )
+    if not result:
+        raise HTTPException(status_code=404, detail="thought not found or content invalid")
+    return {"ok": True, **result}
 
 
 @router.get("/niches")

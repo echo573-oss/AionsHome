@@ -20,6 +20,10 @@ test('rooms.html, home.html, river.html, chat.html and chatroom.html wire rooms 
   const chatroomJs = fs.readFileSync(path.join(__dirname, 'static', 'chatroom.js'), 'utf8');
 
   assert.match(roomsHtml, /id="roomTabs"/);
+  assert.match(roomsHtml, /id="thoughtsActorTabs"/);
+  assert.match(roomsHtml, /data-thought-actor="connor"/);
+  assert.match(roomsHtml, /id="thoughtCardsSection"/);
+  assert.match(roomsHtml, /id="thoughtCardOverlay"/);
   assert.match(roomsHtml, /id="miniCalendarPanel"/);
   assert.match(roomsHtml, /id="composerOverlay"/);
   assert.match(roomsHtml, /id="detailOverlay"/);
@@ -60,4 +64,7 @@ test('rooms.js renders sealed, locked_invited, and frozen cards properly', () =>
   assert.match(roomsJs, /还没打开/);
   assert.match(roomsJs, /原文已固定/);
   assert.match(roomsJs, /（已编辑）/);
+  assert.match(roomsJs, /actor=connor/);
+  assert.match(roomsJs, /\/thought-cards/);
+  assert.match(roomsJs, /\/recent-thoughts\/\$\{encodeURIComponent\(thoughtId\)\}\/promote/);
 });

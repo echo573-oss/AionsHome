@@ -272,9 +272,12 @@ async def build_context_segments(
         segments.append(ContextSegment(CTX_ABILITY, format_ability_block(abilities)))
 
     if is_capability_enabled("schedule"):
-        schedules = await get_active_schedules()
-        schedule_text = build_schedule_prompt(schedules)
-        segments.append(ContextSegment(CTX_RUNTIME, f"【当前日程列表】\n{schedule_text}"))
+        try:
+            schedules = await get_active_schedules()
+            schedule_text = build_schedule_prompt(schedules)
+            segments.append(ContextSegment(CTX_RUNTIME, f"【当前日程列表】\n{schedule_text}"))
+        except (aiosqlite.Error, OSError):
+            pass
 
     if is_capability_enabled("location_context"):
         try:
@@ -290,6 +293,15 @@ async def build_context_segments(
     device_context_text = get_device_context_for_prompt()
     if device_context_text:
         segments.append(ContextSegment(CTX_RUNTIME, device_context_text))
+
+    if not whisper_mode and "recent_thoughts" not in (excluded_capabilities or set()) and who in ("aion", "connor"):
+        try:
+            from recent_thoughts import take_recent_thoughts_for_chat
+            thoughts_text = await take_recent_thoughts_for_chat(who, limit=5)
+            if thoughts_text:
+                segments.append(ContextSegment(CTX_RUNTIME, thoughts_text))
+        except (aiosqlite.Error, OSError):
+            pass
 
     cli_file_text = build_cli_file_storage_text(model_key)
     if cli_file_text:

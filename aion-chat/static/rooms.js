@@ -28,6 +28,10 @@
 
   let overviewData = null;
   let activeRoom = 'user';
+  let activeThoughtActor = 'aion';
+  let thoughtItemsByActor = { aion: [], connor: [] };
+  let thoughtCards = [];
+  let editingThoughtCardId = null;
   let activeFilter = 'all';
   let activeMonth = ''; // 空字符串表示全部月份，筛选或打开日历时用 YYYY-MM
   let activeDate = '';  // YYYY-MM-DD
@@ -152,6 +156,7 @@
     renderRoomTabs();
     renderFilters();
     loadRoomNotes({ recordVisit: true });
+    loadThoughtCards();
   }
 
   function renderFilters() {
@@ -875,37 +880,219 @@
     }
   }
 
-  // ── 近期想法抽屉（只读非隐私的岚脑海念头） ────────────────
+  // ── 近期想法抽屉（只读非隐私的岚 / Lumi 脑海念头） ────────────────
+
+  function thoughtActorLabel(actor) {
+    const fallback = actor === 'connor' ? 'Lumi' : '岚';
+    const rooms = overviewData?.rooms || [];
+    const matched = rooms.find(r => r.owner_id === actor);
+    return matched?.owner_name || fallback;
+  }
+
+  function renderRecentThoughts() {
+    const titleEl = $('thoughtsDrawerTitle');
+    if (titleEl) {
+      titleEl.textContent = `${thoughtActorLabel(activeThoughtActor)}近期留在脑海里的念头（不含私人房间内容）`;
+    }
+    document.querySelectorAll('#thoughtsActorTabs .thought-actor-btn').forEach(btn => {
+      const actor = btn.dataset.thoughtActor;
+      const count = (thoughtItemsByActor[actor] || []).length;
+      btn.classList.toggle('active', actor === activeThoughtActor);
+      btn.textContent = count ? `${thoughtActorLabel(actor)} (${count})` : thoughtActorLabel(actor);
+    });
+    const items = thoughtItemsByActor[activeThoughtActor] || [];
+    const list = $('recentThoughtsList');
+    if (!items.length) {
+      list.innerHTML = `<div style="font-size:12px;color:var(--text3);padding:6px 0;">${escHtml(thoughtActorLabel(activeThoughtActor))}现在没有特别留在心里的念头。</div>`;
+      return;
+    }
+    list.innerHTML = items.map(item => `
+      <article class="thought-item">
+        <div class="thought-meta">
+          <span>${escHtml(formatFullDateTime(item.updated_at || item.created_at))} · ${escHtml(THOUGHT_ACTIONS[item.source_action] || '自主活动')}</span>
+          <div class="thought-actions">
+            <button type="button" class="thought-action-btn" data-thought-promote="${escHtml(item.id)}" data-target="memory_card">存长期卡</button>
+            <button type="button" class="thought-action-btn" data-thought-promote="${escHtml(item.id)}" data-target="private_note">移私人页</button>
+            <button type="button" class="thought-dismiss" data-thought-id="${escHtml(item.id)}">归档</button>
+          </div>
+        </div>
+        <div>${escHtml(item.content)}</div>
+      </article>
+    `).join('');
+    list.querySelectorAll('[data-thought-promote]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const thoughtId = btn.dataset.thoughtPromote;
+        const target = btn.dataset.target || 'memory_card';
+        btn.disabled = true;
+        try {
+          await api(
+            'POST',
+            `/api/idle-autonomy/recent-thoughts/${encodeURIComponent(thoughtId)}/promote?actor=${encodeURIComponent(activeThoughtActor)}`,
+            { target },
+          );
+          await loadRecentThoughts();
+          if (target === 'memory_card') {
+            await loadThoughtCards();
+            showToast('已升格为长期想法卡并同步记忆库');
+          } else {
+            loadOverview().catch(() => {});
+            showToast('已转存为对方房间私人页（仅对方可见）');
+          }
+        } catch (err) {
+          showToast(err.message || '转移失败');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+    list.querySelectorAll('[data-thought-id]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          await api('DELETE', `/api/idle-autonomy/recent-thoughts/${encodeURIComponent(btn.dataset.thoughtId)}?actor=${encodeURIComponent(activeThoughtActor)}`);
+          await loadRecentThoughts();
+        } catch (_) { showToast('归档失败'); }
+      });
+    });
+  }
 
   async function loadRecentThoughts() {
     try {
-      const res = await api('GET', '/api/idle-autonomy/recent-thoughts?actor=aion&limit=20');
-      const items = (res.items || []).filter(item => item.status === 'active' || item.status === 'resting');
-      $('recentThoughtCount').textContent = items.length ? String(items.length) : '';
-      const list = $('recentThoughtsList');
-      if (!items.length) {
-        list.innerHTML = '<div style="font-size:12px;color:var(--text3);padding:6px 0;">现在没有特别留在心里的念头。</div>';
-        return;
-      }
-      list.innerHTML = items.map(item => `
-        <article class="thought-item">
-          <div class="thought-meta">
-            <span>${escHtml(formatFullDateTime(item.created_at))} · ${escHtml(THOUGHT_ACTIONS[item.source_action] || '自主活动')}</span>
-            <button type="button" class="thought-dismiss" data-thought-id="${escHtml(item.id)}">归档</button>
-          </div>
-          <div>${escHtml(item.content)}</div>
-        </article>
-      `).join('');
-      list.querySelectorAll('[data-thought-id]').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          try {
-            await api('DELETE', `/api/idle-autonomy/recent-thoughts/${encodeURIComponent(btn.dataset.thoughtId)}?actor=aion`);
-            await loadRecentThoughts();
-          } catch (_) { showToast('归档失败'); }
-        });
-      });
+      const [aionRes, connorRes] = await Promise.all([
+        api('GET', '/api/idle-autonomy/recent-thoughts?actor=aion&limit=20'),
+        api('GET', '/api/idle-autonomy/recent-thoughts?actor=connor&limit=20'),
+      ]);
+      const pick = res => (res.items || []).filter(item => item.status === 'active' || item.status === 'resting');
+      thoughtItemsByActor = {
+        aion: pick(aionRes),
+        connor: pick(connorRes),
+      };
+      const total = thoughtItemsByActor.aion.length + thoughtItemsByActor.connor.length;
+      $('recentThoughtCount').textContent = total ? String(total) : '';
+      renderRecentThoughts();
     } catch (_) {
       $('recentThoughtsList').innerHTML = '<div style="font-size:12px;color:var(--text3);">近期想法暂时无法读取。</div>';
+    }
+  }
+
+  // ── 长期想法映射区（AI 房间专属，直连记忆卡片库） ───────────────
+
+  function renderThoughtCards() {
+    const section = $('thoughtCardsSection');
+    if (!section) return;
+    if (activeRoom !== 'aion' && activeRoom !== 'connor') {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+    const ownerLabel = thoughtActorLabel(activeRoom);
+    $('thoughtCardsTitle').textContent = `💡 ${ownerLabel}的长期想法映射区（${thoughtCards.length}）`;
+    const list = $('thoughtCardsList');
+    if (!thoughtCards.length) {
+      list.innerHTML = `<div class="rooms-empty" style="padding:14px 10px;">${escHtml(ownerLabel)}还没有长期想法卡片。从近期想法「存长期卡」、或点右上角新增，都会直接写入对应记忆库。</div>`;
+      return;
+    }
+    list.innerHTML = thoughtCards.map(card => {
+      const ts = Number(card.updated_at || card.created_at || 0);
+      const timeText = Number.isFinite(ts) && ts > 0 ? formatFullDateTime(ts) : '';
+      const storeLabel = card.store === 'chatroom' ? 'Lumi 想法卡' : '岚的想法卡';
+      return `
+        <article class="thought-card-row">
+          <div class="thought-card-top">
+            <span>${escHtml(storeLabel)}${timeText ? ` · 更新于 ${escHtml(timeText)}` : ''}</span>
+            <div class="thought-actions">
+              <button type="button" class="thought-action-btn" data-card-edit="${escHtml(card.id)}">编辑</button>
+              <button type="button" class="thought-dismiss" data-card-archive="${escHtml(card.id)}">归档</button>
+            </div>
+          </div>
+          <div class="thought-card-body">${escHtml(card.content)}</div>
+          ${card.keywords ? `<div class="thought-card-kw">关键词：${escHtml(card.keywords)}</div>` : ''}
+        </article>
+      `;
+    }).join('');
+
+    list.querySelectorAll('[data-card-edit]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const matched = thoughtCards.find(c => String(c.id) === String(btn.dataset.cardEdit));
+        if (matched) openThoughtCardModal(matched);
+      });
+    });
+    list.querySelectorAll('[data-card-archive]').forEach(btn => {
+      btn.addEventListener('click', () => archiveThoughtCard(btn.dataset.cardArchive));
+    });
+  }
+
+  async function loadThoughtCards() {
+    const reqRoom = activeRoom;
+    if (reqRoom !== 'aion' && reqRoom !== 'connor') {
+      thoughtCards = [];
+      renderThoughtCards();
+      return;
+    }
+    try {
+      const res = await api('GET', `/api/rooms/${encodeURIComponent(reqRoom)}/thought-cards?limit=40`);
+      if (reqRoom !== activeRoom) return;
+      thoughtCards = Array.isArray(res.cards) ? res.cards : [];
+      renderThoughtCards();
+    } catch (err) {
+      if (reqRoom !== activeRoom) return;
+      $('thoughtCardsSection').hidden = false;
+      $('thoughtCardsList').innerHTML = `<div class="rooms-empty" style="padding:14px 10px;">长期想法映射区加载失败：${escHtml(err.message || '请稍后再试')}</div>`;
+    }
+  }
+
+  function openThoughtCardModal(card) {
+    if (activeRoom !== 'aion' && activeRoom !== 'connor') return;
+    editingThoughtCardId = card ? card.id : null;
+    $('thoughtCardHeading').textContent = card ? `编辑 ${thoughtActorLabel(activeRoom)}的长期想法卡` : `为 ${thoughtActorLabel(activeRoom)} 新增长期想法卡`;
+    $('thoughtCardContent').value = card?.content || '';
+    $('thoughtCardKeywords').value = card?.keywords || '';
+    $('thoughtCardOverlay').classList.add('show');
+    setTimeout(() => $('thoughtCardContent').focus(), 40);
+  }
+
+  function closeThoughtCardModal() {
+    editingThoughtCardId = null;
+    $('thoughtCardOverlay').classList.remove('show');
+  }
+
+  async function submitThoughtCard(e) {
+    e.preventDefault();
+    if (activeRoom !== 'aion' && activeRoom !== 'connor') return;
+    const content = $('thoughtCardContent').value.trim();
+    const keywords = $('thoughtCardKeywords').value.trim();
+    if (content.length < 4) {
+      showToast('长期想法内容至少需要 4 个字');
+      $('thoughtCardContent').focus();
+      return;
+    }
+    const saveBtn = $('saveThoughtCardBtn');
+    saveBtn.disabled = true;
+    try {
+      const payload = { content, keywords };
+      if (editingThoughtCardId) {
+        await api('PUT', `/api/rooms/${encodeURIComponent(activeRoom)}/thought-cards/${encodeURIComponent(editingThoughtCardId)}`, payload);
+        showToast('长期想法卡已更新并同步记忆库');
+      } else {
+        await api('POST', `/api/rooms/${encodeURIComponent(activeRoom)}/thought-cards`, payload);
+        showToast('已新增长期想法卡并同步记忆库');
+      }
+      closeThoughtCardModal();
+      await loadThoughtCards();
+    } catch (err) {
+      showToast(err.message || '保存长期想法卡失败');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  async function archiveThoughtCard(cardId) {
+    if (activeRoom !== 'aion' && activeRoom !== 'connor') return;
+    try {
+      await api('DELETE', `/api/rooms/${encodeURIComponent(activeRoom)}/thought-cards/${encodeURIComponent(cardId)}`);
+      await loadThoughtCards();
+      showToast('长期想法卡已归档（记忆库同步归档）');
+    } catch (err) {
+      showToast(err.message || '归档失败');
     }
   }
 
@@ -1002,10 +1189,19 @@
 
     $('recentThoughtsBtn').addEventListener('click', () => {
       const opening = $('thoughtsDrawer').hidden;
+      if (opening && (activeRoom === 'aion' || activeRoom === 'connor')) {
+        activeThoughtActor = activeRoom;
+      }
       $('thoughtsDrawer').hidden = !opening;
       $('recentThoughtsBtn').classList.toggle('active', opening);
       $('recentThoughtsBtn').setAttribute('aria-expanded', String(opening));
       if (opening) loadRecentThoughts();
+    });
+    document.querySelectorAll('#thoughtsActorTabs .thought-actor-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeThoughtActor = btn.dataset.thoughtActor || 'aion';
+        renderRecentThoughts();
+      });
     });
     $('closeThoughtsBtn').addEventListener('click', () => {
       $('thoughtsDrawer').hidden = true;
@@ -1013,9 +1209,18 @@
       $('recentThoughtsBtn').setAttribute('aria-expanded', 'false');
     });
 
+    $('newThoughtCardBtn').addEventListener('click', () => openThoughtCardModal(null));
+    $('closeThoughtCardBtn').addEventListener('click', closeThoughtCardModal);
+    $('cancelThoughtCardBtn').addEventListener('click', closeThoughtCardModal);
+    $('thoughtCardOverlay').addEventListener('click', e => {
+      if (e.target.id === 'thoughtCardOverlay') closeThoughtCardModal();
+    });
+    $('thoughtCardForm').addEventListener('submit', submitThoughtCard);
+
     document.addEventListener('keydown', e => {
       if (e.key !== 'Escape') return;
-      if ($('composerOverlay').classList.contains('show')) closeComposer();
+      if ($('thoughtCardOverlay').classList.contains('show')) closeThoughtCardModal();
+      else if ($('composerOverlay').classList.contains('show')) closeComposer();
       else if ($('detailOverlay').classList.contains('show')) closeDetailModal();
     });
   }
@@ -1033,12 +1238,14 @@
     await Promise.all([
       loadRoomNotes({ recordVisit: true }),
       loadRecentThoughts(),
+      loadThoughtCards(),
     ]);
 
     connectCommonWS(msg => {
       if (msg.type === 'rooms_changed') {
         loadOverview().catch(() => {});
         loadRoomNotes({ recordVisit: false });
+        loadThoughtCards();
         if (openedDetailNote && msg.data?.owner_id === openedDetailNote.owner_id) {
           api('GET', `/api/rooms/${encodeURIComponent(openedDetailNote.owner_id)}/notes/${encodeURIComponent(openedDetailNote.id)}?mark_opened=false`)
             .then(detail => {
@@ -1049,14 +1256,20 @@
             })
             .catch(() => {});
         }
-      } else if (msg.type === 'recent_thoughts_changed' && msg.data?.actor === 'aion') {
+      } else if (msg.type === 'recent_thoughts_changed' && ['aion', 'connor'].includes(msg.data?.actor)) {
         loadRecentThoughts();
+      } else if (
+        ['memory_added', 'memory_updated', 'memory_deleted', 'memory_collection_changed'].includes(msg.type)
+        && (activeRoom === 'aion' || activeRoom === 'connor')
+      ) {
+        loadThoughtCards();
       }
     }, {
       reconcile: () => {
         loadOverview().catch(() => {});
         loadRoomNotes({ recordVisit: false });
         loadRecentThoughts();
+        loadThoughtCards();
       },
     });
   }

@@ -85,7 +85,7 @@ async def _broadcast(store, event_type, item):
 
 class MemoryWrite(BaseModel):
     content: str = Field(min_length=1, max_length=30000)
-    memory_kind: Literal['daily', 'long_term', 'friend', 'lan_thought'] = 'long_term'
+    memory_kind: Literal['daily', 'long_term', 'friend', 'lan_thought', 'lumi_thought'] = 'long_term'
     keywords: str = Field(default='', max_length=2000)
     importance: float = Field(default=.5, ge=0, le=1)
     unresolved: bool = False
@@ -104,7 +104,7 @@ class MemoryWrite(BaseModel):
 @router.get('/{store}')
 async def list_library(store: Store, view: Literal['memories', 'atoms', 'unresolved'] = 'memories',
                        state: Literal['all', 'active', 'cold'] = 'all',
-                       kind: Literal['all', 'daily', 'long_term', 'friend', 'lan_thought', 'unresolved'] = 'all',
+                       kind: Literal['all', 'daily', 'long_term', 'friend', 'lan_thought', 'lumi_thought', 'unresolved'] = 'all',
                        q: str = Query('', max_length=200), start: Date | None = None,
                        end: Date | None = None, page: int = Query(1, ge=1), limit: int = Query(20, ge=1, le=100)):
     if start and end and start > end:
@@ -171,6 +171,8 @@ async def memory_detail(store: Store, mem_id: str):
 async def create_memory(store: Store, body: MemoryWrite):
     if store == 'chatroom' and body.memory_kind == 'lan_thought':
         raise HTTPException(400, '岚的想法只属于主 AI 记忆库')
+    if store == 'main' and body.memory_kind == 'lumi_thought':
+        raise HTTPException(400, 'Lumi 的想法只属于 Lumi 记忆库')
     mem_id = 'mem_' + uuid.uuid4().hex
     vec = await get_embedding(body.content)
     occurred = datetime.combine(body.date, datetime.min.time()).timestamp() if body.date else None
@@ -194,6 +196,8 @@ async def create_memory(store: Store, body: MemoryWrite):
 async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
     if store == 'chatroom' and body.memory_kind == 'lan_thought':
         raise HTTPException(400, '岚的想法只属于主 AI 记忆库')
+    if store == 'main' and body.memory_kind == 'lumi_thought':
+        raise HTTPException(400, 'Lumi 的想法只属于 Lumi 记忆库')
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         old = await _get(db, store, mem_id)

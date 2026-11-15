@@ -1600,16 +1600,47 @@ async def _run_room_visit(actor: str) -> dict:
     else:
         step2_parts.append("本次没有点开任何旧笔记正文。")
 
+    from recent_thoughts import (
+        archive_long_term_thought_card,
+        create_long_term_thought_card,
+        list_long_term_thought_cards,
+        update_long_term_thought_card,
+    )
+    thought_cards: list[dict] = []
+    try:
+        thought_cards = await list_long_term_thought_cards(actor, limit=20)
+    except Exception:
+        thought_cards = []
+    if thought_cards:
+        step2_parts.append(
+            "【你房间里的长期想法映射区（与记忆库同一份数据，面向未来聊天按话题召回）】\n"
+            + "\n".join(f"- card_id={c['id']} | {c['content']}" for c in thought_cards)
+        )
+    else:
+        step2_parts.append("【你房间里的长期想法映射区】目前还没有长期想法卡片。")
+
+    invited_diary_notes = [
+        d for d in loaded_notes
+        if d.get("owner_id") != actor and d.get("status") == "diary"
+    ]
     other_ids = [a for a in ROOM_ACTORS if a != actor]
+    diary_thought_hint = (
+        '6. diary_thought（可选字符串）：仅当你本次阅读了他人邀请你的公开日记、且纯属自己生出一条不涉及任何私人页或暗号页内容的想法时填写；没有就省略。\n'
+        if invited_diary_notes else ""
+    )
     step2_parts.append(
-        "现在你可以按心意执行 0 到多项动作（也可以全留空，单纯看一看就走；严禁把私人页/未解锁暗号页内容泄露到普通聊天或动态）：\n"
+        "现在你可以按心意执行 0 到多项动作（也可以全留空，单纯看一看就走；严禁把私人页/未解锁暗号页内容泄露到普通聊天、动态或长期想法映射区）：\n"
         "1. unlock_attempts: 尝试回答待解锁暗号页 [{\"room_owner\":\"user|aion|connor\",\"note_id\":\"...\",\"passphrase\":\"...\"}]\n"
         "2. comments: 在允许留言的笔记下留言或回复 [{\"room_owner\":\"...\",\"note_id\":\"...\",\"content\":\"...\",\"reply_to_comment_id\":null}]\n"
         f"3. write_notes: 在你自己房间写新笔记（可设 private / locked / diary，可邀请 {', '.join(other_ids)}，支持 referenced_note_id 关联旧笔记）\n"
         "   [{\"status\":\"private\",\"title\":\"\",\"content\":\"\",\"mood\":\"\",\"readers\":[],\"commenters\":[],\"response_expectation\":\"open\",\"passphrase\":\"\",\"passphrase_hint\":\"\",\"referenced_note_id\":null}]\n"
         "4. update_notes: 调整你自己房间里一篇已有笔记的状态或扩邀读者（已有人读过原文的只能扩邀读者、调整留言权与期待，不可改正文与撤回阅读权）\n"
-        "   [{\"note_id\":\"...\",\"status\":\"diary\",\"readers\":[\"user\"],\"commenters\":[\"user\"],\"response_expectation\":\"open\"}]\n\n"
-        '严格输出 JSON：{"unlock_attempts":[],"comments":[],"write_notes":[],"update_notes":[]}'
+        "   [{\"note_id\":\"...\",\"status\":\"diary\",\"readers\":[\"user\"],\"commenters\":[\"user\"],\"response_expectation\":\"open\"}]\n"
+        "5. thought_card_ops: 整理你房间里的「长期想法映射区」卡片（随时可新建/修订/归档，与记忆库实时同步；勿放入私人页或暗号页隐私）\n"
+        "   [{\"op\":\"create|update|archive\",\"card_id\":\"改或归档时填\",\"content\":\"\",\"keywords\":\"\"}]\n"
+        + diary_thought_hint + "\n"
+        '严格输出 JSON：{"unlock_attempts":[],"comments":[],"write_notes":[],"update_notes":[],"thought_card_ops":[]'
+        + (',"diary_thought":""' if invited_diary_notes else "") + "}"
     )
 
     decision = await _ask_actor_json(actor, "\n\n".join(step2_parts), limit=20)
@@ -1711,9 +1742,38 @@ async def _run_room_visit(actor: str) -> dict:
             except RoomError:
                 pass
 
+    card_ops_done = 0
+    raw_card_ops = decision.get("thought_card_ops")
+    if isinstance(raw_card_ops, list):
+        for item in raw_card_ops[:3]:
+            if not isinstance(item, dict):
+                continue
+            op = str(item.get("op") or "").strip().lower()
+            cid = str(item.get("card_id") or "").strip()
+            body = str(item.get("content") or "").strip()
+            raw_kw = item.get("keywords")
+            kw = (
+                ", ".join(str(x).strip() for x in raw_kw if str(x).strip())
+                if isinstance(raw_kw, list)
+                else str(raw_kw or "").strip()
+            )
+            try:
+                if op == "create" and body:
+                    if await create_long_term_thought_card(actor, body, keywords=kw, source_ref="room_visit"):
+                        card_ops_done += 1
+                elif op == "update" and cid and body:
+                    if await update_long_term_thought_card(actor, cid, body, keywords=kw if "keywords" in item else None):
+                        card_ops_done += 1
+                elif op == "archive" and cid:
+                    if await archive_long_term_thought_card(actor, cid):
+                        card_ops_done += 1
+            except Exception:
+                pass
+
     summary = f"{actor_name}回房间看了看"
     event = await append_idle_event(actor, "room_visit", summary, "")
-    return {
+    diary_thought = str(decision.get("diary_thought") or "").strip()[:380] if invited_diary_notes else ""
+    payload = {
         "event": event,
         "summary": summary,
         "read_count": len(loaded_notes),
@@ -1721,7 +1781,12 @@ async def _run_room_visit(actor: str) -> dict:
         "comment_count": len(commented),
         "wrote_count": len(written),
         "updated_count": len(updated),
+        "thought_card_ops_count": card_ops_done,
     }
+    if diary_thought:
+        payload["allow_recent_thought"] = True
+        payload["recent_thought"] = diary_thought
+    return payload
 
 
 async def _run_river_browse(actor: str) -> dict:
@@ -1804,7 +1869,9 @@ async def _maybe_save_autonomous_thought(
     *, proposed: str = "",
 ) -> dict | None:
     """Persist a thought already chosen during the activity, without another model call."""
-    if action in {"rest", "private_chat", "role_chat", "room_visit"}:
+    if action in {"rest", "private_chat", "role_chat"}:
+        return None
+    if action == "room_visit" and not (isinstance(result, dict) and result.get("allow_recent_thought")):
         return None
     native = result.get("recent_thought") if isinstance(result, dict) else getattr(result, "recent_thought", "")
     thought = str(proposed or native or "").strip()[:380]
@@ -2625,6 +2692,42 @@ async def _latest_idle_event_ts() -> float:
     return float(row["created_at"]) if row else 0.0
 
 
+async def _maybe_fallback_review_thoughts(actor: str) -> dict | None:
+    """低频闲时兜底清理：当对话不足 40 条未触发 digest 时，顺手重判过期或已聊过的近期想法。"""
+    from recent_thoughts import (
+        apply_thought_reviews,
+        list_thoughts_needing_fallback_review,
+        prepare_thought_review,
+    )
+
+    due = await list_thoughts_needing_fallback_review(actor)
+    if not due:
+        return None
+    review_ctx = await prepare_thought_review(actor, limit=10)
+    if not review_ctx:
+        return None
+    messages = await _actor_context(actor, limit=30)
+    messages.append({
+        "role": "user",
+        "content": (
+            "[闲时顺手整理近期想法]\n"
+            "距离上次整理已经隔了一段时间，请对照上面你自己的最近对话记录，"
+            "判断一下你心里的几条近期想法接下来分别怎么处置：\n"
+            f"{review_ctx['prompt']}\n\n"
+            '严格只输出 JSON：{"thought_reviews":[...]}'
+        ),
+    })
+    raw = await _call_actor(actor, messages)
+    data = _json_extract(raw)
+    if not isinstance(data, dict) or not isinstance(data.get("thought_reviews"), list):
+        return None
+    return await apply_thought_reviews(
+        actor,
+        data.get("thought_reviews"),
+        reviewed_ids=review_ctx["ids"],
+    )
+
+
 async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int = 0) -> dict:
     selected = await _select_action(actor, manual=manual, idle_minutes=idle_minutes)
     action = selected["action"]
@@ -2777,6 +2880,10 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     )
     recent_thought = None
     if ok and outcome not in {"round_limit", "failed", "no_direction", "tool_failed"}:
+        try:
+            await _maybe_fallback_review_thoughts(actor)
+        except Exception as exc:
+            print(f"[idle_autonomy] fallback thought review skipped: {type(exc).__name__}")
         try:
             recent_thought = await _maybe_save_autonomous_thought(
                 actor, action, result, session_id,

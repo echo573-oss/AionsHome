@@ -1747,10 +1747,15 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
         )
 
         # 用核心模型调用
+        thought_review_ctx = None
         try:
             profile_context = await prepare_profile_digest(group, ai_name, user_name)
             if profile_context:
                 prompt += profile_context['prompt']
+            from recent_thoughts import prepare_thought_review
+            thought_review_ctx = await prepare_thought_review("aion")
+            if thought_review_ctx:
+                prompt += "\n" + thought_review_ctx["prompt"]
             ai_messages = [{"role": "user", "content": prompt}]
             raw_text = await simple_ai_call(ai_messages, model_key, trace_label="memory_digest_summary")
         except Exception as e:
@@ -1859,6 +1864,16 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
                 print(f"[digest] 锚点保存失败，保留待重试: {type(e).__name__}: {e}")
                 digest_incomplete = True
                 break
+            if thought_review_ctx and isinstance(result.get("thought_reviews"), list):
+                try:
+                    from recent_thoughts import apply_thought_reviews
+                    await apply_thought_reviews(
+                        "aion",
+                        result.get("thought_reviews"),
+                        reviewed_ids=thought_review_ctx["ids"],
+                    )
+                except Exception as exc:
+                    print(f"[digest] 近期想法重判跳过: {type(exc).__name__}")
         else:
             print(f"[digest] 组 {group_start} ~ {group_end} 无可写入原子记忆")
             digest_incomplete = True

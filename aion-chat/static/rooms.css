@@ -546,9 +546,38 @@ body[data-theme="light"] .rooms-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   font-size: 12px;
   color: var(--text2);
   margin-bottom: 8px;
+}
+.thoughts-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.thoughts-actor-tabs {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+.thought-actor-btn {
+  border: none;
+  background: transparent;
+  color: var(--text2);
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.thought-actor-btn.active {
+  background: var(--accent);
+  color: #fff;
 }
 .thought-item {
   border-top: 1px solid var(--border);
@@ -564,6 +593,13 @@ body[data-theme="light"] .rooms-topbar {
   color: var(--text3);
   margin-bottom: 4px;
 }
+.thought-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.thought-action-btn,
 .thought-dismiss {
   border: 1px solid var(--border);
   background: var(--surface2);
@@ -572,6 +608,81 @@ body[data-theme="light"] .rooms-topbar {
   padding: 2px 7px;
   font-size: 11px;
   cursor: pointer;
+}
+.thought-action-btn:hover,
+.thought-dismiss:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+/* ── 长期想法映射区（AI 房间专属，直连记忆卡片库） ── */
+.thought-cards-section {
+  margin-top: 22px;
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.thought-cards-section[hidden] { display: none; }
+.thought-cards-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.thought-cards-title {
+  margin: 0;
+  font-size: 15px;
+  color: var(--text);
+}
+.thought-cards-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text3);
+  line-height: 1.5;
+}
+.thought-cards-add-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+.thought-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.thought-card-row {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.thought-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text3);
+  flex-wrap: wrap;
+}
+.thought-card-body {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.thought-card-kw {
+  font-size: 11px;
+  color: var(--text2);
 }
 
 /* ── 弹窗蒙层与详情 / 编辑器 / 留言板 ── */

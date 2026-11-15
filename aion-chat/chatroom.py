@@ -507,7 +507,7 @@ async def recall_chatroom_memories(
 ) -> list[dict]:
     """从 Connor 记忆库召回相关摘要记忆（所有聊天窗口共享）。"""
     select_cols = (
-        "id, room_id, scope, scope AS type, content, keywords, importance, "
+        "id, room_id, scope, scope AS type, memory_kind, content, keywords, importance, "
         "embedding, source_start_ts, source_end_ts, created_at, unresolved, source_msg_id, evidence_summary"
     )
     clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
@@ -681,8 +681,9 @@ async def build_surfacing_chatroom_memories(
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
-                "SELECT id, content, scope AS type, created_at, source_start_ts, source_end_ts, evidence_summary FROM chatroom_memories "
+                "SELECT id, content, scope AS type, memory_kind, created_at, source_start_ts, source_end_ts, evidence_summary FROM chatroom_memories "
                 "WHERE scope = ? AND COALESCE(archive_state,'active')='active' "
+                "AND COALESCE(memory_kind,'long_term')!='lumi_thought' "
                 "AND COALESCE(source_end_ts, source_start_ts, created_at) > ? "
                 "ORDER BY COALESCE(source_end_ts, source_start_ts, created_at) DESC LIMIT ?",
                 ("connor", three_days_ago, max_total * 2)
@@ -827,7 +828,7 @@ async def save_chatroom_memory(
     emb_blob = _pack_embedding(emb) if emb else None
     mem_id = f"crm_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
     now = float(created_at) if created_at else time.time()
-    kind = memory_kind if memory_kind in ('daily','friend') else 'long_term'
+    kind = memory_kind if memory_kind in ('daily', 'friend', 'lumi_thought') else 'long_term'
     async with get_db() as db:
         await db.execute(
             "INSERT INTO chatroom_memories "
@@ -988,10 +989,15 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
             companion_name=connor_name,
         )
 
+        thought_review_ctx = None
         try:
             profile_context = await prepare_profile_digest(group, connor_name, user_name)
             if profile_context:
                 prompt_text += profile_context['prompt']
+            from recent_thoughts import prepare_thought_review
+            thought_review_ctx = await prepare_thought_review("connor")
+            if thought_review_ctx:
+                prompt_text += "\n" + thought_review_ctx["prompt"]
             full_text = await simple_connor_cli_call(
                 prompt_text,
                 model_key,
@@ -1079,6 +1085,16 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 print(f"[chatroom_digest] 锚点保存失败，保留待重试: {type(e).__name__}: {e}")
                 digest_incomplete = True
                 break
+            if thought_review_ctx and isinstance(result.get("thought_reviews"), list):
+                try:
+                    from recent_thoughts import apply_thought_reviews
+                    await apply_thought_reviews(
+                        "connor",
+                        result.get("thought_reviews"),
+                        reviewed_ids=thought_review_ctx["ids"],
+                    )
+                except Exception as exc:
+                    print(f"[chatroom_digest] 近期想法重判跳过: {type(exc).__name__}")
         else:
             print(f"[chatroom_digest] 组 {group_start} ~ {group_end} 无可写入原子记忆")
             digest_incomplete = True

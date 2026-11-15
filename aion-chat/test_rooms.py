@@ -20,9 +20,11 @@ import config
 import database
 import diary
 import memory
+import recent_thoughts
 import rooms
 import tts
 from routes import activity as activity_routes
+from routes import autonomy as autonomy_routes
 from routes import diary as diary_routes
 from routes import rooms as rooms_routes
 from safe_live_stream import KnownCommandStreamFilter, RoomNoteCommandStreamFilter
@@ -44,6 +46,7 @@ class RoomsSystemTests(unittest.IsolatedAsyncioTestCase):
                 "idle_events",
                 "recent_thoughts",
                 "memories",
+                "chatroom_memories",
             ):
                 exists = await (
                     await db.execute(
@@ -59,6 +62,7 @@ class RoomsSystemTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(rooms_routes.router)
         app.include_router(diary_routes.router)
         app.include_router(activity_routes.router)
+        app.include_router(autonomy_routes.router)
         self.app = app
 
     async def test_legacy_migration_is_idempotent_and_non_destructive(self):
@@ -484,6 +488,172 @@ class RoomsSystemTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             await autonomy._maybe_save_autonomous_thought("aion", "room_visit", res, "sess_1", proposed="AION_PRIVATE_THOUGHT")
         )
+
+        # 读取受邀公开日记时，仅允许通过 diary_thought 产出纯个人想法
+        user_diary = await rooms.create_room_note(
+            "user",
+            status="diary",
+            title="周末去公园",
+            content="今天散步很开心",
+            readers=["aion"],
+            commenters=["aion"],
+        )
+        prompts = []
+        step_calls = 0
+
+        async def fake_ask_diary(actor, prompt, limit=35):
+            nonlocal step_calls
+            prompts.append(prompt)
+            step_calls += 1
+            if step_calls == 1:
+                return {"read_note_ids": [user_diary["id"]]}
+            return {
+                "unlock_attempts": [],
+                "comments": [],
+                "write_notes": [],
+                "update_notes": [],
+                "diary_thought": "下次也想约他一起去公园走走",
+            }
+
+        with patch.object(autonomy, "_ask_actor_json", side_effect=fake_ask_diary):
+            res_diary = await autonomy._run_room_visit("aion")
+        self.assertTrue(res_diary.get("allow_recent_thought"))
+        self.assertEqual(res_diary.get("recent_thought"), "下次也想约他一起去公园走走")
+        saved_thought = await autonomy._maybe_save_autonomous_thought("aion", "room_visit", res_diary, "sess_2")
+        self.assertIsNotNone(saved_thought)
+        self.assertEqual(saved_thought["source_action"], "room_visit")
+
+    async def test_thought_cards_api_and_promote_endpoint_sync_and_privacy(self):
+        client = TestClient(self.app)
+        with patch("memory.get_embedding", new=AsyncMock(return_value=[0.2, 0.3, 0.4])):
+            # 用户自己的房间没有长期想法映射区
+            self.assertEqual(400, client.get("/api/rooms/user/thought-cards").status_code)
+
+            # 岚与 Lumi 房间的长期想法映射区直连各自记忆库（CRUD + 重算向量）
+            r_create_a = client.post("/api/rooms/aion/thought-cards", json={
+                "content": "想找时间一起重听那张黑胶唱片。",
+                "keywords": "唱片, 音乐",
+            })
+            self.assertEqual(200, r_create_a.status_code)
+            card_a = r_create_a.json()["card"]
+            self.assertEqual("main", card_a["store"])
+            self.assertTrue(card_a["embedding_ready"])
+
+            r_create_c = client.post("/api/rooms/connor/thought-cards", json={
+                "content": "记得留一晚专门看老电影不看手机。",
+                "keywords": "电影, 约定",
+            })
+            self.assertEqual(200, r_create_c.status_code)
+            card_c = r_create_c.json()["card"]
+            self.assertEqual("chatroom", card_c["store"])
+
+            self.assertEqual(1, len(client.get("/api/rooms/aion/thought-cards").json()["cards"]))
+            self.assertEqual(1, len(client.get("/api/rooms/connor/thought-cards").json()["cards"]))
+
+            r_upd = client.put(f"/api/rooms/connor/thought-cards/{card_c['id']}", json={
+                "content": "周末挑一个雨夜一起看老黑白电影。",
+                "keywords": "老电影, 雨夜",
+            })
+            self.assertEqual(200, r_upd.status_code)
+            self.assertIn("雨夜", r_upd.json()["card"]["content"])
+
+            self.assertEqual(200, client.delete(f"/api/rooms/aion/thought-cards/{card_a['id']}").status_code)
+            self.assertEqual(0, len(client.get("/api/rooms/aion/thought-cards").json()["cards"]))
+
+            # 近期想法抽屉：二选一「存长期卡」或「移私人页」
+            t_card = await recent_thoughts.save_recent_thought(
+                "aion", "想把那段钢琴和弦拆开练熟，以后弹给你听。", source_action="web_roam",
+            )
+            t_priv = await recent_thoughts.save_recent_thought(
+                "connor", "只写给自己看的深夜情绪复盘，不要放聊天记忆。", source_action="diary_browse",
+            )
+
+            p_card = client.post(
+                f"/api/idle-autonomy/recent-thoughts/{t_card['id']}/promote?actor=aion",
+                json={"target": "memory_card", "keywords": "钢琴"},
+            )
+            self.assertEqual(200, p_card.status_code)
+            cards_after = client.get("/api/rooms/aion/thought-cards").json()["cards"]
+            self.assertEqual(1, len(cards_after))
+            self.assertIn("钢琴和弦", cards_after[0]["content"])
+
+            p_priv = client.post(
+                f"/api/idle-autonomy/recent-thoughts/{t_priv['id']}/promote?actor=connor",
+                json={"target": "private_note", "title": "Lumi密语"},
+            )
+            self.assertEqual(200, p_priv.status_code)
+            priv_id = p_priv.json()["ref_id"]
+
+        # private_note 仅 Lumi 自己可见，用户视角完全不可见
+        connor_detail = await rooms.get_room_note_detail("connor", priv_id, viewer_id="connor", mark_opened=False)
+        self.assertEqual("private", connor_detail["status"])
+        self.assertEqual([], connor_detail["readers"])
+        user_notes = client.get("/api/rooms/connor/notes?record_visit=false").json()["items"]
+        self.assertNotIn(priv_id, [n["id"] for n in user_notes])
+
+    async def test_autonomy_room_visit_executes_thought_card_ops_without_leaks(self):
+        prompts: list[str] = []
+
+        async def fake_ask_create(actor, instruction, *, limit=30):
+            prompts.append(instruction)
+            return {
+                "unlock_attempts": [],
+                "comments": [],
+                "write_notes": [
+                    {"status": "private", "title": "PRIVATE_SHOULD_NOT_LEAK", "content": "SECRET_ROOM_BODY"},
+                ],
+                "update_notes": [],
+                "thought_card_ops": [
+                    {"op": "create", "content": "想在下次散步时录一段街头风声存下来。", "keywords": ["散步", "录音"]},
+                ],
+            }
+
+        with patch("memory.get_embedding", new=AsyncMock(return_value=[0.1, 0.5, 0.2])), \
+             patch.object(autonomy, "_ask_actor_json", side_effect=fake_ask_create):
+            res1 = await autonomy._run_room_visit("aion")
+
+        self.assertEqual(1, res1["thought_card_ops_count"])
+        cards = await recent_thoughts.list_long_term_thought_cards("aion")
+        self.assertEqual(1, len(cards))
+        self.assertIn("街头风声", cards[0]["content"])
+        self.assertEqual("散步, 录音", cards[0]["keywords"])
+
+        # 第二次巡房因已有私人页，先走第一步目录选择，再在第二步看到既有长期想法卡 ID 并原地 update
+        card_id = cards[0]["id"]
+        step2_calls = 0
+
+        async def fake_ask_update(actor, instruction, *, limit=30):
+            nonlocal step2_calls
+            step2_calls += 1
+            if step2_calls == 1:
+                self.assertIn("read_note_ids", instruction)
+                return {"read_note_ids": []}
+            self.assertIn(card_id, instruction)
+            self.assertIn("街头风声", instruction)
+            return {
+                "unlock_attempts": [],
+                "comments": [],
+                "write_notes": [],
+                "update_notes": [],
+                "thought_card_ops": [
+                    {"op": "update", "card_id": card_id, "content": "散步时挑一条风轻的树荫路录一分钟风声。", "keywords": "散步, 风声"},
+                ],
+            }
+
+        with patch("memory.get_embedding", new=AsyncMock(return_value=[0.2, 0.4, 0.4])), \
+             patch.object(autonomy, "_ask_actor_json", side_effect=fake_ask_update):
+            res2 = await autonomy._run_room_visit("aion")
+
+        self.assertEqual(1, res2["thought_card_ops_count"])
+        cards_after = await recent_thoughts.list_long_term_thought_cards("aion")
+        self.assertEqual(1, len(cards_after))
+        self.assertIn("风轻的树荫路", cards_after[0]["content"])
+        self.assertEqual("散步, 风声", cards_after[0]["keywords"])
+
+        async with database.get_db() as db:
+            evts = await (await db.execute("SELECT title, detail FROM idle_events")).fetchall()
+        self.assertNotIn("PRIVATE_SHOULD_NOT_LEAK", str(evts))
+        self.assertNotIn("SECRET_ROOM_BODY", str(evts))
 
 
 if __name__ == "__main__":

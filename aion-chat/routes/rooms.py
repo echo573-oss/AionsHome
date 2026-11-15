@@ -62,6 +62,18 @@ class CommentEditBody(BaseModel):
     content: str
 
 
+class ThoughtCardBody(BaseModel):
+    content: str
+    keywords: str = ""
+
+
+def _thought_card_actor(room_owner: str) -> str:
+    owner = str(room_owner or "").strip().lower()
+    if owner not in ("aion", "connor"):
+        raise rooms.RoomError("只有岚和 Lumi 的房间有长期想法映射区", 400)
+    return owner
+
+
 def _err(exc: rooms.RoomError) -> JSONResponse:
     return JSONResponse({"error": exc.message}, status_code=exc.status_code)
 
@@ -325,3 +337,58 @@ async def room_note_tts_audio(room_owner: str, note_id: str):
     if not safe_id or not audio_path or not audio_path.exists():
         return Response(status_code=404)
     return FileResponse(audio_path, media_type="audio/mpeg", filename=f"{safe_id}.mp3")
+
+
+@router.get("/{room_owner}/thought-cards")
+async def list_room_thought_cards(room_owner: str, limit: int = Query(40, ge=1, le=100)):
+    """读取房间内「长期想法映射区」（与记忆库 lan_thought / lumi_thought 同源）。"""
+    try:
+        actor = _thought_card_actor(room_owner)
+    except rooms.RoomError as exc:
+        return _err(exc)
+    from recent_thoughts import list_long_term_thought_cards
+    cards = await list_long_term_thought_cards(actor, limit=limit)
+    return {"actor": actor, "cards": cards}
+
+
+@router.post("/{room_owner}/thought-cards")
+async def create_room_thought_card(room_owner: str, body: ThoughtCardBody):
+    """在房间「长期想法映射区」新建一条长期想法卡并写入记忆库。"""
+    try:
+        actor = _thought_card_actor(room_owner)
+    except rooms.RoomError as exc:
+        return _err(exc)
+    from recent_thoughts import create_long_term_thought_card
+    card = await create_long_term_thought_card(actor, body.content, keywords=body.keywords)
+    if not card:
+        return JSONResponse({"error": "想法内容至少需要 4 个字"}, status_code=422)
+    return {"ok": True, "card": card}
+
+
+@router.put("/{room_owner}/thought-cards/{card_id}")
+async def update_room_thought_card(room_owner: str, card_id: str, body: ThoughtCardBody):
+    """原地修改房间「长期想法映射区」卡片，直接同步记忆库并重算向量。"""
+    try:
+        actor = _thought_card_actor(room_owner)
+    except rooms.RoomError as exc:
+        return _err(exc)
+    if len(str(body.content or "").strip()) < 4:
+        return JSONResponse({"error": "想法内容至少需要 4 个字"}, status_code=422)
+    from recent_thoughts import update_long_term_thought_card
+    card = await update_long_term_thought_card(actor, card_id, body.content, keywords=body.keywords)
+    if not card:
+        return JSONResponse({"error": "长期想法卡片不存在"}, status_code=404)
+    return {"ok": True, "card": card}
+
+
+@router.delete("/{room_owner}/thought-cards/{card_id}")
+async def delete_room_thought_card(room_owner: str, card_id: str):
+    """归档房间「长期想法映射区」卡片（与记忆库同步归档）。"""
+    try:
+        actor = _thought_card_actor(room_owner)
+    except rooms.RoomError as exc:
+        return _err(exc)
+    from recent_thoughts import archive_long_term_thought_card
+    if not await archive_long_term_thought_card(actor, card_id):
+        return JSONResponse({"error": "长期想法卡片不存在"}, status_code=404)
+    return {"ok": True, "id": card_id}
