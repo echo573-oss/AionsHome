@@ -6,7 +6,7 @@ import re
 import shutil
 import time
 
-from config import EXPRESSIVE_VOICE_DIR, TTS_CACHE_DIR, get_key
+from config import EXPRESSIVE_VOICE_DIR, SETTINGS, TTS_CACHE_DIR, get_key
 from expressive_voice_markup import BRACKETS, VOICE_SPAN, strip_voice_blocks
 from database import get_db
 from generation_control import current_generation, spawn_generation_task
@@ -14,6 +14,47 @@ import elevenlabs_tts
 
 log = logging.getLogger(__name__)
 _tasks = {}
+
+PROVIDER_ELEVENLABS = "elevenlabs"
+PROVIDER_MINIMAX = "minimax"
+PROVIDERS = (PROVIDER_ELEVENLABS, PROVIDER_MINIMAX)
+
+# ElevenLabs 的行内表演指导（方括号）→ MiniMax 官方语气词标签（圆括号）。
+# MiniMax 只认圆括号，方括号内容会被当正文念出来，所以必须翻译或丢弃。
+_MINIMAX_TAG_MAP = {
+    "breath": "breath", "breathy": "breath", "breathing": "breath",
+    "chuckle": "chuckle", "chuckles": "chuckle", "chuckling": "chuckle",
+    "laugh": "laughs", "laughs": "laughs", "laughing": "laughs",
+    "sigh": "sighs", "sighs": "sighs", "sighing": "sighs",
+    "cough": "coughs", "coughs": "coughs", "coughing": "coughs",
+    "gasp": "gasps", "gasps": "gasps", "gasping": "gasps",
+    "groan": "groans", "groans": "groans", "groaning": "groans",
+    "pant": "pant", "pants": "pant", "panting": "pant",
+    "inhale": "inhale", "inhales": "inhale",
+    "exhale": "exhale", "exhales": "exhale",
+    "sniff": "sniffs", "sniffs": "sniffs",
+    "snort": "snorts", "snorts": "snorts",
+    "burp": "burps", "burps": "burps",
+    "hum": "humming", "humming": "humming",
+    "hiss": "hissing", "hissing": "hissing",
+    "emm": "emm", "mm": "emm",
+    "sneeze": "sneezes", "sneezes": "sneezes",
+    "clear-throat": "clear-throat", "clearthroat": "clear-throat",
+    "lip-smacking": "lip-smacking", "lipsmacking": "lip-smacking",
+}
+# 只能整体表达的语气，转成 MiniMax 的整体情绪。
+_MINIMAX_EMOTION_MAP = {
+    "whisper": "whisper", "whispers": "whisper", "whispering": "whisper",
+    "happy": "happy", "excited": "happy", "cheerful": "happy",
+    "sad": "sad", "sorrow": "sad",
+    "angry": "angry", "rage": "angry",
+    "fearful": "fearful", "scared": "fearful",
+    "disgusted": "disgusted",
+    "surprised": "surprised",
+    "calm": "calm", "neutral": "calm",
+}
+# MiniMax 的语气词标签只在 speech-2.8 系列生效，旧模型只能整体情绪。
+_MINIMAX_TAG_MODELS = {"speech-2.8-hd", "speech-2.8-turbo"}
 
 
 def archive_legacy_audio():
@@ -41,6 +82,56 @@ PROMPT = (
 def enabled():
     from capabilities import is_capability_enabled
     return is_capability_enabled('expressive_voice')
+
+
+def provider() -> str:
+    """主动语音使用的线路：elevenlabs（默认）或 minimax。"""
+    value = str(SETTINGS.get('expressive_voice_provider') or '').strip().lower()
+    return value if value in PROVIDERS else PROVIDER_ELEVENLABS
+
+
+def voice_for(sender: str) -> str:
+    """当前线路下这个角色使用的音色 ID。"""
+    if provider() == PROVIDER_MINIMAX:
+        return str(SETTINGS.get(f"minimax_{sender}_voice_id") or "").strip()
+    return elevenlabs_tts.voice_for(sender)
+
+
+def ready(sender: str) -> bool:
+    if provider() == PROVIDER_MINIMAX:
+        return bool(get_key('minimax')) and bool(voice_for(sender))
+    return bool(get_key('elevenlabs')) and bool(voice_for(sender))
+
+
+def missing_hint() -> str:
+    if provider() == PROVIDER_MINIMAX:
+        return '主动语音未开启，或尚未配置该角色的 MiniMax 音色'
+    return '主动语音未开启，或尚未配置该角色的 ElevenLabs 音色'
+
+
+def translate_minimax_directives(text: str, *, model: str = "") -> tuple[str, str | None]:
+    """把方括号表演指导翻译成 MiniMax 语气词标签。
+
+    - 能对应官方语气词的转成圆括号标签；
+    - 只能整体表达的（whisper 之类）转成整体情绪；
+    - 认不出来的直接丢弃，避免把英文单词念出来；
+    - 非 speech-2.8 模型不支持语气词标签，指导一律丢弃。
+    """
+    emotion = None
+    supports_tags = (model or "") in _MINIMAX_TAG_MODELS
+
+    def _replace(match):
+        nonlocal emotion
+        key = re.sub(r"[\s_]+", "-", match.group(1).strip().lower())
+        tag = _MINIMAX_TAG_MAP.get(key)
+        if tag and supports_tags:
+            return f"({tag})"
+        mapped = _MINIMAX_EMOTION_MAP.get(key)
+        if mapped and emotion is None:
+            emotion = mapped
+        return ""
+
+    return re.sub(r"\[([^\[\]]{1,40})\]", _replace, text).strip(), emotion
 
 
 def extract(text):
@@ -122,12 +213,12 @@ async def prepare_message(event):
             return
         if clips:
             clip = clips[0]
-            ready = enabled() and bool(get_key('elevenlabs')) and bool(elevenlabs_tts.voice_for(sender))
-            status = 'pending' if ready else 'unavailable'
+            is_ready = enabled() and ready(sender)
+            status = 'pending' if is_ready else 'unavailable'
             if clip.get('error'):
                 status = 'failed'
             attachments.append({'type': 'expressive_voice', 'msg_id': data['id'], 'status': status,
-                'error': '' if ready else '主动语音未开启，或尚未配置该角色的 ElevenLabs 音色', **clip})
+                'error': '' if is_ready else missing_hint(), **clip})
         data['content'], data['attachments'] = clean, attachments
         await db.execute(f'UPDATE {table} SET content=?, attachments=? WHERE id=?',
                          (clean, json.dumps(attachments, ensure_ascii=False), data['id']))
@@ -175,9 +266,21 @@ async def _produce(identity, data, manager, autoplay):
         # A pending attachment created before the upgrade only has plain speech.
         directed = clip.get('synthesis_text') or clip['text']
         clip['synthesis_text'] = directed
-        clip['voice_id'] = elevenlabs_tts.voice_for(sender)
-        clip['tts_model'] = elevenlabs_tts.SETTINGS.get('elevenlabs_tts_model') or 'eleven_v4'
-        audio = await elevenlabs_tts.request_audio(directed, clip['voice_id'])
+        if provider() == PROVIDER_MINIMAX:
+            from tts import _request_minimax_tts_audio, minimax_tts_model
+            model = minimax_tts_model()
+            script, emotion = translate_minimax_directives(directed, model=model)
+            clip['voice_id'] = voice_for(sender)
+            clip['tts_model'] = model
+            clip['tts_provider'] = PROVIDER_MINIMAX
+            audio = await _request_minimax_tts_audio(script, clip['voice_id'], emotion=emotion)
+            if not audio:
+                raise ValueError('MiniMax 语音合成失败，请检查 Key、音色与额度')
+        else:
+            clip['voice_id'] = elevenlabs_tts.voice_for(sender)
+            clip['tts_model'] = elevenlabs_tts.SETTINGS.get('elevenlabs_tts_model') or 'eleven_v4'
+            clip['tts_provider'] = PROVIDER_ELEVENLABS
+            audio = await elevenlabs_tts.request_audio(directed, clip['voice_id'])
         safe_id = re.sub(r'[^A-Za-z0-9_-]', '', msg_id) + '_expressive'
         scope = current_generation()
         if scope:

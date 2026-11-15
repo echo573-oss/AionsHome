@@ -55,6 +55,16 @@ MINIMAX_TTS_MODELS = {
     "speech-2.6-hd",
     "speech-2.6-turbo",
 }
+# 官方 emotion 取值；不在表里的值会被忽略，不影响合成。
+MINIMAX_EMOTIONS = {
+    "happy", "sad", "angry", "fearful", "disgusted", "surprised", "calm", "fluent", "whisper",
+}
+
+
+def minimax_tts_model() -> str:
+    """当前配置的 MiniMax 语音模型；非法值回落到 speech-2.8-hd。"""
+    model = str(SETTINGS.get("minimax_tts_model") or "speech-2.8-hd").strip()
+    return model if model in MINIMAX_TTS_MODELS else "speech-2.8-hd"
 MINIMAX_VOICES_URL = "https://api.minimax.cn/v1/get_voice"
 # 官方预置音色清单变化很慢，缓存一小时，避免每次打开设置页都打接口。
 MINIMAX_SYSTEM_VOICES_TTL = 3600
@@ -361,7 +371,8 @@ async def _request_tts_audio(text: str, voice: str, *, seq: int | None = None) -
     return None
 
 
-async def _request_minimax_tts_audio(text: str, voice_id: str, *, seq: int | None = None) -> bytes | None:
+async def _request_minimax_tts_audio(text: str, voice_id: str, *, seq: int | None = None,
+                                     emotion: str | None = None) -> bytes | None:
     """Synthesize one MP3 segment through the independent MiniMax pipeline."""
     key = get_key("minimax")
     if not key:
@@ -371,19 +382,20 @@ async def _request_minimax_tts_audio(text: str, voice_id: str, *, seq: int | Non
         log.warning("TTS: MiniMax 音色 ID 为空 seq=%s", seq)
         return None
 
-    model = str(SETTINGS.get("minimax_tts_model") or "speech-2.8-hd").strip()
-    if model not in MINIMAX_TTS_MODELS:
-        model = "speech-2.8-hd"
+    model = minimax_tts_model()
+    voice_setting = {
+        "voice_id": voice_id,
+        "speed": 1,
+        "vol": 1,
+        "pitch": 0,
+    }
+    if emotion in MINIMAX_EMOTIONS:
+        voice_setting["emotion"] = emotion
     payload = {
         "model": model,
         "text": text,
         "stream": False,
-        "voice_setting": {
-            "voice_id": voice_id,
-            "speed": 1,
-            "vol": 1,
-            "pitch": 0,
-        },
+        "voice_setting": voice_setting,
         "audio_setting": {
             "sample_rate": 32000,
             "bitrate": 128000,

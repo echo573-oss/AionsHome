@@ -69,7 +69,12 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         default_enabled=False,
         runtime_note="日记写在本机 Obsidian 日记库（DiaryInbox）里，编辑仍回 Obsidian 做。",
     ),
-    CapabilityDef("expressive_voice", "主动语音", "media", "", default_enabled=False),
+    CapabilityDef(
+        "expressive_voice", "主动语音", "media",
+        "让 AI 单独留一条带表演语气的语音，台词和表演指导分开写，正文不重复。",
+        default_enabled=False,
+        runtime_note="线路在设置页「主动语音线路」里切换：ElevenLabs 或 MiniMax。",
+    ),
     CapabilityDef("music", "点歌", "media", "注入 [MUSIC:歌曲名 歌手名]，让模型可以点歌或推荐音乐。"),
     CapabilityDef("compose_music", "作曲 · 小音乐盒", "media", "开启后向两位 AI 提示 Strudel 作曲能力，可点曲或偶尔收到赠曲。关闭只停止提示，已保存的小曲仍可播放。", default_enabled=False),
     CapabilityDef("cam_check", "查看监控/状态", "core", "注入 [CAM_CHECK]，让模型可以主动请求查看当前画面。"),

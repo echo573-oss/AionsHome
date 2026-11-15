@@ -13,6 +13,8 @@ from typing import Any, Dict, Optional, Literal
 
 import httpx
 
+import expressive_voice
+
 from config import SETTINGS, save_settings, get_key, get_sentinel_config, load_worldbook, save_worldbook, load_chat_status, TTS_CACHE_DIR, TTS_CACHE_MAX_BYTES, THEATER_TTS_CACHE_DIR, normalize_custom_model_routes, normalize_model_transport_modes, normalize_sentinel_route, normalize_codex_verbosity, refresh_custom_models, iter_visible_models, resolve_model_transport_mode, model_supports_safe_live, get_siwc_base_url
 from tts import cleanup_tts_cache_dir, _request_tts_audio, list_minimax_system_voices, EDGE_VOICES, MINIMAX_TTS_MODELS, MINIMAX_VOICE_PREFIX
 from config import EXPRESSIVE_VOICE_DIR
@@ -102,6 +104,7 @@ class SettingsUpdate(BaseModel):
     minimax_tts_model: Optional[str] = None
     minimax_aion_voice_id: Optional[str] = None
     minimax_connor_voice_id: Optional[str] = None
+    expressive_voice_provider: Optional[str] = None
     gemini_free_key: Optional[str] = None
     aipro_key: Optional[str] = None
     tavily_api_key: Optional[str] = None
@@ -185,6 +188,7 @@ async def get_settings():
         "minimax_connor_voice_id": SETTINGS.get("minimax_connor_voice_id", ""),
         "minimax_aion_name": minimax_aion_name,
         "minimax_connor_name": minimax_connor_name,
+        "expressive_voice_provider": SETTINGS.get("expressive_voice_provider", "elevenlabs"),
         "gemini_free_key": SETTINGS.get("gemini_free_key", ""),
         "aipro_key": SETTINGS.get("aipro_key", ""),
         "tavily_api_key": SETTINGS.get("tavily_api_key", ""),
@@ -278,6 +282,11 @@ async def update_settings(body: SettingsUpdate):
         value = getattr(body, field)
         if value is not None and value.strip() and not minimax_voice_pattern.fullmatch(value.strip()):
             raise HTTPException(status_code=400, detail=f"{label}格式不正确")
+    if body.expressive_voice_provider is not None:
+        expressive_provider = body.expressive_voice_provider.strip().lower()
+        if expressive_provider not in expressive_voice.PROVIDERS:
+            raise HTTPException(status_code=400, detail="主动语音线路无效")
+        SETTINGS["expressive_voice_provider"] = expressive_provider
     luckin_changed = False
     if body.gemini_key is not None:
         SETTINGS["gemini_key"] = body.gemini_key
