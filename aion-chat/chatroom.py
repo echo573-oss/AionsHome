@@ -45,6 +45,7 @@ from context_blocks import (
     CTX_RUNTIME,
     INSTRUCTION_KINDS,
     STATE_KINDS,
+    apply_prompt_cache_layout,
     build_persona_prefix,
     context_message,
 )
@@ -393,6 +394,7 @@ async def stream_connor_cli(prompt: str = None, *, messages: list[dict] = None, 
         ):
             messages = [{"role": "system", "content": persona}] + messages
     messages = with_current_device_context(messages)
+    messages = apply_prompt_cache_layout(messages)
     codex_model = (MODELS.get("Codex") or {}).get("model", "")
     async for chunk in call_codex_cli(messages, codex_model, meta):
         yield chunk

@@ -12,6 +12,7 @@ import ai_providers
 import chatroom
 import context_builder
 from context_blocks import (
+    CACHE_LAYOUT_TAIL_ANCHOR,
     CTX_ABILITY,
     CTX_EXTERNAL,
     CTX_MEMORY,
@@ -20,7 +21,11 @@ from context_blocks import (
     CTX_RUNTIME,
     CTX_TRANSCRIPT,
     DATA_NOTICE,
+    LATEST_MESSAGE_CLOSE_TAG,
+    LATEST_MESSAGE_OPEN_TAG,
     ContextSegment,
+    apply_prompt_cache_layout,
+    clear_timeline_cache_anchors,
     context_message,
     insert_context_message,
     split_context_messages,
@@ -553,6 +558,124 @@ class NoFakeDialogueSourceTest(unittest.TestCase):
             for phrase in LEGACY_ACK_PHRASES:
                 with self.subTest(module=name, phrase=phrase):
                     self.assertNotIn(phrase, text)
+
+
+class PromptCacheLayoutTest(unittest.TestCase):
+    """缓存优化排布：<latest_message> 尾针高亮、阶梯窗口锚定与一键回滚开关。"""
+
+    def setUp(self):
+        clear_timeline_cache_anchors()
+
+    def tearDown(self):
+        clear_timeline_cache_anchors()
+
+    def _sample_messages(self):
+        return [
+            {"role": "system", "content": "人设正文", "_ctx": CTX_PERSONA},
+            context_message(CTX_ABILITY, "[系统能力]\n1. 能力"),
+            context_message(CTX_RUNTIME, "系统当前的准确时间是 2026年11月14日  23:30:00"),
+            context_message(CTX_MEMORY, "[相关记忆]\n昨天一起吃了火锅"),
+            context_builder.render_transcript_note(),
+            {"role": "user", "content": "历史消息 - 用户：昨天晚安", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - AI：晚安", "_timeline_sender": "assistant"},
+            {"role": "user", "content": "当前用户消息 - 用户：今天吃什么呀？", "_timeline_sender": "user"},
+        ]
+
+    def test_enabled_reorders_channels_highlights_latest_and_renders_cli_sections(self):
+        reordered = apply_prompt_cache_layout(self._sample_messages(), enabled=True)
+        # 顺序：指令 → 时间线说明 + 对话 → 记忆资料 → 当前状态
+        kinds = [m.get("_ctx") or m.get("_timeline_sender") for m in reordered]
+        self.assertEqual(
+            kinds,
+            [CTX_PERSONA, CTX_ABILITY, CTX_TRANSCRIPT, "user", "assistant", "user", CTX_MEMORY, CTX_RUNTIME],
+        )
+
+        # 旧历史不带标签，最新一条用户消息被 <latest_message> 包裹
+        self.assertNotIn(LATEST_MESSAGE_OPEN_TAG, reordered[3]["content"])
+        self.assertNotIn(LATEST_MESSAGE_OPEN_TAG, reordered[4]["content"])
+        latest_content = reordered[5]["content"]
+        self.assertTrue(latest_content.startswith(f"{LATEST_MESSAGE_OPEN_TAG}\n"))
+        self.assertIn("当前用户消息 - 用户：今天吃什么呀？", latest_content)
+        self.assertTrue(latest_content.endswith(f"\n{LATEST_MESSAGE_CLOSE_TAG}"))
+
+        # 末尾状态通道带有回应锚点
+        self.assertIn(CACHE_LAYOUT_TAIL_ANCHOR, reordered[-1]["content"])
+
+        # CLI prompt 渲染段落顺序：[System Instruction] → [User] → [Reference Data] → [Current State] → [Assistant]
+        prompt = ai_providers._build_cli_prompt(reordered)
+        sys_pos = prompt.index("[System Instruction]")
+        user_pos = prompt.index("[User]")
+        latest_pos = prompt.index(LATEST_MESSAGE_OPEN_TAG)
+        ref_pos = prompt.index("[Reference Data]")
+        state_pos = prompt.index("[Current State]")
+        anchor_pos = prompt.index("【回应锚点】")
+        tail_pos = prompt.rindex("[Assistant]")
+        self.assertLess(sys_pos, user_pos)
+        self.assertLess(user_pos, latest_pos)
+        self.assertLess(latest_pos, ref_pos)
+        self.assertLess(ref_pos, state_pos)
+        self.assertLess(state_pos, anchor_pos)
+        self.assertLess(anchor_pos, tail_pos)
+
+    def test_group_chat_second_speaker_wraps_latest_user_and_first_ai_reply(self):
+        messages = [
+            {"role": "system", "content": "人设正文", "_ctx": CTX_PERSONA},
+            context_message(CTX_RUNTIME, "系统当前的准确时间是 12:00"),
+            context_builder.render_transcript_note(),
+            {"role": "user", "content": "历史消息 - 知：早安", "_timeline_sender": "user"},
+            {"role": "user", "content": "当前用户消息 - 知：今晚吃啥？", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - 岚：我想吃火锅", "_timeline_sender": "aion"},
+        ]
+        reordered = apply_prompt_cache_layout(messages, enabled=True)
+        conv = [m for m in reordered if "_timeline_sender" in m]
+        self.assertNotIn(LATEST_MESSAGE_OPEN_TAG, conv[0]["content"])
+        self.assertTrue(conv[1]["content"].startswith(f"{LATEST_MESSAGE_OPEN_TAG}\n当前用户消息 - 知：今晚吃啥？"))
+        self.assertNotIn(LATEST_MESSAGE_CLOSE_TAG, conv[1]["content"])
+        self.assertTrue(conv[2]["content"].endswith(f"历史消息 - 岚：我想吃火锅\n{LATEST_MESSAGE_CLOSE_TAG}"))
+
+    def test_disabled_switch_restores_legacy_order_without_tags(self):
+        import capabilities
+
+        messages = self._sample_messages()
+        with patch.object(capabilities, "is_capability_enabled", return_value=False):
+            restored = apply_prompt_cache_layout(messages)
+        self.assertEqual([m["content"] for m in restored], [m["content"] for m in messages])
+        joined = "\n".join(m["content"] for m in restored)
+        self.assertNotIn(LATEST_MESSAGE_OPEN_TAG, joined)
+        self.assertNotIn("【回应锚点】", joined)
+
+        prompt = ai_providers._build_cli_prompt(restored)
+        self.assertLess(prompt.index("[System Instruction]"), prompt.index("[Current State]"))
+        self.assertLess(prompt.index("[Current State]"), prompt.index("[Reference Data]"))
+        self.assertLess(prompt.index("[Reference Data]"), prompt.index("[User]"))
+        self.assertLess(prompt.index("[User]"), prompt.rindex("[Assistant]"))
+
+    def test_stepped_window_keeps_history_prefix_fixed_across_turns(self):
+        def build_turn(start_idx: int, count: int = 30):
+            timeline = []
+            for idx in range(start_idx, start_idx + count):
+                sender = "user" if idx % 2 == 0 else "assistant"
+                speaker = "知" if sender == "user" else "岚"
+                is_last = idx == start_idx + count - 1
+                prefix = "当前用户消息" if (is_last and sender == "user") else "历史消息"
+                timeline.append({
+                    "role": "user",
+                    "content": f"{prefix} - {speaker}：第 {idx} 句",
+                    "_timeline_sender": sender,
+                })
+            return [
+                {"role": "system", "content": "人设正文", "_ctx": CTX_PERSONA},
+                context_message(CTX_RUNTIME, f"系统当前的准确时间是 12:00:{start_idx:02d}"),
+                context_builder.render_transcript_note(),
+                *timeline,
+            ]
+
+        first_heads = []
+        for turn_start in (0, 2, 4):
+            reordered = apply_prompt_cache_layout(build_turn(turn_start), enabled=True)
+            conv = [m for m in reordered if "_timeline_sender" in m]
+            first_heads.append(conv[0]["content"])
+        self.assertEqual(len(set(first_heads)), 1)
 
 
 if __name__ == "__main__":

@@ -305,6 +305,11 @@ async def lifespan(app: FastAPI):
             voice.stop()
             cam.close_camera()
         finally:
+            try:
+                from codex_app_server import close_codex_sessions
+                await close_codex_sessions()
+            except Exception:
+                pass
             await close_embedding_client()
 
 

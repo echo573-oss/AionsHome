@@ -2,7 +2,7 @@
 AI 模型调用：硅基流动 / Gemini 流式 + 多模态消息构建
 """
 
-import json, base64, mimetypes, asyncio, shutil, subprocess, os, re, time, uuid
+import json, base64, hashlib, mimetypes, asyncio, shutil, subprocess, os, re, time, uuid
 from functools import lru_cache
 from contextlib import nullcontext
 from pathlib import Path
@@ -28,9 +28,13 @@ from context_blocks import (
     INSTRUCTION_KINDS,
     STATE_KINDS,
     STATE_NOTICE,
+    _split_trailing_tool_turn,
+    apply_prompt_cache_layout,
     context_kind,
     context_message,
     is_data_message,
+    split_context_messages,
+    timeline_turn_fingerprint,
 )
 
 import httpx
@@ -1066,12 +1070,13 @@ def _build_cli_prompt(
     - 不再靠固定话术反推伪系统回执：上下文全部带显式语义标记，
       适配层只认标记，不猜内容长相。
     """
-    # ── 第 0 步：按通道拆分上下文 ──
+    # ── 第 0 步：按通道拆分上下文（并记录非指令通道在输入中的先后顺序） ──
     instruction_chunks: list[str] = []
     state_chunks: list[str] = []
     data_chunks: list[str] = []
     conversation: list = []
     transcript_note: str = ""
+    section_order: list[str] = []
     for message in messages or []:
         if not isinstance(message, dict):
             continue
@@ -1080,14 +1085,25 @@ def _build_cli_prompt(
         if kind == CTX_TRANSCRIPT:
             # 时间线读法说明：紧贴对话记录渲染，不进指令区
             transcript_note = content
+            if "conversation" not in section_order:
+                section_order.append("conversation")
         elif kind in DATA_KINDS:
             data_chunks.append(content)
+            if "data" not in section_order:
+                section_order.append("data")
         elif kind in STATE_KINDS:
             state_chunks.append(content)
+            if "state" not in section_order:
+                section_order.append("state")
         elif kind in INSTRUCTION_KINDS or message.get("role") == "system":
             instruction_chunks.append(content)
         else:
             conversation.append(message)
+            if "conversation" not in section_order:
+                section_order.append("conversation")
+    for section in ("state", "data", "conversation"):
+        if section not in section_order:
+            section_order.append(section)
 
     # ── 第 1 步：真实对话按原样进入 ──
     real_messages = conversation
@@ -1172,12 +1188,8 @@ def _build_cli_prompt(
         parts.append(f"[System Instruction]\n{instruction_text}")
     # 状态通道：当前时间、日程、位置、设备状态——是事实，不是指令
     state_text = _join_channel_chunks(state_chunks)
-    if state_text:
-        parts.append(f"[Current State]\n{state_text}")
     # 资料通道：记忆与外部资料，明确标注为背景数据而不是指令
     data_text = _join_channel_chunks(data_chunks)
-    if data_text:
-        parts.append(f"[Reference Data]\n{data_text}")
     # 时间线读法说明：紧挨着它描述的对话记录，不要隔着状态和资料两整块。
     # 它并进对话段的第一块，避免多出一个 [User] 标签。
     if transcript_note and merged:
@@ -1186,11 +1198,19 @@ def _build_cli_prompt(
             merged[0] = (first_role, f"{transcript_note}\n\n{first_text}")
         else:
             merged.insert(0, ("user", transcript_note))
-    for role, text in merged:
-        if role == "assistant":
-            parts.append(f"[Assistant]\n{text}")
-        else:
-            parts.append(f"[User]\n{text}")
+    for section in section_order:
+        if section == "state":
+            if state_text:
+                parts.append(f"[Current State]\n{state_text}")
+        elif section == "data":
+            if data_text:
+                parts.append(f"[Reference Data]\n{data_text}")
+        elif section == "conversation":
+            for role, text in merged:
+                if role == "assistant":
+                    parts.append(f"[Assistant]\n{text}")
+                else:
+                    parts.append(f"[User]\n{text}")
     parts.append("[Assistant]")
     return "\n\n".join(parts)
 
@@ -1887,6 +1907,134 @@ def _apply_codex_usage_meta(meta: dict | None, usage: dict | None) -> None:
     meta["raw"] = raw
 
 
+_CODEX_THREAD_MAX_INCREMENTAL_TURNS = 12
+_CODEX_HISTORY_PREFIX_RE = re.compile(r"^\s*历史消息\s*-\s*[^：\n]+：\s*")
+_CODEX_META_FOOTER_RE = re.compile(r"\n?<meta>[\s\S]*?</meta>\s*$")
+_CODEX_PROTOCOL_TAG_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*(?::[^\]]*)?\]")
+
+
+def _normalize_codex_reply_for_match(text: str) -> str:
+    cleaned = _CODEX_HISTORY_PREFIX_RE.sub("", str(text or ""), count=1)
+    cleaned = _CODEX_META_FOOTER_RE.sub("", cleaned)
+    cleaned = _CODEX_PROTOCOL_TAG_RE.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _codex_reply_matches_thread(last_reply_text: str, db_entry_content: str) -> bool:
+    plain_raw = _normalize_codex_reply_for_match(last_reply_text)
+    plain_db = _normalize_codex_reply_for_match(db_entry_content)
+    if not plain_raw:
+        return True
+    if not plain_db:
+        return False
+    if plain_db == plain_raw or plain_db in plain_raw or plain_raw in plain_db:
+        return True
+    return len(plain_db) >= 8 and plain_db[:24] in plain_raw
+
+
+def _build_codex_thread_resolver(
+    messages: list,
+    *,
+    full_prompt: str,
+    full_image_paths: tuple[str, ...],
+    model: str,
+    effort: str,
+    verbosity: str,
+    reasoning_summary: str,
+):
+    """为符合条件的聊天对话构建同一线程增量续写解析器；不满足时返回 None 走一次性会话。"""
+    try:
+        from capabilities import is_capability_enabled
+
+        if not is_capability_enabled("prompt_cache_layout"):
+            return None
+    except Exception:
+        return None
+
+    dict_messages = [m for m in (messages or []) if isinstance(m, dict)]
+    if not dict_messages:
+        return None
+    has_timeline = any(
+        context_kind(m) == CTX_TRANSCRIPT or "_timeline_sender" in m
+        for m in dict_messages
+    )
+    if not has_timeline:
+        return None
+
+    body, trailing = _split_trailing_tool_turn(dict_messages)
+    if trailing:
+        return None
+
+    instructions, state, data, conversation = split_context_messages(body)
+    transcript_notes = [
+        m for m in conversation if context_kind(m) == CTX_TRANSCRIPT
+    ]
+    real_conv = [
+        m for m in conversation if context_kind(m) != CTX_TRANSCRIPT
+    ]
+    if not real_conv or real_conv[-1].get("role") != "user":
+        return None
+
+    sig_payload = {
+        "model": model,
+        "effort": effort,
+        "verbosity": verbosity,
+        "summary": reasoning_summary,
+        "instructions": [
+            (context_kind(m), m.get("role"), str(m.get("content") or ""))
+            for m in instructions
+        ],
+        "transcript_notes": [str(m.get("content") or "") for m in transcript_notes],
+    }
+    instructions_sig = hashlib.sha256(
+        json.dumps(sig_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    conv_fps = [timeline_turn_fingerprint(m) for m in real_conv]
+
+    def resolve_turn(active_state: dict | None):
+        if active_state:
+            sent_fps = list(active_state.get("conv_fps") or ())
+            prev_turns = int(active_state.get("turn_count") or 0)
+            prev_sig = active_state.get("instructions_sig")
+            if (
+                prev_sig == instructions_sig
+                and 0 < prev_turns < _CODEX_THREAD_MAX_INCREMENTAL_TURNS
+                and sent_fps
+                and len(conv_fps) > len(sent_fps)
+                and conv_fps[:len(sent_fps)] == sent_fps
+            ):
+                tail_msgs = real_conv[len(sent_fps):]
+                first_tail = tail_msgs[0]
+                if (
+                    len(tail_msgs) >= 2
+                    and first_tail.get("_timeline_sender") not in ("user", "", None)
+                    and _codex_reply_matches_thread(
+                        str(active_state.get("last_reply_text") or ""),
+                        str(first_tail.get("content") or ""),
+                    )
+                ):
+                    delta_messages = list(tail_msgs[1:]) + list(data) + list(state)
+                    delta_prompt = _build_cli_prompt(
+                        delta_messages, include_image_refs=False
+                    )
+                    delta_images = list(_collect_cli_image_paths(delta_messages))
+                    next_meta = {
+                        "instructions_sig": instructions_sig,
+                        "conv_fps": conv_fps,
+                        "turn_count": prev_turns + 1,
+                    }
+                    return delta_prompt, delta_images, True, next_meta
+
+        fresh_meta = {
+            "instructions_sig": instructions_sig,
+            "conv_fps": conv_fps,
+            "turn_count": 1,
+        }
+        return full_prompt, list(full_image_paths), False, fresh_meta
+
+    return resolve_turn
+
+
 @logged_ai_call("codex_cli")
 async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                          temperature: float | None = None, max_tokens: int | None = None,
@@ -1951,17 +2099,61 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
     try:
         env = _build_codex_chat_environment()
         async with _codex_semaphore():
-            await record_cli_prompt(prompt, instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,
-                                    developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS, images=image_paths)
-            async for event in own_stream(stream_codex_app_server(
-                cmd,
-                env=env,
-                cwd=_CODEX_WORKSPACE,
+            resolve_turn = _build_codex_thread_resolver(
+                messages,
+                full_prompt=prompt,
+                full_image_paths=image_paths,
                 model=model,
-                prompt=prompt,
-                image_paths=list(image_paths),
-                reasoning_summary=_codex_reasoning_summary(),
-            )):
+                effort=effort_norm,
+                verbosity=verbosity_norm,
+                reasoning_summary=reasoning_summary_val,
+            )
+            stream_kwargs: dict = {
+                "env": env,
+                "cwd": _CODEX_WORKSPACE,
+                "model": model,
+                "prompt": prompt,
+                "image_paths": list(image_paths),
+                "reasoning_summary": reasoning_summary_val,
+            }
+            prompt_logged = False
+            if resolve_turn is not None:
+                scope_key = (
+                    (meta or {}).get("conv_id")
+                    or (meta or {}).get("room_id")
+                    or (meta or {}).get("source")
+                    or "companion_chat"
+                )
+                stream_kwargs["session_key"] = f"codex:{scope_key}"
+                stream_kwargs["resolve_turn"] = resolve_turn
+
+                async def _on_turn_resolved(turn_prompt, turn_images, reused, next_meta):
+                    nonlocal prompt_logged
+                    prompt_logged = True
+                    await record_cli_prompt(
+                        turn_prompt,
+                        instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,
+                        developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
+                        images=turn_images,
+                    )
+                    update_runtime_info({
+                        "environment": {
+                            "session_reuse": bool(reused),
+                            "thread_turn": int((next_meta or {}).get("turn_count") or 1),
+                        }
+                    })
+
+                stream_kwargs["on_turn_resolved"] = _on_turn_resolved
+            else:
+                prompt_logged = True
+                await record_cli_prompt(
+                    prompt,
+                    instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,
+                    developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
+                    images=image_paths,
+                )
+
+            async for event in own_stream(stream_codex_app_server(cmd, **stream_kwargs)):
                 if event.kind == "text_delta" and event.text:
                     yield event.text
                 elif event.kind == "reasoning_delta" and event.text:
@@ -1977,6 +2169,13 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     yield StreamActivity()
                 elif event.kind == "activity":
                     yield StreamActivity()
+            if not prompt_logged:
+                await record_cli_prompt(
+                    prompt,
+                    instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,
+                    developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
+                    images=image_paths,
+                )
     except FileNotFoundError as error:
         yield f"[CodexCLI错误] 无法启动 Codex CLI 进程：{error}"
     except Exception as e:
@@ -2430,6 +2629,7 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
 async def stream_ai(messages: list, model_key: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None, cancel_event=None, *, include_device_context: bool = True, request_timeout: float = 120):
     if include_device_context:
         messages = with_current_device_context(messages)
+    messages = apply_prompt_cache_layout(messages)
     model_key = resolve_model_key(model_key)
     normalized = []
     for m in messages:

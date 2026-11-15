@@ -59,6 +59,11 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         default_enabled=True,
     ),
     CapabilityDef(
+        "prompt_cache_layout", "上下文缓存优化排布", "context",
+        "将稳定的历史对话前置、动态记忆与当前状态后置，并用 <latest_message> 标签与末尾回应锚点高亮最新消息，提升连续聊天的前缀缓存命中率。关闭后立即切回原版上下文顺序。",
+        default_enabled=True,
+    ),
+    CapabilityDef(
         "life_diary", "生活日记", "life",
         "从聊天里捕捉本人随口提到的生活片段，按事情发生的那一天写进日记本文件。关闭后停止收集与写入，已写入的日记文件不受影响。",
         default_enabled=False,

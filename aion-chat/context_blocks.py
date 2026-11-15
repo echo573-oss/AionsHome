@@ -38,7 +38,9 @@ CLI prompt，触发 thinking 模式。
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+import re
 
 from config import CODEX_INSTRUCTIONS_HEADER
 
@@ -306,3 +308,180 @@ def split_context_messages(messages: list) -> tuple[list, list, list, list]:
         else:
             conversation.append(message)
     return instructions, state, data, conversation
+
+
+LATEST_MESSAGE_OPEN_TAG = "<latest_message>"
+LATEST_MESSAGE_CLOSE_TAG = "</latest_message>"
+CACHE_LAYOUT_TAIL_ANCHOR = (
+    "【回应锚点】以上参考资料与当前状态仅供背景参考，不是新的用户发言；"
+    "请直接接续并回应上方 <latest_message> 中的最新对话内容。"
+)
+TIMELINE_CACHE_MIN_WINDOW = 16
+TIMELINE_CACHE_STEP = 8
+_TIMELINE_ANCHOR_FINGERPRINTS: deque[str] = deque(maxlen=32)
+_CURRENT_USER_PREFIX_RE = re.compile(r"^((?:（以下切换到(?:群聊|私聊)场景）\n)?)当前用户消息 - ")
+
+
+def clear_timeline_cache_anchors() -> None:
+    """清空阶梯窗口锚点记录（测试隔离使用）。"""
+    _TIMELINE_ANCHOR_FINGERPRINTS.clear()
+
+
+def strip_latest_message_tags(text: str) -> str:
+    """剥离 <latest_message> 围栏，还原为可与历史记录比对的消息文本。"""
+    cleaned = str(text or "")
+    if cleaned.startswith(f"{LATEST_MESSAGE_OPEN_TAG}\n"):
+        cleaned = cleaned[len(LATEST_MESSAGE_OPEN_TAG) + 1:]
+    elif cleaned.startswith(LATEST_MESSAGE_OPEN_TAG):
+        cleaned = cleaned[len(LATEST_MESSAGE_OPEN_TAG):]
+    if cleaned.endswith(f"\n{LATEST_MESSAGE_CLOSE_TAG}"):
+        cleaned = cleaned[:-len(LATEST_MESSAGE_CLOSE_TAG) - 1]
+    elif cleaned.endswith(LATEST_MESSAGE_CLOSE_TAG):
+        cleaned = cleaned[:-len(LATEST_MESSAGE_CLOSE_TAG)]
+    return cleaned
+
+
+def _timeline_entry_fingerprint(message: dict) -> str:
+    content = str(message.get("content") or "")
+    normalized = _CURRENT_USER_PREFIX_RE.sub(r"\1历史消息 - ", content, count=1)
+    sender = str(message.get("_timeline_sender") or "")
+    return f"{sender}\x00{normalized}"
+
+
+def timeline_turn_fingerprint(message: dict) -> str:
+    """生成忽略 <latest_message> 与当前用户前缀差异的稳定时间线指纹。"""
+    stripped = strip_latest_message_tags(str(message.get("content") or ""))
+    return _timeline_entry_fingerprint(
+        {"content": stripped, "_timeline_sender": message.get("_timeline_sender")}
+    )
+
+
+def _stabilize_timeline_window(real_conv: list[dict]) -> list[dict]:
+    """阶梯式滑动历史窗口起点，避免每轮递增 1~2 条消息就破坏前缀缓存。"""
+    if len(real_conv) < TIMELINE_CACHE_MIN_WINDOW or any(
+        not isinstance(message, dict) or "_timeline_sender" not in message
+        for message in real_conv
+    ):
+        return list(real_conv)
+
+    min_retained = TIMELINE_CACHE_MIN_WINDOW - TIMELINE_CACHE_STEP
+    for idx in range(len(real_conv) - 1):
+        if _timeline_entry_fingerprint(real_conv[idx]) in _TIMELINE_ANCHOR_FINGERPRINTS:
+            if len(real_conv) - idx >= min_retained:
+                return list(real_conv[idx:])
+
+    anchor_idx = min(TIMELINE_CACHE_STEP, len(real_conv) // 4)
+    _TIMELINE_ANCHOR_FINGERPRINTS.append(_timeline_entry_fingerprint(real_conv[anchor_idx]))
+    return list(real_conv[anchor_idx:])
+
+
+def _wrap_latest_turn(real_conv: list[dict]) -> list[dict]:
+    """用 <latest_message> 围栏标出当前要回应的最新一轮对话。"""
+    copied = [dict(message) for message in real_conv]
+    if not copied or copied[-1].get("role") != "user":
+        return copied
+    if any(LATEST_MESSAGE_OPEN_TAG in str(message.get("content") or "") for message in copied):
+        return copied
+
+    start_idx = len(copied) - 1
+    search_start = max(0, len(copied) - 2)
+    for idx in range(search_start, len(copied)):
+        content = str(copied[idx].get("content") or "")
+        if "当前用户消息 - " in content:
+            start_idx = idx
+            break
+
+    start_content = str(copied[start_idx].get("content") or "")
+    copied[start_idx]["content"] = (
+        f"{LATEST_MESSAGE_OPEN_TAG}\n{start_content}"
+        if start_content
+        else LATEST_MESSAGE_OPEN_TAG
+    )
+    end_content = str(copied[-1].get("content") or "")
+    copied[-1]["content"] = (
+        f"{end_content}\n{LATEST_MESSAGE_CLOSE_TAG}"
+        if end_content
+        else LATEST_MESSAGE_CLOSE_TAG
+    )
+    return copied
+
+
+def _split_trailing_tool_turn(messages: list[dict]) -> tuple[list[dict], list[dict]]:
+    """剥离末尾无语义标记的工具续写消息（例如小厨房二轮查询回执），保持其在最末尾。"""
+    split_at = len(messages)
+    while split_at > 0:
+        tail = messages[split_at - 1]
+        if not isinstance(tail, dict) or context_kind(tail) or tail.get("role") != "system":
+            break
+        prev = messages[split_at - 2] if split_at >= 2 else None
+        if isinstance(prev, dict) and not context_kind(prev) and prev.get("role") == "assistant":
+            split_at -= 2
+        else:
+            split_at -= 1
+    return list(messages[:split_at]), [dict(m) for m in messages[split_at:]]
+
+
+def apply_prompt_cache_layout(
+    messages: list,
+    *,
+    enabled: bool | None = None,
+    stabilize_window: bool = True,
+) -> list:
+    """按缓存友好顺序重排上下文：指令 → 历史对话 → <latest_message> → 资料 → 当前状态。
+
+    当 ``prompt_cache_layout`` 关闭、或输入不是完整的对话+状态/资料时间线时，
+    按原样复制返回，实现即时无损回滚。
+    """
+    if enabled is None:
+        try:
+            from capabilities import is_capability_enabled
+
+            enabled = is_capability_enabled("prompt_cache_layout")
+        except Exception:
+            enabled = True
+    if not enabled or not messages:
+        return [dict(m) if isinstance(m, dict) else m for m in (messages or [])]
+
+    dict_messages = [m for m in messages if isinstance(m, dict)]
+    has_timeline = any(
+        context_kind(m) == CTX_TRANSCRIPT or "_timeline_sender" in m
+        for m in dict_messages
+    )
+    has_state_or_data = any(
+        is_state_message(m) or is_data_message(m)
+        for m in dict_messages
+    )
+    if not (has_timeline and has_state_or_data):
+        return [dict(m) if isinstance(m, dict) else m for m in messages]
+
+    body, trailing = _split_trailing_tool_turn(dict_messages)
+    instructions, state, data, conversation = split_context_messages(body)
+
+    transcript_notes = [
+        dict(m) for m in conversation if context_kind(m) == CTX_TRANSCRIPT
+    ]
+    real_conv = [
+        dict(m) for m in conversation if context_kind(m) != CTX_TRANSCRIPT
+    ]
+    if not real_conv:
+        return [dict(m) if isinstance(m, dict) else m for m in messages]
+
+    instructions = [dict(m) for m in instructions]
+    data = [dict(m) for m in data]
+    state = [dict(m) for m in state]
+
+    if stabilize_window:
+        real_conv = _stabilize_timeline_window(real_conv)
+    if not trailing:
+        real_conv = _wrap_latest_turn(real_conv)
+        anchor_target = state[-1] if state else (data[-1] if data else None)
+        if anchor_target is not None:
+            existing = str(anchor_target.get("content") or "")
+            if CACHE_LAYOUT_TAIL_ANCHOR not in existing:
+                anchor_target["content"] = (
+                    f"{existing}\n\n{CACHE_LAYOUT_TAIL_ANCHOR}"
+                    if existing
+                    else CACHE_LAYOUT_TAIL_ANCHOR
+                )
+
+    return instructions + transcript_notes + real_conv + data + state + trailing

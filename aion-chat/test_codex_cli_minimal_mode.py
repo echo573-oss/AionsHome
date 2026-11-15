@@ -392,6 +392,103 @@ class CodexRuntimeConfigTests(unittest.TestCase):
         self.assertIsInstance(activity, str)
         self.assertEqual("prefix" + activity, "prefix")
 
+    def test_chat_command_includes_matching_reasoning_summary(self):
+        with patch.object(ai_providers, "SETTINGS", {"codex_reasoning_summary": "auto"}):
+            cmd = ai_providers._build_codex_chat_command(
+                "node", "codex.js", ".", "gpt-5.6-sol",
+            )
+            cmd_none = ai_providers._build_codex_chat_command(
+                "node", "codex.js", ".", "gpt-5.6-sol", reasoning_summary="none",
+            )
+        self.assertIn('model_reasoning_summary="auto"', cmd)
+        self.assertIn('model_reasoning_summary="none"', cmd_none)
+
+    def test_thread_resolver_builds_incremental_delta_and_resets_on_edit_or_regen(self):
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        def build_msgs(conv, mem="记忆1", state="时间: 10:00", persona="你是岚"):
+            raw = [
+                context_message(CTX_PERSONA, persona),
+                context_message(CTX_RUNTIME, state),
+                context_message(CTX_MEMORY, mem),
+                context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        turn1_conv = [
+            {"role": "user", "content": "历史消息 - 知：早上好\n<meta>发送时间：10:00</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - 岚：早安\n<meta>发送时间：10:01</meta>", "_timeline_sender": "assistant"},
+            {"role": "user", "content": "当前用户消息 - 知：今天天气怎么样\n<meta>发送时间：10:02</meta>", "_timeline_sender": "user"},
+        ]
+        m1 = build_msgs(turn1_conv)
+        p1 = ai_providers._build_cli_prompt(m1, include_image_refs=False)
+        with patch("capabilities.is_capability_enabled", return_value=True):
+            res1 = ai_providers._build_codex_thread_resolver(
+                m1, full_prompt=p1, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            prompt1, _, reused1, state1 = res1(None)
+            self.assertFalse(reused1)
+            self.assertEqual(prompt1, p1)
+            active = {
+                **state1,
+                "last_reply_text": "[PAT:摸头] 晴天呢，带你出去晒太阳。\n[MEMORY:短期细节|约定晴天出门]",
+            }
+
+            turn2_conv = [
+                turn1_conv[0],
+                turn1_conv[1],
+                {"role": "user", "content": "历史消息 - 知：今天天气怎么样\n<meta>发送时间：10:02</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：晴天呢，带你出去晒太阳。\n<meta>发送时间：10:03</meta>", "_timeline_sender": "assistant"},
+                {"role": "user", "content": "当前用户消息 - 知：那下午去公园\n<meta>发送时间：10:04</meta>", "_timeline_sender": "user"},
+            ]
+            m2 = build_msgs(turn2_conv, mem="记忆2", state="时间: 10:04")
+            p2 = ai_providers._build_cli_prompt(m2, include_image_refs=False)
+            res2 = ai_providers._build_codex_thread_resolver(
+                m2, full_prompt=p2, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            prompt2, _, reused2, state2 = res2(active)
+            self.assertTrue(reused2)
+            self.assertEqual(state2["turn_count"], 2)
+            self.assertNotIn("[System Instruction]", prompt2)
+            self.assertNotIn("历史消息 - 知：早上好", prompt2)
+            self.assertIn("那下午去公园", prompt2)
+            self.assertIn("记忆2", prompt2)
+            self.assertIn("时间: 10:04", prompt2)
+
+            # 情况 A：用户点击重生成（AI 回复消失，最后仍是今天天气怎么样）→ 重置
+            regen_conv = turn2_conv[:3]
+            regen_conv[-1] = {"role": "user", "content": "当前用户消息 - 知：今天天气怎么样\n<meta>发送时间：10:02</meta>", "_timeline_sender": "user"}
+            m_regen = build_msgs(regen_conv)
+            res_regen = ai_providers._build_codex_thread_resolver(
+                m_regen, full_prompt="FULL", full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            prompt_r, _, reused_r, _ = res_regen(active)
+            self.assertFalse(reused_r)
+            self.assertEqual(prompt_r, "FULL")
+
+            # 情况 B：系统指令变更（切换能力开关）→ 重置
+            m_cfg = build_msgs(turn2_conv, persona="你是岚（开启了新能力）")
+            res_cfg = ai_providers._build_codex_thread_resolver(
+                m_cfg, full_prompt="FULL_CFG", full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            _, _, reused_cfg, _ = res_cfg(active)
+            self.assertFalse(reused_cfg)
+
+        with patch("capabilities.is_capability_enabled", return_value=False):
+            res_off = ai_providers._build_codex_thread_resolver(
+                m1, full_prompt=p1, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            self.assertIsNone(res_off)
+
 
 if __name__ == "__main__":
     unittest.main()

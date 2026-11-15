@@ -6,6 +6,7 @@ import unittest
 from codex_app_server import (
     CodexAppServerError,
     build_codex_app_server_command,
+    close_codex_sessions,
     stream_codex_app_server,
 )
 
@@ -238,6 +239,209 @@ class CodexAppServerStreamTests(unittest.IsolatedAsyncioTestCase):
         methods = [message.get("method") for message in process.stdin.messages]
         self.assertIn("turn/interrupt", methods)
         self.assertTrue(process.stdin.closed)
+
+
+class _MultiTurnProcess:
+    def __init__(self, *, fail_on_turn: int | None = None):
+        self.returncode = None
+        self.messages = []
+        self.responses = asyncio.Queue()
+        self.terminated = False
+        self.killed = False
+        self.stdin = _MultiTurnStdin(self)
+        self.stdout = _QueueReader(self.responses)
+        self.stderr = _FakeReader([])
+        self.thread_seq = 0
+        self.turn_seq = 0
+        self.fail_on_turn = fail_on_turn
+
+    async def wait(self):
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+        self.responses.put_nowait(b"")
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+        self.responses.put_nowait(b"")
+
+
+class _MultiTurnStdin:
+    def __init__(self, process: _MultiTurnProcess):
+        self.process = process
+        self.closed = False
+
+    def write(self, raw):
+        msg = json.loads(raw.decode("utf-8"))
+        self.process.messages.append(msg)
+        method = msg.get("method")
+        req_id = msg.get("id")
+        if method == "initialize":
+            self._emit({"id": req_id, "result": {"userAgent": "multi-test"}})
+        elif method == "thread/start":
+            self.process.thread_seq += 1
+            self._emit({"id": req_id, "result": {"thread": {"id": f"thr_{self.process.thread_seq}"}}})
+        elif method == "turn/start":
+            self.process.turn_seq += 1
+            tnum = self.process.turn_seq
+            tid = msg["params"]["threadId"]
+            self._emit({"id": req_id, "result": {"turn": {"id": f"turn_{tnum}"}}})
+            if self.process.fail_on_turn == tnum:
+                self._emit({
+                    "method": "turn/completed",
+                    "params": {"turn": {"id": f"turn_{tnum}", "status": "failed", "error": {"message": "boom"}}},
+                })
+                return
+            reply = f"回复{tnum}:{tid}"
+            self._emit({"method": "item/agentMessage/delta", "params": {"delta": reply}})
+            self._emit({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "tokenUsage": {
+                        "total": {"inputTokens": tnum * 100, "cachedInputTokens": (tnum - 1) * 90, "outputTokens": tnum * 10},
+                        "last": {"inputTokens": 100, "cachedInputTokens": 90 if tnum > 1 else 0, "outputTokens": 10},
+                    }
+                },
+            })
+            self._emit({"method": "turn/completed", "params": {"turn": {"id": f"turn_{tnum}", "status": "completed"}}})
+
+    def _emit(self, payload: dict):
+        self.process.responses.put_nowait(
+            json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
+        )
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        self.closed = True
+        self.process.returncode = 0
+        self.process.responses.put_nowait(b"")
+
+    async def wait_closed(self):
+        return None
+
+
+class _QueueReader:
+    def __init__(self, queue: asyncio.Queue):
+        self.queue = queue
+
+    async def readline(self):
+        return await self.queue.get()
+
+    async def read(self, _size=-1):
+        return b""
+
+
+class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncTearDown(self):
+        await close_codex_sessions()
+
+    async def test_persistent_session_reuses_process_and_thread_and_prefers_last_usage(self):
+        spawned: list[_MultiTurnProcess] = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnProcess()
+            spawned.append(proc)
+            return proc
+
+        def make_resolver(prompt_text: str, reuse_if_active: bool):
+            def resolve(active):
+                if active and reuse_if_active:
+                    return prompt_text, [], True, {"turn_count": int(active["turn_count"]) + 1}
+                return prompt_text, [], False, {"turn_count": 1}
+            return resolve
+
+        turn1 = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="first", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="chat_a", resolve_turn=make_resolver("first", False),
+            )
+        ]
+        turn2 = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="second", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="chat_a", resolve_turn=make_resolver("delta2", True),
+            )
+        ]
+
+        self.assertEqual(len(spawned), 1)
+        methods = [m.get("method") for m in spawned[0].messages]
+        self.assertEqual(methods.count("initialize"), 1)
+        self.assertEqual(methods.count("thread/start"), 1)
+        self.assertEqual(methods.count("turn/start"), 2)
+        self.assertIn("回复1:thr_1", "".join(e.text for e in turn1 if e.kind == "text_delta"))
+        self.assertIn("回复2:thr_1", "".join(e.text for e in turn2 if e.kind == "text_delta"))
+        usage2 = [e.usage for e in turn2 if e.kind == "usage"][-1]
+        self.assertEqual(usage2["inputTokens"], 100)
+        self.assertEqual(usage2["cachedInputTokens"], 90)
+
+    async def test_changed_command_replaces_worker_and_closes_old_process(self):
+        spawned: list[_MultiTurnProcess] = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnProcess()
+            spawned.append(proc)
+            return proc
+
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "-c", 'model_verbosity="low"', "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="one", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="chat_cfg",
+            )
+        ]
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "-c", 'model_verbosity="high"', "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="two", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="chat_cfg",
+            )
+        ]
+
+        self.assertEqual(len(spawned), 2)
+        self.assertTrue(spawned[0].stdin.closed)
+        self.assertIsNone(spawned[1].returncode)
+
+    async def test_failed_turn_resets_worker_process_cleanly(self):
+        spawned: list[_MultiTurnProcess] = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnProcess(fail_on_turn=1 if not spawned else None)
+            spawned.append(proc)
+            return proc
+
+        with self.assertRaisesRegex(CodexAppServerError, "boom"):
+            async for _ in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="fail", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="chat_err",
+            ):
+                pass
+
+        self.assertTrue(spawned[0].stdin.closed)
+        recovered = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="ok", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="chat_err",
+            )
+        ]
+        self.assertEqual(len(spawned), 2)
+        self.assertIn("回复1:thr_1", "".join(e.text for e in recovered if e.kind == "text_delta"))
 
 
 if __name__ == "__main__":
