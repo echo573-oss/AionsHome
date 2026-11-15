@@ -56,7 +56,9 @@ CRED_TARGET = "AionsHome:chat-backup:webdav"
 # NAS 上的备份存放目录（相对凭据里的基础地址）。
 # UGOS 的 WebDAV 挂载点根目录不允许 MKCOL，只能在子目录里建，
 # 所以放在 vault 内部的独立目录里。
-REMOTE_DIR = "obvault-rebuild-20260812/AionsHome-Backups"
+REMOTE_DIR = "L-Backups/AionsHome-Backups"
+LOG_ARCHIVE_REMOTE_DIR = "L-Backups/AionsHome-LogArchive"
+LOG_ARCHIVE_BACKUP_DIR = BACKUP_DIR / "log-archive"
 # NAS 内网直连地址。公网 DDNSTO 隧道对同一 WebDAV 服务的鉴权不稳定
 # （曾出现"同一凭据、内网 207 / 公网 401"的差异），所以内网优先、隧道兜底。
 LAN_WEBDAV_BASE = "http://192.168.3.162:5005/docker/hemesdoc"
@@ -334,11 +336,9 @@ def create_snapshot(
             with archive_snapshot_guard(log_db_path, archive_db_path):
                 if log_db_path.exists():
                     _snapshot_database(log_db_path, log_db_copy)
-                if archive_db_path.exists():
-                    _snapshot_database(archive_db_path, archive_db_copy)
                 log_counts = _system_log_counts(
                     log_db_copy if log_db_copy.exists() else log_db_path,
-                    archive_db_copy if archive_db_copy.exists() else archive_db_path,
+                    archive_db_path,
                 )
 
             with zipfile.ZipFile(tmp_bundle, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
@@ -350,18 +350,13 @@ def create_snapshot(
                         "sha256": _sha256_file(db_copy),
                     }
                 )
-                for snap_file, member_name in (
-                    (log_db_copy, "system_logs.db"),
-                    (archive_db_copy, "system_logs_archive.db"),
-                ):
-                    if not snap_file.exists():
-                        continue
-                    archive.write(snap_file, member_name)
+                if log_db_copy.exists():
+                    archive.write(log_db_copy, "system_logs.db")
                     files_meta.append(
                         {
-                            "name": member_name,
-                            "size": snap_file.stat().st_size,
-                            "sha256": _sha256_file(snap_file),
+                            "name": "system_logs.db",
+                            "size": log_db_copy.stat().st_size,
+                            "sha256": _sha256_file(log_db_copy),
                         }
                     )
 
@@ -575,16 +570,20 @@ class WebDavClient:
         self,
         method: str,
         url: str,
-        body: bytes | None = None,
+        body: bytes | object | None = None,
         depth: str | None = None,
         max_bytes: int = 2000,
+        content_length: int | None = None,
+        timeout: int = 120,
     ):
         req = urllib.request.Request(url, data=body, method=method)
         req.add_header("Authorization", self._auth_header())
         if depth:
             req.add_header("Depth", depth)
+        if content_length is not None:
+            req.add_header("Content-Length", str(content_length))
         try:
-            with self._opener.open(req, timeout=120) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 return resp.status, resp.read(max_bytes)
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read(500)
@@ -611,6 +610,19 @@ class WebDavClient:
 
     def put(self, path: str, content: bytes) -> bool:
         status, _ = self._request("PUT", path, body=content)
+        return status in (None, 201, 204)
+
+    def put_file(self, path: str, file_path: Path, timeout: int = 300) -> bool:
+        """流式上传本地文件到 WebDAV，避免大归档整包读入内存。"""
+        size = Path(file_path).stat().st_size
+        with Path(file_path).open("rb") as fh:
+            status, _ = self._request(
+                "PUT",
+                path,
+                body=fh,
+                content_length=size,
+                timeout=timeout,
+            )
         return status in (None, 201, 204)
 
     def delete(self, path: str) -> bool:
@@ -792,6 +804,168 @@ def prune_nas(
     return 0, last_error or "没有可用的 NAS 端点"
 
 
+def _archive_bundle_name(month: str) -> str:
+    return f"system-logs-archive-{month}.zip"
+
+
+def _load_log_archive_sync_state(state_path: Path) -> dict[str, dict]:
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            months = data.get("months")
+            if isinstance(months, dict):
+                return months
+    except Exception:
+        pass
+    return {}
+
+
+def _save_log_archive_sync_state(state_path: Path, months: dict[str, dict]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": 1,
+        "updated_at": time.time(),
+        "months": months,
+    }
+    tmp_path = state_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, state_path)
+
+
+def sync_log_archive_to_nas(
+    *,
+    remote_dir: str = LOG_ARCHIVE_REMOTE_DIR,
+    local_dir: Path | str | None = None,
+    log_db_path: Path | str | None = None,
+    archive_db_path: Path | str | None = None,
+    base_url: str | None = None,
+    username: str | None = None,
+    password: str | None = None,
+    now: float | None = None,
+) -> dict:
+    """按月将长期运行日志归档分片同步到 NAS（不做自动淘汰）。
+
+    - 历史已封存月份（month < 当月，或 legacy）：仅在远端缺失或本地条数/最新时间变化时导出上传。
+    - 当月：条数或最新时间变化时覆盖同名分片。
+    - 401/403 立即中止；无凭据或 NAS 离线时安全跳过，不影响主备份与本地归档。
+    """
+    from system_logs_archive import (
+        export_month_archive_bundle,
+        list_archive_months,
+        resolve_archive_db_path,
+        resolve_log_db_path,
+    )
+
+    log_path = resolve_log_db_path(log_db_path)
+    archive_path = resolve_archive_db_path(archive_db_path, log_db_path=log_path)
+    months = list_archive_months(log_db_path=log_path, archive_db_path=archive_path)
+    if not months:
+        return {"ok": True, "synced": [], "skipped": [], "note": "暂无长期运行日志"}
+
+    if username is None or password is None:
+        cred = load_webdav_credential()
+        if cred:
+            username, password, base_url = cred
+    if not (username and password):
+        return {"ok": False, "synced": [], "skipped": [], "note": "缺少 NAS 凭据"}
+
+    ref_ts = time.time() if now is None else now
+    current_month = datetime.fromtimestamp(ref_ts, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+    stage_dir = Path(local_dir) if local_dir else LOG_ARCHIVE_BACKUP_DIR
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    state_path = stage_dir / "sync_state.json"
+    state = _load_log_archive_sync_state(state_path)
+
+    last_error = ""
+    for endpoint in _nas_endpoints(base_url):
+        client = WebDavClient(endpoint, username, password)
+        status = client.probe()
+        if status in (401, 403):
+            return {
+                "ok": False,
+                "synced": [],
+                "skipped": [],
+                "note": f"认证被拒（HTTP {status}）：{endpoint}，已跳过归档同步",
+            }
+        if status is None:
+            last_error = f"无法连接：{endpoint}"
+            continue
+
+        remote_path = f"{client.base_url}/{remote_dir.strip('/')}"
+        if not client.ensure_dir(remote_dir):
+            last_error = f"无法创建或访问远端目录 {remote_dir}（{endpoint}）"
+            continue
+
+        remote_files = {name for name, _ in client.list_files_with_mtime(remote_path)}
+        synced: list[str] = []
+        skipped: list[str] = []
+        upload_failed = False
+
+        for entry in months:
+            month = str(entry["month"])
+            count = int(entry["count"])
+            min_ts = float(entry["min_ts"])
+            max_ts = float(entry["max_ts"])
+            sealed = (month == "legacy") or (month < current_month)
+            bundle_name = _archive_bundle_name(month)
+            prev = state.get(month)
+            if (
+                isinstance(prev, dict)
+                and int(prev.get("count", -1)) == count
+                and float(prev.get("max_ts", -1.0)) == max_ts
+                and bundle_name in remote_files
+                and (sealed or bool(prev.get("sealed")) == sealed)
+            ):
+                skipped.append(month)
+                continue
+
+            local_bundle = stage_dir / bundle_name
+            meta = export_month_archive_bundle(
+                month,
+                local_bundle,
+                sealed=sealed,
+                log_db_path=log_path,
+                archive_db_path=archive_path,
+            )
+            if int(meta.get("count", 0)) <= 0:
+                skipped.append(month)
+                continue
+
+            if not client.put_file(f"{remote_path}/{bundle_name}", local_bundle):
+                last_error = f"上传失败：{remote_path}/{bundle_name}"
+                upload_failed = True
+                break
+
+            state[month] = {
+                "count": int(meta["count"]),
+                "min_ts": float(meta["min_ts"]),
+                "max_ts": float(meta["max_ts"]),
+                "sealed": sealed,
+                "bundle": bundle_name,
+                "synced_at": time.time(),
+            }
+            _save_log_archive_sync_state(state_path, state)
+            synced.append(month)
+
+        if not upload_failed:
+            return {
+                "ok": True,
+                "synced": synced,
+                "skipped": skipped,
+                "remote_dir": remote_path,
+                "note": f"已同步 {len(synced)} 个月度分片，跳过 {len(skipped)} 个未变化分片",
+            }
+
+    return {
+        "ok": False,
+        "synced": [],
+        "skipped": [],
+        "note": last_error or "没有可用的 NAS 端点",
+    }
+
+
 # ── 定时任务 ──────────────────────────────────────
 
 
@@ -870,6 +1044,9 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "") -> Snap
             count, note = await asyncio.to_thread(prune_nas, remote_dir)
             print(f"[backup] NAS 清理：{note}", flush=True)
             result.message_counts["nas_pruned"] = count
+            archive_sync = await asyncio.to_thread(sync_log_archive_to_nas)
+            print(f"[backup] 长期日志归档 NAS 同步：{archive_sync.get('note', '')}", flush=True)
+            result.message_counts["log_archive_synced"] = len(archive_sync.get("synced") or [])
         return result
     except Exception as exc:  # noqa: BLE001
         print(f"[backup] 本轮异常：{exc!r}", flush=True)

@@ -6,6 +6,7 @@ import copy
 import datetime as _dt
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -1512,6 +1513,251 @@ def clear_archive_logs(
                 else:
                     adb.execute("DELETE FROM archive_meta WHERE key = 'coverage_start_ts'")
     return {"ok": True, "deleted": deleted}
+
+
+def _month_key_for_ts(started_at: float | None) -> str:
+    """按 Asia/Shanghai 时区把时间戳归入 YYYY-MM；无有效时间戳归入 legacy。"""
+    if started_at is None or started_at <= 0:
+        return "legacy"
+    from zoneinfo import ZoneInfo
+
+    return _dt.datetime.fromtimestamp(float(started_at), ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+
+
+def list_archive_months(
+    *,
+    log_db_path: Path | str | None = None,
+    archive_db_path: Path | str | None = None,
+) -> list[dict]:
+    """统计长期归档中各自然月（Asia/Shanghai）的条目数与起止时间。"""
+    l_path = resolve_log_db_path(log_db_path)
+    a_path = resolve_archive_db_path(archive_db_path, log_db_path=l_path)
+    if l_path.exists():
+        flush_archive_outbox(log_db_path=l_path, archive_db_path=a_path)
+    if not a_path.exists():
+        return []
+
+    buckets: dict[str, dict] = {}
+    with connect_archive(a_path, log_db_path=l_path) as adb:
+        rows = adb.execute("SELECT started_at FROM log_archive").fetchall()
+    for (started_at,) in rows:
+        ts = _safe_float(started_at)
+        key = _month_key_for_ts(ts)
+        info = buckets.get(key)
+        if info is None:
+            info = {"month": key, "count": 0, "min_ts": ts, "max_ts": ts}
+            buckets[key] = info
+        info["count"] += 1
+        if ts is not None:
+            if info["min_ts"] is None or ts < info["min_ts"]:
+                info["min_ts"] = ts
+            if info["max_ts"] is None or ts > info["max_ts"]:
+                info["max_ts"] = ts
+    return sorted(buckets.values(), key=lambda x: (x["month"] == "legacy", x["month"]))
+
+
+def export_month_archive_bundle(
+    month: str,
+    output_zip: Path | str,
+    *,
+    sealed: bool = False,
+    log_db_path: Path | str | None = None,
+    archive_db_path: Path | str | None = None,
+) -> dict:
+    """在一致性快照保护下，将指定自然月的归档日志切片导出为独立 zip（含 SQLite 分片与 manifest.json）。"""
+    import hashlib
+    import tempfile
+    import zipfile
+
+    l_path = resolve_log_db_path(log_db_path)
+    a_path = resolve_archive_db_path(archive_db_path, log_db_path=l_path)
+    out_path = Path(output_zip)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    db_member = f"system_logs_archive_{month}.db"
+
+    with archive_snapshot_guard(l_path, a_path):
+        if not a_path.exists():
+            return {"ok": False, "month": month, "count": 0, "reason": "archive_db_missing"}
+        with connect_archive(a_path, log_db_path=l_path) as adb:
+            all_rows = adb.execute(
+                "SELECT id, started_at, finished_at, duration_seconds, scope, room_id, conv_id, "
+                "provider, model, model_key, source, category, status, has_error, "
+                "msg_id, turn_id, redacted, migrated_from_cache, payload, archived_at, updated_at "
+                "FROM log_archive ORDER BY started_at ASC, id ASC"
+            ).fetchall()
+            matched_rows = [r for r in all_rows if _month_key_for_ts(_safe_float(r[1])) == month]
+            if not matched_rows:
+                return {"ok": False, "month": month, "count": 0, "reason": "empty_month"}
+            matched_ids = [str(r[0]) for r in matched_rows]
+            tool_rows: list[tuple] = []
+            for start_i in range(0, len(matched_ids), 400):
+                chunk = matched_ids[start_i:start_i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                tool_rows.extend(
+                    adb.execute(
+                        f"SELECT log_id, seq, tool_name, mechanism, status FROM log_archive_tools WHERE log_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                )
+
+    min_ts = min((_safe_float(r[1]) for r in matched_rows if _safe_float(r[1]) is not None), default=None)
+    max_ts = max((_safe_float(r[1]) for r in matched_rows if _safe_float(r[1]) is not None), default=None)
+
+    with tempfile.TemporaryDirectory(prefix=f"log-month-{month}-") as staging:
+        slice_db_path = Path(staging) / db_member
+        sdb = sqlite3.connect(str(slice_db_path))
+        try:
+            with sdb:
+                ensure_archive_schema(sdb)
+                sdb.executemany(
+                    "INSERT INTO log_archive ("
+                    "id, started_at, finished_at, duration_seconds, scope, room_id, conv_id, "
+                    "provider, model, model_key, source, category, status, has_error, "
+                    "msg_id, turn_id, redacted, migrated_from_cache, payload, archived_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    matched_rows,
+                )
+                if tool_rows:
+                    sdb.executemany(
+                        "INSERT INTO log_archive_tools (log_id, seq, tool_name, mechanism, status) VALUES (?, ?, ?, ?, ?)",
+                        tool_rows,
+                    )
+                if min_ts is not None:
+                    sdb.execute(
+                        "INSERT OR REPLACE INTO archive_meta (key, value) VALUES ('coverage_start_ts', ?)",
+                        (repr(float(min_ts)),),
+                    )
+                sdb.execute(
+                    "INSERT OR REPLACE INTO archive_meta (key, value) VALUES ('slice_month', ?)",
+                    (month,),
+                )
+        finally:
+            sdb.close()
+
+        db_digest = hashlib.sha256(slice_db_path.read_bytes()).hexdigest()
+        manifest = {
+            "format": 1,
+            "kind": "system_logs_monthly_archive",
+            "month": month,
+            "sealed": bool(sealed),
+            "count": len(matched_rows),
+            "min_ts": min_ts,
+            "max_ts": max_ts,
+            "created_at": time.time(),
+            "files": [
+                {
+                    "name": db_member,
+                    "size": slice_db_path.stat().st_size,
+                    "sha256": db_digest,
+                }
+            ],
+        }
+        tmp_zip = out_path.with_name(f".tmp-{out_path.name}")
+        try:
+            with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                zf.write(slice_db_path, db_member)
+                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            os.replace(tmp_zip, out_path)
+        finally:
+            if tmp_zip.exists():
+                tmp_zip.unlink(missing_ok=True)
+
+    zip_sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    return {
+        "ok": True,
+        "month": month,
+        "sealed": bool(sealed),
+        "count": len(matched_rows),
+        "min_ts": min_ts,
+        "max_ts": max_ts,
+        "path": out_path,
+        "sha256": zip_sha,
+        "size_bytes": out_path.stat().st_size,
+    }
+
+
+def merge_archive_bundle_into_db(
+    bundle_zip: Path | str,
+    *,
+    log_db_path: Path | str | None = None,
+    archive_db_path: Path | str | None = None,
+) -> dict:
+    """校验月度日志归档包并幂等合并进目标 system_logs_archive.db（已存在记录不覆盖）。"""
+    import hashlib
+    import tempfile
+    import zipfile
+
+    b_path = Path(bundle_zip)
+    l_path = resolve_log_db_path(log_db_path)
+    a_path = resolve_archive_db_path(archive_db_path, log_db_path=l_path)
+
+    with zipfile.ZipFile(b_path) as zf:
+        names = zf.namelist()
+        if "manifest.json" not in names:
+            raise ValueError(f"月度归档包缺少 manifest.json：{b_path.name}")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        db_entries = [f for f in manifest.get("files", []) if str(f.get("name", "")).endswith(".db")]
+        if not db_entries:
+            raise ValueError(f"月度归档包未登记 .db 文件：{b_path.name}")
+        target_member = db_entries[0]["name"]
+        expected_sha = db_entries[0].get("sha256")
+        if target_member not in names:
+            raise ValueError(f"月度归档包缺失成员：{target_member}")
+        if "/" in target_member or "\\" in target_member or ".." in target_member:
+            raise ValueError(f"月度归档包成员路径非法：{target_member}")
+
+        with tempfile.TemporaryDirectory(prefix="log-month-merge-") as staging:
+            extracted_db = Path(staging) / target_member
+            extracted_db.write_bytes(zf.read(target_member))
+            if expected_sha and hashlib.sha256(extracted_db.read_bytes()).hexdigest() != expected_sha:
+                raise ValueError(f"月度归档包 SHA-256 校验失败：{b_path.name}")
+
+            sdb = sqlite3.connect(str(extracted_db))
+            try:
+                src_rows = sdb.execute(
+                    "SELECT id, started_at, finished_at, duration_seconds, scope, room_id, conv_id, "
+                    "provider, model, model_key, source, category, status, has_error, "
+                    "msg_id, turn_id, redacted, migrated_from_cache, payload, archived_at, updated_at "
+                    "FROM log_archive"
+                ).fetchall()
+                src_tools = sdb.execute(
+                    "SELECT log_id, seq, tool_name, mechanism, status FROM log_archive_tools"
+                ).fetchall()
+            finally:
+                sdb.close()
+
+    tools_by_id: dict[str, list[tuple]] = {}
+    for t in src_tools:
+        tools_by_id.setdefault(str(t[0]), []).append(t)
+
+    inserted = 0
+    skipped = 0
+    with _ARCHIVE_WRITE_LOCK:
+        with connect_archive(a_path, log_db_path=l_path) as adb:
+            for row in src_rows:
+                lid = str(row[0])
+                exists = adb.execute("SELECT 1 FROM log_archive WHERE id = ?", (lid,)).fetchone()
+                if exists:
+                    skipped += 1
+                    continue
+                adb.execute(
+                    "INSERT INTO log_archive ("
+                    "id, started_at, finished_at, duration_seconds, scope, room_id, conv_id, "
+                    "provider, model, model_key, source, category, status, has_error, "
+                    "msg_id, turn_id, redacted, migrated_from_cache, payload, archived_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    row,
+                )
+                t_rows = tools_by_id.get(lid) or []
+                if t_rows:
+                    adb.executemany(
+                        "INSERT OR IGNORE INTO log_archive_tools (log_id, seq, tool_name, mechanism, status) VALUES (?, ?, ?, ?, ?)",
+                        t_rows,
+                    )
+                _update_coverage_start(adb, _safe_float(row[1]))
+                inserted += 1
+
+    return {"month": manifest.get("month"), "inserted": inserted, "skipped": skipped}
 
 
 def register_archive_routes(router) -> None:

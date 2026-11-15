@@ -167,7 +167,13 @@ def extract_bundle(bundle: Path, target: Path) -> dict:
         return manifest
 
 
-def restore(bundle: Path, target_data_dir: Path, do_backup_current: bool = True, force: bool = False) -> int:
+def restore(
+    bundle: Path,
+    target_data_dir: Path,
+    do_backup_current: bool = True,
+    force: bool = False,
+    log_archive_dir: Path | None = None,
+) -> int:
     bundle = Path(bundle)
     if not bundle.exists():
         print(f"找不到备份包：{bundle}")
@@ -217,6 +223,31 @@ def restore(bundle: Path, target_data_dir: Path, do_backup_current: bool = True,
     restored_archive_db = target_data_dir / "system_logs_archive.db"
     archive_count = None
     replayed_outbox = 0
+    merged_archive_bundles = 0
+
+    archive_source_dir = Path(log_archive_dir) if log_archive_dir else (bundle.parent / "log-archive")
+    bundle_has_archive = any(f.get("name") == "system_logs_archive.db" for f in (manifest.get("files") or []))
+    if archive_source_dir.exists() and archive_source_dir.is_dir():
+        archive_zips = sorted(archive_source_dir.glob("system-logs-archive-*.zip"))
+        if archive_zips:
+            if not bundle_has_archive:
+                for suffix in ("", "-wal", "-shm"):
+                    stale = Path(f"{restored_archive_db}{suffix}")
+                    if stale.exists():
+                        stale.unlink()
+            try:
+                from system_logs_archive import merge_archive_bundle_into_db
+                for arc_zip in archive_zips:
+                    merge_archive_bundle_into_db(
+                        arc_zip,
+                        log_db_path=restored_log_db,
+                        archive_db_path=restored_archive_db,
+                    )
+                    merged_archive_bundles += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"合并长期日志归档分片失败：{exc!r}")
+                return 1
+
     if restored_log_db.exists():
         try:
             con = sqlite3.connect(str(restored_log_db))
@@ -245,7 +276,10 @@ def restore(bundle: Path, target_data_dir: Path, do_backup_current: bool = True,
 
     print(f"恢复完成：messages 表 {count} 条，chat.db {db_file.stat().st_size / 1024 / 1024:.1f} MB")
     if archive_count is not None:
-        print(f"  长期日志归档：{archive_count} 条（恢复后补传 Outbox {replayed_outbox} 条）")
+        print(
+            f"  长期日志归档：{archive_count} 条"
+            f"（合并月度分片 {merged_archive_bundles} 个，补传 Outbox {replayed_outbox} 条）"
+        )
     if extracted.get("message_counts"):
         print(f"  备份时统计：{extracted['message_counts']}")
     if extracted.get("system_log_counts"):
@@ -260,6 +294,7 @@ def main() -> int:
     parser.add_argument("--target", help="恢复目标数据目录（默认恢复到当前 DATA_DIR）")
     parser.add_argument("--no-backup-current", action="store_true", help="恢复前不备份当前状态")
     parser.add_argument("--force", action="store_true", help="目标目录非空时也继续")
+    parser.add_argument("--log-archive-dir", help="长期运行日志月度归档分片目录（默认查找备份包旁 log-archive/）")
     args = parser.parse_args()
 
     if args.list or not args.bundle:
@@ -285,6 +320,7 @@ def main() -> int:
         target,
         do_backup_current=not args.no_backup_current,
         force=args.force,
+        log_archive_dir=Path(args.log_archive_dir) if args.log_archive_dir else None,
     )
 
 

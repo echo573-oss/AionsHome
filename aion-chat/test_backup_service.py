@@ -624,10 +624,23 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
             self.assertEqual(manifest.get("_problems"), [])
             file_names = [f["name"] for f in manifest["files"]]
             self.assertIn("system_logs.db", file_names)
-            self.assertIn("system_logs_archive.db", file_names)
-            # 快照前已同步 Outbox，两条都必须一致进入归档快照
+            # 长期归档已解耦出主备份包，改由独立月度分片同步到 NAS
+            self.assertNotIn("system_logs_archive.db", file_names)
+            # 快照前已同步 Outbox，两条都必须一致进入归档库统计
             self.assertEqual(manifest["system_log_counts"]["archived_logs"], 2)
             self.assertEqual(manifest["system_log_counts"]["outbox_pending"], 0)
+
+            # 导出当月/对应月份分片到备份包旁 log-archive/，验证 restore 自动合并恢复
+            months = arc.list_archive_months(log_db_path=self.log_db, archive_db_path=self.archive_db)
+            self.assertEqual(len(months), 1)
+            log_archive_dir = self.backup_dir / "log-archive"
+            arc.export_month_archive_bundle(
+                months[0]["month"],
+                log_archive_dir / f"system-logs-archive-{months[0]['month']}.zip",
+                sealed=True,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+            )
 
         # 目标目录先放旧状态，验证恢复前备份旧日志且恢复后归档完整可读
         target = self.root / "live"
@@ -643,11 +656,17 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
         self.assertTrue((pre_dirs[0] / "system_logs.db").exists())
         self.assertTrue((pre_dirs[0] / "system_logs_archive.db").exists())
 
+        d1 = arc.get_archive_log_detail(
+            "arc_done_1",
+            log_db_path=target / "system_logs.db",
+            archive_db_path=target / "system_logs_archive.db",
+        )
         d2 = arc.get_archive_log_detail(
             "arc_pending_outbox_2",
             log_db_path=target / "system_logs.db",
             archive_db_path=target / "system_logs_archive.db",
         )
+        self.assertIsNotNone(d1)
         self.assertIsNotNone(d2)
         self.assertEqual(d2["output_text"], "快照前仍在 Outbox 的日志")
 
@@ -703,6 +722,170 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
         )
         self.assertIsNotNone(got)
         self.assertEqual(got["output_text"], "恢复补消费成功")
+
+    def test_monthly_nas_archive_sync_skips_unchanged_sealed_and_updates_current_month(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import system_logs
+
+        tz = ZoneInfo("Asia/Shanghai")
+        oct_ts = datetime(2026, 10, 15, 12, 0, tzinfo=tz).timestamp()
+        nov_ts1 = datetime(2026, 11, 10, 12, 0, tzinfo=tz).timestamp()
+        nov_ts2 = datetime(2026, 11, 15, 12, 0, tzinfo=tz).timestamp()
+        now_ts = datetime(2026, 11, 16, 3, 0, tzinfo=tz).timestamp()
+
+        remote_store: dict[str, bytes] = {}
+        put_calls: list[str] = []
+
+        class _FakeWebDavClient:
+            def __init__(self, base_url, username, password):
+                self.base_url = base_url.rstrip("/")
+
+            def probe(self):
+                return 207
+
+            def ensure_dir(self, remote_dir):
+                return True
+
+            def list_files_with_mtime(self, remote_path):
+                prefix = remote_path.rstrip("/") + "/"
+                return [
+                    (k[len(prefix):], 1700000000.0)
+                    for k in remote_store
+                    if k.startswith(prefix)
+                ]
+
+            def put_file(self, path, file_path, timeout=300):
+                put_calls.append(path)
+                remote_store[path] = Path(file_path).read_bytes()
+                return True
+
+        stage_dir = self.backup_dir / "log-archive"
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", self.log_db),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db),
+            patch.object(system_logs, "_broadcast", return_value=None),
+            patch.object(backup_service, "WebDavClient", _FakeWebDavClient),
+        ):
+            system_logs.save_log({"log_id": "m_oct_1", "model": "m", "started_at": oct_ts, "status": "success"})
+            system_logs.save_log({"log_id": "m_nov_1", "model": "m", "started_at": nov_ts1, "status": "success"})
+
+            res1 = backup_service.sync_log_archive_to_nas(
+                local_dir=stage_dir,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="p",
+                now=now_ts,
+            )
+            self.assertTrue(res1["ok"], res1)
+            self.assertEqual(res1["synced"], ["2026-10", "2026-11"])
+            self.assertEqual(len(put_calls), 2)
+
+            # 第二轮无变化：两个月均跳过，不重复上传
+            res2 = backup_service.sync_log_archive_to_nas(
+                local_dir=stage_dir,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="p",
+                now=now_ts,
+            )
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(res2["synced"], [])
+            self.assertEqual(res2["skipped"], ["2026-10", "2026-11"])
+            self.assertEqual(len(put_calls), 2)
+
+            # 当月新增一条日志：只重新上传当月分片
+            system_logs.save_log({"log_id": "m_nov_2", "model": "m", "started_at": nov_ts2, "status": "success"})
+            res3 = backup_service.sync_log_archive_to_nas(
+                local_dir=stage_dir,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="p",
+                now=now_ts,
+            )
+            self.assertTrue(res3["ok"], res3)
+            self.assertEqual(res3["synced"], ["2026-11"])
+            self.assertEqual(res3["skipped"], ["2026-10"])
+            self.assertEqual(len(put_calls), 3)
+
+            # 若远端历史分片意外缺失，能自动补传
+            oct_key = next(k for k in remote_store if k.endswith("system-logs-archive-2026-10.zip"))
+            del remote_store[oct_key]
+            res4 = backup_service.sync_log_archive_to_nas(
+                local_dir=stage_dir,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="p",
+                now=now_ts,
+            )
+            self.assertTrue(res4["ok"], res4)
+            self.assertEqual(res4["synced"], ["2026-10"])
+            self.assertEqual(res4["skipped"], ["2026-11"])
+
+    def test_monthly_nas_archive_sync_aborts_on_401_and_skips_offline(self):
+        import system_logs
+
+        probed: list[str] = []
+
+        class _AuthFailClient:
+            def __init__(self, base_url, username, password):
+                self.base_url = base_url
+
+            def probe(self):
+                probed.append(self.base_url)
+                return 401
+
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", self.log_db),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db),
+            patch.object(system_logs, "_broadcast", return_value=None),
+            patch.object(backup_service, "WebDavClient", _AuthFailClient),
+        ):
+            system_logs.save_log({"log_id": "m_auth_1", "model": "m", "started_at": 1700000100.0, "status": "success"})
+            res = backup_service.sync_log_archive_to_nas(
+                local_dir=self.backup_dir / "log-archive",
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="bad",
+            )
+            self.assertFalse(res["ok"])
+            self.assertIn("401", res["note"])
+            # 认证被拒立即中止，不再尝试第二个端点
+            self.assertEqual(len(probed), 1)
+
+        class _OfflineClient:
+            def __init__(self, base_url, username, password):
+                self.base_url = base_url
+
+            def probe(self):
+                return None
+
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", self.log_db),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db),
+            patch.object(system_logs, "_broadcast", return_value=None),
+            patch.object(backup_service, "WebDavClient", _OfflineClient),
+        ):
+            res_off = backup_service.sync_log_archive_to_nas(
+                local_dir=self.backup_dir / "log-archive",
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="p",
+            )
+            self.assertFalse(res_off["ok"])
+            self.assertIn("无法连接", res_off["note"])
 
 
 if __name__ == "__main__":
