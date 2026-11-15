@@ -572,5 +572,138 @@ class RestoreTests(unittest.TestCase):
         self.assertTrue(bad.get("_problems"), "被篡改的包应报告校验失败")
 
 
+class LogArchiveBackupConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-log-arc-")
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "chat.db"
+        _make_db(self.db, rows=4)
+        self.log_db = self.root / "system_logs.db"
+        self.archive_db = self.root / "system_logs_archive.db"
+        self.backup_dir = self.root / "backups"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_snapshot_syncs_pending_outbox_and_restores_archive_consistently(self):
+        import system_logs
+        import system_logs_archive as arc
+
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", self.log_db),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db),
+            patch.object(system_logs, "_broadcast", return_value=None),
+        ):
+            # 1) 先正常写一条归档日志，再手动写入一条仅停留在 Outbox、尚未写入归档库的待处理任务
+            system_logs.save_log({
+                "log_id": "arc_done_1",
+                "model": "gpt-b",
+                "started_at": 1700000100.0,
+                "status": "success",
+                "output_text": "已落盘归档",
+            })
+            with arc.connect_cache(self.log_db) as ldb:
+                arc.enqueue_outbox_task(
+                    ldb,
+                    "arc_pending_outbox_2",
+                    json.dumps(
+                        {
+                            "log_id": "arc_pending_outbox_2",
+                            "model": "gpt-b",
+                            "started_at": 1700000200.0,
+                            "status": "success",
+                            "output_text": "快照前仍在 Outbox 的日志",
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+
+            result = backup_service.create_snapshot(source_db=self.db, backup_dir=self.backup_dir)
+            self.assertTrue(result.ok, result.error)
+            manifest = restore_backup.verify_bundle(result.path)
+            self.assertEqual(manifest.get("_problems"), [])
+            file_names = [f["name"] for f in manifest["files"]]
+            self.assertIn("system_logs.db", file_names)
+            self.assertIn("system_logs_archive.db", file_names)
+            # 快照前已同步 Outbox，两条都必须一致进入归档快照
+            self.assertEqual(manifest["system_log_counts"]["archived_logs"], 2)
+            self.assertEqual(manifest["system_log_counts"]["outbox_pending"], 0)
+
+        # 目标目录先放旧状态，验证恢复前备份旧日志且恢复后归档完整可读
+        target = self.root / "live"
+        target.mkdir()
+        (target / "chat.db").write_bytes(b"old-chat")
+        (target / "system_logs.db").write_bytes(b"old-logs")
+        (target / "system_logs_archive.db").write_bytes(b"old-archive")
+
+        code = restore_backup.restore(result.path, target, do_backup_current=True)
+        self.assertEqual(code, 0)
+        pre_dirs = list(target.glob("pre-restore-*"))
+        self.assertEqual(len(pre_dirs), 1)
+        self.assertTrue((pre_dirs[0] / "system_logs.db").exists())
+        self.assertTrue((pre_dirs[0] / "system_logs_archive.db").exists())
+
+        d2 = arc.get_archive_log_detail(
+            "arc_pending_outbox_2",
+            log_db_path=target / "system_logs.db",
+            archive_db_path=target / "system_logs_archive.db",
+        )
+        self.assertIsNotNone(d2)
+        self.assertEqual(d2["output_text"], "快照前仍在 Outbox 的日志")
+
+    def test_restore_replays_pending_outbox_rows_from_snapshot(self):
+        """即使历史备份包中意外带有未消费的 Outbox 记录，恢复时也会自动补齐到长期归档库。"""
+        import system_logs_archive as arc
+
+        with arc.connect_archive(self.archive_db, log_db_path=self.log_db) as adb:
+            adb.execute(
+                "INSERT INTO archive_meta (key, value) VALUES ('coverage_start_ts', '1700000100.0')"
+            )
+        with arc.connect_cache(self.log_db) as ldb:
+            arc.enqueue_outbox_task(
+                ldb,
+                "arc_from_outbox_restore",
+                json.dumps(
+                    {
+                        "log_id": "arc_from_outbox_restore",
+                        "model": "gpt-restore",
+                        "started_at": 1700000300.0,
+                        "status": "success",
+                        "output_text": "恢复补消费成功",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        # 构造一个直接拷贝双库（绕过正常 create_snapshot）的模拟异常备份包，验证 restore 的兜底补处理
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        bundle = self.backup_dir / "outbox-only.zip"
+        files_meta = []
+        with zipfile.ZipFile(bundle, "w") as zf:
+            for name, p in [
+                ("chat.db", self.db),
+                ("system_logs.db", self.log_db),
+                ("system_logs_archive.db", self.archive_db),
+            ]:
+                data = p.read_bytes()
+                zf.writestr(name, data)
+                files_meta.append({
+                    "name": name,
+                    "size_bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                })
+            zf.writestr("manifest.json", json.dumps({"format": 1, "files": files_meta}))
+
+        target = self.root / "restored"
+        code = restore_backup.restore(bundle, target, do_backup_current=False)
+        self.assertEqual(code, 0)
+        got = arc.get_archive_log_detail(
+            "arc_from_outbox_restore",
+            log_db_path=target / "system_logs.db",
+            archive_db_path=target / "system_logs_archive.db",
+        )
+        self.assertIsNotNone(got)
+        self.assertEqual(got["output_text"], "恢复补消费成功")
+
+
 if __name__ == "__main__":
     unittest.main()

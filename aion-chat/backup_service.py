@@ -196,6 +196,52 @@ def _message_counts(db_path: Path) -> dict[str, int]:
     return counts
 
 
+def _resolve_log_backup_paths(db_path: Path) -> tuple[Path, Path]:
+    """根据主库位置决定成对纳入备份的 system_logs.db 与 system_logs_archive.db 路径。"""
+    try:
+        import system_logs
+        import system_logs_archive
+
+        active_log = Path(system_logs.LOG_DB_PATH)
+        if db_path.parent == active_log.parent:
+            return active_log, system_logs_archive.resolve_archive_db_path(log_db_path=active_log)
+    except Exception:
+        pass
+    return db_path.parent / "system_logs.db", db_path.parent / "system_logs_archive.db"
+
+
+def _system_log_counts(log_db: Path, archive_db: Path) -> dict[str, int]:
+    """统计系统日志缓存、Outbox 与长期归档条数，写入 manifest 便于恢复核对。"""
+    counts: dict[str, int] = {}
+    if log_db.exists():
+        try:
+            con = sqlite3.connect(f"file:{log_db.as_posix()}?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT COUNT(*) FROM logs").fetchone()
+                counts["cache_logs"] = int(row[0]) if row else 0
+                has_outbox = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_archive_outbox'"
+                ).fetchone()
+                if has_outbox:
+                    row = con.execute("SELECT COUNT(*) FROM log_archive_outbox").fetchone()
+                    counts["outbox_pending"] = int(row[0]) if row else 0
+            finally:
+                con.close()
+        except Exception:
+            pass
+    if archive_db.exists():
+        try:
+            con = sqlite3.connect(f"file:{archive_db.as_posix()}?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT COUNT(*) FROM log_archive").fetchone()
+                counts["archived_logs"] = int(row[0]) if row else 0
+            finally:
+                con.close()
+        except Exception:
+            pass
+    return counts
+
+
 def _snapshot_database(source: Path, target: Path) -> None:
     """用 SQLite 在线备份 API 生成一致性副本。
 
@@ -248,11 +294,13 @@ def create_snapshot(
 
     备份包结构::
 
-        manifest.json          # 版本、时间、消息计数、各文件 sha256
-        chat.db                # 数据库在线快照
-        files/<name>           # 状态文件（digest_anchor.json 等）
-        uploads/...            # 附件原图
-        chats/...              # 导出的聊天 Markdown
+        manifest.json              # 版本、时间、消息计数、日志计数、各文件 sha256
+        chat.db                    # 主数据库在线快照
+        system_logs.db             # 系统日志热缓存 + Outbox 在线快照（存在时成对纳入）
+        system_logs_archive.db     # 系统日志长期归档在线快照（存在时成对纳入）
+        files/<name>               # 状态文件（digest_anchor.json 等）
+        uploads/...                # 附件原图
+        chats/...                  # 导出的聊天 Markdown
     """
     created = time.time() if now is None else now
     db_path = Path(source_db) if source_db else Path(DB_PATH)
@@ -267,13 +315,32 @@ def create_snapshot(
         return SnapshotResult(ok=False, error=f"数据库不存在：{db_path}")
 
     counts = _message_counts(db_path)
+    log_db_path, archive_db_path = _resolve_log_backup_paths(db_path)
+    log_counts: dict[str, int] = {}
     files_meta: list[dict] = []
 
     try:
         # 先把数据库快照落到临时文件，再统一打包 —— 避免在压缩过程中数据库变化。
         db_copy = out_dir / f".tmp-db-{stamp}"
+        log_db_copy = out_dir / f".tmp-syslog-{stamp}"
+        archive_db_copy = out_dir / f".tmp-syslog-archive-{stamp}"
         try:
             _snapshot_database(db_path, db_copy)
+
+            # 一致性协调：先冲刷待归档 Outbox，并在写锁保护下连续快照 system_logs.db 与 system_logs_archive.db，
+            # 防止“已写入归档、未删 Outbox”或“跨快照删除 Outbox”造成的恢复缺口。
+            from system_logs_archive import archive_snapshot_guard
+
+            with archive_snapshot_guard(log_db_path, archive_db_path):
+                if log_db_path.exists():
+                    _snapshot_database(log_db_path, log_db_copy)
+                if archive_db_path.exists():
+                    _snapshot_database(archive_db_path, archive_db_copy)
+                log_counts = _system_log_counts(
+                    log_db_copy if log_db_copy.exists() else log_db_path,
+                    archive_db_copy if archive_db_copy.exists() else archive_db_path,
+                )
+
             with zipfile.ZipFile(tmp_bundle, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
                 archive.write(db_copy, "chat.db")
                 files_meta.append(
@@ -283,6 +350,20 @@ def create_snapshot(
                         "sha256": _sha256_file(db_copy),
                     }
                 )
+                for snap_file, member_name in (
+                    (log_db_copy, "system_logs.db"),
+                    (archive_db_copy, "system_logs_archive.db"),
+                ):
+                    if not snap_file.exists():
+                        continue
+                    archive.write(snap_file, member_name)
+                    files_meta.append(
+                        {
+                            "name": member_name,
+                            "size": snap_file.stat().st_size,
+                            "sha256": _sha256_file(snap_file),
+                        }
+                    )
 
                 for name in EXTRA_FILES:
                     src = DATA_DIR / name
@@ -307,12 +388,14 @@ def create_snapshot(
                     "created_at_text": datetime.fromtimestamp(created).isoformat(timespec="seconds"),
                     "database": str(db_path),
                     "message_counts": counts,
+                    "system_log_counts": log_counts,
                     "files": files_meta,
                 }
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         finally:
-            if db_copy.exists():
-                db_copy.unlink(missing_ok=True)
+            for tmp_file in (db_copy, log_db_copy, archive_db_copy):
+                if tmp_file.exists():
+                    tmp_file.unlink(missing_ok=True)
 
         os.replace(tmp_bundle, bundle)
     except Exception as exc:  # noqa: BLE001

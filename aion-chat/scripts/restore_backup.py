@@ -87,10 +87,11 @@ def backup_current(target_data_dir: Path, stamp: str) -> Path | None:
     out = target_data_dir / f"pre-restore-{stamp}"
     out.mkdir(parents=True, exist_ok=True)
     copied = False
-    db = target_data_dir / "chat.db"
-    if db.exists():
-        shutil.copy2(db, out / "chat.db")
-        copied = True
+    for db_name in ("chat.db", "system_logs.db", "system_logs_archive.db"):
+        db = target_data_dir / db_name
+        if db.exists():
+            shutil.copy2(db, out / db_name)
+            copied = True
     for name in STATE_FILES:
         src = target_data_dir / name
         if src.exists():
@@ -212,9 +213,43 @@ def restore(bundle: Path, target_data_dir: Path, do_backup_current: bool = True,
         print(f"恢复后的数据库无法打开：{exc!r}")
         return 1
 
+    restored_log_db = target_data_dir / "system_logs.db"
+    restored_archive_db = target_data_dir / "system_logs_archive.db"
+    archive_count = None
+    replayed_outbox = 0
+    if restored_log_db.exists():
+        try:
+            con = sqlite3.connect(str(restored_log_db))
+            try:
+                con.execute("SELECT COUNT(*) FROM logs").fetchone()
+            finally:
+                con.close()
+            from system_logs_archive import drain_outbox
+            replayed_outbox = drain_outbox(log_db_path=restored_log_db, archive_db_path=restored_archive_db)
+        except Exception as exc:  # noqa: BLE001
+            print(f"恢复后的系统日志库校验失败：{exc!r}")
+            return 1
+    if restored_archive_db.exists():
+        try:
+            con = sqlite3.connect(str(restored_archive_db))
+            try:
+                has_arc = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_archive'"
+                ).fetchone()
+                archive_count = int(con.execute("SELECT COUNT(*) FROM log_archive").fetchone()[0]) if has_arc else 0
+            finally:
+                con.close()
+        except Exception as exc:  # noqa: BLE001
+            print(f"恢复后的长期归档库无法打开：{exc!r}")
+            return 1
+
     print(f"恢复完成：messages 表 {count} 条，chat.db {db_file.stat().st_size / 1024 / 1024:.1f} MB")
+    if archive_count is not None:
+        print(f"  长期日志归档：{archive_count} 条（恢复后补传 Outbox {replayed_outbox} 条）")
     if extracted.get("message_counts"):
         print(f"  备份时统计：{extracted['message_counts']}")
+    if extracted.get("system_log_counts"):
+        print(f"  备份时日志统计：{extracted['system_log_counts']}")
     return 0
 
 
