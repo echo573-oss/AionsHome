@@ -54,8 +54,7 @@ EXTRA_DIRS = ("uploads", "chats")
 # 凭据管理器里的目标名（Windows Credential Manager）
 CRED_TARGET = "AionsHome:chat-backup:webdav"
 # NAS 上的备份存放目录（相对凭据里的基础地址）。
-# UGOS 的 WebDAV 挂载点根目录不允许 MKCOL，只能在子目录里建，
-# 所以放在 vault 内部的独立目录里。
+# WebDAV 挂载点根目录通常不允许 MKCOL，需放在已有的共享子目录下（如 L-Backups/）。
 REMOTE_DIR = "L-Backups/AionsHome-Backups"
 LOG_ARCHIVE_REMOTE_DIR = "L-Backups/AionsHome-LogArchive"
 LOG_ARCHIVE_BACKUP_DIR = BACKUP_DIR / "log-archive"
@@ -834,6 +833,91 @@ def _save_log_archive_sync_state(state_path: Path, months: dict[str, dict]) -> N
     os.replace(tmp_path, state_path)
 
 
+def _month_entry_metrics(entry: dict, *, current_month: str) -> tuple[str, int, float, float, float, bool]:
+    month = str(entry["month"])
+    count = int(entry["count"])
+    min_ts = float(entry["min_ts"]) if entry.get("min_ts") is not None else 0.0
+    max_ts = float(entry["max_ts"]) if entry.get("max_ts") is not None else 0.0
+    max_updated_at = float(entry["max_updated_at"]) if entry.get("max_updated_at") is not None else 0.0
+    sealed = (month == "legacy") or (month < current_month)
+    return month, count, min_ts, max_ts, max_updated_at, sealed
+
+
+def _month_state_matches(prev: object, *, count: int, max_ts: float, max_updated_at: float, sealed: bool) -> bool:
+    return (
+        isinstance(prev, dict)
+        and int(prev.get("count", -1)) == count
+        and float(prev.get("max_ts", -1.0)) == max_ts
+        and float(prev.get("max_updated_at", -1.0)) == max_updated_at
+        and (sealed or bool(prev.get("sealed")) == sealed)
+    )
+
+
+def _export_local_month_shards(
+    months: list[dict],
+    *,
+    stage_dir: Path,
+    current_month: str,
+    local_state_path: Path,
+    log_path: Path,
+    archive_path: Path,
+    export_month_archive_bundle,
+) -> tuple[list[str], dict[str, dict]]:
+    """无条件先把发生变化的月度归档分片导出到本地 staging 目录，即使无 NAS 凭据或离线也能用于本地恢复。"""
+    local_state = _load_log_archive_sync_state(local_state_path)
+    exported: list[str] = []
+    metas: dict[str, dict] = {}
+    state_dirty = False
+    for entry in months:
+        month, count, min_ts, max_ts, max_updated_at, sealed = _month_entry_metrics(entry, current_month=current_month)
+        bundle_name = _archive_bundle_name(month)
+        local_bundle = stage_dir / bundle_name
+        prev_local = local_state.get(month)
+        if local_bundle.exists() and _month_state_matches(
+            prev_local, count=count, max_ts=max_ts, max_updated_at=max_updated_at, sealed=sealed
+        ):
+            metas[month] = {
+                "count": count,
+                "min_ts": min_ts,
+                "max_ts": max_ts,
+                "max_updated_at": max_updated_at,
+                "path": local_bundle,
+            }
+            continue
+        meta = export_month_archive_bundle(
+            month,
+            local_bundle,
+            sealed=sealed,
+            log_db_path=log_path,
+            archive_db_path=archive_path,
+        )
+        if int(meta.get("count", 0)) <= 0:
+            continue
+        meta_min = float(meta["min_ts"]) if meta.get("min_ts") is not None else min_ts
+        meta_max = float(meta["max_ts"]) if meta.get("max_ts") is not None else max_ts
+        local_state[month] = {
+            "count": int(meta["count"]),
+            "min_ts": meta_min,
+            "max_ts": meta_max,
+            "max_updated_at": max_updated_at,
+            "sealed": sealed,
+            "bundle": bundle_name,
+            "exported_at": time.time(),
+        }
+        state_dirty = True
+        exported.append(month)
+        metas[month] = {
+            "count": int(meta["count"]),
+            "min_ts": meta_min,
+            "max_ts": meta_max,
+            "max_updated_at": max_updated_at,
+            "path": local_bundle,
+        }
+    if state_dirty:
+        _save_log_archive_sync_state(local_state_path, local_state)
+    return exported, metas
+
+
 def sync_log_archive_to_nas(
     *,
     remote_dir: str = LOG_ARCHIVE_REMOTE_DIR,
@@ -845,11 +929,12 @@ def sync_log_archive_to_nas(
     password: str | None = None,
     now: float | None = None,
 ) -> dict:
-    """按月将长期运行日志归档分片同步到 NAS（不做自动淘汰）。
+    """按月将长期运行日志归档分片导出到本地并同步到 NAS（不做自动淘汰）。
 
-    - 历史已封存月份（month < 当月，或 legacy）：仅在远端缺失或本地条数/最新时间变化时导出上传。
-    - 当月：条数或最新时间变化时覆盖同名分片。
-    - 401/403 立即中止；无凭据或 NAS 离线时安全跳过，不影响主备份与本地归档。
+    - 即使未配置 NAS 凭据或 NAS 离线，也会先把各月分片导出到 local_dir 以便离线恢复。
+    - 历史已封存月份（month < 当月，或 legacy）：仅在远端缺失或本地条数/时间/更新时间变化时上传。
+    - 当月：条数、最新时间或更新时间变化时覆盖同名分片。
+    - 401/403 立即中止；无凭据或 NAS 离线时安全返回 ok=False，不影响主备份与本地归档。
     """
     from system_logs_archive import (
         export_month_archive_bundle,
@@ -862,19 +947,35 @@ def sync_log_archive_to_nas(
     archive_path = resolve_archive_db_path(archive_db_path, log_db_path=log_path)
     months = list_archive_months(log_db_path=log_path, archive_db_path=archive_path)
     if not months:
-        return {"ok": True, "synced": [], "skipped": [], "note": "暂无长期运行日志"}
+        return {"ok": True, "synced": [], "skipped": [], "local_exported": [], "note": "暂无长期运行日志"}
+
+    ref_ts = time.time() if now is None else now
+    current_month = datetime.fromtimestamp(ref_ts, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+    stage_dir = Path(local_dir) if local_dir else LOG_ARCHIVE_BACKUP_DIR
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    local_exported, local_metas = _export_local_month_shards(
+        months,
+        stage_dir=stage_dir,
+        current_month=current_month,
+        local_state_path=stage_dir / "local_state.json",
+        log_path=log_path,
+        archive_path=archive_path,
+        export_month_archive_bundle=export_month_archive_bundle,
+    )
 
     if username is None or password is None:
         cred = load_webdav_credential()
         if cred:
             username, password, base_url = cred
     if not (username and password):
-        return {"ok": False, "synced": [], "skipped": [], "note": "缺少 NAS 凭据"}
+        return {
+            "ok": False,
+            "synced": [],
+            "skipped": [],
+            "local_exported": local_exported,
+            "note": "缺少 NAS 凭据",
+        }
 
-    ref_ts = time.time() if now is None else now
-    current_month = datetime.fromtimestamp(ref_ts, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
-    stage_dir = Path(local_dir) if local_dir else LOG_ARCHIVE_BACKUP_DIR
-    stage_dir.mkdir(parents=True, exist_ok=True)
     state_path = stage_dir / "sync_state.json"
     state = _load_log_archive_sync_state(state_path)
 
@@ -887,6 +988,7 @@ def sync_log_archive_to_nas(
                 "ok": False,
                 "synced": [],
                 "skipped": [],
+                "local_exported": local_exported,
                 "note": f"认证被拒（HTTP {status}）：{endpoint}，已跳过归档同步",
             }
         if status is None:
@@ -904,34 +1006,37 @@ def sync_log_archive_to_nas(
         upload_failed = False
 
         for entry in months:
-            month = str(entry["month"])
-            count = int(entry["count"])
-            min_ts = float(entry["min_ts"])
-            max_ts = float(entry["max_ts"])
-            sealed = (month == "legacy") or (month < current_month)
+            month, count, min_ts, max_ts, max_updated_at, sealed = _month_entry_metrics(
+                entry, current_month=current_month
+            )
             bundle_name = _archive_bundle_name(month)
             prev = state.get(month)
             if (
-                isinstance(prev, dict)
-                and int(prev.get("count", -1)) == count
-                and float(prev.get("max_ts", -1.0)) == max_ts
+                _month_state_matches(prev, count=count, max_ts=max_ts, max_updated_at=max_updated_at, sealed=sealed)
                 and bundle_name in remote_files
-                and (sealed or bool(prev.get("sealed")) == sealed)
             ):
                 skipped.append(month)
                 continue
 
             local_bundle = stage_dir / bundle_name
-            meta = export_month_archive_bundle(
-                month,
-                local_bundle,
-                sealed=sealed,
-                log_db_path=log_path,
-                archive_db_path=archive_path,
-            )
-            if int(meta.get("count", 0)) <= 0:
-                skipped.append(month)
-                continue
+            meta = local_metas.get(month)
+            if meta is None or not local_bundle.exists():
+                exported_meta = export_month_archive_bundle(
+                    month,
+                    local_bundle,
+                    sealed=sealed,
+                    log_db_path=log_path,
+                    archive_db_path=archive_path,
+                )
+                if int(exported_meta.get("count", 0)) <= 0:
+                    skipped.append(month)
+                    continue
+                meta = {
+                    "count": int(exported_meta["count"]),
+                    "min_ts": float(exported_meta["min_ts"]) if exported_meta.get("min_ts") is not None else min_ts,
+                    "max_ts": float(exported_meta["max_ts"]) if exported_meta.get("max_ts") is not None else max_ts,
+                    "max_updated_at": max_updated_at,
+                }
 
             if not client.put_file(f"{remote_path}/{bundle_name}", local_bundle):
                 last_error = f"上传失败：{remote_path}/{bundle_name}"
@@ -942,6 +1047,7 @@ def sync_log_archive_to_nas(
                 "count": int(meta["count"]),
                 "min_ts": float(meta["min_ts"]),
                 "max_ts": float(meta["max_ts"]),
+                "max_updated_at": max_updated_at,
                 "sealed": sealed,
                 "bundle": bundle_name,
                 "synced_at": time.time(),
@@ -954,6 +1060,7 @@ def sync_log_archive_to_nas(
                 "ok": True,
                 "synced": synced,
                 "skipped": skipped,
+                "local_exported": local_exported,
                 "remote_dir": remote_path,
                 "note": f"已同步 {len(synced)} 个月度分片，跳过 {len(skipped)} 个未变化分片",
             }
@@ -962,6 +1069,7 @@ def sync_log_archive_to_nas(
         "ok": False,
         "synced": [],
         "skipped": [],
+        "local_exported": local_exported,
         "note": last_error or "没有可用的 NAS 端点",
     }
 

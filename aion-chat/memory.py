@@ -10,7 +10,7 @@ import aiosqlite, httpx
 
 from config import get_key, get_sentinel_config, get_embedding_config, load_worldbook, load_digest_anchor, save_digest_anchor, DEFAULT_MODEL
 from database import get_db
-from model_json import extract_json_object
+from model_json import extract_digest_json_object, extract_json_object
 from memory_coverage import (
     OWNER_MAIN,
     filter_uncovered_messages,
@@ -1223,8 +1223,8 @@ def _split_into_groups(msgs: list, group_size: int = 50, min_group_size: int = 2
 
 
 def _parse_json_response(raw: str) -> dict | None:
-    """从模型输出中提取 JSON 对象"""
-    return extract_json_object(raw)
+    """从模型输出中提取 JSON 对象（多段 JSON 时优先命中含 memories/discard_summary 的总结果并合并孤立 thought_reviews）。"""
+    return extract_digest_json_object(raw)
 
 
 def _normalize_digest_keywords(value, limit: int = 8) -> list[str]:

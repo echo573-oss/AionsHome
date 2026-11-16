@@ -614,6 +614,34 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             }),
             "cr_1794014848502:connor",
         )
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({"_conv_id": "conv_followup_42"}),
+            "conv_followup_42",
+        )
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({"_room_id": "cr_99", "_actor": "aion"}),
+            "cr_99:aion",
+        )
+        import schedule as schedule_module
+        bg_key = ai_providers._codex_session_scope_key(schedule_module._new_background_meta())
+        self.assertNotEqual(bg_key, "companion_chat")
+        self.assertEqual(bg_key, "schedule_background")
+        # 同时存在新旧键名时，私有/结构化新键优先于遗留裸键
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({"conv_id": "legacy_c", "_conv_id": "new_c"}),
+            "new_c",
+        )
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({
+                "room_id": "legacy_r",
+                "_room_log": {"room_id": "room_new", "actor": "connor"},
+            }),
+            "room_new:connor",
+        )
+        self.assertEqual(
+            ai_providers._codex_session_scope_key({"source": "legacy_src", "_source": "new_src"}),
+            "new_src",
+        )
 
 
 if __name__ == "__main__":

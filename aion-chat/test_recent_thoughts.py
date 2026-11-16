@@ -235,6 +235,221 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], await recent_thoughts.list_long_term_thought_cards("aion"))
         self.assertEqual(1, len(await recent_thoughts.list_long_term_thought_cards("connor")))
 
+    async def test_recent_thought_3day_dedup_blocks_done_faded_promoted_but_allows_archived(self):
+        t_done = await recent_thoughts.save_recent_thought(
+            "aion", "想去看一场晚风里的露天电影。", source_action="web_roam"
+        )
+        t_fade = await recent_thoughts.save_recent_thought(
+            "aion", "想试试周末凌晨烤全麦吐司。", source_action="web_roam"
+        )
+        t_prom = await recent_thoughts.save_recent_thought(
+            "aion", "以后每次旅行都要寄一张明信片。", source_action="room_visit"
+        )
+        t_arch = await recent_thoughts.save_recent_thought(
+            "aion", "偶尔想在阳台上发呆二十分钟。", source_action="diary_browse"
+        )
+
+        await recent_thoughts.apply_thought_reviews(
+            "aion",
+            [
+                {"id": t_done["id"], "action": "done"},
+                {"id": t_fade["id"], "action": "fade"},
+            ],
+            reviewed_ids=[t_done["id"], t_fade["id"]],
+        )
+        promoted = await recent_thoughts.promote_recent_thought(
+            "aion", t_prom["id"], target="memory_card", keywords="明信片", broadcast=False
+        )
+        self.assertIsNotNone(promoted)
+        self.assertTrue(await recent_thoughts.archive_recent_thought("aion", t_arch["id"]))
+
+        self.assertIsNone(await recent_thoughts.save_recent_thought(
+            "aion", "想去看一场晚风里的露天电影。", source_action="web_roam"
+        ))
+        self.assertIsNone(await recent_thoughts.save_recent_thought(
+            "aion", "想试试周末凌晨烤全麦吐司。", source_action="web_roam"
+        ))
+        self.assertIsNone(await recent_thoughts.save_recent_thought(
+            "aion", "以后每次旅行都要寄一张明信片。", source_action="room_visit"
+        ))
+        readded = await recent_thoughts.save_recent_thought(
+            "aion", "偶尔想在阳台上发呆二十分钟。", source_action="diary_browse"
+        )
+        self.assertIsNotNone(readded)
+        self.assertNotEqual(t_arch["id"], readded["id"])
+
+    async def test_concurrent_promote_recent_thought_only_promotes_once_and_rolls_back_on_error(self):
+        import asyncio
+
+        t_race = await recent_thoughts.save_recent_thought(
+            "aion", "同一条想法并发升格时只允许成功一张长期卡。", source_action="web_roam"
+        )
+        orig_create = recent_thoughts.create_long_term_thought_card
+
+        async def slow_create(*args, **kwargs):
+            await asyncio.sleep(0.05)
+            return await orig_create(*args, **kwargs)
+
+        with patch.object(recent_thoughts, "create_long_term_thought_card", side_effect=slow_create):
+            r1, r2 = await asyncio.gather(
+                recent_thoughts.promote_recent_thought("aion", t_race["id"], target="memory_card", broadcast=False),
+                recent_thoughts.promote_recent_thought("aion", t_race["id"], target="memory_card", broadcast=False),
+            )
+
+        results = [r for r in (r1, r2) if r is not None]
+        self.assertEqual(1, len(results))
+        async with aiosqlite.connect(self.db_path) as db:
+            card_cnt = await (await db.execute("SELECT COUNT(*) FROM memories WHERE type='lan_thought'")).fetchone()
+            row_status = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_race["id"],))).fetchone()
+        self.assertEqual(1, card_cnt[0])
+        self.assertEqual("promoted", row_status[0])
+
+        # 创建返回 None 时回滚为 active；抛异常时回滚为原状态 resting
+        t_none = await recent_thoughts.save_recent_thought("aion", "升格返回空时应回滚状态。", source_action="web_roam")
+        with patch.object(recent_thoughts, "create_long_term_thought_card", new=AsyncMock(return_value=None)):
+            self.assertIsNone(await recent_thoughts.promote_recent_thought(
+                "aion", t_none["id"], target="memory_card", broadcast=False
+            ))
+        async with aiosqlite.connect(self.db_path) as db:
+            st_none = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_none["id"],))).fetchone()
+        self.assertEqual("active", st_none[0])
+
+        t_err = await recent_thoughts.save_recent_thought("aion", "升格抛错时应回滚为 resting。", source_action="web_roam")
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("UPDATE recent_thoughts SET status='resting' WHERE id=?", (t_err["id"],))
+            await db.commit()
+        with patch.object(recent_thoughts, "create_long_term_thought_card", new=AsyncMock(side_effect=RuntimeError("boom"))):
+            with self.assertRaises(RuntimeError):
+                await recent_thoughts.promote_recent_thought(
+                    "aion", t_err["id"], target="memory_card", broadcast=False
+                )
+        async with aiosqlite.connect(self.db_path) as db:
+            st_err = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_err["id"],))).fetchone()
+        self.assertEqual("resting", st_err[0])
+
+    async def test_update_long_term_thought_card_preserves_embedding_when_embedding_fails_or_unchanged(self):
+        created = await recent_thoughts.create_long_term_thought_card(
+            "aion", "保留向量测试卡最初的正文。", keywords="测试"
+        )
+        self.assertTrue(created["embedding_ready"])
+        async with aiosqlite.connect(self.db_path) as db:
+            orig_blob = (await (await db.execute("SELECT embedding FROM memories WHERE id=?", (created["id"],))).fetchone())[0]
+        self.assertIsNotNone(orig_blob)
+
+        self.embedding.return_value = None
+        same_content = await recent_thoughts.update_long_term_thought_card(
+            "aion", created["id"], "保留向量测试卡最初的正文。", keywords="更新标签"
+        )
+        self.assertTrue(same_content["embedding_ready"])
+        self.assertFalse(same_content["embedding_stale"])
+        async with aiosqlite.connect(self.db_path) as db:
+            kept_blob = (await (await db.execute("SELECT embedding FROM memories WHERE id=?", (created["id"],))).fetchone())[0]
+        self.assertEqual(orig_blob, kept_blob)
+
+        changed_content = await recent_thoughts.update_long_term_thought_card(
+            "aion", created["id"], "正文已改变但向量服务暂时失败。", keywords="新标签"
+        )
+        self.assertFalse(changed_content["embedding_ready"])
+        self.assertTrue(changed_content["embedding_stale"])
+        async with aiosqlite.connect(self.db_path) as db:
+            preserved_blob = (await (await db.execute("SELECT embedding FROM memories WHERE id=?", (created["id"],))).fetchone())[0]
+        self.assertEqual(orig_blob, preserved_blob)
+
+    async def test_apply_thought_reviews_isolates_per_entry_exception(self):
+        t_bad = await recent_thoughts.save_recent_thought("aion", "第一条在回看时主动抛异常。", source_action="web_roam")
+        t_ok = await recent_thoughts.save_recent_thought("aion", "第二条正常标记完成不受连累。", source_action="web_roam")
+
+        with patch.object(recent_thoughts, "promote_recent_thought", new=AsyncMock(side_effect=RuntimeError("bad entry"))):
+            stats = await recent_thoughts.apply_thought_reviews(
+                "aion",
+                [
+                    {"id": t_bad["id"], "action": "promote", "promote_target": "memory_card"},
+                    {"id": t_ok["id"], "action": "done", "reason": "聊完了"},
+                ],
+                reviewed_ids=[t_bad["id"], t_ok["id"]],
+            )
+
+        self.assertEqual(1, stats["kept"])
+        self.assertEqual(1, stats["done"])
+        async with aiosqlite.connect(self.db_path) as db:
+            st_ok = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_ok["id"],))).fetchone()
+        self.assertEqual("done", st_ok[0])
+
+    async def test_stale_promoting_recovers_prev_status_or_existing_card_and_allows_archive(self):
+        # 1) 卡在 promoting 超过租约且未建卡时，按 prev_status 回收（resting 回到 resting），并允许手动归档
+        t_rest = await recent_thoughts.save_recent_thought("aion", "中途崩溃前原本在 resting 的想法。", source_action="web_roam")
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE recent_thoughts SET status='promoting', prev_status='resting', updated_at=? WHERE id=?",
+                (time.time() - 400.0, t_rest["id"]),
+            )
+            await db.commit()
+        active_rows = await recent_thoughts.list_active_recent_thoughts("aion", limit=10)
+        matched = [r for r in active_rows if r["id"] == t_rest["id"]]
+        self.assertEqual(1, len(matched))
+        self.assertEqual("resting", matched[0]["status"])
+
+        t_arch = await recent_thoughts.save_recent_thought("aion", "卡在 promoting 时应支持手动归档清理。", source_action="web_roam")
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("UPDATE recent_thoughts SET status='promoting', updated_at=? WHERE id=?", (time.time(), t_arch["id"]))
+            await db.commit()
+        self.assertTrue(await recent_thoughts.archive_recent_thought("aion", t_arch["id"]))
+
+        # 2) 若卡片已落库后进程崩溃于 promoting，租约回收时应直接补完 promoted 而非重新降级建重卡
+        t_card = await recent_thoughts.save_recent_thought("aion", "建卡已提交但状态未写回的崩溃场景。", source_action="web_roam")
+        card = await recent_thoughts.create_long_term_thought_card(
+            "aion", t_card["content"], source_ref=f"thought_promote:{t_card['id']}"
+        )
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE recent_thoughts SET status='promoting', prev_status='active', updated_at=? WHERE id=?",
+                (time.time() - 400.0, t_card["id"]),
+            )
+            await db.commit()
+        await recent_thoughts.list_active_recent_thoughts("aion", limit=10)
+        async with aiosqlite.connect(self.db_path) as db:
+            row = await (await db.execute(
+                "SELECT status, promoted_ref_id FROM recent_thoughts WHERE id=?",
+                (t_card["id"],),
+            )).fetchone()
+        self.assertEqual(("promoted", card["id"]), row)
+
+    async def test_promote_cleans_up_orphan_card_when_final_status_write_fails(self):
+        t_fail = await recent_thoughts.save_recent_thought("aion", "建卡后最后一次回写状态失败应清掉孤儿卡。", source_action="web_roam")
+        real_get_db = recent_thoughts.get_db
+
+        class WrappedCtx:
+            def __init__(self):
+                self._ctx = real_get_db()
+                self._db = None
+
+            async def __aenter__(self):
+                self._db = await self._ctx.__aenter__()
+                orig_execute = self._db.execute
+
+                async def wrapped_execute(sql, params=()):
+                    if "SET status='promoted'" in sql:
+                        raise RuntimeError("disk I/O error")
+                    return await orig_execute(sql, params)
+
+                self._db.execute = wrapped_execute
+                return self._db
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return await self._ctx.__aexit__(exc_type, exc, tb)
+
+        with patch.object(recent_thoughts, "get_db", side_effect=lambda: WrappedCtx()):
+            with self.assertRaises(RuntimeError):
+                await recent_thoughts.promote_recent_thought(
+                    "aion", t_fail["id"], target="memory_card", broadcast=False
+                )
+
+        async with aiosqlite.connect(self.db_path) as db:
+            card_cnt = await (await db.execute("SELECT COUNT(*) FROM memories WHERE type='lan_thought'")).fetchone()
+            st_fail = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_fail["id"],))).fetchone()
+        self.assertEqual(0, card_cnt[0])
+        self.assertEqual("active", st_fail[0])
+
 
 class DiaryBrowseTests(unittest.IsolatedAsyncioTestCase):
     async def test_home_dynamics_can_choose_silence(self):

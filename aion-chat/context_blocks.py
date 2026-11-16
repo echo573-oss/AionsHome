@@ -38,7 +38,7 @@ CLI prompt，触发 thinking 模式。
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import re
 
@@ -318,13 +318,29 @@ CACHE_LAYOUT_TAIL_ANCHOR = (
 )
 TIMELINE_CACHE_MIN_WINDOW = 16
 TIMELINE_CACHE_STEP = 8
-_TIMELINE_ANCHOR_FINGERPRINTS: deque[str] = deque(maxlen=32)
+_DEFAULT_TIMELINE_SCOPE = "default"
+_MAX_TIMELINE_ANCHOR_SCOPES = 128
+_TIMELINE_ANCHOR_BUCKETS: OrderedDict[str, deque[str]] = OrderedDict()
 _CURRENT_USER_PREFIX_RE = re.compile(r"^((?:（以下切换到(?:群聊|私聊)场景）\n)?)当前用户消息 - ")
 
 
 def clear_timeline_cache_anchors() -> None:
     """清空阶梯窗口锚点记录（测试隔离使用）。"""
-    _TIMELINE_ANCHOR_FINGERPRINTS.clear()
+    _TIMELINE_ANCHOR_BUCKETS.clear()
+
+
+def _get_timeline_anchor_bucket(scope_key: str | None = None) -> deque[str]:
+    """按会话作用域返回独立的阶梯窗口锚点队列，避免跨会话误命中或污染。"""
+    key = (scope_key or "").strip() or _DEFAULT_TIMELINE_SCOPE
+    bucket = _TIMELINE_ANCHOR_BUCKETS.get(key)
+    if bucket is None:
+        bucket = deque(maxlen=32)
+        _TIMELINE_ANCHOR_BUCKETS[key] = bucket
+    else:
+        _TIMELINE_ANCHOR_BUCKETS.move_to_end(key)
+    while len(_TIMELINE_ANCHOR_BUCKETS) > _MAX_TIMELINE_ANCHOR_SCOPES:
+        _TIMELINE_ANCHOR_BUCKETS.popitem(last=False)
+    return bucket
 
 
 def strip_latest_message_tags(text: str) -> str:
@@ -356,7 +372,11 @@ def timeline_turn_fingerprint(message: dict) -> str:
     )
 
 
-def _stabilize_timeline_window(real_conv: list[dict]) -> list[dict]:
+def _stabilize_timeline_window(
+    real_conv: list[dict],
+    *,
+    scope_key: str | None = None,
+) -> list[dict]:
     """阶梯式滑动历史窗口起点，避免每轮递增 1~2 条消息就破坏前缀缓存。"""
     if len(real_conv) < TIMELINE_CACHE_MIN_WINDOW or any(
         not isinstance(message, dict) or "_timeline_sender" not in message
@@ -364,14 +384,15 @@ def _stabilize_timeline_window(real_conv: list[dict]) -> list[dict]:
     ):
         return list(real_conv)
 
+    anchors = _get_timeline_anchor_bucket(scope_key)
     min_retained = TIMELINE_CACHE_MIN_WINDOW - TIMELINE_CACHE_STEP
     for idx in range(len(real_conv) - 1):
-        if _timeline_entry_fingerprint(real_conv[idx]) in _TIMELINE_ANCHOR_FINGERPRINTS:
+        if _timeline_entry_fingerprint(real_conv[idx]) in anchors:
             if len(real_conv) - idx >= min_retained:
                 return list(real_conv[idx:])
 
     anchor_idx = min(TIMELINE_CACHE_STEP, len(real_conv) // 4)
-    _TIMELINE_ANCHOR_FINGERPRINTS.append(_timeline_entry_fingerprint(real_conv[anchor_idx]))
+    anchors.append(_timeline_entry_fingerprint(real_conv[anchor_idx]))
     return list(real_conv[anchor_idx:])
 
 
@@ -426,6 +447,7 @@ def apply_prompt_cache_layout(
     *,
     enabled: bool | None = None,
     stabilize_window: bool = True,
+    scope_key: str | None = None,
 ) -> list:
     """按缓存友好顺序重排上下文：指令 → 历史对话 → <latest_message> → 资料 → 当前状态。
 
@@ -471,7 +493,7 @@ def apply_prompt_cache_layout(
     state = [dict(m) for m in state]
 
     if stabilize_window:
-        real_conv = _stabilize_timeline_window(real_conv)
+        real_conv = _stabilize_timeline_window(real_conv, scope_key=scope_key)
     if not trailing:
         real_conv = _wrap_latest_turn(real_conv)
         anchor_target = state[-1] if state else (data[-1] if data else None)

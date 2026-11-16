@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import capabilities
 import expressive_voice
+from ai_providers import _build_cli_prompt
 from context_blocks import CTX_ABILITY, CTX_TRANSCRIPT
 from database import get_db, init_db
 from routes import chat as chat_routes
@@ -112,11 +113,99 @@ class PromptOptimizationTests(unittest.IsolatedAsyncioTestCase):
 
         ability_msgs = [m for m in captured if m.get("_ctx") == CTX_ABILITY]
         transcript_msgs = [m for m in captured if m.get("_ctx") == CTX_TRANSCRIPT]
+        history_msgs = [m for m in captured if m.get("_timeline_sender")]
         self.assertTrue(any("[系统能力]" in m["content"] and "[WEB_SEARCH:" in m["content"] for m in ability_msgs))
         self.assertFalse(any("[WEATHER:城市名]" in m["content"] for m in ability_msgs))
-        self.assertTrue(any("历史消息 - 测试用户：帮我看看东京天气" in m["content"] and "[私聊]" in m["content"] for m in transcript_msgs))
-        self.assertTrue(any("历史消息 - Aion：[WEATHER:东京]" in m["content"] for m in transcript_msgs))
-        self.assertTrue(any("[历史记录说明]" in m["content"] for m in transcript_msgs))
+        self.assertEqual(len(transcript_msgs), 1)
+        self.assertIn("[历史记录说明]", transcript_msgs[0]["content"])
+        self.assertTrue(any(
+            m.get("_timeline_sender") == "user"
+            and "历史消息 - 测试用户：帮我看看东京天气" in m["content"]
+            and "[私聊]" in m["content"]
+            and not m.get("_ctx")
+            for m in history_msgs
+        ))
+        self.assertTrue(any(
+            m.get("_timeline_sender") == "aion"
+            and "历史消息 - Aion：[WEATHER:东京]" in m["content"]
+            and not m.get("_ctx")
+            for m in history_msgs
+        ))
+        cli_prompt = _build_cli_prompt(captured)
+        self.assertIn("[历史记录说明]", cli_prompt)
+        self.assertIn("历史消息 - 测试用户：帮我看看东京天气", cli_prompt)
+        self.assertIn("历史消息 - Aion：[WEATHER:东京]", cli_prompt)
+
+    async def test_private_memory_search_uses_transcript_note_and_labeled_timeline(self):
+        async with get_db() as db:
+            await db.execute("INSERT OR IGNORE INTO conversations (id, title) VALUES (?, ?)", ("conv_mem_test", "测试记忆对话"))
+            now = time.time()
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("m_mem_1", "conv_mem_test", "user", "上次我们去吃那家拉面叫啥来着", now - 20),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("m_mem_2", "conv_id_placeholder" if False else "conv_mem_test", "assistant", "[MEMORY_SEARCH:拉面店名]", now - 10),
+            )
+            await db.commit()
+
+        captured = []
+
+        async def fake_stream(messages, model_key, meta=None, temperature=None):
+            captured.extend(messages)
+            yield "叫做一风堂。"
+
+        async def fake_continue(_who, messages, generate_fn, _question):
+            return await generate_fn(messages)
+
+        from active_memory_search import MemorySearchRequest
+        with (
+            patch("routes.chat.stream_ai", new=fake_stream),
+            patch("routes.chat.continue_memory_search", new=fake_continue),
+            patch.object(chat_routes.manager, "broadcast", new=AsyncMock()),
+            patch.object(chat_routes, "export_conversation", new=AsyncMock()),
+            patch("schedule._process_background_reply_commands", new=AsyncMock(side_effect=lambda t, **_kw: t)),
+            patch("routes.chat._complete_private_memory_search_status", new=AsyncMock()),
+            patch("routes.chat.build_context_segments", new=AsyncMock(return_value=[])) as seg_mock,
+        ):
+            await chat_routes.perform_private_memory_search(
+                "conv_mem_test",
+                "test-model",
+                [MemorySearchRequest("拉面店名")],
+                original_question="上次我们去吃那家拉面叫啥来着",
+                whisper_mode=True,
+                profile_query="额外画像查询词",
+            )
+        seg_kwargs = seg_mock.await_args.kwargs
+        self.assertTrue(seg_kwargs["whisper_mode"])
+        self.assertTrue(seg_kwargs["include_kitchen"])
+        self.assertEqual("额外画像查询词", seg_kwargs["profile_query"])
+
+        captured.clear()
+        with (
+            patch("routes.chat.stream_ai", new=fake_stream),
+            patch("routes.chat.continue_memory_search", new=fake_continue),
+            patch.object(chat_routes.manager, "broadcast", new=AsyncMock()),
+            patch.object(chat_routes, "export_conversation", new=AsyncMock()),
+            patch("schedule._process_background_reply_commands", new=AsyncMock(side_effect=lambda t, **_kw: t)),
+            patch("routes.chat._complete_private_memory_search_status", new=AsyncMock()),
+        ):
+            await chat_routes.perform_private_memory_search(
+                "conv_mem_test",
+                "test-model",
+                [MemorySearchRequest("拉面店名")],
+                original_question="上次我们去吃那家拉面叫啥来着",
+            )
+
+        transcript_notes = [m for m in captured if m.get("_ctx") == CTX_TRANSCRIPT]
+        history_msgs = [m for m in captured if m.get("_timeline_sender")]
+        self.assertEqual(len(transcript_notes), 1)
+        self.assertIn("[历史记录说明]", transcript_notes[0]["content"])
+        self.assertTrue(any("历史消息 - " in m["content"] and "上次我们去吃那家拉面叫啥来着" in m["content"] for m in history_msgs))
+        cli_prompt = _build_cli_prompt(captured)
+        self.assertIn("[历史记录说明]", cli_prompt)
+        self.assertRegex(cli_prompt, r"历史消息 - .*上次我们去吃那家拉面叫啥来着")
 
     async def test_chatroom_connor_activity_followup_keeps_persona_abilities_and_transcript_note(self):
         captured = []

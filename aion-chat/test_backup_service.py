@@ -886,6 +886,202 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
             )
             self.assertFalse(res_off["ok"])
             self.assertIn("无法连接", res_off["note"])
+            local_zips = list((self.backup_dir / "log-archive").glob("system-logs-archive-*.zip"))
+            self.assertEqual(len(local_zips), 1, "即使 NAS 离线也应导出本地月度分片")
+
+            # 无凭据时也应导出新增/缺失的本地分片，同时明确提示缺少凭据
+            expected_local_zip = local_zips[0]
+            expected_local_zip.unlink(missing_ok=True)
+            with patch.object(backup_service, "load_webdav_credential", return_value=None):
+                res_nocred = backup_service.sync_log_archive_to_nas(
+                    local_dir=self.backup_dir / "log-archive",
+                    log_db_path=self.log_db,
+                    archive_db_path=self.archive_db,
+                )
+            self.assertFalse(res_nocred["ok"])
+            self.assertIn("缺少 NAS 凭据", res_nocred["note"])
+            self.assertTrue(expected_local_zip.exists())
+
+    def test_monthly_nas_archive_sync_detects_updated_at_change(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import system_logs
+        import system_logs_archive as arc
+
+        tz = ZoneInfo("Asia/Shanghai")
+        oct_ts = datetime(2026, 10, 15, 12, 0, tzinfo=tz).timestamp()
+        now_ts = datetime(2026, 11, 16, 3, 0, tzinfo=tz).timestamp()
+        remote_store: dict[str, bytes] = {}
+        put_calls: list[str] = []
+
+        class _FakeWebDavClient:
+            def __init__(self, base_url, username, password):
+                self.base_url = base_url.rstrip("/")
+
+            def probe(self):
+                return 207
+
+            def ensure_dir(self, remote_dir):
+                return True
+
+            def list_files_with_mtime(self, remote_path):
+                prefix = remote_path.rstrip("/") + "/"
+                return [
+                    (k[len(prefix):], 1700000000.0)
+                    for k in remote_store
+                    if k.startswith(prefix)
+                ]
+
+            def put_file(self, path, file_path, timeout=300):
+                put_calls.append(path)
+                remote_store[path] = Path(file_path).read_bytes()
+                return True
+
+        stage_dir = self.backup_dir / "log-archive"
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", self.log_db),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db),
+            patch.object(system_logs, "_broadcast", return_value=None),
+            patch.object(backup_service, "WebDavClient", _FakeWebDavClient),
+        ):
+            system_logs.save_log({"log_id": "m_oct_upd", "model": "m", "started_at": oct_ts, "status": "success"})
+            res1 = backup_service.sync_log_archive_to_nas(
+                local_dir=stage_dir,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="p",
+                now=now_ts,
+            )
+            self.assertTrue(res1["ok"])
+            self.assertEqual(len(put_calls), 1)
+
+            # 条数和 started_at 不变，仅 updated_at 延后（如异步回写结果/时间）：应触发重新同步
+            with arc.connect_archive(self.archive_db, log_db_path=self.log_db) as adb:
+                adb.execute(
+                    "UPDATE log_archive SET updated_at = updated_at + 120 WHERE id = ?",
+                    ("m_oct_upd",),
+                )
+            res2 = backup_service.sync_log_archive_to_nas(
+                local_dir=stage_dir,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+                base_url="http://192.168.3.100:5005",
+                username="u",
+                password="p",
+                now=now_ts,
+            )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["synced"], ["2026-10"])
+            self.assertEqual(len(put_calls), 2)
+
+    def test_restore_preserves_existing_archive_months_and_aborts_when_target_db_locked(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import system_logs
+        import system_logs_archive as arc
+
+        tz = ZoneInfo("Asia/Shanghai")
+        sep_ts = datetime(2026, 9, 10, 12, 0, tzinfo=tz).timestamp()
+        nov_ts = datetime(2026, 11, 10, 12, 0, tzinfo=tz).timestamp()
+
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", self.log_db),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db),
+            patch.object(system_logs, "_broadcast", return_value=None),
+        ):
+            system_logs.save_log({"log_id": "m_nov_only", "model": "m", "started_at": nov_ts, "status": "success"})
+            result = backup_service.create_snapshot(source_db=self.db, backup_dir=self.backup_dir)
+            self.assertTrue(result.ok, result.error)
+            shard_dir = self.backup_dir / "log-archive"
+            arc.export_month_archive_bundle(
+                "2026-11",
+                shard_dir / "system-logs-archive-2026-11.zip",
+                sealed=False,
+                log_db_path=self.log_db,
+                archive_db_path=self.archive_db,
+            )
+
+        # 目标目录预先已有一个较老月份（2026-09）的 archive 库，恢复只有 2026-11 分片时不能把 2026-09 抹掉
+        target = self.root / "partial_restore_target"
+        target.mkdir(parents=True, exist_ok=True)
+        pre_log = target / "system_logs.db"
+        pre_arc = target / "system_logs_archive.db"
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", pre_log),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", pre_arc),
+            patch.object(system_logs, "_broadcast", return_value=None),
+        ):
+            system_logs.save_log({"log_id": "m_sep_keep", "model": "m", "started_at": sep_ts, "status": "success"})
+            arc.flush_archive_outbox(log_db_path=pre_log, archive_db_path=pre_arc)
+
+        code = restore_backup.restore(result.path, target, do_backup_current=False, log_archive_dir=shard_dir)
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(arc.get_archive_log_detail("m_sep_keep", log_db_path=pre_log, archive_db_path=pre_arc))
+        self.assertIsNotNone(arc.get_archive_log_detail("m_nov_only", log_db_path=pre_log, archive_db_path=pre_arc))
+
+        # 若目标库被占用（如服务仍在写 system_logs.db），应在覆盖 chat.db 前直接中止，不能只覆一半
+        lock_target = self.root / "locked_restore_target"
+        lock_target.mkdir(parents=True, exist_ok=True)
+        sentinel_chat = lock_target / "chat.db"
+        sentinel_bytes = b"keep-existing-chat-db"
+        sentinel_chat.write_bytes(sentinel_bytes)
+        locked_log_db = lock_target / "system_logs.db"
+        con = sqlite3.connect(str(locked_log_db))
+        try:
+            con.execute("CREATE TABLE IF NOT EXISTS logs (id TEXT PRIMARY KEY)")
+            con.commit()
+            con.execute("BEGIN IMMEDIATE")
+            code_locked = restore_backup.restore(result.path, lock_target, do_backup_current=False)
+            self.assertEqual(code_locked, 1)
+            self.assertEqual(sentinel_chat.read_bytes(), sentinel_bytes)
+            con.rollback()
+        finally:
+            con.close()
+
+    def test_restore_warns_on_missing_archive_shards_and_blocks_when_server_port_running(self):
+        import contextlib
+        import io
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import system_logs
+
+        tz = ZoneInfo("Asia/Shanghai")
+        nov_ts = datetime(2026, 11, 10, 12, 0, tzinfo=tz).timestamp()
+        with (
+            patch.object(system_logs, "LOG_DB_PATH", self.log_db),
+            patch.object(system_logs, "LOG_ARCHIVE_DB_PATH", self.archive_db),
+            patch.object(system_logs, "_broadcast", return_value=None),
+        ):
+            system_logs.save_log({"log_id": "m_warn_1", "model": "m", "started_at": nov_ts, "status": "success"})
+            # 确保有一条已归档日志，使 manifest 记录 archived_logs >= 1
+            import system_logs_archive as arc
+            arc.flush_archive_outbox(log_db_path=self.log_db, archive_db_path=self.archive_db)
+            result = backup_service.create_snapshot(source_db=self.db, backup_dir=self.backup_dir)
+            self.assertTrue(result.ok, result.error)
+
+        # 1) 不带分片恢复时，应读到 manifest 的 archived_logs 计数并发出缺失分片警告
+        warn_target = self.root / "warn_target"
+        warn_target.mkdir(parents=True, exist_ok=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = restore_backup.restore(result.path, warn_target, do_backup_current=False)
+        self.assertEqual(code, 0)
+        self.assertIn("可能缺少部分月度分片", out.getvalue())
+
+        # 2) 服务处于空闲无句柄但 8080 端口仍在监听且目标为当前数据目录时，应在写盘前拦截
+        live_target = self.root / "live_target"
+        live_target.mkdir(parents=True, exist_ok=True)
+        sentinel = live_target / "chat.db"
+        sentinel.write_bytes(b"live-db-bytes")
+        with (
+            patch.object(restore_backup, "_is_port_listening", return_value=True),
+            patch.object(restore_backup, "_server_targets_dir", return_value=True),
+        ):
+            code_live = restore_backup.restore(result.path, live_target, do_backup_current=False)
+        self.assertEqual(code_live, 1)
+        self.assertEqual(sentinel.read_bytes(), b"live-db-bytes")
 
 
 if __name__ == "__main__":

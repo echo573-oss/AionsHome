@@ -1185,7 +1185,11 @@ class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
         for r in rows:
             system_logs.save_log(r)
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        local_origin = {"Origin": "http://localhost:8080"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://localhost:8080",
+        ) as client:
             filters = (await client.get("/api/system-logs/archive/filters")).json()
             self.assertIn("anthropic", filters["providers"])
             self.assertIn("browser.open", filters["tools"])
@@ -1198,6 +1202,12 @@ class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([x["log_id"] for x in p2["items"]], ["q_1"])
             self.assertEqual(p1["total"], 3)
             self.assertEqual(p1["total_pages"], 2)
+
+            # 搜索关键字 q：支持正文 payload 与工具名检索
+            by_payload = (await client.get("/api/system-logs/archive", params={"q": "nested output one"})).json()
+            self.assertEqual([x["log_id"] for x in by_payload["items"]], ["q_1"])
+            by_tool_q = (await client.get("/api/system-logs/archive", params={"q": "memory_write"})).json()
+            self.assertEqual([x["log_id"] for x in by_tool_q["items"]], ["q_1"])
 
             # 按时间、工具名称+执行状态、模型、聊天室筛选
             by_tool = (await client.get("/api/system-logs/archive", params={"tool_name": "browser.open", "tool_status": "error"})).json()
@@ -1224,12 +1234,12 @@ class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(jsonl_objs[0]["tool_executions"][0]["error"], "timeout")
 
             # 删除/清空必须先确认
-            self.assertEqual((await client.delete("/api/system-logs/archive/q_1")).status_code, 400)
-            self.assertEqual((await client.delete("/api/system-logs/archive/q_1", params={"confirm": "true"})).status_code, 200)
+            self.assertEqual((await client.delete("/api/system-logs/archive/q_1", headers=local_origin)).status_code, 400)
+            self.assertEqual((await client.delete("/api/system-logs/archive/q_1", params={"confirm": "true"}, headers=local_origin)).status_code, 200)
             self.assertEqual((await client.get("/api/system-logs/archive/q_1")).status_code, 404)
 
-            self.assertEqual((await client.delete("/api/system-logs/archive", params={"confirm": "true", "confirm_phrase": "WRONG"})).status_code, 400)
-            cleared = (await client.delete("/api/system-logs/archive", params={"confirm": "true", "confirm_phrase": "CLEAR_ARCHIVE"})).json()
+            self.assertEqual((await client.delete("/api/system-logs/archive", params={"confirm": "true", "confirm_phrase": "WRONG"}, headers=local_origin)).status_code, 400)
+            cleared = (await client.delete("/api/system-logs/archive", params={"confirm": "true", "confirm_phrase": "CLEAR_ARCHIVE"}, headers=local_origin)).json()
             self.assertEqual(cleared["deleted"], 2)
             after_clear = (await client.get("/api/system-logs/archive")).json()
             self.assertEqual(after_clear["total"], 0)
@@ -1268,6 +1278,88 @@ class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
         saved = arc.get_archive_log_detail(meta["system_log_id"])
         self.assertIsNotNone(saved)
         self.assertEqual(len(saved["output_text"]), len(big_text))
+
+    async def test_archive_local_only_pii_redaction_and_outbox_clear_safety(self):
+        import system_logs_archive as arc
+        from fastapi import HTTPException
+
+        # 1) PII 脱敏不误伤时间戳与普通 URL
+        raw_text = (
+            "用户手机 13812345678，身份证 11010119900101123X，"
+            "本地路径 C:\\Users\\alice\\Desktop\\note.txt 和 /home/alice/.env，"
+            "时间戳 1700000100 和 1700000100123，网页 https://example.com/home/doc。"
+        )
+        cleaned, rules = arc.sanitize_text_with_meta(raw_text)
+        self.assertNotIn("13812345678", cleaned)
+        self.assertIn("138****5678", cleaned)
+        self.assertNotIn("19900101123X", cleaned)
+        self.assertIn("110101**********X", cleaned)
+        self.assertNotIn("alice", cleaned)
+        self.assertIn("1700000100", cleaned)
+        self.assertIn("1700000100123", cleaned)
+        self.assertIn("https://example.com/home/doc", cleaned)
+        self.assertIn("cn_mobile", rules)
+        self.assertIn("cn_id_card", rules)
+        self.assertIn("local_user_path", rules)
+
+        # 2) 归档路由拒绝非本机 / 缺 Origin 的写请求
+        app = FastAPI()
+        app.include_router(system_logs.router)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("192.168.3.39", 50000)),
+            base_url="http://192.168.3.39:8080",
+        ) as remote_client:
+            self.assertEqual((await remote_client.get("/api/system-logs/archive/filters")).status_code, 403)
+            self.assertEqual((await remote_client.get("/api/system-logs/archive")).status_code, 403)
+            self.assertEqual((await remote_client.post("/api/system-logs/archive/migrate")).status_code, 403)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://localhost:8080",
+        ) as no_origin_local:
+            self.assertEqual(
+                (await no_origin_local.delete("/api/system-logs/archive", params={"confirm": "true", "confirm_phrase": "CLEAR_ARCHIVE"})).status_code,
+                403,
+            )
+
+        # 3) clear_archive_logs 遇到未消费快照任务应中止；且不得抹掉快照后并发新入队的 Outbox 任务
+        system_logs.save_log({"log_id": "arc_keep_1", "started_at": 1700000500.0, "model": "m", "source": "s", "status": "success"})
+        l_path = arc.resolve_log_db_path()
+        a_path = arc.resolve_archive_db_path(log_db_path=l_path)
+        with arc.connect_cache(l_path) as ldb:
+            arc.enqueue_outbox_task(
+                ldb,
+                "concurrent_new",
+                json.dumps({"log_id": "concurrent_new", "started_at": 1700000600.0}),
+                op="upsert",
+            )
+
+        with patch.object(arc, "drain_outbox", return_value=0):
+            with self.assertRaises(HTTPException):
+                arc.clear_archive_logs(confirm=True, confirm_phrase=arc.ARCHIVE_CLEAR_CONFIRM_PHRASE)
+        with arc.connect_cache(l_path) as ldb:
+            rem = ldb.execute("SELECT log_id FROM log_archive_outbox").fetchall()
+            self.assertIn("concurrent_new", [r[0] for r in rem])
+            ldb.execute("DELETE FROM log_archive_outbox WHERE log_id = 'concurrent_new'")
+
+        # 正常排空快照任务期间若有新任务写入（task_id > snapshot_max_id），新任务应保留
+        real_drain = arc.drain_outbox
+        def drain_then_enqueue(**kwargs):
+            res = real_drain(**kwargs)
+            with arc.connect_cache(l_path) as ldb:
+                arc.enqueue_outbox_task(
+                    ldb,
+                    "after_snapshot",
+                    json.dumps({"log_id": "after_snapshot", "started_at": 1700000700.0}),
+                    op="upsert",
+                )
+            return res
+
+        with patch.object(arc, "drain_outbox", side_effect=drain_then_enqueue):
+            arc.clear_archive_logs(confirm=True, confirm_phrase=arc.ARCHIVE_CLEAR_CONFIRM_PHRASE)
+        with arc.connect_cache(l_path) as ldb:
+            rem_after = ldb.execute("SELECT log_id FROM log_archive_outbox").fetchall()
+            self.assertEqual([r[0] for r in rem_after], ["after_snapshot"])
+        arc.drain_outbox(log_db_path=l_path, archive_db_path=a_path)
 
 
 if __name__ == "__main__":

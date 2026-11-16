@@ -1985,6 +1985,8 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 system_log_id=usage_meta.get("system_log_id"),
                 turn_id=turn_id,
                 turn_tools=turn_tools,
+                whisper_mode=body.whisper_mode,
+                profile_query=body.content,
             ):
                 return
 
@@ -2250,6 +2252,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 spawn_generation_task(perform_poi_check(
                     conv_id, model_key, poi_matches,
                     source_log_id=_src_log_id, call_id=_call_map.get("poi_search"), turn_id=turn_id,
+                    whisper_mode=body.whisper_mode, profile_query=body.content,
                 ))
 
             if web_search_matches or web_extract_matches:
@@ -2268,6 +2271,8 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                     source_log_id=_src_log_id,
                     call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
                     turn_id=turn_id,
+                    whisper_mode=body.whisper_mode,
+                    profile_query=body.content,
                 ))
 
             if weather_matches:
@@ -2278,6 +2283,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 spawn_generation_task(perform_weather_check(
                     conv_id, model_key, weather_matches,
                     source_log_id=_src_log_id, call_id=_call_map.get("weather"), turn_id=turn_id,
+                    whisper_mode=body.whisper_mode, profile_query=body.content,
                 ))
 
             if activity_n > 0:
@@ -2287,6 +2293,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 spawn_generation_task(perform_activity_check(
                     conv_id, model_key, activity_n,
                     source_log_id=_src_log_id, call_id=_call_map.get("activity_check"), turn_id=turn_id,
+                    whisper_mode=body.whisper_mode, profile_query=body.content,
                 ))
 
             if video_call_triggered:
@@ -2743,6 +2750,8 @@ async def send_message(conv_id: str, body: MsgCreate):
                 system_log_id=usage_meta.get("system_log_id"),
                 turn_id=turn_id,
                 turn_tools=turn_tools,
+                whisper_mode=body.whisper_mode,
+                profile_query=body.content,
             ):
                 return
 
@@ -3063,6 +3072,7 @@ async def send_message(conv_id: str, body: MsgCreate):
                 spawn_generation_task(perform_poi_check(
                     conv_id, model_key, poi_matches,
                     source_log_id=_src_log_id, call_id=_call_map.get("poi_search"), turn_id=turn_id,
+                    whisper_mode=body.whisper_mode, profile_query=body.content,
                 ))
 
             if web_search_matches or web_extract_matches:
@@ -3081,6 +3091,8 @@ async def send_message(conv_id: str, body: MsgCreate):
                     source_log_id=_src_log_id,
                     call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
                     turn_id=turn_id,
+                    whisper_mode=body.whisper_mode,
+                    profile_query=body.content,
                 ))
 
             if weather_matches:
@@ -3091,6 +3103,7 @@ async def send_message(conv_id: str, body: MsgCreate):
                 spawn_generation_task(perform_weather_check(
                     conv_id, model_key, weather_matches,
                     source_log_id=_src_log_id, call_id=_call_map.get("weather"), turn_id=turn_id,
+                    whisper_mode=body.whisper_mode, profile_query=body.content,
                 ))
 
             # [查看动态:n] 查看设备活动摘要 → 携带摘要自动追加一轮 Core 回复
@@ -3101,6 +3114,7 @@ async def send_message(conv_id: str, body: MsgCreate):
                 spawn_generation_task(perform_activity_check(
                     conv_id, model_key, activity_n,
                     source_log_id=_src_log_id, call_id=_call_map.get("activity_check"), turn_id=turn_id,
+                    whisper_mode=body.whisper_mode, profile_query=body.content,
                 ))
 
             # [视频电话] 延迟 10 秒后定向推送到最后发消息的客户端
@@ -3631,6 +3645,9 @@ async def _start_private_memory_search_if_requested(
     system_log_id: str | None = None,
     turn_id: str | None = None,
     turn_tools: list[dict] | None = None,
+    whisper_mode: bool = False,
+    include_kitchen: bool = True,
+    profile_query: str | None = None,
 ) -> bool:
     clean_text, requests = _private_memory_search_parse(full_text)
     if not requests:
@@ -3676,25 +3693,55 @@ async def _start_private_memory_search_if_requested(
             source_log_id=system_log_id,
             call_id=call_map.get("memory_search"),
             turn_id=turn_id,
+            whisper_mode=whisper_mode,
+            include_kitchen=include_kitchen,
+            profile_query=profile_query,
         )
     )
     return True
 
 
+def _build_private_timeline_entry(
+    role: str,
+    content: str,
+    created_at,
+    ai_name: str,
+    user_name: str,
+) -> dict:
+    """将单条私聊历史记录渲染为带说话人标签、时间和渠道标记的 timeline 消息。"""
+    speaker = ai_name if role == "assistant" else user_name
+    labeled = f"历史消息 - {speaker}：{content or ''}"
+    return {
+        "role": "user",
+        "content": append_message_meta(labeled, created_at, "私聊"),
+        "attachments": [],
+        "_timeline_sender": "aion" if role == "assistant" else "user",
+    }
+
+
 async def _private_memory_recent_messages(conv_id: str, limit: int = 8) -> list[dict]:
     import aiosqlite
+    wb = load_worldbook()
+    ai_name = wb.get("ai_name", "AI")
+    user_name = wb.get("user_name", "User")
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT role, content FROM messages WHERE conv_id=? AND role IN ('user','assistant') "
+            "SELECT role, content, created_at FROM messages WHERE conv_id=? AND role IN ('user','assistant') "
             "ORDER BY created_at DESC LIMIT ?",
             (conv_id, limit),
         )
         rows = await cur.fetchall()
-    return [
-        {"role": row["role"], "content": row["content"], "attachments": []}
-        for row in reversed(rows)
-    ]
+    result = []
+    for row in reversed(rows):
+        try:
+            created_at = row["created_at"]
+        except Exception:
+            created_at = None
+        result.append(
+            _build_private_timeline_entry(row["role"], row["content"] or "", created_at, ai_name, user_name)
+        )
+    return result
 
 
 async def perform_private_memory_search(
@@ -3707,6 +3754,9 @@ async def perform_private_memory_search(
     source_log_id: str | None = None,
     call_id: str | None = None,
     turn_id: str | None = None,
+    whisper_mode: bool = False,
+    include_kitchen: bool = True,
+    profile_query: str | None = None,
 ):
     started_at = time.time()
     search_error: str | None = None
@@ -3744,11 +3794,22 @@ async def perform_private_memory_search(
         user_title=f"[系统设定 - {user_name}信息]",
         codex_instructions=load_codex_custom_instructions(),
     )
+    resolved_profile_query = profile_query if profile_query is not None else original_question
     ability_segments = await build_context_segments(
-        user_name, model_key=model_key, excluded_capabilities={"memory_search"}, profile_query=original_question
+        user_name,
+        whisper_mode=whisper_mode,
+        include_kitchen=include_kitchen,
+        model_key=model_key,
+        excluded_capabilities={"memory_search"},
+        profile_query=resolved_profile_query,
     )
     messages.extend(channel_messages(ability_segments))
-    messages.extend(await _private_memory_recent_messages(conv_id))
+    recent_msgs = await _private_memory_recent_messages(conv_id)
+    if recent_msgs:
+        transcript_note = render_transcript_note()
+        if transcript_note is not None:
+            messages.append(transcript_note)
+        messages.extend(recent_msgs)
     messages.append({
         "role": "user",
         "content": (
@@ -3861,6 +3922,8 @@ async def _build_private_followup_messages(
     *,
     excluded_capabilities: set[str] | None = None,
     recent_limit: int = 6,
+    whisper_mode: bool = False,
+    profile_query: str = "",
 ) -> list[dict]:
     """构建私聊工具二次回复的完整 3 通道上下文（人设 + 能力/状态/资料 + 带标签历史 + 本次触发指令）。"""
     import aiosqlite
@@ -3876,8 +3939,11 @@ async def _build_private_followup_messages(
     )
     ability_segments = await build_context_segments(
         user_name,
+        whisper_mode=whisper_mode,
+        include_kitchen=True,
         model_key=model_key,
         excluded_capabilities=excluded_capabilities,
+        profile_query=profile_query,
     )
     messages.extend(channel_messages(ability_segments))
 
@@ -3904,18 +3970,13 @@ async def _build_private_followup_messages(
             elif isinstance(_a, dict) and _a.get("type") == "video_clip" and _a.get("transcript"):
                 _orig = _c.strip() if _c else ""
                 _c = f"[视频通话] {_a['transcript']}" + (f"\n{_orig}" if _orig else "")
-        speaker = ai_name if r["role"] == "assistant" else user_name
-        labeled = f"历史消息 - {speaker}：{_c or ''}"
         try:
             created_at = r["created_at"]
         except Exception:
             created_at = None
-        recent.append({
-            "role": "user",
-            "content": append_message_meta(labeled, created_at, "私聊"),
-            "attachments": [],
-            "_ctx": CTX_TRANSCRIPT,
-        })
+        recent.append(
+            _build_private_timeline_entry(r["role"], _c or "", created_at, ai_name, user_name)
+        )
 
     if recent:
         transcript_note = render_transcript_note()
@@ -3938,6 +3999,8 @@ async def perform_web_search_check(
     turn_id: str | None = None,
     remaining_rounds: int = 1,
     executed_keys: set[tuple[str, str]] | None = None,
+    whisper_mode: bool = False,
+    profile_query: str = "",
 ):
     if not searches and not extracts:
         return
@@ -3985,6 +4048,8 @@ async def perform_web_search_check(
         wb,
         web_prompt,
         excluded_capabilities={"web_search"} if remaining_rounds <= 0 else None,
+        whisper_mode=whisper_mode,
+        profile_query=profile_query,
     )
 
     msg_id = f"msg_{int(time.time()*1000)}_web_reply"
@@ -4084,6 +4149,8 @@ async def perform_web_search_check(
             turn_id=turn_id,
             remaining_rounds=remaining_rounds - 1,
             executed_keys=seen_keys,
+            whisper_mode=whisper_mode,
+            profile_query=profile_query,
         )
 
 
@@ -4113,6 +4180,8 @@ async def perform_weather_check(
     source_log_id: str | None = None,
     call_id: str | None = None,
     turn_id: str | None = None,
+    whisper_mode: bool = False,
+    profile_query: str = "",
 ):
     if not cities:
         return
@@ -4152,6 +4221,8 @@ async def perform_weather_check(
         wb,
         weather_prompt,
         excluded_capabilities={"weather_search"},
+        whisper_mode=whisper_mode,
+        profile_query=profile_query,
     )
 
     msg_id = f"msg_{int(time.time()*1000)}_weather_reply"
@@ -4229,6 +4300,8 @@ async def perform_poi_check(
     source_log_id: str | None = None,
     call_id: str | None = None,
     turn_id: str | None = None,
+    whisper_mode: bool = False,
+    profile_query: str = "",
 ):
     """Core 主动搜索周边 POI：拿最新坐标 → 搜索 → 携带结果自动追加一轮 Core 回复"""
     from location import (
@@ -4353,6 +4426,8 @@ async def perform_poi_check(
         wb,
         poi_prompt,
         excluded_capabilities={"poi_search"},
+        whisper_mode=whisper_mode,
+        profile_query=profile_query,
     )
 
     # 预生成 msg_id + TTS
@@ -4441,6 +4516,8 @@ async def perform_activity_check(
     source_log_id: str | None = None,
     call_id: str | None = None,
     turn_id: str | None = None,
+    whisper_mode: bool = False,
+    profile_query: str = "",
 ):
     """Core 在聊天中使用 [查看动态:n]：获取摘要 → 注入 prompt → Core 回应"""
     started_at = time.time()
@@ -4480,6 +4557,8 @@ async def perform_activity_check(
         wb,
         activity_prompt,
         excluded_capabilities={"activity_check"},
+        whisper_mode=whisper_mode,
+        profile_query=profile_query,
     )
 
     # 预生成 msg_id + TTS
@@ -4798,6 +4877,8 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 system_log_id=usage_meta.get("system_log_id"),
                 turn_id=turn_id,
                 turn_tools=turn_tools,
+                whisper_mode=whisper_mode,
+                profile_query=latest_user_query_text,
             ):
                 return
 
@@ -5070,6 +5151,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 spawn_generation_task(perform_poi_check(
                     conv_id, model_key, poi_matches,
                     source_log_id=_src_log_id, call_id=_call_map.get("poi_search"), turn_id=turn_id,
+                    whisper_mode=whisper_mode, profile_query=latest_user_query_text,
                 ))
 
             if web_search_matches or web_extract_matches:
@@ -5088,6 +5170,8 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                     source_log_id=_src_log_id,
                     call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
                     turn_id=turn_id,
+                    whisper_mode=whisper_mode,
+                    profile_query=latest_user_query_text,
                 ))
 
             if weather_matches:
@@ -5098,6 +5182,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 spawn_generation_task(perform_weather_check(
                     conv_id, model_key, weather_matches,
                     source_log_id=_src_log_id, call_id=_call_map.get("weather"), turn_id=turn_id,
+                    whisper_mode=whisper_mode, profile_query=latest_user_query_text,
                 ))
 
             # [查看动态:n] 查看设备活动摘要 → 携带摘要自动追加一轮 Core 回复
@@ -5108,6 +5193,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 spawn_generation_task(perform_activity_check(
                     conv_id, model_key, activity_n,
                     source_log_id=_src_log_id, call_id=_call_map.get("activity_check"), turn_id=turn_id,
+                    whisper_mode=whisper_mode, profile_query=latest_user_query_text,
                 ))
 
             # [视频电话] 延迟 10 秒后定向推送到最后发消息的客户端

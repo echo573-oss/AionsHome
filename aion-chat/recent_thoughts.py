@@ -26,6 +26,7 @@ ACTIVE_STATUSES = ("active", "resting")
 LIFETIME_SECONDS = 14 * 86400
 REOFFER_SECONDS = 12 * 3600
 MAX_OFFERS = 3
+_PROMOTING_LEASE_SECONDS = 300.0
 
 LAN_THOUGHT_TYPE = "lan_thought"
 LUMI_THOUGHT_KIND = "lumi_thought"
@@ -79,7 +80,8 @@ async def ensure_recent_thoughts_table(db) -> None:
             last_reviewed_at REAL,
             promoted_target TEXT NOT NULL DEFAULT '',
             promoted_ref_id TEXT NOT NULL DEFAULT '',
-            review_note TEXT NOT NULL DEFAULT ''
+            review_note TEXT NOT NULL DEFAULT '',
+            prev_status TEXT NOT NULL DEFAULT 'active'
         )
     """)
     cols = {
@@ -92,6 +94,7 @@ async def ensure_recent_thoughts_table(db) -> None:
         ("promoted_target", "TEXT NOT NULL DEFAULT ''"),
         ("promoted_ref_id", "TEXT NOT NULL DEFAULT ''"),
         ("review_note", "TEXT NOT NULL DEFAULT ''"),
+        ("prev_status", "TEXT NOT NULL DEFAULT 'active'"),
     ]
     for name, definition in migrations:
         if name not in cols:
@@ -162,9 +165,11 @@ async def save_recent_thought(
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await ensure_recent_thoughts_table(db)
+        if await _recover_stale_promoting_thoughts(db, now):
+            await db.commit()
         cursor = await db.execute(
             "SELECT id FROM recent_thoughts WHERE actor=? AND content=? "
-            "AND created_at>=? AND status IN ('active','resting') LIMIT 1",
+            "AND created_at>=? AND status!='archived' LIMIT 1",
             (actor, body, now - 3 * 86400),
         )
         if await cursor.fetchone():
@@ -207,7 +212,68 @@ async def save_recent_thought(
     return item
 
 
+async def _find_existing_promoted_target(db, actor: str, thought_id: str) -> tuple[str, str] | None:
+    """检查因中途崩溃遗留在库里的升格产物，避免租约回收后重复建卡。"""
+    if actor == "aion":
+        try:
+            row = await (await db.execute(
+                "SELECT id FROM memories WHERE source_conv=? AND LOWER(type)=? LIMIT 1",
+                (f"{THOUGHT_SOURCE}thought_promote:{thought_id}", LAN_THOUGHT_TYPE),
+            )).fetchone()
+            if row:
+                return ("memory_card", str(row[0]))
+        except aiosqlite.Error:
+            pass
+    try:
+        row = await (await db.execute(
+            "SELECT id FROM room_notes WHERE owner_id=? AND source_type='thought_promote' AND source_ref=? LIMIT 1",
+            (actor, thought_id),
+        )).fetchone()
+        if row:
+            return ("private_note", str(row[0]))
+    except aiosqlite.Error:
+        pass
+    return None
+
+
+async def _recover_stale_promoting_thoughts(
+    db,
+    now: float,
+    *,
+    lease_seconds: float = _PROMOTING_LEASE_SECONDS,
+) -> int:
+    """回收超过租约仍卡在 promoting 中间态的想法，若产物已落库则直接补完 promoted。"""
+    cutoff = float(now) - float(lease_seconds)
+    rows = await (await db.execute(
+        "SELECT id, actor, prev_status FROM recent_thoughts "
+        "WHERE status='promoting' AND COALESCE(updated_at, created_at)<=?",
+        (cutoff,),
+    )).fetchall()
+    recovered = 0
+    for row in rows:
+        tid = row[0]
+        actor = row[1]
+        prev_status = row[2] if row[2] in ACTIVE_STATUSES else "active"
+        existing = await _find_existing_promoted_target(db, actor, tid)
+        if existing is not None:
+            target, ref_id = existing
+            await db.execute(
+                "UPDATE recent_thoughts SET status='promoted', promoted_target=?, promoted_ref_id=?, updated_at=? "
+                "WHERE id=? AND actor=? AND status='promoting'",
+                (target, ref_id, now, tid, actor),
+            )
+        else:
+            await db.execute(
+                "UPDATE recent_thoughts SET status=?, updated_at=? "
+                "WHERE id=? AND actor=? AND status='promoting'",
+                (prev_status, now, tid, actor),
+            )
+        recovered += 1
+    return recovered
+
+
 async def _expire_stale_thoughts(db, now: float) -> None:
+    await _recover_stale_promoting_thoughts(db, now)
     await db.execute(
         "UPDATE recent_thoughts SET status='faded' "
         "WHERE status IN ('active','resting') AND expires_at<=?",
@@ -259,7 +325,7 @@ async def archive_recent_thought(actor: str, thought_id: str) -> bool:
         await ensure_recent_thoughts_table(db)
         cur = await db.execute(
             "UPDATE recent_thoughts SET status='archived', last_reviewed_at=? "
-            "WHERE id=? AND actor=? AND status IN ('active','resting')",
+            "WHERE id=? AND actor=? AND status IN ('active','resting','promoting')",
             (now, thought_id, actor),
         )
         await db.commit()
@@ -476,13 +542,13 @@ async def update_long_term_thought_card(
         db.row_factory = aiosqlite.Row
         if actor == "aion":
             row = await (await db.execute(
-                "SELECT id,content,keywords,importance,created_at,archive_state "
+                "SELECT id,content,keywords,importance,created_at,archive_state,embedding "
                 "FROM memories WHERE id=? AND LOWER(type)=?",
                 (card_id, LAN_THOUGHT_TYPE),
             )).fetchone()
         else:
             row = await (await db.execute(
-                "SELECT id,content,keywords,importance,created_at,archive_state,room_id "
+                "SELECT id,content,keywords,importance,created_at,archive_state,embedding,room_id "
                 "FROM chatroom_memories WHERE id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?",
                 (card_id, LUMI_THOUGHT_KIND),
             )).fetchone()
@@ -491,8 +557,23 @@ async def update_long_term_thought_card(
 
     old = dict(row)
     kw = _parse_keywords(keywords) if keywords is not None else (old.get("keywords") or "")
-    vec = await get_embedding(body)
-    emb_blob = _pack_embedding(vec) if vec else None
+    old_emb = old.get("embedding")
+    content_unchanged = (body == (old.get("content") or ""))
+    if content_unchanged and old_emb is not None:
+        emb_blob = old_emb
+        embedding_ready = True
+        embedding_stale = False
+    else:
+        vec = await get_embedding(body)
+        if vec:
+            emb_blob = _pack_embedding(vec)
+            embedding_ready = True
+            embedding_stale = False
+        else:
+            # 向量重算失败时保留旧向量（不静默写空导致被召回 SQL 过滤），并显式标出状态
+            emb_blob = old_emb
+            embedding_ready = False
+            embedding_stale = old_emb is not None
     async with get_db() as db:
         if actor == "aion":
             await db.execute(
@@ -520,7 +601,8 @@ async def update_long_term_thought_card(
         "source_start_ts": old.get("created_at"),
         "source_end_ts": now,
         "archive_state": old.get("archive_state") or "active",
-        "embedding_ready": bool(vec),
+        "embedding_ready": embedding_ready,
+        "embedding_stale": embedding_stale,
     }
     if actor == "aion":
         item["type"] = LAN_THOUGHT_TYPE
@@ -576,6 +658,33 @@ async def archive_long_term_thought_card(actor: str, card_id: str) -> bool:
     return True
 
 
+async def _cleanup_orphan_promoted_target(actor: str, target: str, ref_id: str) -> bool:
+    """当建卡/记笔记已提交但状态回写失败时，删除孤儿产物，避免回滚后再次重复升格。"""
+    if not ref_id:
+        return True
+    try:
+        async with get_db() as db:
+            if target == "private_note":
+                await db.execute(
+                    "DELETE FROM room_notes WHERE id=? AND owner_id=? AND source_type='thought_promote'",
+                    (ref_id, actor),
+                )
+            elif actor == "aion":
+                await db.execute(
+                    "DELETE FROM memories WHERE id=? AND LOWER(type)=?",
+                    (ref_id, LAN_THOUGHT_TYPE),
+                )
+            else:
+                await db.execute(
+                    "DELETE FROM chatroom_memories WHERE id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?",
+                    (ref_id, LUMI_THOUGHT_KIND),
+                )
+            await db.commit()
+        return True
+    except Exception:
+        return False
+
+
 async def promote_recent_thought(
     actor: str,
     thought_id: str,
@@ -595,53 +704,100 @@ async def promote_recent_thought(
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await ensure_recent_thoughts_table(db)
+        await _recover_stale_promoting_thoughts(db, now)
         row = await (await db.execute(
             "SELECT * FROM recent_thoughts WHERE id=? AND actor=? AND status IN ('active','resting')",
             (thought_id, actor),
         )).fetchone()
-    if not row:
-        return None
-
-    final_content = _normalize_card_content(content or row["content"], max_len=3000)
-    if len(final_content) < 4:
-        return None
+        if not row:
+            await db.commit()
+            return None
+        final_content = _normalize_card_content(content or row["content"], max_len=3000)
+        if len(final_content) < 4:
+            await db.commit()
+            return None
+        prev_status = row["status"]
+        # 先原子抢占状态为 promoting（并记录原状态），避免自动 digest 与闲时回看并发重入生成两张重复长期卡
+        claim = await db.execute(
+            "UPDATE recent_thoughts SET prev_status=status, status='promoting', updated_at=? "
+            "WHERE id=? AND actor=? AND status IN ('active','resting')",
+            (now, thought_id, actor),
+        )
+        await db.commit()
+        if (claim.rowcount or 0) <= 0:
+            return None
 
     ref_id = ""
     created_obj = None
-    if target == "private_note":
-        from rooms import create_room_note
-        note_title = str(title or "").strip()[:80] or final_content[:24]
-        created_obj = await create_room_note(
-            actor,
-            status="private",
-            title=note_title,
-            content=final_content,
-            readers=[],
-            commenters=[],
-            source_type="thought_promote",
-            source_ref=thought_id,
-        )
-        ref_id = created_obj["id"]
-    else:
-        created_obj = await create_long_term_thought_card(
-            actor,
-            final_content,
-            keywords=keywords,
-            source_ref=f"thought_promote:{thought_id}",
-        )
+    try:
+        if target == "private_note":
+            from rooms import create_room_note
+            note_title = str(title or "").strip()[:80] or final_content[:24]
+            created_obj = await create_room_note(
+                actor,
+                status="private",
+                title=note_title,
+                content=final_content,
+                readers=[],
+                commenters=[],
+                source_type="thought_promote",
+                source_ref=thought_id,
+            )
+            if created_obj:
+                ref_id = created_obj["id"]
+        else:
+            created_obj = await create_long_term_thought_card(
+                actor,
+                final_content,
+                keywords=keywords,
+                source_ref=f"thought_promote:{thought_id}",
+            )
+            if created_obj:
+                ref_id = created_obj["id"]
         if not created_obj:
+            async with get_db() as db:
+                await ensure_recent_thoughts_table(db)
+                await db.execute(
+                    "UPDATE recent_thoughts SET status=?, updated_at=? "
+                    "WHERE id=? AND actor=? AND status='promoting'",
+                    (prev_status, time.time(), thought_id, actor),
+                )
+                await db.commit()
             return None
-        ref_id = created_obj["id"]
 
-    async with get_db() as db:
-        await ensure_recent_thoughts_table(db)
-        await db.execute(
-            "UPDATE recent_thoughts SET status='promoted', promoted_target=?, "
-            "promoted_ref_id=?, review_note=?, last_reviewed_at=? "
-            "WHERE id=? AND actor=?",
-            (target, ref_id, str(reason or "")[:200], now, thought_id, actor),
-        )
-        await db.commit()
+        async with get_db() as db:
+            await ensure_recent_thoughts_table(db)
+            await db.execute(
+                "UPDATE recent_thoughts SET status='promoted', promoted_target=?, "
+                "promoted_ref_id=?, review_note=?, last_reviewed_at=? "
+                "WHERE id=? AND actor=? AND status='promoting'",
+                (target, ref_id, str(reason or "")[:200], now, thought_id, actor),
+            )
+            await db.commit()
+    except Exception:
+        cleaned = True
+        if created_obj and ref_id:
+            cleaned = await _cleanup_orphan_promoted_target(actor, target, ref_id)
+        try:
+            async with get_db() as db:
+                await ensure_recent_thoughts_table(db)
+                if cleaned:
+                    await db.execute(
+                        "UPDATE recent_thoughts SET status=?, updated_at=? "
+                        "WHERE id=? AND actor=? AND status='promoting'",
+                        (prev_status, time.time(), thought_id, actor),
+                    )
+                else:
+                    # 孤儿卡删除也失败时宁可标成 promoted，也不要回滚为可再次建重卡的 active
+                    await db.execute(
+                        "UPDATE recent_thoughts SET status='promoted', promoted_target=?, promoted_ref_id=?, updated_at=? "
+                        "WHERE id=? AND actor=? AND status='promoting'",
+                        (target, ref_id, time.time(), thought_id, actor),
+                    )
+                await db.commit()
+        except Exception:
+            pass
+        raise
     if broadcast:
         await _broadcast_recent_thoughts_changed(actor)
     return {
@@ -667,7 +823,7 @@ async def prepare_thought_review(actor: str, *, limit: int = 10) -> dict | None:
         "\n【近期想法去向重判（可选附带字段 thought_reviews）】\n"
         "下面是你目前还留在心里的近期想法。请结合刚刚这些对话，决定每条接下来怎么处理（只对需要处理的输出，也可全用 keep 或省略）：\n"
         + "\n".join(lines)
-        + "\n请在同一个 JSON 里额外返回可选数组 \"thought_reviews\"，每项格式：\n"
+        + "\n请只在唯一的总 JSON 根对象里新增可选数组字段 \"thought_reviews\"（不要单独输出第二个 JSON 对象），数组中每项格式：\n"
         '{"id":"thought_...","action":"keep|update|done|fade|promote","updated_content":"","promote_target":"memory_card|private_note","promoted_content":"","promoted_title":"","reason":""}\n'
         "- keep：只聊了个开头、还没展开，或对话未涉及仍想留着，继续保留。\n"
         "- update：聊后长出新想法或推进到新阶段，在 updated_content 写更新后的版本继续留在近期想法。\n"
@@ -704,63 +860,69 @@ async def apply_thought_reviews(
         if action not in REVIEW_ACTIONS:
             action = "keep"
         reason = str(entry.get("reason") or "").strip()[:200]
-        touched_ids.add(tid)
+        try:
+            if action == "keep":
+                touched_ids.add(tid)
+                stats["kept"] += 1
+                continue
 
-        if action == "keep":
-            stats["kept"] += 1
-            continue
+            if action == "update":
+                new_body = _normalize_thought(entry.get("updated_content") or "")
+                touched_ids.add(tid)
+                if len(new_body) >= 8:
+                    async with get_db() as db:
+                        await db.execute(
+                            "UPDATE recent_thoughts SET content=?, updated_at=?, expires_at=?, "
+                            "last_reviewed_at=?, review_note=? "
+                            "WHERE id=? AND actor=? AND status IN ('active','resting')",
+                            (new_body, now, now + LIFETIME_SECONDS, now, reason, tid, actor),
+                        )
+                        await db.commit()
+                    stats["updated"] += 1
+                    changed_list = True
+                else:
+                    stats["kept"] += 1
+                continue
 
-        if action == "update":
-            new_body = _normalize_thought(entry.get("updated_content") or "")
-            if len(new_body) >= 8:
+            if action in ("done", "fade"):
+                next_status = "done" if action == "done" else "faded"
                 async with get_db() as db:
                     await db.execute(
-                        "UPDATE recent_thoughts SET content=?, updated_at=?, expires_at=?, "
-                        "last_reviewed_at=?, review_note=? "
+                        "UPDATE recent_thoughts SET status=?, last_reviewed_at=?, review_note=? "
                         "WHERE id=? AND actor=? AND status IN ('active','resting')",
-                        (new_body, now, now + LIFETIME_SECONDS, now, reason, tid, actor),
+                        (next_status, now, reason, tid, actor),
                     )
                     await db.commit()
-                stats["updated"] += 1
+                touched_ids.add(tid)
+                stats[next_status if next_status == "done" else "faded"] += 1
+                changed_list = True
+                continue
+
+            # action == "promote"
+            target = str(entry.get("promote_target") or "memory_card").strip().lower()
+            if target not in PROMOTE_TARGETS:
+                target = "memory_card"
+            promoted = await promote_recent_thought(
+                actor,
+                tid,
+                target=target,
+                content=str(entry.get("promoted_content") or "").strip(),
+                title=str(entry.get("promoted_title") or "").strip(),
+                keywords=_parse_keywords(entry.get("keywords")),
+                reason=reason,
+                broadcast=False,
+            )
+            touched_ids.add(tid)
+            if promoted:
+                if target == "private_note":
+                    stats["promoted_private"] += 1
+                else:
+                    stats["promoted_cards"] += 1
                 changed_list = True
             else:
                 stats["kept"] += 1
-            continue
-
-        if action in ("done", "fade"):
-            next_status = "done" if action == "done" else "faded"
-            async with get_db() as db:
-                await db.execute(
-                    "UPDATE recent_thoughts SET status=?, last_reviewed_at=?, review_note=? "
-                    "WHERE id=? AND actor=? AND status IN ('active','resting')",
-                    (next_status, now, reason, tid, actor),
-                )
-                await db.commit()
-            stats[next_status if next_status == "done" else "faded"] += 1
-            changed_list = True
-            continue
-
-        # action == "promote"
-        target = str(entry.get("promote_target") or "memory_card").strip().lower()
-        if target not in PROMOTE_TARGETS:
-            target = "memory_card"
-        promoted = await promote_recent_thought(
-            actor,
-            tid,
-            target=target,
-            content=str(entry.get("promoted_content") or "").strip(),
-            title=str(entry.get("promoted_title") or "").strip(),
-            keywords=_parse_keywords(entry.get("keywords")),
-            reason=reason,
-            broadcast=False,
-        )
-        if promoted:
-            if target == "private_note":
-                stats["promoted_private"] += 1
-            else:
-                stats["promoted_cards"] += 1
-            changed_list = True
-        else:
+        except Exception as exc:
+            print(f"[recent_thoughts] 处理单条 review 失败（id={tid}, action={action}）：{exc!r}")
             stats["kept"] += 1
 
     review_mark_ids = [

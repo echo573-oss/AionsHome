@@ -522,6 +522,9 @@
         const errData = await resp.json();
         if (errData && errData.detail) detail = String(errData.detail);
       } catch (_) {}
+      if (resp.status === 403) {
+        detail = '长期档案包含完整运行上下文，仅支持在本机电脑浏览器（http://localhost:8080）查看与导出；手机与局域网访问已按安全限制拦截。';
+      }
       throw new Error(detail);
     }
     return resp.json();

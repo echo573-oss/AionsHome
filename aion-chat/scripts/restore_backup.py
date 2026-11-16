@@ -24,7 +24,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -135,6 +137,87 @@ def _target_name_for(member: str) -> str:
     return member
 
 
+_DB_FILENAMES = ("chat.db", "system_logs.db", "system_logs_archive.db")
+_DEFAULT_SERVER_PORT = 8080
+
+
+def _is_port_listening(host: str = "127.0.0.1", port: int = _DEFAULT_SERVER_PORT, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _server_targets_dir(target_data_dir: Path, *, live_data_dir: Path | None = None) -> bool:
+    resolved_target = target_data_dir.resolve()
+    configured = Path(live_data_dir if live_data_dir is not None else DATA_DIR).resolve()
+    repo_default = (BASE_DIR / "data").resolve()
+    # 测试隔离下本机 8080 若在线服务，它绑定的是仓库默认 data/，不阻止指向临时沙箱的恢复测试
+    if "unittest" in sys.modules or "pytest" in sys.modules:
+        return live_data_dir is not None and resolved_target == configured
+    return resolved_target in {configured, repo_default}
+
+
+def _find_running_server_conflict(
+    target_data_dir: Path,
+    *,
+    port: int = _DEFAULT_SERVER_PORT,
+    live_data_dir: Path | None = None,
+) -> str | None:
+    """服务仍在监听且恢复目标即服务数据目录时拦截恢复，避免空闲无句柄时原地覆盖运行中的库。"""
+    if _server_targets_dir(target_data_dir, live_data_dir=live_data_dir) and _is_port_listening("127.0.0.1", port):
+        return (
+            f"检测到本机 {port} 端口仍有 AionsHome 服务在运行，且恢复目标为当前数据目录（{target_data_dir}），"
+            "请先关闭服务（一键关闭AionsHome.bat）后再恢复"
+        )
+    return None
+
+
+def _find_locked_db_files(target_data_dir: Path, db_names: tuple[str, ...] = _DB_FILENAMES) -> list[str]:
+    """在覆盖目标目录前预检目标库及其 WAL/SHM 是否被占用或加锁，避免只覆盖到一半失败。"""
+    locked: list[str] = []
+    for name in db_names:
+        db_path = target_data_dir / name
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{db_path}{suffix}")
+            if not p.exists() or not p.is_file():
+                continue
+            try:
+                with open(p, "r+b"):
+                    pass
+                os.replace(p, p)
+            except OSError:
+                locked.append(p.name)
+        if db_path.exists() and db_path.is_file() and name not in locked:
+            try:
+                with open(db_path, "rb") as fh:
+                    header = fh.read(16)
+            except OSError:
+                locked.append(name)
+                continue
+            if header == b"SQLite format 3\x00":
+                con: sqlite3.Connection | None = None
+                try:
+                    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=rw", uri=True, timeout=0.05)
+                    con.execute("BEGIN IMMEDIATE")
+                    con.execute("ROLLBACK")
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" in msg or "busy" in msg:
+                        locked.append(name)
+                except sqlite3.DatabaseError:
+                    # 损坏库本身正是常见恢复场景，不因 page 损坏阻断覆盖
+                    pass
+                finally:
+                    if con is not None:
+                        try:
+                            con.close()
+                        except Exception:
+                            pass
+    return locked
+
+
 def extract_bundle(bundle: Path, target: Path) -> dict:
     """解包到目标目录，返回 manifest。
 
@@ -152,6 +235,7 @@ def extract_bundle(bundle: Path, target: Path) -> dict:
         if manifest_path.exists():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
+        extracted_rels: set[str] = set()
         # 搬所有安全成员（manifest.json 除外）
         for info in safe:
             member = info.filename.replace("\\", "/")
@@ -164,6 +248,17 @@ def extract_bundle(bundle: Path, target: Path) -> dict:
             dst = target / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+            extracted_rels.add(rel)
+
+        # 替换了主库文件但包内未附带对应 -wal/-shm 时，清掉旧副文件避免重放到新库
+        for db_name in _DB_FILENAMES:
+            if db_name in extracted_rels:
+                for suffix in ("-wal", "-shm"):
+                    sidecar = f"{db_name}{suffix}"
+                    if sidecar not in extracted_rels:
+                        stale = target / sidecar
+                        if stale.exists():
+                            stale.unlink()
         return manifest
 
 
@@ -194,6 +289,16 @@ def restore(
             print(f"  - {item}")
         return 1
     print(f"  完整性校验通过，共 {len(manifest.get('files', []))} 个文件")
+
+    server_conflict = _find_running_server_conflict(target_data_dir)
+    if server_conflict:
+        print(server_conflict)
+        return 1
+
+    locked_files = _find_locked_db_files(target_data_dir)
+    if locked_files:
+        print(f"目标数据库正在被占用或锁定（{', '.join(locked_files)}），请先关闭运行中的服务后再恢复")
+        return 1
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     if do_backup_current:
@@ -226,15 +331,33 @@ def restore(
     merged_archive_bundles = 0
 
     archive_source_dir = Path(log_archive_dir) if log_archive_dir else (bundle.parent / "log-archive")
-    bundle_has_archive = any(f.get("name") == "system_logs_archive.db" for f in (manifest.get("files") or []))
     if archive_source_dir.exists() and archive_source_dir.is_dir():
         archive_zips = sorted(archive_source_dir.glob("system-logs-archive-*.zip"))
         if archive_zips:
-            if not bundle_has_archive:
-                for suffix in ("", "-wal", "-shm"):
-                    stale = Path(f"{restored_archive_db}{suffix}")
-                    if stale.exists():
-                        stale.unlink()
+            # 仅当目标归档库本身损坏或非 SQLite（如恢复坏库）时才清理重建；有效库直接保留其余月份做幂等合并
+            if restored_archive_db.exists():
+                archive_valid = False
+                con_chk: sqlite3.Connection | None = None
+                try:
+                    with open(restored_archive_db, "rb") as fh:
+                        header = fh.read(16)
+                    if header == b"SQLite format 3\x00":
+                        con_chk = sqlite3.connect(f"file:{restored_archive_db.as_posix()}?mode=ro", uri=True)
+                        con_chk.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+                        archive_valid = True
+                except Exception:
+                    archive_valid = False
+                finally:
+                    if con_chk is not None:
+                        try:
+                            con_chk.close()
+                        except Exception:
+                            pass
+                if not archive_valid:
+                    for suffix in ("", "-wal", "-shm"):
+                        stale = Path(f"{restored_archive_db}{suffix}")
+                        if stale.exists():
+                            stale.unlink()
             try:
                 from system_logs_archive import merge_archive_bundle_into_db
                 for arc_zip in archive_zips:
@@ -284,6 +407,12 @@ def restore(
         print(f"  备份时统计：{extracted['message_counts']}")
     if extracted.get("system_log_counts"):
         print(f"  备份时日志统计：{extracted['system_log_counts']}")
+        expected_arc = extracted["system_log_counts"].get("archived_logs")
+        if expected_arc is not None and (archive_count or 0) < int(expected_arc):
+            print(
+                f"  警告：恢复后的长期日志归档条数（{archive_count or 0}）少于备份清单记录（{int(expected_arc)}），"
+                "可能缺少部分月度分片"
+            )
     return 0
 
 

@@ -733,6 +733,53 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
         finally:
             config.replace_antigravity_models(before)
 
+    async def test_discover_models_failure_enters_cooldown_and_force_bypasses_it(self):
+        fail_proc = unittest.mock.Mock()
+        fail_proc.returncode = 1
+        fail_proc.communicate = AsyncMock(return_value=(b'', b'auth failed'))
+        fail_proc.kill = unittest.mock.Mock()
+        fail_proc.wait = AsyncMock(return_value=1)
+
+        ok_proc = unittest.mock.Mock()
+        ok_proc.returncode = 0
+        ok_proc.communicate = AsyncMock(return_value=(
+            json.dumps({'models': [{'slug': 'fresh-model', 'name': 'Fresh'}]}).encode('utf-8'),
+            b'',
+        ))
+        ok_proc.kill = unittest.mock.Mock()
+        ok_proc.wait = AsyncMock(return_value=0)
+
+        cached = [{'model': 'cached-model', 'name': 'Cached'}]
+        with patch.object(agy, '_catalog', list(cached)), \
+             patch.object(agy, '_catalog_time', 0.0), \
+             patch.object(agy, '_catalog_fail_time', 0.0), \
+             patch.object(agy, 'find_binary', return_value='agy') as find_mock, \
+             patch('asyncio.create_subprocess_exec', side_effect=[fail_proc, ok_proc]) as exec_mock:
+            with self.assertRaises(agy.AntigravityError):
+                await agy.discover_models()
+            self.assertGreater(agy._catalog_fail_time, 0.0)
+            self.assertEqual(1, exec_mock.call_count)
+
+            # 失败冷却窗口内重复调用直接回退旧缓存，不再拉起子进程
+            fallback_rows = await agy.discover_models()
+            self.assertEqual(cached, fallback_rows)
+            self.assertEqual(1, exec_mock.call_count)
+            self.assertEqual(1, find_mock.call_count)
+
+            # force=True 绕过冷却窗口并重置失败时间戳
+            refreshed = await agy.discover_models(force=True)
+            self.assertEqual([{'model': 'fresh-model', 'name': 'Fresh'}], refreshed)
+            self.assertEqual(0.0, agy._catalog_fail_time)
+            self.assertEqual(2, exec_mock.call_count)
+
+        # 找不到 agy 二进制时，force=True 不应返回可能失效的旧 _catalog 副本
+        with patch.object(agy, '_catalog', list(cached)), \
+             patch.object(agy, '_catalog_time', 0.0), \
+             patch.object(agy, '_catalog_fail_time', 0.0), \
+             patch.object(agy, 'find_binary', return_value=None):
+            no_bin_rows = await agy.discover_models(force=True)
+            self.assertEqual([], no_bin_rows)
+
 
 if __name__ == '__main__':
     unittest.main()

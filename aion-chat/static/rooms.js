@@ -995,10 +995,11 @@
       const ts = Number(card.updated_at || card.created_at || 0);
       const timeText = Number.isFinite(ts) && ts > 0 ? formatFullDateTime(ts) : '';
       const storeLabel = card.store === 'chatroom' ? 'Lumi 想法卡' : '岚的想法卡';
+      const staleLabel = (card.embedding_stale || card.embedding_ready === false) ? ' · 向量待重建' : '';
       return `
         <article class="thought-card-row">
           <div class="thought-card-top">
-            <span>${escHtml(storeLabel)}${timeText ? ` · 更新于 ${escHtml(timeText)}` : ''}</span>
+            <span>${escHtml(storeLabel)}${timeText ? ` · 更新于 ${escHtml(timeText)}` : ''}${escHtml(staleLabel)}</span>
             <div class="thought-actions">
               <button type="button" class="thought-action-btn" data-card-edit="${escHtml(card.id)}">编辑</button>
               <button type="button" class="thought-dismiss" data-card-archive="${escHtml(card.id)}">归档</button>
@@ -1070,11 +1071,21 @@
     try {
       const payload = { content, keywords };
       if (editingThoughtCardId) {
-        await api('PUT', `/api/rooms/${encodeURIComponent(activeRoom)}/thought-cards/${encodeURIComponent(editingThoughtCardId)}`, payload);
-        showToast('长期想法卡已更新并同步记忆库');
+        const saved = await api('PUT', `/api/rooms/${encodeURIComponent(activeRoom)}/thought-cards/${encodeURIComponent(editingThoughtCardId)}`, payload);
+        if (saved?.card?.embedding_stale) {
+          showToast('长期想法卡正文已更新，但向量重算失败，暂时沿用旧向量索引');
+        } else if (saved?.card?.embedding_ready === false) {
+          showToast('长期想法卡已保存；向量暂未生成，可稍后重建索引');
+        } else {
+          showToast('长期想法卡已更新并同步记忆库');
+        }
       } else {
-        await api('POST', `/api/rooms/${encodeURIComponent(activeRoom)}/thought-cards`, payload);
-        showToast('已新增长期想法卡并同步记忆库');
+        const saved = await api('POST', `/api/rooms/${encodeURIComponent(activeRoom)}/thought-cards`, payload);
+        if (saved?.card?.embedding_ready === false) {
+          showToast('已新增长期想法卡；向量暂未生成，可稍后重建索引');
+        } else {
+          showToast('已新增长期想法卡并同步记忆库');
+        }
       }
       closeThoughtCardModal();
       await loadThoughtCards();

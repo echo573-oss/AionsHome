@@ -11,7 +11,7 @@ import aiosqlite, httpx
 
 from config import DATA_DIR, DEFAULT_MODEL, MODELS, load_worldbook, load_codex_custom_instructions
 from database import get_db
-from model_json import extract_json_object
+from model_json import extract_digest_json_object, extract_json_object
 from memory import (
     get_embedding, cosine_similarity, _pack_embedding, _unpack_embedding, _keyword_match_score,
     _memory_time_payload, _format_raw_evidence_block,
@@ -27,6 +27,7 @@ from memory_coverage import (
 from ai_providers import (
     CLI_STATUS_PREFIX,
     _build_cli_prompt,
+    _codex_session_scope_key,
     call_codex_cli,
     stream_ai,
     with_current_device_context,
@@ -401,7 +402,7 @@ async def stream_connor_cli(
             messages = [{"role": "system", "content": persona}] + messages
     if include_device_context:
         messages = with_current_device_context(messages)
-    messages = apply_prompt_cache_layout(messages)
+    messages = apply_prompt_cache_layout(messages, scope_key=_codex_session_scope_key(meta))
     codex_model = (MODELS.get("Codex") or {}).get("model", "")
     async for chunk in call_codex_cli(messages, codex_model, meta):
         yield chunk
@@ -1259,8 +1260,8 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
 
 
 def _parse_digest_result(raw: str) -> Optional[dict]:
-    """解析 AI 总结结果的 JSON"""
-    data = extract_json_object(raw)
+    """解析 AI 总结结果的 JSON（多段 JSON 时优先命中含 memories/discard_summary 的总结果并合并孤立 thought_reviews）。"""
+    data = extract_digest_json_object(raw)
     if data is not None:
         return data
     raw = (raw or "").strip()

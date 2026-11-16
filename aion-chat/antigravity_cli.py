@@ -28,6 +28,9 @@ _requests = asyncio.Semaphore(1)
 _catalog_lock = asyncio.Lock()
 _catalog = []
 _catalog_time = 0.0
+_catalog_fail_time = 0.0
+_CATALOG_TTL_SECONDS = 300.0
+_CATALOG_FAILURE_COOLDOWN_SECONDS = 60.0
 _ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
 
@@ -179,31 +182,41 @@ def parse_model_catalog(text):
 
 
 async def discover_models(force=False):
-    global _catalog, _catalog_time
+    global _catalog, _catalog_time, _catalog_fail_time
     async with _catalog_lock:
-        if not force and time.monotonic() - _catalog_time < 300:
-            return list(_catalog)
+        now = time.monotonic()
+        if not force:
+            if _catalog_time > 0 and (now - _catalog_time) < _CATALOG_TTL_SECONDS:
+                return list(_catalog)
+            if _catalog_fail_time > 0 and (now - _catalog_fail_time) < _CATALOG_FAILURE_COOLDOWN_SECONDS:
+                return list(_catalog)
         binary = find_binary()
         if not binary:
             return []
-        process = await asyncio.create_subprocess_exec(
-            binary, 'models', stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env=_cli_env(), **_process_options(),
-        )
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
-            if process.returncode:
-                raise AntigravityError(stderr.decode('utf-8', errors='replace')[-1000:] or '无法读取 AGY 模型列表')
-            rows = parse_model_catalog(stdout.decode('utf-8', errors='replace'))
-            if not rows:
-                raise AntigravityError('AGY 未返回可识别的模型列表，请先完成官方 CLI 登录')
-            _catalog, _catalog_time = rows, time.monotonic()
-            return list(rows)
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
+            process = await asyncio.create_subprocess_exec(
+                binary, 'models', stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env=_cli_env(), **_process_options(),
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
+                if process.returncode:
+                    raise AntigravityError(stderr.decode('utf-8', errors='replace')[-1000:] or '无法读取 AGY 模型列表')
+                rows = parse_model_catalog(stdout.decode('utf-8', errors='replace'))
+                if not rows:
+                    raise AntigravityError('AGY 未返回可识别的模型列表，请先完成官方 CLI 登录')
+                _catalog = rows
+                _catalog_time = time.monotonic()
+                _catalog_fail_time = 0.0
+                return list(rows)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+        except (AntigravityError, TimeoutError, OSError):
+            _catalog_fail_time = time.monotonic()
+            raise
 
 
 async def _read_stderr(reader, buffer: list | None = None):

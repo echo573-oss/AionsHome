@@ -17,10 +17,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from config import DB_PATH, _is_test_process
+from local_http import require_local_request
 
 log = logging.getLogger(__name__)
 
@@ -78,10 +79,17 @@ _KEY_PREFIX_RE = re.compile(
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(api_?key|access_token|refresh_token|client_secret|private_key|amap_key|bot_token|auth_token|gateway_token|bridge_token|secret_key)\b(\s*[:=]\s*[\"']?)([A-Za-z0-9._~+/=-]{6,})"
 )
+_CN_MOBILE_RE = re.compile(r"(?<![0-9A-Za-z_.])(1[3-9]\d)\d{4}(\d{4})(?![0-9A-Za-z_])")
+_CN_ID_CARD_RE = re.compile(
+    r"(?<![0-9A-Za-z_])([1-9]\d{5})(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}([0-9Xx])(?![0-9A-Za-z_])"
+)
+_LOCAL_HOME_PATH_RE = re.compile(
+    r"([A-Za-z]:[/\\]Users[/\\]|(?<![:/A-Za-z0-9_])/(?:Users|home)/)([^/\\\s\"'`<>|]+)"
+)
 
 
 def sanitize_text_with_meta(value: object) -> tuple[str, list[str]]:
-    """脱敏文本中的 URL 查询密钥、Bearer Token、API Key 前缀与显式 key=value 凭证，返回触发规则名。"""
+    """脱敏文本中的 URL 查询密钥、Bearer Token、API Key 前缀、key=value 凭证与常见个人隐私字段，返回触发规则名。"""
     text = str(value if value is not None else "")
     if not text:
         return "", []
@@ -109,11 +117,28 @@ def sanitize_text_with_meta(value: object) -> tuple[str, list[str]]:
         rules.append("key_value_secret")
         return f"{match.group(1)}{match.group(2)}***"
 
+    def _sub_mobile(match: re.Match[str]) -> str:
+        rules.append("cn_mobile")
+        return f"{match.group(1)}****{match.group(2)}"
+
+    def _sub_id_card(match: re.Match[str]) -> str:
+        rules.append("cn_id_card")
+        return f"{match.group(1)}**********{match.group(2)}"
+
+    def _sub_home_path(match: re.Match[str]) -> str:
+        if match.group(2) == "[REDACTED]":
+            return match.group(0)
+        rules.append("local_user_path")
+        return f"{match.group(1)}[REDACTED]"
+
     text = _URL_QUERY_SECRET_RE.sub(_sub_url, text)
     text = _AUTH_HEADER_BEARER_RE.sub(_sub_bearer, text)
     text = _STRICT_BEARER_RE.sub(_sub_bearer, text)
     text = _KEY_PREFIX_RE.sub(_sub_key_prefix, text)
     text = _KV_SECRET_RE.sub(_sub_kv, text)
+    text = _CN_MOBILE_RE.sub(_sub_mobile, text)
+    text = _CN_ID_CARD_RE.sub(_sub_id_card, text)
+    text = _LOCAL_HOME_PATH_RE.sub(_sub_home_path, text)
     return text, rules
 
 
@@ -1057,9 +1082,11 @@ def _build_archive_where(
         clauses.append(
             "(a.id LIKE ? OR a.model LIKE ? OR a.model_key LIKE ? OR a.provider LIKE ? "
             "OR a.source LIKE ? OR COALESCE(a.conv_id, '') LIKE ? OR COALESCE(a.room_id, '') LIKE ? "
-            "OR COALESCE(a.msg_id, '') LIKE ? OR COALESCE(a.turn_id, '') LIKE ?)"
+            "OR COALESCE(a.msg_id, '') LIKE ? OR COALESCE(a.turn_id, '') LIKE ? "
+            "OR COALESCE(a.payload, '') LIKE ? "
+            "OR EXISTS (SELECT 1 FROM log_archive_tools q_tools WHERE q_tools.log_id = a.id AND q_tools.tool_name LIKE ?))"
         )
-        params.extend([like] * 9)
+        params.extend([like] * 11)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return where_sql, params
@@ -1473,17 +1500,31 @@ def clear_archive_logs(
     )
 
     with _ARCHIVE_WRITE_LOCK:
+        snapshot_max_id = 0
         if l_path.exists():
+            with connect_cache(l_path) as ldb:
+                ensure_outbox_table(ldb)
+                row = ldb.execute("SELECT COALESCE(MAX(task_id), 0) FROM log_archive_outbox").fetchone()
+                snapshot_max_id = int(row[0] or 0) if row else 0
             drain_outbox(log_db_path=l_path, archive_db_path=a_path)
+            if not where_sql and snapshot_max_id > 0:
+                with connect_cache(l_path) as ldb:
+                    ensure_outbox_table(ldb)
+                    stuck = ldb.execute(
+                        "SELECT COUNT(*) FROM log_archive_outbox WHERE task_id <= ?",
+                        (snapshot_max_id,),
+                    ).fetchone()
+                    if stuck and int(stuck[0] or 0) > 0:
+                        raise HTTPException(
+                            500,
+                            "Outbox 仍有待归档记录未落盘，已中止全量清空以避免丢数",
+                        )
         with connect_archive(a_path, log_db_path=l_path) as adb:
             if not where_sql:
                 deleted = int(adb.execute("SELECT COUNT(*) FROM log_archive").fetchone()[0])
                 adb.execute("DELETE FROM log_archive_tools")
                 adb.execute("DELETE FROM log_archive")
                 adb.execute("DELETE FROM archive_meta WHERE key = 'coverage_start_ts'")
-                if l_path.exists():
-                    with connect_cache(l_path) as ldb:
-                        ldb.execute("DELETE FROM log_archive_outbox")
             else:
                 target_ids = [
                     r[0]
@@ -1495,13 +1536,15 @@ def clear_archive_logs(
                     placeholders = ",".join("?" for _ in chunk)
                     adb.execute(f"DELETE FROM log_archive_tools WHERE log_id IN ({placeholders})", chunk)
                     adb.execute(f"DELETE FROM log_archive WHERE id IN ({placeholders})", chunk)
-                if l_path.exists() and target_ids:
+                if l_path.exists() and target_ids and snapshot_max_id > 0:
                     with connect_cache(l_path) as ldb:
+                        ensure_outbox_table(ldb)
                         for i in range(0, len(target_ids), 400):
                             chunk = target_ids[i:i + 400]
                             placeholders = ",".join("?" for _ in chunk)
                             ldb.execute(
-                                f"DELETE FROM log_archive_outbox WHERE log_id IN ({placeholders})", chunk
+                                f"DELETE FROM log_archive_outbox WHERE log_id IN ({placeholders}) AND task_id <= ?",
+                                [*chunk, snapshot_max_id],
                             )
                 # 重新计算剩余数据的覆盖起点
                 rem = adb.execute("SELECT MIN(started_at) FROM log_archive WHERE started_at > 0").fetchone()
@@ -1539,13 +1582,14 @@ def list_archive_months(
 
     buckets: dict[str, dict] = {}
     with connect_archive(a_path, log_db_path=l_path) as adb:
-        rows = adb.execute("SELECT started_at FROM log_archive").fetchall()
-    for (started_at,) in rows:
+        rows = adb.execute("SELECT started_at, updated_at FROM log_archive").fetchall()
+    for started_at, updated_at in rows:
         ts = _safe_float(started_at)
+        upd_ts = _safe_float(updated_at)
         key = _month_key_for_ts(ts)
         info = buckets.get(key)
         if info is None:
-            info = {"month": key, "count": 0, "min_ts": ts, "max_ts": ts}
+            info = {"month": key, "count": 0, "min_ts": ts, "max_ts": ts, "max_updated_at": upd_ts}
             buckets[key] = info
         info["count"] += 1
         if ts is not None:
@@ -1553,6 +1597,9 @@ def list_archive_months(
                 info["min_ts"] = ts
             if info["max_ts"] is None or ts > info["max_ts"]:
                 info["max_ts"] = ts
+        if upd_ts is not None:
+            if info["max_updated_at"] is None or upd_ts > info["max_updated_at"]:
+                info["max_updated_at"] = upd_ts
     return sorted(buckets.values(), key=lambda x: (x["month"] == "legacy", x["month"]))
 
 
@@ -1763,11 +1810,11 @@ def merge_archive_bundle_into_db(
 def register_archive_routes(router) -> None:
     """将长期归档查询、详情、导出、迁移与确认删除端点注册到系统日志路由器。"""
 
-    @router.get("/api/system-logs/archive/filters")
+    @router.get("/api/system-logs/archive/filters", dependencies=[Depends(require_local_request)])
     def api_archive_filters():
         return get_archive_filter_options()
 
-    @router.get("/api/system-logs/archive/export")
+    @router.get("/api/system-logs/archive/export", dependencies=[Depends(require_local_request)])
     def api_archive_export(
         format: str = "jsonl",
         start_ts: float | None = None,
@@ -1813,7 +1860,7 @@ def register_archive_routes(router) -> None:
             },
         )
 
-    @router.get("/api/system-logs/archive")
+    @router.get("/api/system-logs/archive", dependencies=[Depends(require_local_request)])
     def api_archive_list(
         page: int = 1,
         page_size: int = 20,
@@ -1847,22 +1894,22 @@ def register_archive_routes(router) -> None:
             q=q,
         )
 
-    @router.post("/api/system-logs/archive/migrate")
+    @router.post("/api/system-logs/archive/migrate", dependencies=[Depends(require_local_request)])
     def api_archive_migrate():
         return migrate_cache_logs_to_archive()
 
-    @router.get("/api/system-logs/archive/{log_id}")
+    @router.get("/api/system-logs/archive/{log_id}", dependencies=[Depends(require_local_request)])
     def api_archive_detail(log_id: str):
         detail = get_archive_log_detail(log_id)
         if detail is None:
             raise HTTPException(404, f"未找到归档日志：{log_id}")
         return detail
 
-    @router.delete("/api/system-logs/archive/{log_id}")
+    @router.delete("/api/system-logs/archive/{log_id}", dependencies=[Depends(require_local_request)])
     def api_archive_delete_one(log_id: str, confirm: bool = False):
         return delete_archive_log(log_id, confirm=confirm)
 
-    @router.delete("/api/system-logs/archive")
+    @router.delete("/api/system-logs/archive", dependencies=[Depends(require_local_request)])
     def api_archive_clear(
         confirm: bool = False,
         confirm_phrase: str = "",

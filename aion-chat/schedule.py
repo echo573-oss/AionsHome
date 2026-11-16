@@ -48,7 +48,7 @@ from wechat_bridge import (
 )
 
 log = logging.getLogger("schedule")
-BACKGROUND_CLI_META = {"antigravity_print_timeout": "90s"}
+BACKGROUND_CLI_META = {"antigravity_print_timeout": "90s", "_source": "schedule_background"}
 
 
 def proactive_monitor_card_title(actor_name: str, snapshot_attachment) -> str:
@@ -118,8 +118,11 @@ async def _consume_background_realtime_stream(
     )
 
 
-def _new_background_meta() -> dict:
-    return dict(BACKGROUND_CLI_META)
+def _new_background_meta(source: str | None = None) -> dict:
+    meta = dict(BACKGROUND_CLI_META)
+    if source:
+        meta["_source"] = source
+    return meta
 
 
 def _load_connor_stream_runtime():

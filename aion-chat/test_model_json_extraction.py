@@ -41,6 +41,51 @@ class MemoryDigestJsonExtractionTests(unittest.TestCase):
         self.assertIn("memories", parsed)
         self.assertEqual(parsed["memories"][0]["content"], "2026-07-05, group note")
 
+    def test_main_memory_digest_parser_prefers_digest_json_over_preceding_json(self):
+        raw = (
+            '{"id":"thought_1","action":"done"}\n'
+            '下面输出本次记忆整理：\n'
+            '{"memories":[{"content":"2026-07-05, keep me","type":"daily"}],"discard_summary":"none"}'
+        )
+
+        parsed = _parse_json_response(raw)
+
+        self.assertIsInstance(parsed, dict)
+        self.assertIn("memories", parsed)
+        self.assertEqual(parsed["memories"][0]["content"], "2026-07-05, keep me")
+
+    def test_chatroom_digest_parser_prefers_digest_json_over_preceding_json(self):
+        raw = (
+            '{"id":"thought_1","action":"done"}\n'
+            '{"memories":[{"content":"2026-07-05, chatroom keep","type":"daily"}],"discard_summary":"none"}'
+        )
+
+        parsed = _parse_digest_result(raw)
+
+        self.assertIsInstance(parsed, dict)
+        self.assertIn("memories", parsed)
+        self.assertEqual(parsed["memories"][0]["content"], "2026-07-05, chatroom keep")
+
+    def test_digest_parsers_merge_standalone_thought_reviews_json_in_either_order(self):
+        after_raw = (
+            '{"memories":[{"content":"2026-07-05, keep me","type":"daily"}],"discard_summary":"none"}\n'
+            '{"thought_reviews":[{"id":"t1","action":"done"}]}'
+        )
+        before_raw = (
+            '{"thought_reviews":[{"id":"t2","action":"keep"}]}\n'
+            '{"memories":[{"content":"2026-07-05, chatroom keep","type":"daily"}],"discard_summary":"none"}'
+        )
+
+        parsed_main_after = _parse_json_response(after_raw)
+        parsed_main_before = _parse_json_response(before_raw)
+        parsed_room_after = _parse_digest_result(after_raw)
+        parsed_room_before = _parse_digest_result(before_raw)
+
+        self.assertEqual([{"id": "t1", "action": "done"}], parsed_main_after["thought_reviews"])
+        self.assertEqual([{"id": "t2", "action": "keep"}], parsed_main_before["thought_reviews"])
+        self.assertEqual([{"id": "t1", "action": "done"}], parsed_room_after["thought_reviews"])
+        self.assertEqual([{"id": "t2", "action": "keep"}], parsed_room_before["thought_reviews"])
+
 
 class DigestFollowupJsonExtractionTests(unittest.TestCase):
     def test_diary_payload_keeps_moment_and_gift_decision_when_wrapped_in_prose(self):

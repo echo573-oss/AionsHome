@@ -61,8 +61,9 @@ from context_builder import (
 )
 from context_blocks import (
     CTX_RULES,
+    INSTRUCTION_KINDS,
+    STATE_KINDS,
     build_persona_prefix,
-    channel_messages,
 )
 from music_station import record_music_request
 from memory import (
@@ -738,7 +739,7 @@ def _render_recent_room_messages_for_ai(msgs: list[dict]) -> list[dict]:
         name = "系统事件" if sender == "system" else _name_for_identity(sender)
         text = f"历史消息 - {name}：{m.get('content') or ''}"
         content = append_message_meta(text, m.get("created_at"), "聊天室")
-        recent.append({"role": "user", "content": content})
+        recent.append({"role": "user", "content": content, "_timeline_sender": sender or "user"})
     return recent
 
 
@@ -1696,6 +1697,7 @@ async def _chatroom_cam_check(
     followup_meta: dict = {
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
+        "_room_log": {"room_id": room_id, "actor": sender},
     }
     if source_log_id and call_id:
         finished_at = time.time()
@@ -1768,7 +1770,7 @@ async def _build_chatroom_followup_messages(
         from chatroom import _read_connor_persona
 
         connor_persona = _read_connor_persona()
-        prefix_msgs = build_persona_prefix(
+        instructions = build_persona_prefix(
             wb,
             persona_title=f"[系统设定 - {connor_name}人设]",
             user_title=f"[系统设定 - {user_name}信息]",
@@ -1777,13 +1779,15 @@ async def _build_chatroom_followup_messages(
             include_system_prompt=False,
         )
     else:
-        prefix_msgs = build_persona_prefix(
+        instructions = build_persona_prefix(
             wb,
             persona_title=f"[系统设定 - {ai_name}人设]",
             user_title=f"[系统设定 - {user_name}信息]",
             codex_instructions=load_codex_custom_instructions(),
             include_system_prompt=is_group,
         )
+    state: list[dict] = []
+    data: list[dict] = []
 
     ability_segments = await build_context_segments(
         user_name,
@@ -1793,10 +1797,20 @@ async def _build_chatroom_followup_messages(
         excluded_capabilities=excluded_capabilities,
         profile_query=profile_query,
     )
-    prefix_msgs.extend(channel_messages(ability_segments))
-    await append_now_playing_state(prefix_msgs)
+    for segment in ability_segments:
+        if segment.kind in INSTRUCTION_KINDS:
+            target = instructions
+        elif segment.kind in STATE_KINDS:
+            target = state
+        else:
+            target = data
+        msg_obj = segment.to_message()
+        if msg_obj is not None:
+            target.append(msg_obj)
+
+    await append_now_playing_state(state)
     append_intimacy_prompt(
-        prefix_msgs,
+        instructions,
         room_id,
         "group" if is_group else "private",
         actor,
@@ -1806,27 +1820,27 @@ async def _build_chatroom_followup_messages(
     if is_group:
         other_name = connor_name if actor == "aion" else ai_name
         self_name = ai_name if actor == "aion" else connor_name
-        prefix_msgs.append({"role": "system", "content": (
+        instructions.append({"role": "system", "content": (
             "[群聊说明]\n"
             f"你现在在一个三人群聊中，参与者：用户（{user_name}）、你（{self_name}）、{other_name}。\n"
             "只表达你自己的视角和反应，前面的人已经说过的观点或做过的回答不要重复，也不替对方总结或补充工具调用。\n"
             "回复时直接说话即可，不需要加前缀标记。"
         ), "_ctx": CTX_RULES})
     else:
-        prefix_msgs.append({"role": "system", "content": (
+        instructions.append({"role": "system", "content": (
             "[私聊说明]\n"
             "你现在在和用户的私聊窗口中。"
         ), "_ctx": CTX_RULES})
 
+    timeline_history: list[dict] = []
     recent = _render_recent_room_messages_for_ai(msgs)
     if recent:
         transcript_note = render_transcript_note()
         if transcript_note is not None:
-            prefix_msgs.append(transcript_note)
-        prefix_msgs.extend(recent)
+            timeline_history.append(transcript_note)
+        timeline_history.extend(recent)
 
-    prefix_msgs.append({"role": "user", "content": prompt_text})
-    return prefix_msgs
+    return instructions + state + data + timeline_history + [{"role": "user", "content": prompt_text}]
 
 
 async def _chatroom_activity_check(
@@ -1886,6 +1900,7 @@ async def _chatroom_activity_check(
     followup_meta: dict = {
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
+        "_room_log": {"room_id": room_id, "actor": sender},
     }
     with room_log_context(room_id):
         try:
@@ -2038,6 +2053,7 @@ async def _chatroom_poi_check(
     followup_meta: dict = {
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
+        "_room_log": {"room_id": room_id, "actor": sender},
     }
     with room_log_context(room_id):
         try:
@@ -2149,6 +2165,7 @@ async def _chatroom_web_search(
     followup_meta: dict = {
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
+        "_room_log": {"room_id": room_id, "actor": sender},
     }
     reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
     follow_searches: list[str] = []
@@ -2275,6 +2292,7 @@ async def _chatroom_weather_search(
     followup_meta: dict = {
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
+        "_room_log": {"room_id": room_id, "actor": sender},
     }
     with room_log_context(room_id):
         try:
@@ -2387,6 +2405,7 @@ async def _chatroom_memory_search(
     followup_meta: dict = {
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
+        "_room_log": {"room_id": room_id, "actor": sender},
     }
     async def generate_search_reply(search_messages):
         nonlocal full_text
@@ -5380,9 +5399,13 @@ async def trigger_ai_chat(room_id: str, body: AiChatTrigger):
         nonlocal msgs
         try:
             digest = None
+            digest_user_msg_id = next((m.get("id") for m in reversed(msgs) if m.get("sender") == "user"), None)
             reply_order = load_chatroom_config().get("reply_order", "random")
             for round_num in range(max_rounds):
-                digest = None
+                current_user_msg_id = next((m.get("id") for m in reversed(msgs) if m.get("sender") == "user"), None)
+                if current_user_msg_id != digest_user_msg_id:
+                    digest = None
+                    digest_user_msg_id = current_user_msg_id
                 await _q.put({"type": "round_start", "round": round_num + 1, "total": max_rounds})
 
                 query_text = msgs[-1]["content"] if msgs else ""

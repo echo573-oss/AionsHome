@@ -677,6 +677,63 @@ class PromptCacheLayoutTest(unittest.TestCase):
             first_heads.append(conv[0]["content"])
         self.assertEqual(len(set(first_heads)), 1)
 
+    def test_timeline_cache_window_anchors_are_isolated_by_scope_key(self):
+        clear_timeline_cache_anchors()
+
+        def build_conv(tag: str, start: int, count: int = 30) -> list[dict]:
+            msgs = [
+                {"role": "system", "content": "人设", "_ctx": CTX_PERSONA},
+                context_message(CTX_RUNTIME, f"系统当前的准确时间是 12:00:{start:02d}"),
+            ]
+            for i in range(start, start + count - 1):
+                msgs.append({
+                    "role": "user",
+                    "content": f"历史消息 - 用户：[{tag}] 相同结构对话第 {i} 句",
+                    "_timeline_sender": "user" if i % 2 == 0 else "assistant",
+                })
+            msgs.append({"role": "user", "content": f"当前用户消息 - 用户：[{tag}] 继续 {start}", "_timeline_sender": "user"})
+            return msgs
+
+        first_a = apply_prompt_cache_layout(build_conv("A", 0), enabled=True, scope_key="conv_a")
+        heads_a = [m["content"] for m in first_a if "_timeline_sender" in m][0]
+        # 填充另一个作用域的 40 个不同锚点，确认不会把 conv_a 的锚点挤出
+        for j in range(40):
+            apply_prompt_cache_layout(build_conv(f"B{j}", 0), enabled=True, scope_key="conv_b")
+
+        second_a = apply_prompt_cache_layout(build_conv("A", 2), enabled=True, scope_key="conv_a")
+        heads_a_next = [m["content"] for m in second_a if "_timeline_sender" in m][0]
+        self.assertEqual(heads_a, heads_a_next)
+
+        # 会话 B 包含与会话 A 锚点完全同文同角色的短消息时，B 的窗口起点不能被 A 带偏截断
+        clear_timeline_cache_anchors()
+        conv_a_shared = build_conv("SHARED", 0, count=24)
+        anchor_msg = dict(conv_a_shared[8])
+        first_shared = apply_prompt_cache_layout(conv_a_shared, enabled=True, scope_key="conv_a")
+        self.assertIn(anchor_msg["content"], [m["content"] for m in first_shared if "_timeline_sender" in m])
+
+        conv_b_short = [
+            {"role": "system", "content": "人设", "_ctx": CTX_PERSONA},
+            context_message(CTX_RUNTIME, "系统当前的准确时间是 12:05:00"),
+            *[
+                {
+                    "role": "user",
+                    "content": (
+                        anchor_msg["content"]
+                        if i == 18
+                        else f"历史消息 - 用户：[B] 对话第 {i} 句"
+                    ),
+                    "_timeline_sender": (anchor_msg["_timeline_sender"] if i == 18 else ("user" if i % 2 == 0 else "assistant")),
+                }
+                for i in range(21)
+            ],
+            {"role": "user", "content": "当前用户消息 - 用户：[B] 最新提问", "_timeline_sender": "user"},
+        ]
+        reordered_b = apply_prompt_cache_layout(conv_b_short, enabled=True, scope_key="conv_b")
+        conv_b_out = [m for m in reordered_b if "_timeline_sender" in m]
+        # conv_b 首次建锚应裁剪到第 8 条（len 22 - 8 = 14 条），而非误命中第 18 条 anchor_msg 跳成只剩 4 条
+        self.assertGreaterEqual(len(conv_b_out), 14)
+        self.assertEqual("历史消息 - 用户：[B] 对话第 5 句", conv_b_out[0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

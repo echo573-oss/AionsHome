@@ -41,7 +41,7 @@ test('rooms.html, home.html, river.html, chat.html and chatroom.html wire rooms 
   assert.match(chatHtml, /openSubPage\('\/rooms'\)/);
   assert.match(chatHtml, /syslog-filter\.js\?v=20261114-syslog-filter/);
   assert.match(chatHtml, /syslog-archive\.css\?v=20261114-syslog-archive/);
-  assert.match(chatHtml, /syslog-archive\.js\?v=20261114-syslog-archive/);
+  assert.match(chatHtml, /syslog-archive\.js\?v=20261116-local-hint/);
   assert.match(chatHtml, /chat\.js\?v=20261114-codex-verbosity/);
   assert.match(chatHtml, /class="syslog-filters" id="sysLogFilters"/);
   assert.match(chatJs, /'\/rooms':\s*'私人空间'/);
@@ -50,7 +50,7 @@ test('rooms.html, home.html, river.html, chat.html and chatroom.html wire rooms 
   assert.match(chatroomHtml, /<span>私人空间<\/span>/);
   assert.match(chatroomHtml, /syslog-filter\.js\?v=20261114-syslog-filter/);
   assert.match(chatroomHtml, /syslog-archive\.css\?v=20261114-syslog-archive/);
-  assert.match(chatroomHtml, /syslog-archive\.js\?v=20261114-syslog-archive/);
+  assert.match(chatroomHtml, /syslog-archive\.js\?v=20261116-local-hint/);
   assert.match(chatroomHtml, /chatroom\.js\?v=20261114-codex-verbosity/);
   assert.match(chatroomHtml, /class="cr-syslog-filters" id="crSysLogFilters"/);
   assert.match(chatroomJs, /'\/rooms\?return=%2Fchatroom'/);

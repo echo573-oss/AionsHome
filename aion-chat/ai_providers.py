@@ -1998,19 +1998,25 @@ def _find_codex_thread_overlap(sent_fps: list[str], conv_fps: list[str]) -> int 
 
 
 def _codex_session_scope_key(meta: dict | None) -> str:
-    """提取持久化 Codex 会话的隔离键，区分主私聊与各个群聊/单聊房间。"""
+    """提取持久化 Codex 会话与上下文缓存的隔离键，优先私有/结构化键名，再兼容旧键。"""
     meta = meta or {}
-    if meta.get("conv_id"):
-        return str(meta["conv_id"])
-    if meta.get("room_id"):
-        return str(meta["room_id"])
+    conv_id = meta.get("_conv_id") or meta.get("conv_id")
+    if conv_id:
+        return str(conv_id)
     room_log = meta.get("_room_log")
     if isinstance(room_log, dict) and room_log.get("room_id"):
         room_id = str(room_log["room_id"])
         actor = str(room_log.get("actor") or "").strip()
         return f"{room_id}:{actor}" if actor else room_id
-    if meta.get("source"):
-        return str(meta["source"])
+    if meta.get("_room_id"):
+        room_id = str(meta["_room_id"])
+        actor = str(meta.get("_actor") or "").strip()
+        return f"{room_id}:{actor}" if actor else room_id
+    if meta.get("room_id"):
+        return str(meta["room_id"])
+    source = meta.get("_source") or meta.get("source")
+    if source:
+        return str(source)
     return "companion_chat"
 
 
@@ -2707,7 +2713,7 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
 async def stream_ai(messages: list, model_key: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None, cancel_event=None, *, include_device_context: bool = True, request_timeout: float = 120):
     if include_device_context:
         messages = with_current_device_context(messages)
-    messages = apply_prompt_cache_layout(messages)
+    messages = apply_prompt_cache_layout(messages, scope_key=_codex_session_scope_key(meta))
     model_key = resolve_model_key(model_key)
     normalized = []
     for m in messages:

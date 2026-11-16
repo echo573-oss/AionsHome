@@ -740,4 +740,20 @@ test('SysLogArchive builds filter queries, exports, renders legacy unknown field
   assert.match(clearHtml, /CLEAR_ARCHIVE/);
   assert.ok(fetchCalls.some(u => u.includes('/api/system-logs/archive/filters')));
   assert.ok(fetchCalls.some(u => u.includes('/api/system-logs/archive?page=1&page_size=20')));
+
+  // Confirm 403 renders explicit localhost-only explanation in archive pane
+  const remoteCtx = {
+    console, Date, Math, URLSearchParams, Set, WeakSet,
+    document: { getElementById: id => elements[id] || null },
+    fetch: async () => ({
+      ok: false,
+      status: 403,
+      json: async () => ({ detail: '此接口只能在运行新家的 Windows 电脑上使用' }),
+    }),
+  };
+  vm.createContext(remoteCtx);
+  vm.runInContext(archiveSource, remoteCtx);
+  await remoteCtx.SysLogArchive.loadArchivePage('private', 1);
+  assert.match(elements.sysLogArchivePane.innerHTML, /localhost:8080/);
+  assert.match(elements.sysLogArchivePane.innerHTML, /手机与局域网/);
 });

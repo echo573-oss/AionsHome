@@ -5,6 +5,7 @@ import unittest
 
 from codex_app_server import (
     CodexAppServerError,
+    _CodexSessionPool,
     build_codex_app_server_command,
     close_codex_sessions,
     stream_codex_app_server,
@@ -442,6 +443,165 @@ class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(spawned), 2)
         self.assertIn("回复1:thr_1", "".join(e.text for e in recovered if e.kind == "text_delta"))
+
+    async def test_session_pool_never_evicts_or_closes_busy_workers(self):
+        pool = _CodexSessionPool(max_workers=2)
+        gate_a = asyncio.Event()
+        gate_b = asyncio.Event()
+        started_a = asyncio.Event()
+        started_b = asyncio.Event()
+        procs: dict[str, _MultiTurnProcess] = {}
+
+        bg_tasks = set()
+
+        async def _complete_when_released(proc, turn_id, reply_text, gate, started):
+            started.set()
+            await gate.wait()
+            proc.stdin._emit({"method": "item/agentMessage/delta", "params": {"delta": reply_text}})
+            proc.stdin._emit({
+                "method": "turn/completed",
+                "params": {"turn": {"id": turn_id, "status": "completed", "items": []}},
+            })
+
+        async def spawn(*_args, **_kwargs):
+            # cmd[-1] is just for uniqueness via prompt passed at turn/start; bind via gate queues
+            proc = _MultiTurnProcess()
+            proc._gated = None
+            orig_write = proc.stdin.write
+
+            def gated_write(raw):
+                msg = json.loads(raw.decode("utf-8"))
+                if msg.get("method") == "turn/start":
+                    text = msg["params"]["input"][0]["text"]
+                    if text.startswith("hold-a"):
+                        procs["a"] = proc
+                        proc.messages.append(msg)
+                        proc.turn_seq += 1
+                        tid = f"turn_{proc.turn_seq}"
+                        proc.stdin._emit({"id": msg["id"], "result": {"turn": {"id": tid}}})
+                        t = asyncio.create_task(_complete_when_released(proc, tid, "完成A", gate_a, started_a))
+                        bg_tasks.add(t)
+                        t.add_done_callback(bg_tasks.discard)
+                        return
+                    if text.startswith("hold-b"):
+                        procs["b"] = proc
+                        proc.messages.append(msg)
+                        proc.turn_seq += 1
+                        tid = f"turn_{proc.turn_seq}"
+                        proc.stdin._emit({"id": msg["id"], "result": {"turn": {"id": tid}}})
+                        t = asyncio.create_task(_complete_when_released(proc, tid, "完成B", gate_b, started_b))
+                        bg_tasks.add(t)
+                        t.add_done_callback(bg_tasks.discard)
+                        return
+                    procs[text] = proc
+                orig_write(raw)
+
+            proc.stdin.write = gated_write
+            return proc
+
+        async def run_one(session_key, prompt):
+            return "".join([
+                ev.text
+                async for ev in pool.stream_turn(
+                    session_key,
+                    ["node", "codex.js", "app-server", "--stdio"],
+                    env={}, cwd="ws", model="gpt-5.6-sol",
+                    prompt=prompt, image_paths=[], reasoning_summary="auto",
+                    spawn=spawn,
+                )
+                if ev.kind == "text_delta"
+            ])
+
+        try:
+            # 1) 工人 a 挂起中（较早），工人 b 快速完成（较新但已空闲），再起工人 c 只能淘汰空闲的 b
+            task_a = asyncio.create_task(run_one("sess-a", "hold-a"))
+            await asyncio.wait_for(started_a.wait(), timeout=5.0)
+            res_b = await asyncio.wait_for(run_one("sess-b", "quick-b"), timeout=5.0)
+            self.assertEqual("回复1:thr_1", res_b)
+            self.assertTrue(pool._workers["sess-a"].is_busy())
+            self.assertFalse(pool._workers["sess-b"].is_busy())
+
+            res_c = await asyncio.wait_for(run_one("sess-c", "quick-c"), timeout=5.0)
+            self.assertEqual("回复1:thr_1", res_c)
+            self.assertIn("sess-a", pool._workers)
+            self.assertNotIn("sess-b", pool._workers)
+            self.assertTrue(procs["quick-b"].stdin.closed)
+            self.assertFalse(procs["a"].stdin.closed)
+
+            gate_a.set()
+            self.assertEqual("完成A", await asyncio.wait_for(task_a, timeout=5.0))
+
+            # 2) 所有 worker 都正忙时触发新会话，也不得关闭任何正在执行的 worker
+            gate_a.clear()
+            started_a.clear()
+            task_a2 = asyncio.create_task(run_one("sess-a", "hold-a"))
+            task_b2 = asyncio.create_task(run_one("sess-b2", "hold-b"))
+            await asyncio.wait_for(asyncio.gather(started_a.wait(), started_b.wait()), timeout=5.0)
+            res_c2 = await asyncio.wait_for(run_one("sess-c2", "quick-c2"), timeout=5.0)
+            self.assertEqual("回复1:thr_1", res_c2)
+            self.assertFalse(procs["a"].stdin.closed)
+            self.assertFalse(procs["b"].stdin.closed)
+            gate_a.set()
+            gate_b.set()
+            self.assertEqual("完成A", await asyncio.wait_for(task_a2, timeout=5.0))
+            self.assertEqual("完成B", await asyncio.wait_for(task_b2, timeout=5.0))
+
+            # 3) runtime 失配时即使旧 worker 仍忙且等过排水超时，旧 worker 也应在回合结束后被彻底关闭，不得泄漏
+            drain_pool = _CodexSessionPool(max_workers=3, mismatch_drain_timeout=0.05)
+            old_gate = asyncio.Event()
+            old_started = asyncio.Event()
+            seen_procs = []
+
+            async def spawn_mismatch(*_args, **_kwargs):
+                is_old = len(seen_procs) == 0
+                proc = _MultiTurnProcess()
+                if is_old:
+                    orig_write = proc.stdin.write
+
+                    def gated_old(raw):
+                        msg = json.loads(raw.decode("utf-8"))
+                        if msg.get("method") == "turn/start":
+                            proc.messages.append(msg)
+                            proc.turn_seq += 1
+                            tid = f"turn_{proc.turn_seq}"
+                            proc.stdin._emit({"id": msg["id"], "result": {"turn": {"id": tid}}})
+                            t = asyncio.create_task(_complete_when_released(proc, tid, "旧", old_gate, old_started))
+                            bg_tasks.add(t)
+                            t.add_done_callback(bg_tasks.discard)
+                            return
+                        orig_write(raw)
+
+                    proc.stdin.write = gated_old
+                seen_procs.append(proc)
+                return proc
+
+            async def run_with_pool(cmd, prompt):
+                return "".join([
+                    ev.text
+                    async for ev in drain_pool.stream_turn(
+                        "sess-mismatch", cmd, env={}, cwd="ws", model="gpt-5.6-sol",
+                        prompt=prompt, image_paths=[], reasoning_summary="auto", spawn=spawn_mismatch,
+                    )
+                    if ev.kind == "text_delta"
+                ])
+
+            old_task = asyncio.create_task(run_with_pool(["node", "codex.js", "-c", "model=a", "app-server", "--stdio"], "old"))
+            await asyncio.wait_for(old_started.wait(), timeout=5.0)
+            new_res = await asyncio.wait_for(
+                run_with_pool(["node", "codex.js", "-c", "model=b", "app-server", "--stdio"], "new"),
+                timeout=5.0,
+            )
+            self.assertEqual("回复1:thr_1", new_res)
+            self.assertFalse(seen_procs[0].stdin.closed)
+            old_gate.set()
+            self.assertEqual("旧", await asyncio.wait_for(old_task, timeout=5.0))
+            self.assertTrue(seen_procs[0].stdin.closed)
+            self.assertEqual(set(), drain_pool._draining_workers)
+            await drain_pool.close_all()
+        finally:
+            gate_a.set()
+            gate_b.set()
+            await pool.close_all()
 
 
 if __name__ == "__main__":

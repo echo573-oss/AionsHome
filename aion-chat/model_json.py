@@ -38,6 +38,28 @@ def extract_json_object(
     return data if isinstance(data, dict) else None
 
 
+def extract_digest_json_object(raw: str) -> dict[str, Any] | None:
+    """Extract the digest summary object and merge standalone thought_reviews JSON if emitted separately."""
+    primary = extract_json_object(
+        raw,
+        predicate=lambda obj: "memories" in obj or "discard_summary" in obj,
+    )
+    if primary is None:
+        return extract_json_object(raw)
+    if "thought_reviews" not in primary:
+        review_obj = extract_json_object(
+            raw,
+            predicate=lambda obj: "thought_reviews" in obj,
+        )
+        if isinstance(review_obj, dict):
+            merged = dict(primary)
+            merged["thought_reviews"] = review_obj["thought_reviews"]
+            if "reviewed_ids" in review_obj and "reviewed_ids" not in merged:
+                merged["reviewed_ids"] = review_obj["reviewed_ids"]
+            return merged
+    return primary
+
+
 def _find_unescaped_quote_pos(candidate: str, exc: json.JSONDecodeError) -> int:
     """Locate an unescaped inner double quote from a JSONDecodeError position."""
     if exc.msg == "Expecting ',' delimiter":

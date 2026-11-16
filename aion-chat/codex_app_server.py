@@ -18,6 +18,7 @@ from typing import AsyncIterator, Awaitable, Callable
 _TEXT_BATCH_CHARS = 24
 _TEXT_BATCH_SECONDS = 0.05
 _DEFAULT_THREAD_IDLE_TTL_SECONDS = 300.0
+_MISMATCH_DRAIN_WAIT_SECONDS = 2.0
 
 
 class CodexAppServerError(RuntimeError):
@@ -348,10 +349,13 @@ class _CodexSessionWorker:
         self.thread_result: dict = {}
         self.thread_id: str = ""
         self.thread_meta: dict | None = None
-        self.last_used_at: float = 0.0
+        self.last_used_at: float = time.monotonic()
         self.next_request_id: int = 1
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+        self._active_turns: int = 0
+        self._idle_event: asyncio.Event | None = None
+        self._idle_event_loop: asyncio.AbstractEventLoop | None = None
 
     def _get_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -359,6 +363,37 @@ class _CodexSessionWorker:
             self._lock = asyncio.Lock()
             self._lock_loop = loop
         return self._lock
+
+    def _get_idle_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        if self._idle_event is None or self._idle_event_loop is not loop:
+            self._idle_event = asyncio.Event()
+            if not self.is_busy():
+                self._idle_event.set()
+            self._idle_event_loop = loop
+        return self._idle_event
+
+    def _begin_turn(self) -> None:
+        self._active_turns += 1
+        if self._idle_event is not None:
+            self._idle_event.clear()
+
+    def _end_turn(self) -> None:
+        self._active_turns = max(0, self._active_turns - 1)
+        if self._idle_event is not None and not self.is_busy():
+            self._idle_event.set()
+
+    async def wait_idle(self, timeout: float | None = None) -> bool:
+        if not self.is_busy():
+            return True
+        try:
+            await asyncio.wait_for(self._get_idle_event().wait(), timeout=timeout)
+        except TimeoutError:
+            return not self.is_busy()
+        return not self.is_busy()
+
+    def is_busy(self) -> bool:
+        return self._active_turns > 0 or (self._lock is not None and self._lock.locked())
 
     def matches_runtime(self, command: tuple[str, ...], cwd: str) -> bool:
         return self.command == command and self.cwd == cwd
@@ -426,6 +461,7 @@ class _CodexSessionWorker:
             if self.thread_meta and (now - self.last_used_at > idle_ttl_seconds):
                 self.thread_id = ""
                 self.thread_meta = None
+            self.last_used_at = now
 
             active_state = (
                 {"thread_id": self.thread_id, **self.thread_meta}
@@ -514,9 +550,11 @@ class _CodexSessionWorker:
 class _CodexSessionPool:
     """Tracks persistent App Server workers by logical session key."""
 
-    def __init__(self, max_workers: int = 3):
+    def __init__(self, max_workers: int = 3, mismatch_drain_timeout: float = _MISMATCH_DRAIN_WAIT_SECONDS):
         self._max_workers = max(1, int(max_workers))
+        self._mismatch_drain_timeout = max(0.0, float(mismatch_drain_timeout))
         self._workers: dict[str, _CodexSessionWorker] = {}
+        self._draining_workers: set[_CodexSessionWorker] = set()
 
     async def stream_turn(
         self,
@@ -538,13 +576,22 @@ class _CodexSessionPool:
         cmd_tuple = tuple(command)
         worker = self._workers.get(session_key)
         if worker is not None and not worker.matches_runtime(cmd_tuple, cwd):
-            await worker.close()
-            self._workers.pop(session_key, None)
+            # 先弹出旧 runtime worker 并登记为 draining：短等结束后立刻 close；超时则交给回合收尾关闭，防止泄漏和无限占锁
+            popped = self._workers.pop(session_key, None)
+            target = popped if popped is not None else worker
+            self._draining_workers.add(target)
+            if await target.wait_idle(timeout=self._mismatch_drain_timeout):
+                self._draining_workers.discard(target)
+                await target.close()
             worker = None
         if worker is None:
             while len(self._workers) >= self._max_workers:
+                idle_keys = [k for k, w in self._workers.items() if not w.is_busy()]
+                if not idle_keys:
+                    # 池中所有 worker 都在运行中：宁可短暂超限也不杀掉进行中的回合
+                    break
                 oldest_key = min(
-                    self._workers,
+                    idle_keys,
                     key=lambda k: self._workers[k].last_used_at,
                 )
                 old_worker = self._workers.pop(oldest_key)
@@ -552,23 +599,32 @@ class _CodexSessionPool:
             worker = _CodexSessionWorker(cmd_tuple, cwd, env)
             self._workers[session_key] = worker
 
-        async for event in worker.stream_turn(
-            env=env,
-            model=model,
-            prompt=prompt,
-            image_paths=image_paths,
-            reasoning_summary=reasoning_summary,
-            image_results=image_results,
-            spawn=spawn,
-            resolve_turn=resolve_turn,
-            on_turn_resolved=on_turn_resolved,
-            idle_ttl_seconds=idle_ttl_seconds,
-        ):
-            yield event
+        worker._begin_turn()
+        try:
+            async for event in worker.stream_turn(
+                env=env,
+                model=model,
+                prompt=prompt,
+                image_paths=image_paths,
+                reasoning_summary=reasoning_summary,
+                image_results=image_results,
+                spawn=spawn,
+                resolve_turn=resolve_turn,
+                on_turn_resolved=on_turn_resolved,
+                idle_ttl_seconds=idle_ttl_seconds,
+            ):
+                yield event
+        finally:
+            worker._end_turn()
+            if worker in self._draining_workers and not worker.is_busy():
+                self._draining_workers.discard(worker)
+                with contextlib.suppress(Exception):
+                    await worker.close()
 
     async def close_all(self) -> None:
-        workers = list(self._workers.values())
+        workers = list(self._workers.values()) + list(self._draining_workers)
         self._workers.clear()
+        self._draining_workers.clear()
         for worker in workers:
             with contextlib.suppress(Exception):
                 await worker.close()
