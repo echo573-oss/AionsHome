@@ -3120,7 +3120,7 @@ function renderSystemLogList() {
   el.innerHTML = visibleLogs.map(d => {
     const u = d.usage;
     const tokenText = _buildTokenHtml(u);
-    const isError = d.has_error;
+    const isError = d.has_error && !(api && typeof api.isMutedError === 'function' && api.isMutedError(d));
     const memCount = d.recalled_memories ? d.recalled_memories.length : 0;
     const memText = memCount > 0 ? `🧠 召回 ${memCount} 条记忆` : '🧠 无相关记忆';
     const memCls = memCount > 0 ? 'syslog-mem' : 'syslog-mem none';
@@ -3183,6 +3183,20 @@ async function clearSystemLog() {
   saveLocalSystemLogs();
   _syncSystemLogUnreadState();
   renderSystemLogList();
+}
+
+function clearSystemLogErrorMarks() {
+  // 只清掉报错的红色标记，日志条目本身保留，详情里仍能看到错误原文。
+  const filterApi = _getSysLogFilterApi();
+  if (!filterApi || typeof filterApi.muteErrors !== 'function') {
+    showToast('功能暂时不可用，请刷新页面重试');
+    return;
+  }
+  const muted = filterApi.muteErrors(systemLogs);
+  _markSystemLogErrorsRead(systemLogs);
+  _syncSystemLogUnreadState();
+  renderSystemLogList();
+  showToast(muted > 0 ? `已清除 ${muted} 条报错的红色标记` : '当前没有需要清除的报错');
 }
 
 if (typeof SysLogArchive !== 'undefined' && typeof SysLogArchive.registerHost === 'function') {

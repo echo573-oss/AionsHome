@@ -156,6 +156,7 @@
       <div class="syslog-archive-pane is-hidden" id="sysLogArchivePane" style="display:none"></div>
       <div class="btn-row" id="sysLogCacheActions">
         <button class="btn-cancel" id="sysLogCopyAllBtn" onclick="copyAllSystemLogs()">复制全部</button>
+        <button class="btn-cancel" id="sysLogClearMarksBtn" onclick="clearSystemLogErrorMarks()">清除报错</button>
         <button class="btn-cancel" onclick="clearSystemLog()">清空</button>
         <button class="btn-cancel" onclick="closeSystemLog()">关闭</button>
       </div>
@@ -548,9 +549,9 @@ window.AionSubPageNavigation = (() => {
 <link rel="stylesheet" href="/static/kitchen-cards.css?v=20261103-lookup2">
 <script src="/static/kitchen-cards.js?v=20261103-lookup3"></script>
 <script src="/static/music-presence.js?v=20261111-music-presence"></script>
-<script src="/static/syslog-filter.js?v=20261114-syslog-filter"></script>
+<script src="/static/syslog-filter.js?v=20261116-syslog-mute"></script>
 <script src="/static/syslog-archive.js?v=20261116-local-export"></script>
-<script src="/static/chat.js?v=20261114-codex-verbosity"></script>
+<script src="/static/chat.js?v=20261116-syslog-mute"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=1">
 <script src="/static/mcp-approval.js?v=1"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'private', scope_id:window.getCurrentConversationId?.() || ''}));</script>

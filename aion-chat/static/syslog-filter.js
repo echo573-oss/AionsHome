@@ -13,6 +13,8 @@
   ];
   const VALID_FILTER_IDS = new Set(FILTERS.map(item => item.id));
   const SENTINEL_PROVIDERS = new Set(['codex_sentinel', 'sentinel_text', 'sentinel_vision']);
+  const MUTED_ERRORS_KEY = 'aion_system_log_muted_errors_v1';
+  const MUTED_ERRORS_LIMIT = 500;
 
   function normalizeFilter(filterId) {
     const id = String(filterId || '').trim().toLowerCase();
@@ -21,6 +23,60 @@
 
   function isError(entry) {
     return Boolean(entry && (entry.has_error || entry.status === 'error' || entry.status === 'cancelled'));
+  }
+
+  // ── 报错红色标记的清除 ────────────────────────────────────
+  // 只清掉红色提示，日志条目本身保留，详情里仍能看到错误原文。
+  function errorKey(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    return String(entry.log_id || entry.usage?.system_log_id || entry._id || (entry.msg_id ? `msg:${entry.msg_id}` : '') || '');
+  }
+
+  function readMutedErrorKeys() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(MUTED_ERRORS_KEY) || '[]');
+      if (Array.isArray(saved)) {
+        return new Set(saved.filter(key => typeof key === 'string' && key));
+      }
+    } catch (_) {}
+    return new Set();
+  }
+
+  function saveMutedErrorKeys(keys) {
+    try {
+      localStorage.setItem(MUTED_ERRORS_KEY, JSON.stringify([...keys].slice(-MUTED_ERRORS_LIMIT)));
+    } catch (_) {}
+  }
+
+  function isMutedError(entry) {
+    // 只有标红的条目才需要静音标记，和渲染处的红色判定保持同一口径。
+    if (!entry || !entry.has_error) return false;
+    const key = errorKey(entry);
+    if (!key) return false;
+    return readMutedErrorKeys().has(key);
+  }
+
+  function muteErrors(entries) {
+    const list = Array.isArray(entries) ? entries : [];
+    const keys = readMutedErrorKeys();
+    let added = 0;
+    for (const entry of list) {
+      if (!entry || !entry.has_error) continue;
+      const key = errorKey(entry);
+      if (!key || keys.has(key)) continue;
+      keys.add(key);
+      added += 1;
+    }
+    if (added) saveMutedErrorKeys(keys);
+    return added;
+  }
+
+  function unmuteAllErrors() {
+    const count = readMutedErrorKeys().size;
+    try {
+      localStorage.removeItem(MUTED_ERRORS_KEY);
+    } catch (_) {}
+    return count;
   }
 
   function classify(entry) {
@@ -207,6 +263,10 @@
     FILTERS,
     normalizeFilter,
     isError,
+    errorKey,
+    isMutedError,
+    muteErrors,
+    unmuteAllErrors,
     classify,
     matches,
     filterLogs,

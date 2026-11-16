@@ -2542,6 +2542,8 @@ function crAmbientSkipLabel(reason) {
 }
 
 function crBuildAmbientLogEntry(d, detailId) {
+  const filterApi = _crGetSysLogFilterApi();
+  const muted = filterApi && typeof filterApi.isMutedError === 'function' && filterApi.isMutedError(d);
   const skipped = d.ambient_skipped || '';
   const status = d.ambient_should_wake ? '已唤醒' : (skipped ? crAmbientSkipLabel(skipped) : '未唤醒');
   const statusCls = d.ambient_should_wake ? 'wake' : (skipped === 'sentinel_rejected' ? 'reject' : 'skip');
@@ -2564,7 +2566,7 @@ function crBuildAmbientLogEntry(d, detailId) {
     const text = prompts.map(m => m.content || '').join('\n\n');
     detailHtml += `<h4>ASR 原文片段（${d.ambient_transcript_chars || 0} 字）</h4><div class="debug-prompt-list"><div class="debug-prompt-text">${esc(text)}</div></div>`;
   }
-  return `<div class="${d.has_error ? 'cr-syslog-entry error-entry' : 'cr-syslog-entry'}">
+  return `<div class="${d.has_error && !muted ? 'cr-syslog-entry error-entry' : 'cr-syslog-entry'}">
     <span class="cr-syslog-time">${d._ts}</span>
     <span class="cr-syslog-model">环境语音哨兵</span>
     <span class="ambient-log-status ${statusCls}">${esc(status)}</span>
@@ -2608,7 +2610,7 @@ function crRenderSystemLogList() {
       return crBuildAmbientLogEntry(d, detailId);
     }
     const tokenText = crBuildTokenHtml(d.usage);
-    const isError = !!d.has_error;
+    const isError = !!d.has_error && !(api && typeof api.isMutedError === 'function' && api.isMutedError(d));
     const mems = Array.isArray(d.recalled_memories) ? d.recalled_memories : [];
     const memText = mems.length ? `🧠 召回 ${mems.length} 条记忆` : '🧠 无相关记忆';
     const memCls = mems.length ? 'cr-syslog-mem' : 'cr-syslog-mem none';
@@ -2684,6 +2686,21 @@ async function crClearSystemLog() {
   crSysLogHasUnreadError = false;
   document.getElementById('crSysLogBtn')?.classList.remove('cr-syslog-btn-flash');
   crRenderSystemLogList();
+}
+
+function crClearSystemLogErrorMarks() {
+  // 只清掉报错的红色标记，日志条目本身保留，详情里仍能看到错误原文。
+  const filterApi = _crGetSysLogFilterApi();
+  if (!filterApi || typeof filterApi.muteErrors !== 'function') {
+    toast('功能暂时不可用，请刷新页面重试');
+    return;
+  }
+  const muted = filterApi.muteErrors(crSystemLogs);
+  _crMarkErrorsRead(crSystemLogs);
+  crSysLogHasUnreadError = false;
+  document.getElementById('crSysLogBtn')?.classList.remove('cr-syslog-btn-flash');
+  crRenderSystemLogList();
+  toast(muted > 0 ? `已清除 ${muted} 条报错的红色标记` : '当前没有需要清除的报错');
 }
 
 if (typeof SysLogArchive !== 'undefined' && typeof SysLogArchive.registerHost === 'function') {

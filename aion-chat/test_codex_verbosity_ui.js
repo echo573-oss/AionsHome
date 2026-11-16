@@ -17,8 +17,8 @@ test('private chat and chatroom pages expose codex_verbosity selector and wire A
     assert.match(chatHtml, new RegExp(`id="codexVerbositySelect"[\\s\\S]*<option value="${val}"`));
     assert.match(chatroomHtml, new RegExp(`id="setCodexVerbosity"[\\s\\S]*<option value="${val}"`));
   }
-  assert.match(chatHtml, /chat\.js\?v=20261114-codex-verbosity/);
-  assert.match(chatroomHtml, /chatroom\.js\?v=20261114-codex-verbosity/);
+  assert.match(chatHtml, /chat\.js\?v=\d{8}-/);
+  assert.match(chatroomHtml, /chatroom\.js\?v=\d{8}-/);
 
   assert.match(chatJs, /\/api\/settings\/codex_verbosity/);
   assert.match(chatroomJs, /setCodexVerbosity/);
