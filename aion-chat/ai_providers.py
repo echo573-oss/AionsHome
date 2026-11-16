@@ -1735,6 +1735,23 @@ def _discover_codex_skill_files() -> tuple[str, ...]:
     return _find_codex_skill_files(_codex_skill_search_roots())
 
 
+def _drop_dead_proxy_vars(environment: dict) -> dict:
+    """把指向已关闭本地端口的代理变量摘掉。
+
+    死代理比没代理更糟：请求会被送到一个没人监听的端口，直接 refused，
+    Codex 侧表现为 `failed to connect to Responses WebSocket` 并无限重试。
+    摘掉之后让流量走本机 TUN，反而是通的。
+    """
+    proxy_keys = ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy',
+                  'ALL_PROXY', 'all_proxy')
+    cleaned = dict(environment)
+    for key in proxy_keys:
+        value = str(cleaned.get(key, '') or '').strip()
+        if value and not antigravity_cli._is_proxy_reachable(value):
+            cleaned.pop(key, None)
+    return cleaned
+
+
 def _build_codex_chat_environment(base_env: dict | None = None) -> dict:
     """Create a minimal Codex home for the companion-chat subprocess."""
     chat_home = Path(_CODEX_CHAT_HOME)
@@ -1770,7 +1787,7 @@ def _build_codex_chat_environment(base_env: dict | None = None) -> dict:
         temporary.replace(config_path)
     chat_profile_root = str(chat_home.parent)
     return {
-        **environment,
+        **_drop_dead_proxy_vars(environment),
         "NO_COLOR": "1",
         "CODEX_HOME": str(chat_home),
         "HOME": chat_profile_root,

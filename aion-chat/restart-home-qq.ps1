@@ -40,6 +40,40 @@ function Show-SiwcStatus {
     }
 }
 
+function Test-LocalProxyPort {
+    param([string]$ProxyUrl)
+    # 只有本机端口才需要探活；远端代理地址照原样使用。
+    if (-not $ProxyUrl) { return $false }
+    $match = [regex]::Match($ProxyUrl, '^(?:https?://)?(?:127\.0\.0\.1|localhost|::1):(\d+)')
+    if (-not $match.Success) { return $true }
+    $port = [int]$match.Groups[1].Value
+    return [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+}
+
+function Get-LiveLocalProxy {
+    # 代理软件换了端口之后，系统环境变量常常还指着旧端口。
+    # 死代理比没代理更糟：请求会被送到没人监听的端口，直接 refused。
+    $current = $env:HTTPS_PROXY
+    if ($current -and (Test-LocalProxyPort $current)) { return $current }
+    foreach ($port in @(7688, 7689, 7897, 7898, 7899, 7890, 7891, 7892, 7893, 1080, 10808, 10809, 9090)) {
+        if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) {
+            return "http://127.0.0.1:$port"
+        }
+    }
+    return $null
+}
+
+function Clear-DeadProxyVars {
+    # 清掉指向已关闭端口的代理变量，让流量走本机 TUN。
+    foreach ($key in @('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy')) {
+        $value = [Environment]::GetEnvironmentVariable($key, 'Process')
+        if ($value -and -not (Test-LocalProxyPort $value)) {
+            Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+            Write-Host "Removed dead proxy variable ${key} ($value)."
+        }
+    }
+}
+
 $targets = @()
 $ports = if ($StartOnly -or $CheckOnly) { @(8080) } else { @(8080, 18788, 8788) }
 foreach ($servicePort in $ports) {
@@ -83,20 +117,37 @@ if (-not $StartOnly -or -not $targets) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $errorPath) | Out-Null
     $oldAgyProxy = $env:AION_AGY_PROXY
     $oldGeminiProxy = $env:AION_GEMINI_PROXY
+    $oldHttpProxy = $env:HTTP_PROXY
+    $oldHttpsProxy = $env:HTTPS_PROXY
+    $oldAllProxy = $env:ALL_PROXY
     $oldPythonUtf8 = $env:PYTHONUTF8
     $oldPythonIoEncoding = $env:PYTHONIOENCODING
     try {
         $env:PYTHONUTF8 = '1'
         $env:PYTHONIOENCODING = 'utf-8:backslashreplace'
-        if ((-not $env:AION_AGY_PROXY -or -not $env:AION_GEMINI_PROXY) -and
-            (Get-NetTCPConnection -LocalPort 7897 -State Listen -ErrorAction SilentlyContinue)) {
-            if (-not $env:AION_AGY_PROXY) { $env:AION_AGY_PROXY = 'http://127.0.0.1:7897' }
-            if (-not $env:AION_GEMINI_PROXY) { $env:AION_GEMINI_PROXY = 'http://127.0.0.1:7897' }
+        Clear-DeadProxyVars
+        $liveProxy = Get-LiveLocalProxy
+        if ($liveProxy) {
+            $env:HTTP_PROXY = $liveProxy
+            $env:HTTPS_PROXY = $liveProxy
+            $env:ALL_PROXY = $liveProxy
+            if (-not $env:AION_AGY_PROXY -or -not (Test-LocalProxyPort $env:AION_AGY_PROXY)) {
+                $env:AION_AGY_PROXY = $liveProxy
+            }
+            if (-not $env:AION_GEMINI_PROXY -or -not (Test-LocalProxyPort $env:AION_GEMINI_PROXY)) {
+                $env:AION_GEMINI_PROXY = $liveProxy
+            }
+            Write-Host "Local proxy in use: $liveProxy"
+        } else {
+            Write-Warning 'No local proxy detected; model traffic will rely on the system TUN tunnel.'
         }
         $started = Start-Process -FilePath $pythonPath -ArgumentList '-u','main.py' -WorkingDirectory $serverPath -WindowStyle Hidden -RedirectStandardOutput $outputPath -RedirectStandardError $errorPath -PassThru
     } finally {
         $env:AION_AGY_PROXY = $oldAgyProxy
         $env:AION_GEMINI_PROXY = $oldGeminiProxy
+        $env:HTTP_PROXY = $oldHttpProxy
+        $env:HTTPS_PROXY = $oldHttpsProxy
+        $env:ALL_PROXY = $oldAllProxy
         $env:PYTHONUTF8 = $oldPythonUtf8
         $env:PYTHONIOENCODING = $oldPythonIoEncoding
     }
