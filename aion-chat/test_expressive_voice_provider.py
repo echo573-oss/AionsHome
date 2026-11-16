@@ -59,6 +59,14 @@ class DirectiveTranslationTests(unittest.TestCase):
              patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.6-hd"}):
             self.assertIn("(whispers)", voice.prompt())
 
+    def test_minimax_prompt_lists_only_bare_tags(self):
+        text = voice.PROMPT_MINIMAX
+        for tag in ("(laughs)", "(sighs)", "(breath)", "(clear-throat)", "(lip-smacking)"):
+            self.assertIn(tag, text)
+        # 括号后面不要跟中文解释，免得模型误解
+        for gloss in ("笑声", "叹气", "换气", "清嗓子", "咂嘴"):
+            self.assertNotIn(gloss, text)
+
     def test_unknown_english_parenthesis_is_dropped_but_chinese_stays(self):
         text, emotion = voice.translate_minimax_directives("(soft moan)嗯…(笑)", model="speech-2.8-hd")
         self.assertEqual(text, "嗯…(笑)")

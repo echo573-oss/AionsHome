@@ -90,10 +90,9 @@ PROMPT_ELEVENLABS = (
 )
 PROMPT_MINIMAX = (
     '想亲口说时，用 [语音]…[/语音]，台词中英文皆可，正文不重复。在台词里插入圆括号语气词，语音会照着演出来：'
-    '(laughs) 笑声、(chuckle) 轻笑、(sighs) 叹气、(breath) 换气、(pant) 喘气、(gasps) 倒吸气、'
-    '(coughs) 咳嗽、(groans) 呻吟、(clear-throat) 清嗓子、(inhale) 吸气、(exhale) 呼气、'
-    '(sniffs) 吸鼻子、(snorts) 喷鼻息、(humming) 哼唱、(hissing) 嘶嘶声、(emm) 嗯、'
-    '(lip-smacking) 咂嘴、(burps) 打嗝、(sneezes) 喷嚏。'
+    '(laughs) (chuckle) (sighs) (breath) (pant) (gasps) (coughs) (groans) (clear-throat) (inhale) (exhale) '
+    '(sniffs) (snorts) (humming) (hissing) (emm) (lip-smacking) (burps) (sneezes)。'
+    '括号里只写上面这些词，不要自造。'
     '同一条里可以随台词换，把标签放在实际出声处。'
     f'自然说可不加标签。每条语音的指导和台词合计尽量控制在 300 字符以内，最多 {LIMIT} 字符。'
 )
