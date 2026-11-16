@@ -23,7 +23,7 @@
         "result": "修复后 prompt 含用户原话+[历史记录说明]+AI 历史行，长度 4311；人为注入旧 _ctx 标记则新断言 FAIL"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "新增 _build_private_timeline_entry，历史行统一走它",
       "locked_digest": "46b8d6f46890f6cc"
     },
@@ -31,7 +31,7 @@
       "id": "AH-1115-02",
       "title": "恢复流程先替换 chat.db 再删归档库，占锁时崩在半途；分片不全时静默丢月",
       "severity": "high",
-      "status": "verified",
+      "status": "fixed",
       "file": "aion-chat/scripts/restore_backup.py",
       "line": "233-243",
       "trigger": "目标 system_logs_archive.db 被运行中的服务占用（Windows SQLite 不带 FILE_SHARE_DELETE），或包旁 log-archive/ 分片不完整",
@@ -43,8 +43,8 @@
         "result": "修复后：被占用 -> rc=1 且 chat.db 未被覆盖；有效归档库保留其它月份并幂等合并分片"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
-      "fix_note": "新增 _find_locked_db_files；仅当归档库损坏才删除重建",
+      "commit": "df8e33e",
+      "fix_note": "已补全 _find_running_server_conflict 与 archived_logs 告警键修复（见 AH-1115-08 / AH-1116-03），待统一复核后改回 verified",
       "locked_digest": "2a0dc0f796928731"
     },
     {
@@ -63,7 +63,7 @@
         "result": "修复后 7 个端点全部 403；回环 + 局域网 Host 也 403"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "7 个端点全挂 require_local_request",
       "locked_digest": "de123d1321960cc9"
     },
@@ -83,7 +83,7 @@
         "result": "138****8000 / 110101**********5 / C:\\Users\\[REDACTED] 全部脱敏且幂等；时间戳与订单号无误伤"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "新增 _CN_MOBILE_RE / _CN_ID_CARD_RE / _LOCAL_HOME_PATH_RE",
       "locked_digest": "cadcfd6feff2510f"
     },
@@ -103,7 +103,7 @@
         "result": "修复后：worker 停摆 -> 拒绝清空（500）且 outbox 50 条一条不丢；worker 正常 -> 清空成功"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "改用 snapshot_max_id 边界 + 卡住拦截",
       "locked_digest": "98faaf2dbce5ac91"
     },
@@ -123,7 +123,7 @@
         "result": "修复后私聊/聊天室(aion)/聊天室(connor)/后台四者互不相同，同会话连续两轮 key 相同"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "衍生问题见 AH-1116-02 与 AH-1116-07",
       "locked_digest": "d212b873db6cebb1"
     },
@@ -143,7 +143,7 @@
         "result": "旧代码 B 只保留 9/8 条；新代码保留 22 条；把分桶退化为全局共享则仓库新增断言 FAIL"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "改为有界 OrderedDict _TIMELINE_ANCHOR_BUCKETS",
       "locked_digest": "8e3f93215f2a4f63"
     },
@@ -151,7 +151,7 @@
       "id": "AH-1115-08",
       "title": "恢复前只检查「此刻持有文件句柄」，服务在跑但空闲时仍会放行",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/scripts/restore_backup.py",
       "line": "138-165",
       "trigger": "服务在运行但当前没有活跃请求——database.get_db() 是每请求新建连接，此时 chat.db 没有句柄；且 extract_bundle 用 shutil.copy2 原地覆盖（不换 inode）",
@@ -163,8 +163,8 @@
         "result": "锁检测只覆盖当前持有句柄的情形，未覆盖运行中但空闲的服务"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "restore_backup.py 新增 _find_running_server_conflict（本机 8080 端口在监听且目标为当前数据目录时前置中止），已通过新增恢复单测",
       "locked_digest": "1e12813c18d13ef4"
     },
     {
@@ -183,7 +183,7 @@
         "result": "修复后 local_exported=['2026-01','2026-02']，分片可被 merge 读回"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "新增 _export_local_month_shards",
       "locked_digest": "5076ca6dbe10d767"
     },
@@ -203,7 +203,7 @@
         "result": "修复后 max_updated_at 变化即触发重传"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "list_archive_months 补 max_updated_at",
       "locked_digest": "4975f8ed60a865a0"
     },
@@ -223,7 +223,7 @@
         "result": "修复后 2 路并发成功 1 次 / 卡 1 张，3 路并发成功 1/3；旧代码上新断言 FAIL"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "衍生问题见 AH-1116-01 与 AH-1116-10",
       "locked_digest": "bf0e02f216024309"
     },
@@ -243,7 +243,7 @@
         "result": "修复后 done/faded/promoted 拦截、archived 放行，与父提交 0af1f8f^ 一致"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "",
       "locked_digest": "2b66ce272864d1b9"
     },
@@ -263,7 +263,7 @@
         "result": "修复后正文未变时 get_embedding 调用 0 次；重算返回 None 时保留旧 blob"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "衍生问题见 AH-1116-09",
       "locked_digest": "b59b49ec4ff792a9"
     },
@@ -283,7 +283,7 @@
         "result": "修复后一条抛 RuntimeError，同批第二条照常处理"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "",
       "locked_digest": "e8dfe9f53a305061"
     },
@@ -343,7 +343,7 @@
         "result": "修复后冷却期内 0.0000s 返回旧副本、exec 调用数不增；force=True 可绕过"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "衍生问题见 AH-1116-11",
       "locked_digest": "620b3ae7990a0340"
     },
@@ -363,7 +363,7 @@
         "result": "修复后 busy worker 不再被 close；全忙时短暂超限但有自愈"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "衍生问题见 AH-1116-04",
       "locked_digest": "8483ec5ce984148d"
     },
@@ -371,7 +371,7 @@
       "id": "AH-1116-01",
       "title": "'promoting' 中间态没有超时回收，抢占后崩溃的想法永久消失且用户清不掉",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/recent_thoughts.py",
       "line": "626",
       "trigger": "抢占 UPDATE 已提交后、create_long_term_thought_card 之前进程被 kill（服务重启/异常退出）；窗口内含一次 embedding 网络调用",
@@ -383,15 +383,15 @@
         "result": "活跃列表 False / 兜底重判 False / 手动归档 False / 同内容重新记被挡 / 再升格 None → 确认无自愈"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "recent_thoughts.py 新增 prev_status 与 _recover_stale_promoting_thoughts（300s 租约回收并先查已有卡片防重复），archive_recent_thought 同步放行 promoting，已过单测",
       "locked_digest": "003fc5b47ad47043"
     },
     {
       "id": "AH-1116-02",
       "title": "会话池容量 3 与 per-conv scope_key 组合，>3 个私聊会话时切会话仍丢增量续写",
       "severity": "medium",
-      "status": "needs-human",
+      "status": "wontfix",
       "file": "aion-chat/codex_app_server.py",
       "line": "594",
       "trigger": "用户开 >=4 个私聊会话（每会话一个 conv_id -> 一个 session_key）",
@@ -404,14 +404,14 @@
       },
       "found_by": "reviewer-mavis-20261116",
       "commit": "",
-      "fix_note": "待裁决：池容量 vs 换模型频率，取舍要用户定",
+      "fix_note": "用户 2026-11-16 裁决保留现状：线程复用本来就是 300s 过期，上限 3 可避免多开常驻子进程占内存",
       "locked_digest": "a14029369a2ef20d"
     },
     {
       "id": "AH-1116-03",
       "title": "恢复流程的「缺失分片警告」是死代码，键名写错永不触发",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/scripts/restore_backup.py",
       "line": "370",
       "trigger": "manifest 实际键名是 archived_logs，代码读的是 .get('archive') -> 永远 None",
@@ -423,15 +423,15 @@
         "result": "写入 archived_logs / 读取 archive -> 键名不匹配，警告永不触发"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "restore_backup.py:410 修正键名 'archive' -> 'archived_logs'，缺失分片告警单测已过",
       "locked_digest": "3f58749ca99e79ba"
     },
     {
       "id": "AH-1116-04",
       "title": "runtime 失配且旧 worker 仍忙时，旧 worker 被覆盖出池且永不 close（Codex 子进程泄漏）",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/codex_app_server.py",
       "line": "545-552",
       "trigger": "同一 session_key 换模型/换 verbosity（command 含 model -> runtime 失配），且旧 turn 未完全收尾",
@@ -443,15 +443,15 @@
         "result": "旧 worker 失去引用且未被 close"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "codex_app_server.py runtime 失配时弹出旧 worker 进 _draining_workers，以 2s wait_idle 超时防止长占并发槽，回合结束或 close_all 时关闭，已过单测",
       "locked_digest": "b32bec671eeeafaf"
     },
     {
       "id": "AH-1116-05",
       "title": "私聊记忆搜索二次回复漏传 whisper_mode / include_kitchen",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/routes/chat.py",
       "line": "3784-3786",
       "trigger": "耳语模式下模型自发 [MEMORY_SEARCH:...]（send_message / edit_resend / regenerate 三条路都会走到 perform_private_memory_search）",
@@ -463,8 +463,8 @@
         "result": "实收 {'model_key','excluded_capabilities','profile_query'} —— 无 whisper_mode、无 include_kitchen；种入 recent_thought 后耳语模式的消息体里仍含「旧磁带」"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "routes/chat.py perform_private_memory_search 与 _start_private_memory_search_if_requested 透传 whisper_mode / include_kitchen / profile_query，3 处调用点已同步，已过单测",
       "locked_digest": "d1656edc9f0f31c8"
     },
     {
@@ -491,7 +491,7 @@
       "id": "AH-1116-07",
       "title": "会话隔离键的优先级是「旧键优先」，与私有化方向相反",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/ai_providers.py",
       "line": "2003, 2006, 2017",
       "trigger": "conv_id 优先于 _conv_id；裸 room_id 优先于 _room_log；source 优先于 _source",
@@ -503,15 +503,15 @@
         "result": "{'conv_id':'C_legacy','_conv_id':'C_new'} -> C_legacy；{'room_id':'R_bare','_room_log':{...}} -> R_bare"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "ai_providers.py _codex_session_scope_key 改为 _conv_id > conv_id、_room_log > _room_id > room_id、_source > source，已过单测",
       "locked_digest": "616584a7859982c1"
     },
     {
       "id": "AH-1116-08",
       "title": "digest 双 JSON 仍是顺序不对称：模型吐两个对象时 thought_reviews 必丢",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory.py",
       "line": "1225-1232",
       "trigger": "模型先输出 digest JSON 再输出一个独立的 review JSON 对象（顺序与 prompt 期望相反）",
@@ -523,15 +523,15 @@
         "result": "确认顺序不对称"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "需真机跑一次 >=40 条自动 digest，确认模型是否把 thought_reviews 塞进根对象",
+      "commit": "df8e33e",
+      "fix_note": "model_json.py 新增 extract_digest_json_object 供 memory.py 与 chatroom.py 共用，主 digest 与独立 thought_reviews JSON 任一顺序均合并，已过单测",
       "locked_digest": "a334ca716de1ec6d"
     },
     {
       "id": "AH-1116-09",
       "title": "embedding_stale / embedding_ready 是死字段，没人消费，「旧向量配新正文」无提示",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/recent_thoughts.py",
       "line": "538-539",
       "trigger": "正文改了但向量服务挂 -> 保留旧向量",
@@ -543,15 +543,15 @@
         "result": "只命中 recent_thoughts.py 与测试，前端未消费"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "static/rooms.js 读取 card.embedding_stale / embedding_ready 并通过 toast 与卡片标签提示；rooms.html 已 bump ?v=20261116-thought-fix，已过 JS 单测",
       "locked_digest": "5707cee9e8db86a3"
     },
     {
       "id": "AH-1116-10",
       "title": "卡已建成、状态回写失败时留下孤儿卡，且想法被回滚成可再升格",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/recent_thoughts.py",
       "line": "661-690",
       "trigger": "create_long_term_thought_card 成功（卡已 commit）后，紧接着的 UPDATE status='promoted' 写失败（DB 忙/锁/磁盘）",
@@ -563,15 +563,15 @@
         "result": "卡数 0->1，想法回滚成 active"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "recent_thoughts.py 新增 _cleanup_orphan_promoted_target，建卡后状态回写失败先删孤儿产物再回滚状态，已过单测",
       "locked_digest": "a81543e585a30011"
     },
     {
       "id": "AH-1116-11",
       "title": "AGY 冷却期间返回可能已失效的旧 slug 集合，会丢掉 effort 维度打到死 slug",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/antigravity_cli.py",
       "line": "186",
       "trigger": "find_binary() 找不到二进制时现在返回 list(_catalog)（旧副本）而不是 []",
@@ -583,15 +583,15 @@
         "result": "no-binary rows = [{'model':'cached-model',...}]（旧副本）"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "antigravity_cli.py discover_models 找不到二进制时返回 [] 而非旧 _catalog 副本，已过单测",
       "locked_digest": "6719d3e18cd754ba"
     },
     {
       "id": "AH-1116-12",
       "title": "两条新断言判别力不足：一条恒真、一条没覆盖原 bug 形态",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/test_prompt_optimizations.py",
       "line": "185（另见 test_context_blocks.py:680）",
       "trigger": "历史行被任何机制从最终 prompt 剔除但 _timeline_sender 与读法说明仍在",
@@ -603,15 +603,15 @@
         "result": "当前实现 / 历史行整段丢失 / 一号 bug，三种都通过"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "df8e33e",
+      "fix_note": "test_prompt_optimizations.py 改断言带「历史消息 - 」前缀的原文，test_context_blocks.py 补齐 B 会话窗口不被 A 相同短消息截断断言，已过单测",
       "locked_digest": "bcc619890c459b59"
     },
     {
       "id": "AH-1116-13",
       "title": "归档端点全部要求回环，手机走局域网打开系统日志会 403，文档与 UI 都没提示",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/system_logs_archive.py",
       "line": "1810",
       "trigger": "Android App / 手机浏览器通过 192.168.3.39 或 Tailscale 访问聊天页的系统日志 → 长期档案标签",
@@ -623,8 +623,8 @@
         "result": "7 个端点全部 403"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "安全取舍本身正确，缺的是用户可见提示",
+      "commit": "df8e33e",
+      "fix_note": "static/syslog-archive.js 对 403 明确提示长期档案仅限本机 localhost:8080 查看导出；chat.html 与 chatroom.html 已 bump ?v=20261116-local-hint，test_rooms_ui.js 与 test_system_logs.js 已过",
       "locked_digest": "fb3327115c7a4d1b"
     },
     {
@@ -643,7 +643,7 @@
         "result": "修复后 payload 与 tool_name 都参与 q 搜索"
       },
       "found_by": "reviewer-mavis-20261115",
-      "commit": "707714c",
+      "commit": "df8e33e",
       "fix_note": "_build_archive_where 增加 payload LIKE 与 tool_name EXISTS",
       "locked_digest": "aa7bb4cbf40b9e37"
     },

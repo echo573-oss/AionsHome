@@ -120,7 +120,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 2. **不要改 SQLite 日志模式或 `synchronous`**。属于需单独决定的事：先在数据库副本上对比并发读写与恢复流程。
 3. **不要改 `/static/*` 的缓存策略**。Android 侧已有 SHA-256 资源清单与本地缓存，先测清楚冷启动和二次打开各下载了什么再决定改哪一层。
 
-## 当前状态（2026-11-09）
+## 当前状态（2026-11-16）
 
 - 测试隔离、同秒翻页与记忆库跳转修复、AGY CLI 代理环境变量传递、以及历史漂移测试清理均已提交入库。
 - **上下文构建已统一**：`context_blocks.py` 定义统一上下文结构（人设与规则 / 能力 / 运行时状态 / 记忆 / 外部资料 / 真实对话），
@@ -143,17 +143,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
      `transcript_note`（后写覆盖先写，只剩最后一条）且**不放进对话段** → 私聊在
      `codex_cli` / `gemini_cli` / `antigravity_cli` 三条 CLI 线路上**丢掉用户原话和整段历史**
      （实测最终 prompt 只剩 74 字符，聊天室对照组 250）。
-  2. 读法说明本身只有一条，多给几条同样只留一条——**多打标记不会更保险，只会丢历史**。
+  2. 读法说明本身只有一条，多给几条同样只留一条——**多打标记不会更保险，只会丢历史**；`context_blocks.py` 的通道分段与缓存排布同样默认 `CTX_TRANSCRIPT` 仅属于读法说明。
   → 新增历史消息时：说话人放 `_timeline_sender`，`_ctx` 一律不放。
 - **`_timeline_sender` 取值现状（2026-11-16 实测，三套并存，暂不改业务代码）**：
-  - **真人一律写 `"user"`**；
+  - **真人一律写 `"user"`**（系统事件历史行如 `render_merged_timeline` 中 `sender="system"` 不走真人分支）；
   - AI 侧目前是：历史主私聊 `"assistant"`（`context_builder.py` 的 `render_merged_timeline`）、
     聊天室与私聊二次回复 `"aion"` / `"connor"`（`routes/chatroom.py`、`routes/chat.py`）；
   - **读取方统一用 `== "user"` 判断是不是真人**，不要硬编码只认 `"assistant"` 或 `"aion"`；
   - 现状的已知代价：`context_blocks.timeline_turn_fingerprint()` 把 sender 拼进指纹，
     主私聊与私聊二次回复对**同一条消息**算出不同指纹 → Codex 增量续写
-    （`ai_providers._find_codex_thread_overlap`）在私聊工具二次回复场景永远对不上，
-    每轮重发全量上下文。这是已知代价、不是回归，真要统一取值再单独提一次改动。
+    （`ai_providers._find_codex_thread_overlap`）和 `context_blocks` 阶梯滑窗锚点
+    在私聊工具二次回复与正常私聊混比时对不上，每轮重发全量上下文。这是已知代价、不是回归，真要统一取值再单独提一次改动。
 - **发往供应商前先剥内部元数据**：娱乐室直连 OpenAI 兼容接口，不经过 `build_multimodal_messages` 重建，
   需要自己用 `routes/playground._sanitize_messages()` 过滤 `_ctx` / `_timeline_sender` 这类内部键。
 - **两条线路的技术路线不同（主私聊 vs 聊天室）**，改任一侧前先确认自己在改哪条：
@@ -327,22 +327,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 
 | 文件 | 作用 |
 | --- | --- |
-| `reviews/<date>-<scope>.issues.json` | **唯一台账**。所有 issue 只在这里登记，双方一律引用 `AH-YYYYMMDD-NN` |
+| `reviews/<date>-<scope>.issues.json` | **唯一台账**。所有 issue 只在这里登记，新台账编号用 `AH-YYYYMMDD-NN`（工具兼容历史 `AH-MMDD-NN`） |
 | `reviews/BRIEF-TEMPLATE.md` | 派子代理 / 派另一个 Agent 的 brief 模板 + 交接说明模板 |
 | `scripts/review_ledger.py` | 台账工具：`list` / `todo` / `seal` / `check` / `stats` |
 
 台账用 **JSON**（venv 里没有 PyYAML，别引新依赖）；`scripts/review_ledger.py` 只用标准库。
 
-### 三方分工（越界即无效）
+### 角色分工（越界即无效）
 
 | 角色 | 只做 | 绝不做 |
 | --- | --- | --- |
-| **Review 方** | 登记 issue、独立复现、定严重度、写 evidence | 改业务代码 |
-| **修复方** | 按 issue 改代码、把 `status` 推到 `fixed`、填 `commit` | 改 `severity` / `trigger` / `impact` / `found_by`；顺手重构 |
+| **Review 方** | 登记 issue、独立复现、定严重度、写 `evidence`、交付前 `seal` | 改业务代码 |
+| **复核方** | 独立验证修复、把 `fixed` 推到 `verified`、更新 `evidence`、登记新发现 issue 并 `reseal` | 改业务代码；擅改既有描述字段或伪造快照 |
+| **修复方** | 按 issue 改代码、把 `status` 推到 `fixed`、填 `commit`/`fix_note` | 改 `title`/`severity`/`file`/`line`/`trigger`/`impact`/`found_by`/`fix_hint`、改 `_locked_snapshot`/`locked_digest`、调 `seal`、顺手重构 |
 | **裁决方（用户）** | 处理 `needs-human`：取舍、是否接受回退 | — |
 
-- **修复方只允许改 `status` / `commit` / `fix_note`**。要改描述字段 = "我不认这条"，走 `needs-human` 交裁决。
-  这条专门防"把问题描述改到看起来像已修"。
+- **修复方只允许改 `status` / `commit` / `fix_note`**（未提交前切勿将 `base_commit` 填成修复 `commit`）。要改描述字段 = "我不认这条"，走 `needs-human` 交裁决。
+  这条专门防"把问题描述改到看起来像已修"或"删除条目/删掉 `locked_digest` 绕过校验"。
 - **禁止用"上一轮第 X 节第 Y 条"互相引用**，一律用 issue ID。
 
 ### status 状态机
@@ -357,22 +358,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 | `reproduced` | 独立复现了原 bug 场景，确认已消失 | 中 |
 | `mutation-tested` | **旧代码上新测试必失败 + 新代码上必过** | 高 |
 
-只有 `mutation-tested` 才建议标 `verified`。`review_ledger.py seal` 会把描述字段摘要锁进 `locked_digest`，
-之后 `check` 发现描述字段被改会直接报"越权修改"并指出被改的是哪个字段。
-**Review 方把台账交出去之前，先 `seal` 全部 issue**（不是只 seal 已关闭的）——
-否则修复方先把 `status` 从 `open` 改成 `fixed`、再顺手把描述改软，就能绕过检测。
+只有 `mutation-tested` 才建议标 `verified`（高危项未达到则应先保留 `fixed` 或在 `fix_note` 说明原因）；标 `verified` 时 `evidence.cmd` 与 `evidence.result` 不得为空。
+`review_ledger.py seal` 会把描述字段摘要锁进 `locked_digest` 并保留 `_locked_snapshot`，
+之后 `check`（建议传 `--baseline-ref <封存提交>`）会同时抓出修改描述、删 `locked_digest`、删 issue 或改 `_locked_snapshot`。
+**Review 方把台账交出去之前，先 `seal` 全部 issue**（不是只 seal 已关闭的；也不要让修复方跑 `seal`）。
 
 ### 取码与隔离纪律（派活时必须写进 brief，不能靠记忆）
 
 - **取码方式随场景变**：改动**已提交** → `git show <hash>:<path>`（主工作区有并行会话在写时，
   工作区内容 ≠ 提交内容，用工作区文件代表提交内容会让整轮结论作废）；
-  改动**在工作区** → 直接读工作区文件 + `git diff`。
-- **数据隔离**：脚本开头设 `AIONSHOME_DATA_DIR` 指向临时目录（**必须在 import `config` 之前**），
-  并**断言隔离生效后再继续**；禁止碰 `aion-chat/data/`。
+  改动**在工作区** → 直接读工作区文件 + `git diff -- <范围>`。
+- **数据隔离**：脚本开头设 `AIONSHOME_DATA_DIR` 指向临时目录（**必须在任何 `aion-chat` 模块与 `import config` 之前**），
+  并**同时断言 `config.DATA_DIR`、`config.DB_PATH`、`database.DB_PATH` 均落在该临时目录后再继续**；禁止碰 `aion-chat/data/`。
   （2026-11-16 复核时，一个脚本把补丁打在了业务模块上、实际不生效，1 条测试行写进了真实 `chat.db`；
   已清理干净。补丁要打在 `database.DB_PATH` 或用 `AIONSHOME_DATA_DIR`，不要打在业务模块上。）
-- **测试只跑增量**：`scripts\run-tests.ps1 -Name test_xxx`；既有失败用 baseline 对比判定归属。
-- **只读**：禁止改文件、禁止 `git add` / `commit` / `checkout` / `reset`；收尾自证 `git diff` 为空。
+- **测试只跑增量**：`scripts\run-tests.ps1 -Name test_xxx`（pytest 走 `-Suite pytest`，JS 走 `node --test`）；既有失败用 baseline 对比判定归属。
+- **只读与写台账边界**：纯只读复核禁止改任何文件，收尾用 `git diff -- <排除既有在制品的范围>` 自证；允许更新台账的复核仅可改台账文件并用 `review_ledger.py check` 收尾。
 - **禁止 `git add -A`**（见上文「主工作区会被并行会话写入」）。
 
 ### 高危结论必须由 Review 方亲自复现
