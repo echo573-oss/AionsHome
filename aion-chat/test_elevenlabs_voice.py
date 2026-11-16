@@ -124,7 +124,13 @@ class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
         from routes.chatroom import _normalize_cli_bubble_breaks
         with patch('routes.chatroom.resolve_model_key', return_value='fixture'), patch.dict('routes.chatroom.MODELS', {'fixture': {'provider': 'gemini_cli'}}):
             self.assertEqual(_normalize_cli_bubble_breaks(command, 'fixture'), command)
-        for bad in (script + '呀', '[quiet', '[softly]'):
+        # 不限字数：长脚本照常合成，只有括号没配对才跳过
+        long_script = '好' * 4000
+        clean, clips = voice.extract('前[语音]' + long_script + '【/语音】后')
+        self.assertEqual(clean, '前后')
+        self.assertNotIn('error', clips[0])
+        self.assertEqual(len(clips[0]['text']), 4000)
+        for bad in ('[quiet', '[softly]'):
             clean, clips = voice.extract('前[语音]' + bad + '【/语音】后')
             self.assertEqual(clean, '前后')
             self.assertTrue(clips[0]['error'])
@@ -217,7 +223,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.keepsakes / 'fixture_expressive.mp3').read_bytes(), b'mp3')
         self.assertFalse((Path(self.tmp.name) / 'fixture_expressive.mp3').exists())
 
-    async def test_group_voice_uses_the_speaker_and_never_bills_an_overlong_script(self):
+    async def test_group_voice_uses_the_speaker_and_long_scripts_are_not_blocked(self):
         async with self.connect() as db:
             await db.execute('CREATE TABLE chatroom_messages (id TEXT PRIMARY KEY, content TEXT, attachments TEXT)')
             await db.commit()
@@ -235,8 +241,9 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
                 synth.assert_awaited_once_with('Come here. [breathy]I missed you. [soft moan] Mm…', 'connor-voice')
                 self.assertEqual(event['data']['attachments'][0]['text'].split(), 'Come here. I missed you. Mm…'.split())
             else:
-                synth.assert_not_awaited()
-                self.assertEqual(event['data']['attachments'][0]['status'], 'failed')
+                # 不限字数：超长脚本照常合成，不再本地拦下
+                synth.assert_awaited_once()
+                self.assertEqual(event['data']['attachments'][0]['status'], 'ready')
 
     async def test_scheduled_wakeup_opts_into_autoplay_without_chat_generation(self):
         event = await self.message(); manager = AsyncMock()

@@ -4,7 +4,7 @@
 
 ## 技术栈
 
-指定语音（`[语音]表演指导与台词[/语音]`，合计最多 500 字符，由角色直接写给 ElevenLabs）的 MP3 长期保存在 `data/voice_keepsakes/`（语音珍藏），不参与日常 TTS 缓存清理。服务启动时会把 `data/tts_cache/` 中已有的 `*_expressive.mp3` 复制到珍藏目录，不覆盖已保存文件；旧聊天卡片的播放地址保持可用。备份时请一并保存此目录。
+指定语音（`[语音]表演指导与台词[/语音]`，不限字数，由角色直接写给所选的主动语音线路）的 MP3 长期保存在 `data/voice_keepsakes/`（语音珍藏），不参与日常 TTS 缓存清理。服务启动时会把 `data/tts_cache/` 中已有的 `*_expressive.mp3` 复制到珍藏目录，不覆盖已保存文件；旧聊天卡片的播放地址保持可用。备份时请一并保存此目录。
 
 - **后端**：Python FastAPI + SQLite (aiosqlite) + WebSocket
 - **前端**：多页面架构（原生 JS，无框架），暖光主题，手机/PC 自适应。chat.html/css/js 为主聊天页（结构/样式/逻辑分离），独立功能页通过 common.css/common.js 共享样式和工具函数

@@ -80,13 +80,12 @@ def archive_legacy_audio():
             log.exception('Could not archive expressive voice: %s', source.name)
     return copied
 
-LIMIT = 500
 # 两条线路各用各的提示词：模型要按当前线路的原生语法写表演指导，
 # 否则 MiniMax 认不出方括号标签，那段指导会被丢掉。
 PROMPT_ELEVENLABS = (
     '想亲口说时，用 [语音]…[/语音]，台词中英文皆可，正文不重复。在 [] 里自由写英文表演指导，可在同一条里随台词换，'
     '如 [breathy] 修饰接下来的说话声，轻笑 [chuckles] 或轻叹 [sighs] 单独放在实际出声处。'
-    f'自然说可不加标签。每条语音的指导和台词合计尽量控制在 300 字符以内，最多 {LIMIT} 字符。'
+    '自然说可不加标签。'
 )
 PROMPT_MINIMAX = (
     '想亲口说时，用 [语音]…[/语音]，台词中英文皆可，正文不重复。在台词里插入圆括号语气词，语音会照着演出来：'
@@ -94,7 +93,7 @@ PROMPT_MINIMAX = (
     '(sniffs) (snorts) (humming) (hissing) (emm) (lip-smacking) (burps) (sneezes)。'
     '括号里只写上面这些词，不要自造。'
     '同一条里可以随台词换，把标签放在实际出声处。'
-    f'自然说可不加标签。每条语音的指导和台词合计尽量控制在 300 字符以内，最多 {LIMIT} 字符。'
+    '自然说可不加标签。'
 )
 PROMPT = PROMPT_ELEVENLABS
 
@@ -198,9 +197,7 @@ def extract(text):
             continue
         spoken = re.sub(r'\[[^\[\]]*\]', '', script).strip()
         clip = {'text': spoken, 'source_command': match[0], 'synthesis_text': script}
-        if len(script) > LIMIT:
-            clip['error'] = f'表演指导和台词超过 {LIMIT} 字符，已跳过合成'
-        elif not spoken or '[' in spoken or ']' in spoken:
+        if not spoken or '[' in spoken or ']' in spoken:
             clip['error'] = '缺少台词或表演指导括号未配对，已跳过合成'
         clips.append(clip)
         break
