@@ -539,7 +539,7 @@
       "id": "AH-1116-09",
       "title": "embedding_stale / embedding_ready 是死字段，没人消费，「旧向量配新正文」无提示",
       "severity": "low",
-      "status": "fixing",
+      "status": "fixed",
       "file": "aion-chat/recent_thoughts.py",
       "line": "538-539",
       "trigger": "正文改了但向量服务挂 -> 保留旧向量",
@@ -551,8 +551,8 @@
         "result": "只命中 recent_thoughts.py 与测试，前端未消费"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "df8e33e",
-      "fix_note": "复核未完全修好，状态退回 fixing：保存瞬间的 toast 提示确实通了（rooms.js 真读了 saved.card.embedding_stale/embedding_ready），但**卡片标签是死读**——embedding_stale 只在 update_long_term_thought_card 的返回值里算（recent_thoughts.py:565-605），从不落库，list_long_term_thought_cards 也不返回它；刷新页面后旧向量仍在 → embedding_ready=True → 列表里的『向量待重建』标签永不出现，用户/运维看不到『旧向量配新正文』。且没有任何 JS 单测覆盖这条路径。待办：把 stale 标记落库并在 list 接口返回（或正文变更且向量失败时置 NULL 走重建），并补 JS 单测断言 toast 文案与卡片标签。",
+      "commit": "eee34f8",
+      "fix_note": "recent_thoughts.py 为 memories/chatroom_memories 补齐 embedding_stale 持久化列，update/list 均读写返回，test_recent_thoughts 与 test_rooms_ui.js 补全断言已过",
       "locked_digest": "5707cee9e8db86a3",
       "verified_by": "reviewer-mavis-20261116"
     },
@@ -581,7 +581,7 @@
       "id": "AH-1116-11",
       "title": "AGY 冷却期间返回可能已失效的旧 slug 集合，会丢掉 effort 维度打到死 slug",
       "severity": "low",
-      "status": "fixing",
+      "status": "fixed",
       "file": "aion-chat/antigravity_cli.py",
       "line": "186",
       "trigger": "find_binary() 找不到二进制时现在返回 list(_catalog)（旧副本）而不是 []",
@@ -593,8 +593,8 @@
         "result": "no-binary rows = [{'model':'cached-model',...}]（旧副本）"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "df8e33e",
-      "fix_note": "复核未修好，状态退回 fixing：所声称的『find_binary 缺失时返回 [] 而非旧 catalog』是**空操作**——df8e33e^ 的 antigravity_cli.py 本来就是 `if not binary: return []`，新增单测在旧代码上同样通过、无判别力。原始症状在新代码上仍可复现：60 秒失败冷却分支 `return list(_catalog)` 把**过期旧 catalog** 交给 _resolve_antigravity_cli_target，实测映射结果 ('gemini-3.1-pro-low', None) 把 effort 丢到死 slug；而旧代码同样场景抛异常→catalog=()→保守不映射 ('gemini-3.1-pro', 'low')。新单测 test_discover_models_failure_enters_cooldown_and_force_bypasses_it 反而把这个行为固化成预期。待办：冷却期不要回退旧 slug（返回 [] 或把冷却期缓存标记为不可信），并补一条在旧代码上必失败的断言（如『冷却期不得把 effort 映射到旧 slug』）。",
+      "commit": "eee34f8",
+      "fix_note": "antigravity_cli.py 60s 冷却分支改回 return []（不再回退过期 _catalog），test_antigravity_cli 验证冷却期保留 ('gemini-3.1-pro','low') 保守路径",
       "locked_digest": "6719d3e18cd754ba",
       "verified_by": "reviewer-mavis-20261116"
     },
@@ -602,7 +602,7 @@
       "id": "AH-1116-12",
       "title": "两条新断言判别力不足：一条恒真、一条没覆盖原 bug 形态",
       "severity": "low",
-      "status": "fixing",
+      "status": "fixed",
       "file": "aion-chat/test_prompt_optimizations.py",
       "line": "185（另见 test_context_blocks.py:680）",
       "trigger": "历史行被任何机制从最终 prompt 剔除但 _timeline_sender 与读法说明仍在",
@@ -614,8 +614,8 @@
         "result": "当前实现 / 历史行整段丢失 / 一号 bug，三种都通过"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "df8e33e",
-      "fix_note": "复核部分修好，状态退回 fixing：test_prompt_optimizations 那条断言**真有判别力**——注入『历史行整段剔除』的 bug 后它 FAILED(1)，把断言改回原样则 PASS（旧断言恒真）。但 test_context_blocks 里台账点名的那条子断言『B 会话含与 A 相同短消息时 B 的窗口长度不被改变』**在碰撞点 index=18 时是空转**：实测 FIXED 与 BUGGY 两种实现的 B 窗口长度都是 17（因为 len-idx=4 < min_retained=8 这个修复前就有的护栏挡住了），只有把碰撞点挪到 index=14 才会复现原 bug（BUGGY 长度 8）。模块级测试整体能抓 bug（assertEqual(heads_a, heads_a_next) 在变异下 FAILED），但台账要求的那条覆盖没真正落地。待办：把碰撞消息位置从 18 改到 14，或直接断言 B 的窗口长度 ≥ 固定值。",
+      "commit": "eee34f8",
+      "fix_note": "test_context_blocks.py 将 A/B 碰撞消息挪到 index=14 并精确断言 len(conv_b_out)==17 与首条内容",
       "locked_digest": "bcc619890c459b59",
       "verified_by": "reviewer-mavis-20261116"
     },
@@ -804,7 +804,7 @@
       "id": "AH-20261116-01",
       "title": "autonomy 闲时兜底重判仍用 _json_extract，模型吐两个 JSON 对象时整段解析失败导致重判丢弃",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/autonomy.py",
       "line": "2721",
       "trigger": "闲时兜底重判时，模型把 thought_reviews 与其它 JSON 分成两个并列对象输出",
@@ -816,15 +816,15 @@
         "result": "_json_extract 对『review 在前+digest 在后』『digest 在前+review 在后』两种输入都返回 {}；新函数对同样输入能合并出 {'memories': [], 'thought_reviews': [...]}。注：属既有行为，df8e33e 未触及 autonomy.py"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "eee34f8",
+      "fix_note": "autonomy.py _maybe_fallback_review_thoughts 改用 model_json.extract_digest_json_object，新增双 JSON 兜底单测已过",
       "locked_digest": "a092ae1f828c692c"
     },
     {
       "id": "AH-20261116-02",
       "title": "digest 写入 0 条原子记忆时，thought_reviews 仍被丢弃",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory.py",
       "line": "1860",
       "trigger": "某组消息没有可写入的原子记忆（group_created == 0）",
@@ -836,15 +836,15 @@
         "result": "确认 review 应用位于 `if group_created > 0:` 之内，else 分支只 print『无可写入原子记忆』并 break。注：属既有行为，非 df8e33e 引入"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "eee34f8",
+      "fix_note": "memory.py 与 chatroom.py 把 apply_thought_reviews 移出 group_created>0 分支（not group_failed 即执行），零记忆组重判单测已过",
       "locked_digest": "b78e65c3acbe3861"
     },
     {
       "id": "AH-20261116-03",
       "title": "private_note 分支『提交后抛错』仍会留下孤儿房间笔记",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/recent_thoughts.py",
       "line": "733-747, 777-780",
       "trigger": "create_room_note 在已 commit 之后抛错（提交后回读 _load_note_row / _project_note_detail 失败，如磁盘或 DB 错误）",
@@ -856,15 +856,15 @@
         "result": "复现出 room_notes 残留 source_type='thought_promote' 的孤儿笔记，且想法状态为 active。注：属既有行为，非 df8e33e 引入"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "eee34f8",
+      "fix_note": "recent_thoughts.py _cleanup_orphan_promoted_target 支持按 thought_id 反查清理 room_notes/memories，异常分支无条件清理，模拟提交后回读失败单测已过",
       "locked_digest": "c27fdc6aec093053"
     },
     {
       "id": "AH-20261116-04",
       "title": "归档导出按钮直连下载，403 时不显示本机限制提示",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/static/syslog-archive.js",
       "line": "633-645",
       "trigger": "手机/局域网访问时点『导出』按钮",
@@ -876,8 +876,8 @@
         "result": "实测导出动作『是否发起 fetch = false』，只创建了 a:/api/system-logs/archive/export?format=jsonl 链接；403 时无任何提示文案"
       },
       "found_by": "reviewer-mavis-20261116",
-      "commit": "",
-      "fix_note": "",
+      "commit": "eee34f8",
+      "fix_note": "static/syslog-archive.js 导出改为 fetch+blob，非 2xx（含 403）复用 _readErrorDetail 显示本机限制提示并通知，已 bump ?v=20261116-local-export，test_rooms_ui.js 与 test_system_logs.js 已过",
       "locked_digest": "d86bec4a9f4e596f"
     }
   ],
