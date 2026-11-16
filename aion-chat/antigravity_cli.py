@@ -33,9 +33,126 @@ _CATALOG_TTL_SECONDS = 300.0
 _CATALOG_FAILURE_COOLDOWN_SECONDS = 60.0
 _ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
+# AGY 偶尔把「我先去调用工具」这类自言自语混进 agent_response 正文，实测样例：
+#   프로그(tool call to read_file first as instructed for supplied attachments)
+# 这类旁白是模型给自己的说明，不是给用户看的正文；原样转发就会变成角色发言。
+_TOOL_NARRATION_KEYWORD = r'tool\s{0,4}call|function\s{0,4}call|tool_use|工具调用'
+# 行内括号旁白；前面允许挂一小段乱码前缀（例如 "프로그"），
+# 但前缀只吃非中英文部分，免得把用户能看懂的中文句子一起删掉
+_TOOL_NARRATION_INLINE_RE = re.compile(
+    r'[^\u4e00-\u9fffA-Za-z0-9\s]{0,24}?[（(]\s*'
+    r'(?:' + _TOOL_NARRATION_KEYWORD + r')\b[^()\n]{0,200}[)）]',
+    re.IGNORECASE)
+# 整行只有 "Tool call: xxx" 的写法
+_TOOL_NARRATION_WHOLE_LINE_RE = re.compile(
+    r'^[ \t]{0,4}(?:' + _TOOL_NARRATION_KEYWORD + r')\s*[:：]', re.IGNORECASE)
+# XML 形态的工具调用标记
+_TOOL_NARRATION_XML_RE = re.compile(r'<\s*tool_call\s*>[\s\S]*?<\s*/\s*tool_call\s*>', re.IGNORECASE)
+# 判定窗口：关键字与旁白前缀都不长，留够这个长度就能识别跨片段的旁白
+_TOOL_NARRATION_WINDOW = 24
+_TOOL_NARRATION_PREFIX = 24
+
 
 class AntigravityError(RuntimeError):
     pass
+
+
+def _scrub_tool_narration(text: str, *, line_start: bool = True) -> str:
+    """摘掉正文里泄漏出来的工具调用旁白（整段文本）。
+
+    按行处理：整行都是旁白就丢掉这一行（含换行），行内旁白只摘括号部分，
+    这样不会把用户能看懂的中文句子和段落分隔的换行一起吃掉。
+    ``line_start`` 说明这段文字是否从行首开始——流式片段可能从半行中间接上，
+    这时不能把承接下来的换行误当成旁白行一起丢掉。
+    """
+    if not text:
+        return text
+    return _ToolNarrationScrubber().scrub_chunk(text, line_start=line_start)
+
+
+class _ToolNarrationScrubber:
+    """边流边摘工具旁白。
+
+    AGY 的正文片段可能切得很碎（甚至逐字符），工具关键字会被拆到好几个片段里，
+    所以这里保留一个判定窗口：窗口内的文字先扣住，等能确认「这段没有工具旁白」
+    再发出去。这样既不会漏掉跨片段的旁白，也不会把正文拆错。
+    """
+
+    def __init__(self):
+        self._pending = ''
+        self._line_start = True
+        self._drop_newline = False
+
+    def feed(self, text: str) -> str:
+        """收下新的流式片段，返回现在可以安全发出去的部分。"""
+        if not text:
+            return ''
+        self._pending += text
+        return self._drain(final=False)
+
+    def flush(self) -> str:
+        """收尾：把还没判定完的尾巴一次性清干净。"""
+        tail, self._pending = self._pending, ''
+        return self.scrub_chunk(tail, line_start=self._line_start)
+
+    def scrub_chunk(self, text: str, *, line_start: bool) -> str:
+        """按行清洗，并记住「上一整行旁白被删掉、它的换行还没到」。"""
+        if not text:
+            return ''
+        cleaned = _TOOL_NARRATION_XML_RE.sub('', text)
+        parts = cleaned.split('\n')
+        kept = []
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            tail = '' if last else '\n'
+            if index == 0 and self._drop_newline:
+                self._drop_newline = False
+                if not part.strip() and not last:
+                    # 上一段删掉了一整行旁白，这一行的换行跟着一起走
+                    continue
+            if not part.strip():
+                kept.append(part + tail)
+                continue
+            if _TOOL_NARRATION_WHOLE_LINE_RE.match(part):
+                if last:
+                    self._drop_newline = True
+                continue
+            inline = _TOOL_NARRATION_INLINE_RE.sub('', part)
+            if not inline.strip():
+                if index == 0 and not line_start:
+                    kept.append(tail)
+                elif last:
+                    self._drop_newline = True
+                continue
+            kept.append(inline + tail)
+        return ''.join(kept)
+
+    def _drain(self, *, final: bool) -> str:
+        pending = self._pending
+        if not pending:
+            return ''
+        if final:
+            self._pending = ''
+            return self.scrub_chunk(pending, line_start=self._line_start)
+        cut = len(pending) - _TOOL_NARRATION_WINDOW
+        if cut <= 0:
+            return ''
+        # 还没闭合的左括号：多半是旁白的开头，往前多留一点，别把前半截放出去
+        open_index = pending.rfind('(')
+        if open_index >= 0 and pending.find(')', open_index) < 0:
+            cut = min(cut, max(0, open_index - _TOOL_NARRATION_PREFIX))
+        # 已经匹配上但跨过切点的旁白：整体留在窗口里，别只发一半
+        for match in _TOOL_NARRATION_INLINE_RE.finditer(pending):
+            if match.start() < cut < match.end():
+                cut = match.start()
+                break
+        head, self._pending = pending[:cut], pending[cut:]
+        cleaned = self.scrub_chunk(head, line_start=self._line_start)
+        if head.endswith('\n'):
+            self._line_start = True
+        elif head:
+            self._line_start = False
+        return cleaned
 
 
 def require_chat_permissions(settings_path=CLI_SETTINGS):
@@ -392,7 +509,9 @@ async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT
         process = None
         stderr_task = None
         stderr_buffer: list[str] = []
-        visible = ''
+        raw_visible = ''      # AGY 原样吐出来的正文，用于和最终回复做一致性校验
+        visible = ''          # 摘掉工具旁白后真正给用户看的正文
+        scrubber = _ToolNarrationScrubber()
         final = None
         initialized = False
         try:
@@ -503,8 +622,11 @@ async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT
                             if step.get('step_type') == 'agent_response' and initialized:
                                 text = step.get('text_delta') or ''
                                 if text:
-                                    visible += text
-                                    yield {'kind': 'text', 'text': text}
+                                    raw_visible += text
+                                    cleaned = scrubber.feed(text)
+                                    if cleaned:
+                                        visible += cleaned
+                                        yield {'kind': 'text', 'text': cleaned}
                                 else:
                                     yield {'kind': 'activity'}
                             else:
@@ -521,15 +643,21 @@ async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT
                             if not initialized:
                                 raise AntigravityError('AGY 缺少初始化事件，无法确认陪伴模式')
                             response = final.get('response') or ''
-                            if response.startswith(visible):
-                                tail = response[len(visible):]
-                                if tail:
-                                    visible += tail
-                                    yield {'kind': 'text', 'text': tail}
-                            elif response != visible:
+                            # 一致性校验用原文比对，清洗只影响真正给用户看的那一份
+                            if response.startswith(raw_visible):
+                                extra = response[len(raw_visible):]
+                            elif response != raw_visible:
                                 raise AntigravityError('AGY 流式正文与最终回复不一致')
-                            if not visible:
+                            else:
+                                extra = ''
+                            if not raw_visible and not extra:
                                 raise AntigravityError('AGY 未收到完整回复，请检查登录、额度和网络')
+                            tail = scrubber.feed(extra) + scrubber.flush()
+                            if tail:
+                                visible += tail
+                                yield {'kind': 'text', 'text': tail}
+                            if not visible:
+                                raise AntigravityError('AGY 只返回了工具调用痕迹，没有可展示的回复，请重试')
                             # The official result completes this turn. CLI shutdown and
                             # pipe EOF may lag behind; cleanup below owns the process.
                             yield {'kind': 'completed', 'usage': final.get('usage', {}),

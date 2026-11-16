@@ -395,7 +395,8 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
         ) as spawn:
             events = [event async for event in agy.stream_chat('agy.exe', '你好', 'test-model', Path(directory))]
         deltas = [event['text'] for event in events if event['kind'] == 'text']
-        self.assertEqual(deltas, ['你', '好🌙'])
+        # 正文会先在判定窗口里攒一攒，确认没有工具旁白再发出去，所以片段会合并
+        self.assertEqual(''.join(deltas), '你好🌙')
         self.assertEqual(events[-1]['usage']['input_tokens'], 12)
         payload = json.loads(process.stdin.write.call_args.args[0])
         self.assertEqual(payload['message']['content'], '你好')
@@ -784,6 +785,89 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
              patch.object(agy, 'find_binary', return_value=None):
             no_bin_rows = await agy.discover_models(force=True)
             self.assertEqual([], no_bin_rows)
+
+
+# 实测样本：AGY 视觉线路里模型先调 read_file 读图，同时把「我要调工具」的自言自语
+# 当成正文吐了出来，这句旁白会被原样转发进聊天气泡。
+TOOL_NARRATION_SAMPLE = '프로그(tool call to read_file first as instructed for supplied attachments)'
+NORMAL_REPLY = '[心里嘀咕：我漏了一句]\n等等——我重新对照着截图逐字核对了一遍！\n好家伙。\n'
+
+
+class AntigravityToolNarrationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.permission_patch = patch.object(agy, 'require_chat_permissions', create=True)
+        self.permission_patch.start()
+        self.addCleanup(self.permission_patch.stop)
+
+    def _scrub_stream(self, deltas):
+        scrubber = agy._ToolNarrationScrubber()
+        parts = []
+        for delta in deltas:
+            piece = scrubber.feed(delta)
+            if piece:
+                parts.append(piece)
+        piece = scrubber.flush()
+        if piece:
+            parts.append(piece)
+        return ''.join(parts)
+
+    def test_whole_line_narration_is_removed(self):
+        cleaned = self._scrub_stream([TOOL_NARRATION_SAMPLE + '\n' + NORMAL_REPLY])
+        self.assertNotIn('tool call', cleaned)
+        self.assertNotIn('프로그', cleaned)
+        self.assertEqual(cleaned, NORMAL_REPLY)
+
+    def test_whole_text_scrub_removes_narration(self):
+        cleaned = agy._scrub_tool_narration(TOOL_NARRATION_SAMPLE + '\n' + NORMAL_REPLY)
+        self.assertEqual(cleaned, NORMAL_REPLY)
+
+    def test_narration_split_into_tiny_fragments_is_removed(self):
+        cleaned = self._scrub_stream(list(TOOL_NARRATION_SAMPLE + '\n' + NORMAL_REPLY))
+        self.assertNotIn('tool call', cleaned)
+        self.assertNotIn('프로그', cleaned)
+        self.assertEqual(cleaned, NORMAL_REPLY)
+
+    def test_inline_narration_keeps_the_rest_of_the_line(self):
+        cleaned = self._scrub_stream(['我先看看图（tool call to read_file）\n正文\n'])
+        self.assertEqual(cleaned, '我先看看图\n正文\n')
+
+    def test_plain_mention_of_tool_call_is_kept(self):
+        cleaned = self._scrub_stream(['他说：tool call 那个功能我不太会用\n继续\n'])
+        self.assertEqual(cleaned, '他说：tool call 那个功能我不太会用\n继续\n')
+
+    def test_whole_line_tool_call_statement_is_removed(self):
+        cleaned = self._scrub_stream(['Tool call: read_file\n正文\n'])
+        self.assertEqual(cleaned, '正文\n')
+
+    async def test_stream_never_forwards_tool_narration_to_the_chat_bubble(self):
+        reply = TOOL_NARRATION_SAMPLE + '\n' + NORMAL_REPLY
+        process = FakeProcess([
+            {'event': 'init', 'init': {'agent': agy.AGENT_NAME}},
+            {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': reply}},
+            {'event': 'result', 'result': {'status': 'SUCCESS', 'response': reply}},
+        ])
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process)
+        ):
+            events = [event async for event in agy.stream_chat('agy.exe', '在吗', 'test-model', Path(directory))]
+        text = ''.join(event['text'] for event in events if event['kind'] == 'text')
+        self.assertNotIn('tool call', text)
+        self.assertNotIn('프로그', text)
+        self.assertEqual(text, NORMAL_REPLY)
+        self.assertEqual(events[-1]['kind'], 'completed')
+
+    async def test_stream_keeps_reply_and_reports_failure_when_only_narration_arrives(self):
+        process = FakeProcess([
+            {'event': 'init', 'init': {'agent': agy.AGENT_NAME}},
+            {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': TOOL_NARRATION_SAMPLE}},
+            {'event': 'result', 'result': {'status': 'SUCCESS', 'response': TOOL_NARRATION_SAMPLE}},
+        ])
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process)
+        ):
+            with self.assertRaises(agy.AntigravityError) as caught:
+                _ = [event async for event in agy.stream_chat('agy.exe', '在吗', 'test-model', Path(directory))]
+        self.assertIn('工具调用痕迹', str(caught.exception))
 
 
 if __name__ == '__main__':
