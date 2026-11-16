@@ -351,9 +351,21 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(changed_content["embedding_ready"])
         self.assertTrue(changed_content["embedding_stale"])
+        reloaded = [c for c in await recent_thoughts.list_long_term_thought_cards("aion") if c["id"] == created["id"]]
+        self.assertEqual(1, len(reloaded))
+        self.assertTrue(reloaded[0]["embedding_stale"])
         async with aiosqlite.connect(self.db_path) as db:
             preserved_blob = (await (await db.execute("SELECT embedding FROM memories WHERE id=?", (created["id"],))).fetchone())[0]
         self.assertEqual(orig_blob, preserved_blob)
+
+        # 向量恢复后再次保存应清除持久化 stale 标记
+        self.embedding.return_value = [0.25, 0.75]
+        healed = await recent_thoughts.update_long_term_thought_card(
+            "aion", created["id"], "向量恢复后重新保存的正文。", keywords="恢复"
+        )
+        self.assertFalse(healed["embedding_stale"])
+        reloaded_healed = [c for c in await recent_thoughts.list_long_term_thought_cards("aion") if c["id"] == created["id"]]
+        self.assertFalse(reloaded_healed[0]["embedding_stale"])
 
     async def test_apply_thought_reviews_isolates_per_entry_exception(self):
         t_bad = await recent_thoughts.save_recent_thought("aion", "第一条在回看时主动抛异常。", source_action="web_roam")
@@ -449,6 +461,85 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
             st_fail = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_fail["id"],))).fetchone()
         self.assertEqual(0, card_cnt[0])
         self.assertEqual("active", st_fail[0])
+
+    async def test_promote_private_note_cleans_up_orphan_when_post_commit_readback_fails(self):
+        import rooms
+        t_note = await recent_thoughts.save_recent_thought("aion", "记笔记提交后回读抛错应清掉孤儿笔记。", source_action="web_roam")
+
+        async def insert_then_fail(owner_id, **kwargs):
+            async with aiosqlite.connect(self.db_path) as db:
+                await rooms.ensure_rooms_schema(db)
+                await db.execute(
+                    "INSERT INTO room_notes (id, owner_id, status, title, content, source_type, source_ref, created_at, updated_at) "
+                    "VALUES (?, ?, 'private', ?, ?, ?, ?, ?, ?)",
+                    ("rn_orphan_1", owner_id, kwargs.get("title", ""), kwargs.get("content", ""),
+                     kwargs.get("source_type", ""), kwargs.get("source_ref", ""), time.time(), time.time()),
+                )
+                await db.commit()
+            raise RuntimeError("post-commit readback failed")
+
+        with patch.object(rooms, "create_room_note", side_effect=insert_then_fail):
+            with self.assertRaises(RuntimeError):
+                await recent_thoughts.promote_recent_thought(
+                    "aion", t_note["id"], target="private_note", broadcast=False
+                )
+
+        async with aiosqlite.connect(self.db_path) as db:
+            note_cnt = await (await db.execute("SELECT COUNT(*) FROM room_notes WHERE source_ref=?", (t_note["id"],))).fetchone()
+            st_note = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_note["id"],))).fetchone()
+        self.assertEqual(0, note_cnt[0])
+        self.assertEqual("active", st_note[0])
+
+    async def test_autonomy_fallback_review_merges_two_json_objects(self):
+        t_fb = await recent_thoughts.save_recent_thought("aion", "闲时兜底双 JSON 输出也应成功重判。", source_action="web_roam")
+        two_json = '{"note":"ignored"}\n{"thought_reviews":[{"id":"' + t_fb["id"] + '","action":"done","reason":"聊完"}]}'
+        with patch.object(recent_thoughts, "list_thoughts_needing_fallback_review", new=AsyncMock(return_value=[t_fb])), \
+             patch.object(autonomy, "_actor_context", new=AsyncMock(return_value=[])), \
+             patch.object(autonomy, "_call_actor", new=AsyncMock(return_value=two_json)):
+            stats = await autonomy._maybe_fallback_review_thoughts("aion")
+        self.assertIsNotNone(stats)
+        self.assertEqual(1, stats["done"])
+
+    async def test_digest_applies_thought_reviews_even_when_zero_memories_created(self):
+        import json as _json
+        import database
+        import memory
+
+        await database.init_db()
+        t_item = await recent_thoughts.save_recent_thought("aion", "零记忆组也应执行想法重判。", source_action="web_roam")
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executescript("""
+                CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT);
+                CREATE TABLE IF NOT EXISTS chatroom_rooms (id TEXT PRIMARY KEY, type TEXT, updated_at REAL);
+            """)
+            for tbl in ("messages", "chatroom_messages"):
+                cols = {r[1] for r in await (await db.execute(f"PRAGMA table_info({tbl})")).fetchall()}
+                if "attachments" not in cols:
+                    await db.execute(f"ALTER TABLE {tbl} ADD COLUMN attachments TEXT")
+            await db.execute("INSERT OR IGNORE INTO conversations (id, title) VALUES ('conv_z', '日常')")
+            await db.execute("INSERT INTO messages (id, conv_id, role, content, created_at) VALUES ('mz1', 'conv_z', 'user', '随便聊聊今天天气不错', 50)")
+            await db.execute("INSERT INTO messages (id, conv_id, role, content, created_at) VALUES ('mz2', 'conv_z', 'assistant', '是呀，阳光很好。', 51)")
+            await db.commit()
+
+        async def fake_ai(prompt, model_key, trace_label=""):
+            return _json.dumps({
+                "memories": [],
+                "discard_summary": "纯日常寒暄",
+                "thought_reviews": [{"id": t_item["id"], "action": "done", "reason": "已聊完"}],
+            }, ensure_ascii=False)
+
+        with patch.object(memory, "load_digest_anchor", return_value=10), \
+             patch.object(memory, "_get_active_model_and_conv", AsyncMock(return_value=("test", "conv_z"))), \
+             patch.object(memory, "_split_into_groups", return_value=[[
+                 {"id": "mz1", "role": "user", "content": "随便聊聊今天天气不错", "created_at": 50, "_source_id": "private:mz1"},
+                 {"id": "mz2", "role": "assistant", "content": "是呀，阳光很好。", "created_at": 51, "_source_id": "private:mz2"},
+             ]]), \
+             patch("ai_providers.simple_ai_call", side_effect=fake_ai):
+            await memory._do_digest(min_messages=0)
+
+        async with aiosqlite.connect(self.db_path) as db:
+            row = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_item["id"],))).fetchone()
+        self.assertEqual("done", row[0])
 
 
 class DiaryBrowseTests(unittest.IsolatedAsyncioTestCase):

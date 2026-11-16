@@ -719,10 +719,10 @@ class PromptCacheLayoutTest(unittest.TestCase):
                     "role": "user",
                     "content": (
                         anchor_msg["content"]
-                        if i == 18
+                        if i == 14
                         else f"历史消息 - 用户：[B] 对话第 {i} 句"
                     ),
-                    "_timeline_sender": (anchor_msg["_timeline_sender"] if i == 18 else ("user" if i % 2 == 0 else "assistant")),
+                    "_timeline_sender": (anchor_msg["_timeline_sender"] if i == 14 else ("user" if i % 2 == 0 else "assistant")),
                 }
                 for i in range(21)
             ],
@@ -730,8 +730,8 @@ class PromptCacheLayoutTest(unittest.TestCase):
         ]
         reordered_b = apply_prompt_cache_layout(conv_b_short, enabled=True, scope_key="conv_b")
         conv_b_out = [m for m in reordered_b if "_timeline_sender" in m]
-        # conv_b 首次建锚应裁剪到第 8 条（len 22 - 8 = 14 条），而非误命中第 18 条 anchor_msg 跳成只剩 4 条
-        self.assertGreaterEqual(len(conv_b_out), 14)
+        # conv_b 首次建锚应裁剪到 anchor_idx=min(8, 22//4)=5（len 22 - 5 = 17 条），而非误命中第 14 条 anchor_msg 跳成只剩 8 条
+        self.assertEqual(17, len(conv_b_out))
         self.assertEqual("历史消息 - 用户：[B] 对话第 5 句", conv_b_out[0]["content"])
 
 

@@ -189,7 +189,8 @@ async def discover_models(force=False):
             if _catalog_time > 0 and (now - _catalog_time) < _CATALOG_TTL_SECONDS:
                 return list(_catalog)
             if _catalog_fail_time > 0 and (now - _catalog_fail_time) < _CATALOG_FAILURE_COOLDOWN_SECONDS:
-                return list(_catalog)
+                # 冷却期不返回可能已过期的旧 catalog，交由上层走不映射的保守路径
+                return []
         binary = find_binary()
         if not binary:
             return []

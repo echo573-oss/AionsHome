@@ -45,7 +45,11 @@ def extract_digest_json_object(raw: str) -> dict[str, Any] | None:
         predicate=lambda obj: "memories" in obj or "discard_summary" in obj,
     )
     if primary is None:
-        return extract_json_object(raw)
+        review_only = extract_json_object(
+            raw,
+            predicate=lambda obj: "thought_reviews" in obj,
+        )
+        return review_only if review_only is not None else extract_json_object(raw)
     if "thought_reviews" not in primary:
         review_obj = extract_json_object(
             raw,

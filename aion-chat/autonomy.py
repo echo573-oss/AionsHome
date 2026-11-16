@@ -2718,7 +2718,8 @@ async def _maybe_fallback_review_thoughts(actor: str) -> dict | None:
         ),
     })
     raw = await _call_actor(actor, messages)
-    data = _json_extract(raw)
+    from model_json import extract_digest_json_object
+    data = extract_digest_json_object(raw) or {}
     if not isinstance(data, dict) or not isinstance(data.get("thought_reviews"), list):
         return None
     return await apply_thought_reviews(

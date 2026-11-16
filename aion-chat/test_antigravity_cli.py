@@ -760,11 +760,16 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(agy._catalog_fail_time, 0.0)
             self.assertEqual(1, exec_mock.call_count)
 
-            # 失败冷却窗口内重复调用直接回退旧缓存，不再拉起子进程
+            # 失败冷却窗口内应返回空目录（不回退可能过期的旧 slug 集合），且不再拉起子进程
             fallback_rows = await agy.discover_models()
-            self.assertEqual(cached, fallback_rows)
+            self.assertEqual([], fallback_rows)
             self.assertEqual(1, exec_mock.call_count)
             self.assertEqual(1, find_mock.call_count)
+            import ai_providers
+            self.assertEqual(
+                ("gemini-3.1-pro", "low"),
+                ai_providers._resolve_antigravity_cli_target("gemini-3.1-pro", "low", fallback_rows),
+            )
 
             # force=True 绕过冷却窗口并重置失败时间戳
             refreshed = await agy.discover_models(force=True)

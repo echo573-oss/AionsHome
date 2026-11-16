@@ -1857,6 +1857,16 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
         if group_failed:
             digest_incomplete = True
             break
+        if thought_review_ctx and isinstance(result.get("thought_reviews"), list):
+            try:
+                from recent_thoughts import apply_thought_reviews
+                await apply_thought_reviews(
+                    "aion",
+                    result.get("thought_reviews"),
+                    reviewed_ids=thought_review_ctx["ids"],
+                )
+            except Exception as exc:
+                print(f"[digest] 近期想法重判跳过: {type(exc).__name__}")
         if group_created > 0:
             try:
                 save_digest_anchor(group[-1]["created_at"])
@@ -1864,16 +1874,6 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
                 print(f"[digest] 锚点保存失败，保留待重试: {type(e).__name__}: {e}")
                 digest_incomplete = True
                 break
-            if thought_review_ctx and isinstance(result.get("thought_reviews"), list):
-                try:
-                    from recent_thoughts import apply_thought_reviews
-                    await apply_thought_reviews(
-                        "aion",
-                        result.get("thought_reviews"),
-                        reviewed_ids=thought_review_ctx["ids"],
-                    )
-                except Exception as exc:
-                    print(f"[digest] 近期想法重判跳过: {type(exc).__name__}")
         else:
             print(f"[digest] 组 {group_start} ~ {group_end} 无可写入原子记忆")
             digest_incomplete = True

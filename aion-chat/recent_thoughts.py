@@ -357,6 +357,20 @@ async def take_recent_thoughts_for_chat(actor: str = "aion", limit: int = 5) -> 
     )
 
 
+async def _ensure_embedding_stale_column(db, table: str) -> None:
+    if table not in ("memories", "chatroom_memories"):
+        return
+    try:
+        cols = {
+            row[1]
+            for row in await (await db.execute(f"PRAGMA table_info({table})")).fetchall()
+        }
+        if cols and "embedding_stale" not in cols:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN embedding_stale INTEGER NOT NULL DEFAULT 0")
+    except aiosqlite.Error:
+        pass
+
+
 async def list_long_term_thought_cards(
     actor: str,
     *,
@@ -371,9 +385,10 @@ async def list_long_term_thought_cards(
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         if actor == "aion":
+            await _ensure_embedding_stale_column(db, "memories")
             rows = await (await db.execute(
                 "SELECT id, content, keywords, importance, created_at, source_start_ts, "
-                "source_end_ts, source_conv, embedding, archive_state, archived_at "
+                "source_end_ts, source_conv, embedding, COALESCE(embedding_stale, 0) AS embedding_stale, archive_state, archived_at "
                 f"FROM memories WHERE LOWER(type)=? {state_clause}"
                 "ORDER BY COALESCE(source_end_ts, source_start_ts, created_at) DESC, created_at DESC LIMIT ?",
                 (LAN_THOUGHT_TYPE, safe_limit),
@@ -395,12 +410,14 @@ async def list_long_term_thought_cards(
                     "updated_at": r.get("source_end_ts") or r.get("created_at"),
                     "archive_state": r.get("archive_state") or "active",
                     "embedding_ready": r.get("embedding") is not None,
+                    "embedding_stale": bool(r.get("embedding_stale")),
                 })
             return cards
 
+        await _ensure_embedding_stale_column(db, "chatroom_memories")
         rows = await (await db.execute(
             "SELECT id, content, keywords, importance, created_at, source_start_ts, "
-            "source_end_ts, room_id, embedding, archive_state, archived_at "
+            "source_end_ts, room_id, embedding, COALESCE(embedding_stale, 0) AS embedding_stale, archive_state, archived_at "
             f"FROM chatroom_memories WHERE scope='connor' AND COALESCE(memory_kind,'long_term')=? {state_clause}"
             "ORDER BY COALESCE(source_end_ts, source_start_ts, created_at) DESC, created_at DESC LIMIT ?",
             (LUMI_THOUGHT_KIND, safe_limit),
@@ -421,6 +438,7 @@ async def list_long_term_thought_cards(
                 "updated_at": r.get("source_end_ts") or r.get("created_at"),
                 "archive_state": r.get("archive_state") or "active",
                 "embedding_ready": r.get("embedding") is not None,
+                "embedding_stale": bool(r.get("embedding_stale")),
             })
         return cards
 
@@ -576,15 +594,17 @@ async def update_long_term_thought_card(
             embedding_stale = old_emb is not None
     async with get_db() as db:
         if actor == "aion":
+            await _ensure_embedding_stale_column(db, "memories")
             await db.execute(
-                "UPDATE memories SET content=?, keywords=?, embedding=?, source_end_ts=? WHERE id=? AND LOWER(type)=?",
-                (body, kw, emb_blob, now, card_id, LAN_THOUGHT_TYPE),
+                "UPDATE memories SET content=?, keywords=?, embedding=?, embedding_stale=?, source_end_ts=? WHERE id=? AND LOWER(type)=?",
+                (body, kw, emb_blob, 1 if embedding_stale else 0, now, card_id, LAN_THOUGHT_TYPE),
             )
         else:
+            await _ensure_embedding_stale_column(db, "chatroom_memories")
             await db.execute(
-                "UPDATE chatroom_memories SET content=?, keywords=?, embedding=?, source_end_ts=? "
+                "UPDATE chatroom_memories SET content=?, keywords=?, embedding=?, embedding_stale=?, source_end_ts=? "
                 "WHERE id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?",
-                (body, kw, emb_blob, now, card_id, LUMI_THOUGHT_KIND),
+                (body, kw, emb_blob, 1 if embedding_stale else 0, now, card_id, LUMI_THOUGHT_KIND),
             )
         await db.commit()
 
@@ -658,23 +678,41 @@ async def archive_long_term_thought_card(actor: str, card_id: str) -> bool:
     return True
 
 
-async def _cleanup_orphan_promoted_target(actor: str, target: str, ref_id: str) -> bool:
-    """当建卡/记笔记已提交但状态回写失败时，删除孤儿产物，避免回滚后再次重复升格。"""
-    if not ref_id:
+async def _cleanup_orphan_promoted_target(
+    actor: str,
+    target: str,
+    ref_id: str,
+    *,
+    thought_id: str = "",
+) -> bool:
+    """当建卡/记笔记已提交但状态回写失败（或创建后回读抛错）时，删除孤儿产物，避免回滚后再次重复升格。"""
+    if not ref_id and not thought_id:
         return True
     try:
         async with get_db() as db:
             if target == "private_note":
-                await db.execute(
-                    "DELETE FROM room_notes WHERE id=? AND owner_id=? AND source_type='thought_promote'",
-                    (ref_id, actor),
-                )
+                if ref_id:
+                    await db.execute(
+                        "DELETE FROM room_notes WHERE id=? AND owner_id=? AND source_type='thought_promote'",
+                        (ref_id, actor),
+                    )
+                elif thought_id:
+                    await db.execute(
+                        "DELETE FROM room_notes WHERE owner_id=? AND source_type='thought_promote' AND source_ref=?",
+                        (actor, thought_id),
+                    )
             elif actor == "aion":
-                await db.execute(
-                    "DELETE FROM memories WHERE id=? AND LOWER(type)=?",
-                    (ref_id, LAN_THOUGHT_TYPE),
-                )
-            else:
+                if ref_id:
+                    await db.execute(
+                        "DELETE FROM memories WHERE id=? AND LOWER(type)=?",
+                        (ref_id, LAN_THOUGHT_TYPE),
+                    )
+                elif thought_id:
+                    await db.execute(
+                        "DELETE FROM memories WHERE source_conv=? AND LOWER(type)=?",
+                        (f"{THOUGHT_SOURCE}thought_promote:{thought_id}", LAN_THOUGHT_TYPE),
+                    )
+            elif ref_id:
                 await db.execute(
                     "DELETE FROM chatroom_memories WHERE id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?",
                     (ref_id, LUMI_THOUGHT_KIND),
@@ -775,9 +813,9 @@ async def promote_recent_thought(
             )
             await db.commit()
     except Exception:
-        cleaned = True
-        if created_obj and ref_id:
-            cleaned = await _cleanup_orphan_promoted_target(actor, target, ref_id)
+        cleaned = await _cleanup_orphan_promoted_target(
+            actor, target, ref_id, thought_id=thought_id
+        )
         try:
             async with get_db() as db:
                 await ensure_recent_thoughts_table(db)

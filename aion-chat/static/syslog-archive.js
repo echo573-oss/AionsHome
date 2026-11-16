@@ -514,18 +514,24 @@
     dom.archivePane.innerHTML = renderArchivePaneHtml(hostName, _getState(hostName));
   }
 
+  const LOCAL_ONLY_ARCHIVE_HINT = '长期档案包含完整运行上下文，仅支持在本机电脑浏览器（http://localhost:8080）查看与导出；手机与局域网访问已按安全限制拦截。';
+
+  async function _readErrorDetail(resp) {
+    let detail = `请求失败 (${resp.status})`;
+    try {
+      const errData = await resp.json();
+      if (errData && errData.detail) detail = String(errData.detail);
+    } catch (_) {}
+    if (resp.status === 403) {
+      return LOCAL_ONLY_ARCHIVE_HINT;
+    }
+    return detail;
+  }
+
   async function _fetchJson(url, options) {
     const resp = await fetch(url, { cache: 'no-store', ...(options || {}) });
     if (!resp.ok) {
-      let detail = `请求失败 (${resp.status})`;
-      try {
-        const errData = await resp.json();
-        if (errData && errData.detail) detail = String(errData.detail);
-      } catch (_) {}
-      if (resp.status === 403) {
-        detail = '长期档案包含完整运行上下文，仅支持在本机电脑浏览器（http://localhost:8080）查看与导出；手机与局域网访问已按安全限制拦截。';
-      }
-      throw new Error(detail);
+      throw new Error(await _readErrorDetail(resp));
     }
     return resp.json();
   }
@@ -631,15 +637,34 @@
       return;
     }
     if (action === 'export-json' || action === 'export-jsonl') {
-      const url = buildExportUrl(action === 'export-json' ? 'json' : 'jsonl', state.filters);
-      if (typeof document !== 'undefined') {
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = '';
-        a.style.display = 'none';
-        document.body?.appendChild?.(a);
-        a.click();
-        a.remove?.();
+      const fmt = action === 'export-json' ? 'json' : 'jsonl';
+      const url = buildExportUrl(fmt, state.filters);
+      try {
+        const resp = await fetch(url, { cache: 'no-store' });
+        if (!resp.ok) {
+          const msg = await _readErrorDetail(resp);
+          state.error = msg;
+          _renderArchivePane(hostName);
+          _notify(hostName, msg);
+          return;
+        }
+        const blob = await resp.blob();
+        if (typeof document !== 'undefined' && typeof URL !== 'undefined' && URL.createObjectURL) {
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = `system-logs-archive.${fmt}`;
+          a.style.display = 'none';
+          document.body?.appendChild?.(a);
+          a.click();
+          a.remove?.();
+          setTimeout(() => URL.revokeObjectURL?.(objUrl), 1000);
+        }
+      } catch (err) {
+        const msg = err?.message || '导出失败';
+        state.error = msg;
+        _renderArchivePane(hostName);
+        _notify(hostName, msg);
       }
       return;
     }

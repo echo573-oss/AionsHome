@@ -86,6 +86,10 @@ class MemoryDigestJsonExtractionTests(unittest.TestCase):
         self.assertEqual([{"id": "t1", "action": "done"}], parsed_room_after["thought_reviews"])
         self.assertEqual([{"id": "t2", "action": "keep"}], parsed_room_before["thought_reviews"])
 
+        from model_json import extract_digest_json_object
+        review_only = extract_digest_json_object('{"other":1}\n{"thought_reviews":[{"id":"t3","action":"done"}]}')
+        self.assertEqual([{"id": "t3", "action": "done"}], review_only["thought_reviews"])
+
 
 class DigestFollowupJsonExtractionTests(unittest.TestCase):
     def test_diary_payload_keeps_moment_and_gift_decision_when_wrapped_in_prose(self):

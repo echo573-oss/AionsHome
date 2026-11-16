@@ -1074,6 +1074,16 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
         if group_failed:
             digest_incomplete = True
             break
+        if thought_review_ctx and isinstance(result.get("thought_reviews"), list):
+            try:
+                from recent_thoughts import apply_thought_reviews
+                await apply_thought_reviews(
+                    "connor",
+                    result.get("thought_reviews"),
+                    reviewed_ids=thought_review_ctx["ids"],
+                )
+            except Exception as exc:
+                print(f"[chatroom_digest] 近期想法重判跳过: {type(exc).__name__}")
         if group_created > 0:
             try:
                 async with get_db() as db:
@@ -1086,16 +1096,6 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 print(f"[chatroom_digest] 锚点保存失败，保留待重试: {type(e).__name__}: {e}")
                 digest_incomplete = True
                 break
-            if thought_review_ctx and isinstance(result.get("thought_reviews"), list):
-                try:
-                    from recent_thoughts import apply_thought_reviews
-                    await apply_thought_reviews(
-                        "connor",
-                        result.get("thought_reviews"),
-                        reviewed_ids=thought_review_ctx["ids"],
-                    )
-                except Exception as exc:
-                    print(f"[chatroom_digest] 近期想法重判跳过: {type(exc).__name__}")
         else:
             print(f"[chatroom_digest] 组 {group_start} ~ {group_end} 无可写入原子记忆")
             digest_incomplete = True

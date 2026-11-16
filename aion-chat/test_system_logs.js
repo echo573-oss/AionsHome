@@ -756,4 +756,33 @@ test('SysLogArchive builds filter queries, exports, renders legacy unknown field
   await remoteCtx.SysLogArchive.loadArchivePage('private', 1);
   assert.match(elements.sysLogArchivePane.innerHTML, /localhost:8080/);
   assert.match(elements.sysLogArchivePane.innerHTML, /手机与局域网/);
+
+  // Confirm clicking export triggers fetch and renders localhost-only hint on 403
+  let exportFetchCalled = false;
+  let clickListener = null;
+  const exportPane = {
+    classList: makeClassList(),
+    style: {},
+    innerHTML: '',
+    addEventListener: (ev, fn) => { if (ev === 'click') clickListener = fn; },
+  };
+  const exportElements = { ...elements, sysLogArchivePane: exportPane };
+  const exportCtx = {
+    console, Date, Math, URLSearchParams, Set, WeakSet,
+    document: { getElementById: id => exportElements[id] || null, createElement: () => ({ style: {} }) },
+    fetch: async () => {
+      exportFetchCalled = true;
+      return { ok: false, status: 403, json: async () => ({ detail: 'forbidden' }) };
+    },
+  };
+  vm.createContext(exportCtx);
+  vm.runInContext(archiveSource, exportCtx);
+  await exportCtx.SysLogArchive.switchMode('private', 'archive');
+  exportPane.innerHTML = '';
+  exportFetchCalled = false;
+  assert.ok(clickListener);
+  await clickListener({ target: { closest: () => ({ getAttribute: k => (k === 'data-archive-action' ? 'export-jsonl' : '') }) } });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(exportFetchCalled, true);
+  assert.match(exportPane.innerHTML, /localhost:8080/);
 });
