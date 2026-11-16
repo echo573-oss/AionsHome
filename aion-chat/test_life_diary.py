@@ -262,6 +262,58 @@ class LifeDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('DiaryInbox', data['path'])
         self.assertEqual(data['quiet_minutes'], 30)
 
+    async def test_zero_timestamp_context_does_not_break_the_batch(self):
+        # 导入的旧消息没有时间戳（created_at=0），取上下文时不能把整批带崩
+        await self.service.enqueue_event(await self.message('a', text='今天心情不错'))
+        async with self.connect() as db:
+            await db.execute("INSERT INTO messages VALUES (?,?,?,?,?)",
+                             ('legacy_1', 'room', 'user', '很久以前说过的一句话', 0))
+            await db.commit()
+        self.set_model({'days': [{'date': datetime.now().date().isoformat(),
+                                  'blocks': [{'kind': '自由记录', 'text': '今天心情不错'}],
+                                  'sources': ['U1']}]})
+        ran = await self.service.maybe_run_batch(force=True)
+        self.assertTrue(ran)
+        self.assertTrue(self.diary_path(datetime.now().date().isoformat()).exists())
+
+    async def test_message_without_timestamp_falls_back_to_job_time(self):
+        # 消息行缺时间戳时退回任务记录的时间，批处理照常跑完
+        await self.service.enqueue_event(await self.message('a', text='今天去公园了'))
+        async with self.connect() as db:
+            await db.execute("UPDATE messages SET created_at=0 WHERE id='a'")
+            await db.commit()
+        self.set_model({'days': [{'date': datetime.now().date().isoformat(),
+                                  'blocks': [{'kind': '自由记录', 'text': '今天去公园了'}],
+                                  'sources': ['U1']}]})
+        ran = await self.service.maybe_run_batch(force=True)
+        self.assertTrue(ran)
+        self.assertTrue(self.diary_path(datetime.now().date().isoformat()).exists())
+
+    async def test_load_failure_is_recorded_instead_of_crashing_the_worker(self):
+        await self.service.enqueue_event(await self.message('a'))
+        boom = AsyncMock(side_effect=OSError(22, 'Invalid argument'))
+        with patch.object(self.service, '_load_messages', boom):
+            ran = await self.service.maybe_run_batch(force=True)
+        self.assertTrue(ran)
+        async with self.connect() as db:
+            row = await (await db.execute(
+                'SELECT status,attempts,error FROM life_diary_jobs')).fetchone()
+        self.assertEqual(row[0], 'pending')
+        self.assertEqual(row[1], 1)
+        self.assertIn('Invalid argument', row[2])
+        # 连续失败到第三次就判失败，不再无限重试
+        for _ in range(2):
+            async with self.connect() as db:
+                await db.execute('UPDATE life_diary_jobs SET next_attempt_at=0')
+                await db.commit()
+            with patch.object(self.service, '_load_messages', boom):
+                await self.service.maybe_run_batch(force=True)
+        async with self.connect() as db:
+            row = await (await db.execute(
+                'SELECT status,attempts FROM life_diary_jobs')).fetchone()
+        self.assertEqual(row[0], 'failed')
+        self.assertEqual(row[1], 3)
+
 
 if __name__ == '__main__':
     unittest.main()

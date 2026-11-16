@@ -74,6 +74,32 @@ def _user_name() -> str:
     return (load_worldbook().get('user_name') or '').strip() or '你'
 
 
+def _valid_ts(ts) -> float | None:
+    """把时间戳规整成合法浮点数；0 / 负数 / 非数 / 无穷一律视为无效。"""
+    try:
+        value = float(ts)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
+def _local_iso(ts, timespec: str = 'minutes') -> str | None:
+    """时间戳转本地时间字符串；无效时间戳返回 None。
+
+    Windows 上 datetime.fromtimestamp(0) 会直接抛 OSError [Errno 22]，
+    而导入的历史消息里确实存在 created_at=0 的行，不能让它把整批带崩。
+    """
+    value = _valid_ts(ts)
+    if value is None:
+        return None
+    try:
+        return datetime.fromtimestamp(value).astimezone().isoformat(timespec=timespec)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def file_for(date: str) -> Path:
     year, month, _ = date.split('-')
     return diary_root() / f'{year}-{month}' / f'{date}.md'
@@ -216,11 +242,15 @@ async def _load_messages(jobs: list[dict]) -> tuple[list[dict], dict, list[dict]
         row = found.get(job['message_id'])
         if not row or row['content'] != job['content']:
             continue
+        # 消息行可能缺时间戳（导入数据 created_at=0），此时退回任务记录的时间
+        ts = _valid_ts(row['created_at']) or _valid_ts(job['source_ts'])
+        if ts is None:
+            continue
         label = f'U{index}'
         sources[label] = job['source_id']
-        source_times[label] = float(row['created_at'])
+        source_times[label] = ts
         messages.append({'speaker': 'user', 'source': label,
-                         'time': datetime.fromtimestamp(row['created_at']).astimezone().isoformat(timespec='seconds'),
+                         'time': _local_iso(ts, timespec='seconds') or '时间未知',
                          'text': row['content']})
         alive.append(job)
     context: list[dict] = []
@@ -233,7 +263,8 @@ async def _load_messages(jobs: list[dict]) -> tuple[list[dict], dict, list[dict]
                 f'WHERE {parent}=? AND created_at<? AND {role}=? ORDER BY created_at DESC LIMIT 12',
                 (alive[0]['parent_id'], first_ts, 'user'))).fetchall()
         for row in reversed(rows):
-            context.append({'time': datetime.fromtimestamp(row['created_at']).astimezone().isoformat(timespec='minutes'),
+            # 老消息可能没有时间戳：保留文本当上下文，时间标为未知，不能因此崩掉整批
+            context.append({'time': _local_iso(row['created_at']) or '时间未知',
                             'text': row['content'][:200]})
     return messages, sources, context, source_times
 
@@ -384,16 +415,41 @@ async def _run_batch() -> bool:
     jobs = await _pending_jobs()
     if not jobs:
         return False
-    messages, sources, context, source_times = await _load_messages(jobs)
+    status, error = 'done', ''
+    try:
+        messages, sources, context, source_times = await _load_messages(jobs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # 读消息失败：记为失败并退避，别让整个 worker 每 5 秒崩一次刷爆日志
+        messages = []
+        status = 'failed' if max(job['attempts'] for job in jobs) + 1 >= 3 else 'pending'
+        error = f'{type(exc).__name__}：{exc}'[:500]
+        log.warning('Life diary load failed: %s', error)
     if not messages:
+        if error:
+            now = time.time()
+            delay = 30 if status == 'pending' else 0
+            async with get_db() as db:
+                await db.execute('BEGIN IMMEDIATE')
+                for job in jobs:
+                    await db.execute(
+                        'UPDATE life_diary_jobs SET status=?,error=?,attempts=?,next_attempt_at=? '
+                        'WHERE source_id=?',
+                        (status, error, job['attempts'] + 1, now + delay, job['source_id']))
+                await db.commit()
+            await _set_state('last_run_at', str(now))
+            await _set_state('last_error', error)
+            await _notify_changed()
+            return True
         async with get_db() as db:
             await db.execute("UPDATE life_diary_jobs SET status='skipped' WHERE source_id IN "
                              '(' + ','.join('?' * len(jobs)) + ')', [job['source_id'] for job in jobs])
             await db.commit()
         return False
-    dates = sorted({datetime.fromtimestamp(job['source_ts']).date().isoformat() for job in jobs})
+    dates = sorted({datetime.fromtimestamp(ts).date().isoformat()
+                    for ts in (_valid_ts(job['source_ts']) for job in jobs) if ts})
     prompt = extraction_prompt(_user_name(), messages, context, _existing_diary(dates))
-    status, error = 'done', ''
     try:
         parsed = await _call_model(prompt)
         days = _normalize_days(parsed, sources)
