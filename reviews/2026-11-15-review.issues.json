@@ -1,0 +1,1183 @@
+{
+  "schema": 1,
+  "scope": "2026-11-15 提交批次（11 个提交）+ 2026-11-16 修复复核",
+  "base_commit": "707714c",
+  "review_source": "小F笔记/reports/aionshome-code-review-2026-11-15.md",
+  "fix_source": "小F笔记/reports/aionshome-code-review-fixes-2026-11-16.md",
+  "recheck_source": "小F笔记/reports/aionshome-code-review-recheck-2026-11-16.md",
+  "updated": "2026-11-16",
+  "issues": [
+    {
+      "id": "AH-1115-01",
+      "title": "私聊工具二次回复在 CLI 路线丢掉用户原话与历史",
+      "severity": "high",
+      "status": "verified",
+      "file": "aion-chat/routes/chat.py",
+      "line": "3917",
+      "trigger": "模型自发 [WEATHER:]/[WEB_SEARCH:]/[POI_SEARCH:]/[查看动态:n] 触发二次回复，且私聊模型走 codex_cli / gemini_cli / antigravity_cli",
+      "impact": "历史行被误标 _ctx=CTX_TRANSCRIPT，被 _build_cli_prompt 当成读法说明吞掉，模型看不到用户问了什么（实测最终 prompt 仅 74 字符，对照组 250）",
+      "fix_hint": "历史行去掉 _ctx，只留 role/content + _timeline_sender；读法说明只留 render_transcript_note() 那一条",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "node/python 复现：_build_private_followup_messages -> _build_cli_prompt",
+        "result": "修复后 prompt 含用户原话+[历史记录说明]+AI 历史行，长度 4311；人为注入旧 _ctx 标记则新断言 FAIL"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "新增 _build_private_timeline_entry，历史行统一走它",
+      "locked_digest": "46b8d6f46890f6cc"
+    },
+    {
+      "id": "AH-1115-02",
+      "title": "恢复流程先替换 chat.db 再删归档库，占锁时崩在半途；分片不全时静默丢月",
+      "severity": "high",
+      "status": "verified",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "233-243",
+      "trigger": "目标 system_logs_archive.db 被运行中的服务占用（Windows SQLite 不带 FILE_SHARE_DELETE），或包旁 log-archive/ 分片不完整",
+      "impact": "PermissionError 未捕获，chat.db 已被覆盖而归档没合并；分片不全时归档从 N 个月静默截断，返回码 0 无警告",
+      "fix_hint": "恢复入口前置锁检测；取消无条件 unlink，改幂等合并 + 覆盖度告警",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "TEMP 沙箱跑 restore()",
+        "result": "修复后：被占用 -> rc=1 且 chat.db 未被覆盖；有效归档库保留其它月份并幂等合并分片"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "新增 _find_locked_db_files；仅当归档库损坏才删除重建",
+      "locked_digest": "2a0dc0f796928731"
+    },
+    {
+      "id": "AH-1115-03",
+      "title": "长期日志归档的读取/导出/清空端点没有本机访问限制",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1517-1635",
+      "trigger": "家庭 Wi-Fi 上任意设备访问 http://192.168.3.39:8080/api/system-logs/archive/export",
+      "impact": "可下载全部历史 prompt（含人设、召回记忆、用户原话）、模型输出、推理过程；DELETE 可整库清空",
+      "fix_hint": "按 AGENTS.md 复用 Depends(require_local_request)",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "TestClient base_url=http://192.168.3.39:8080 client=('192.168.3.50',50000)",
+        "result": "修复后 7 个端点全部 403；回环 + 局域网 Host 也 403"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "7 个端点全挂 require_local_request",
+      "locked_digest": "de123d1321960cc9"
+    },
+    {
+      "id": "AH-1115-04",
+      "title": "脱敏只覆盖凭证，手机号/身份证/本机用户路径原样进长期归档库",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "42-80",
+      "trigger": "日志正文含手机号、身份证或 C:\\Users\\<用户名> 形式的路径",
+      "impact": "长期归档永久保留 PII 与本机路径；叠加 AH-1115-03 即为局域网可导出的 PII",
+      "fix_hint": "补手机号/身份证/用户目录三类规则",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "调用 sanitize_text_with_meta 跑样本",
+        "result": "138****8000 / 110101**********5 / C:\\Users\\[REDACTED] 全部脱敏且幂等；时间戳与订单号无误伤"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "新增 _CN_MOBILE_RE / _CN_ID_CARD_RE / _LOCAL_HOME_PATH_RE",
+      "locked_digest": "cadcfd6feff2510f"
+    },
+    {
+      "id": "AH-1115-05",
+      "title": "「清空长期档案」连带删掉尚未落盘的 Outbox，造成永久丢日志",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1485",
+      "trigger": "后台 worker 滞后或停摆时用户点「清空档案」",
+      "impact": "实测 300 条里 200 条既没归档也没缓存，永久消失",
+      "fix_hint": "清空前检查 Outbox 是否有未消费任务；有则拒绝；删除时只清 snapshot_max_id 之前的行",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "TEMP 沙箱：patch drain_outbox 为空实现后调 clear_archive_logs",
+        "result": "修复后：worker 停摆 -> 拒绝清空（500）且 outbox 50 条一条不丢；worker 正常 -> 清空成功"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "改用 snapshot_max_id 边界 + 卡住拦截",
+      "locked_digest": "98faaf2dbce5ac91"
+    },
+    {
+      "id": "AH-1115-06",
+      "title": "Codex 会话隔离键恒为 companion_chat，私聊切会话与后台任务互相顶掉",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/ai_providers.py",
+      "line": "2000-2014",
+      "trigger": "私聊 meta 用的是 _conv_id 而函数读 conv_id；后台 BACKGROUND_CLI_META 没有任何 scope 字段",
+      "impact": "私聊切会话顶掉上一个 Codex 线程（增量续写失效）；后台任务与前台私聊抢同一 worker，前台被整轮阻塞",
+      "fix_hint": "兼容多套键名；后台加独立 source",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "16 组 meta 全矩阵调 _codex_session_scope_key + 端到端短路 provider",
+        "result": "修复后私聊/聊天室(aion)/聊天室(connor)/后台四者互不相同，同会话连续两轮 key 相同"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "衍生问题见 AH-1116-02 与 AH-1116-07",
+      "locked_digest": "d212b873db6cebb1"
+    },
+    {
+      "id": "AH-1115-07",
+      "title": "上下文缓存的滑动窗口锚点全局共享，跨会话短消息导致窗口误跳丢消息",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/context_blocks.py",
+      "line": "321, 359-375",
+      "trigger": "会话 A 记录了锚点指纹后，另一个会话 B 含内容与 sender 完全相同的短消息",
+      "impact": "B 的窗口被带偏，前若干条消息静默丢弃、缓存前缀也失配",
+      "fix_hint": "锚点按 scope_key 分桶",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "基准 707714c 旧模块做对照",
+        "result": "旧代码 B 只保留 9/8 条；新代码保留 22 条；把分桶退化为全局共享则仓库新增断言 FAIL"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "改为有界 OrderedDict _TIMELINE_ANCHOR_BUCKETS",
+      "locked_digest": "8e3f93215f2a4f63"
+    },
+    {
+      "id": "AH-1115-08",
+      "title": "恢复前只检查「此刻持有文件句柄」，服务在跑但空闲时仍会放行",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "138-165",
+      "trigger": "服务在运行但当前没有活跃请求——database.get_db() 是每请求新建连接，此时 chat.db 没有句柄；且 extract_bundle 用 shutil.copy2 原地覆盖（不换 inode）",
+      "impact": "在途请求的旧连接会继续往刚恢复的库里写，混合新旧时间线；锁检测放行",
+      "fix_hint": "改成检测端口/进程占用，或在恢复入口硬性要求先停服务",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "读 database.get_db 实现（aiosqlite.connect 每次新建）与 extract_bundle 的 shutil.copy2",
+        "result": "锁检测只覆盖当前持有句柄的情形，未覆盖运行中但空闲的服务"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "1e12813c18d13ef4"
+    },
+    {
+      "id": "AH-1115-09",
+      "title": "NAS 不可达或无凭据时，长期归档一个本地分片都不落",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/backup_service.py",
+      "line": "867-899",
+      "trigger": "NAS 离线或凭据缺失，而 4b7ee2d 已把 system_logs_archive.db 从主备份包里移走",
+      "impact": "NAS 一次故障即同时失去本地分片与包内副本，归档库损坏后无法恢复",
+      "fix_hint": "把月度分片导出提到 NAS 探测之前，无条件先落本地",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "patch load_webdav_credential 返回 None 后调 sync_log_archive_to_nas",
+        "result": "修复后 local_exported=['2026-01','2026-02']，分片可被 merge 读回"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "新增 _export_local_month_shards",
+      "locked_digest": "5076ca6dbe10d767"
+    },
+    {
+      "id": "AH-1115-10",
+      "title": "分片变更检测只看 (条数, 最新时间)，同一条日志原地更新永远同步不到 NAS",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/backup_service.py",
+      "line": "913-922",
+      "trigger": "同一 log_id 再次写入（running -> success 补 finished_at/duration），started_at 不变",
+      "impact": "NAS 上的月度分片长期是陈旧的",
+      "fix_hint": "变更指纹纳入 max_updated_at",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_monthly_nas_archive_sync_detects_updated_at_change",
+        "result": "修复后 max_updated_at 变化即触发重传"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "list_archive_months 补 max_updated_at",
+      "locked_digest": "4975f8ed60a865a0"
+    },
+    {
+      "id": "AH-1115-11",
+      "title": "并发升格生成两张内容相同的长期想法卡，其中一张成孤儿卡",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "595-644",
+      "trigger": "digest 路径与 autonomy 闲时兜底路径同时 promote 同一条想法，中间隔着一次 embedding 网络调用",
+      "impact": "记忆库出现两张一样的 lan_thought 卡（召回侧有 3-gram 去重，影响是数据冗余而非提示词重复）",
+      "fix_hint": "把抢占做成原子操作",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_concurrent_promote_recent_thought_only_promotes_once_and_rolls_back_on_error",
+        "result": "修复后 2 路并发成功 1 次 / 卡 1 张，3 路并发成功 1/3；旧代码上新断言 FAIL"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "衍生问题见 AH-1116-01 与 AH-1116-10",
+      "locked_digest": "bf0e02f216024309"
+    },
+    {
+      "id": "AH-1115-12",
+      "title": "短期想法 3 天去重只看 active/resting，done 之后同内容能再次入库并二次升格",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "165-171",
+      "trigger": "一条想法被标记 done/faded/promoted 后，3 天内 autonomy 再次产出逐字相同的内容",
+      "impact": "库里出现两条同内容行，且新行可被再次升格成第二张卡",
+      "fix_hint": "去重条件改回 status!='archived'",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_recent_thought_3day_dedup_blocks_done_faded_promoted_but_allows_archived",
+        "result": "修复后 done/faded/promoted 拦截、archived 放行，与父提交 0af1f8f^ 一致"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "",
+      "locked_digest": "2b66ce272864d1b9"
+    },
+    {
+      "id": "AH-1115-13",
+      "title": "编辑长期卡时 embedding 失败会静默清空向量，卡片从此不再被召回",
+      "severity": "low",
+      "status": "verified",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "494-507",
+      "trigger": "编辑长期想法卡时 embedding 服务超时/无 key/返回非 200",
+      "impact": "写入 NULL 后召回 SQL 要求 embedding IS NOT NULL，该卡永久退出向量召回，但 UI 看起来一切正常",
+      "fix_hint": "仅在拿到新向量时覆盖 embedding，否则保留旧向量",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_update_long_term_thought_card_preserves_embedding_when_embedding_fails_or_unchanged",
+        "result": "修复后正文未变时 get_embedding 调用 0 次；重算返回 None 时保留旧 blob"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "衍生问题见 AH-1116-09",
+      "locked_digest": "b59b49ec4ff792a9"
+    },
+    {
+      "id": "AH-1115-14",
+      "title": "单条 review 抛错会中止整批重判",
+      "severity": "low",
+      "status": "verified",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "747-756",
+      "trigger": "promote_recent_thought 内部 create_room_note 或 DB 抛错",
+      "impact": "同批剩余条目全部不处理，last_reviewed_at 批量标记也不执行，要等下一轮兜底（>=4h）",
+      "fix_hint": "循环内单条 try/except",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_apply_thought_reviews_isolates_per_entry_exception",
+        "result": "修复后一条抛 RuntimeError，同批第二条照常处理"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "",
+      "locked_digest": "e8dfe9f53a305061"
+    },
+    {
+      "id": "AH-1115-15",
+      "title": "recent_thoughts 不是注册能力，用户在能力开关里关不掉每轮注入",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/context_builder.py",
+      "line": "297",
+      "trigger": "用户想在能力开关里关闭每轮注入近期想法",
+      "impact": "注入是强制的，只有 whisper 模式或测试里显式传 excluded_capabilities 才会跳过",
+      "fix_hint": "注册成能力项",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "grep capabilities.py 无匹配",
+        "result": "确认非注册能力"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "",
+      "fix_note": "保留现状：未擅自改产品交互",
+      "locked_digest": "ad9c35e06e16185a"
+    },
+    {
+      "id": "AH-1115-16",
+      "title": "新写接口 POST /api/rooms/aion/thought-cards 未做本机限制，写入目标会进向量召回",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/routes/rooms.py",
+      "line": "342-394",
+      "trigger": "局域网内可访问 8080 的客户端直接调用",
+      "impact": "可写入用户记忆库，卡片随后被向量召回进模型上下文（提示注入面）",
+      "fix_hint": "挂 require_local_request",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "对照 local_http.py 规范",
+        "result": "既有 /api/rooms 写接口是同一模式，非本次引入的新范式"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "",
+      "fix_note": "保留现状：房间路由授权范式整体另议",
+      "locked_digest": "36c503d034a0228e"
+    },
+    {
+      "id": "AH-1115-17",
+      "title": "AGY 每轮都拉 agy models 目录，失败无冷却则每轮阻塞最多 30s",
+      "severity": "medium",
+      "status": "verified",
+      "file": "aion-chat/ai_providers.py",
+      "line": "1562-1570",
+      "trigger": "模型没有 effort 后缀（AGY 常态）且目录拉取失败/超时（代理不可达、未登录）",
+      "impact": "每轮聊天先等一次目录子进程，失败时最多 30s，且并发轮次串行在 _catalog_lock 上",
+      "fix_hint": "失败加冷却窗口",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_discover_models_failure_enters_cooldown_and_force_bypasses_it",
+        "result": "修复后冷却期内 0.0000s 返回旧副本、exec 调用数不增；force=True 可绕过"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "衍生问题见 AH-1116-11",
+      "locked_digest": "620b3ae7990a0340"
+    },
+    {
+      "id": "AH-1115-18",
+      "title": "会话池淘汰按 last_used_at，可能挑中正在跑的 worker 直接 close 掉",
+      "severity": "low",
+      "status": "verified",
+      "file": "aion-chat/codex_app_server.py",
+      "line": "544-551",
+      "trigger": "池满时按 last_used_at（只在轮次完成后更新）挑最旧的淘汰",
+      "impact": "正在跑的那一轮被打断，回复失败",
+      "fix_hint": "淘汰只挑空闲 worker",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_session_pool_never_evicts_or_closes_busy_workers",
+        "result": "修复后 busy worker 不再被 close；全忙时短暂超限但有自愈"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "衍生问题见 AH-1116-04",
+      "locked_digest": "8483ec5ce984148d"
+    },
+    {
+      "id": "AH-1116-01",
+      "title": "'promoting' 中间态没有超时回收，抢占后崩溃的想法永久消失且用户清不掉",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "626",
+      "trigger": "抢占 UPDATE 已提交后、create_long_term_thought_card 之前进程被 kill（服务重启/异常退出）；窗口内含一次 embedding 网络调用",
+      "impact": "该行活跃列表看不见、兜底重判不捡、手动归档返回 False、同内容被 3 天去重挡住、也升不了格 → 一条想法永久消失且无任何自愈路径（全仓 grep promoting 只有写/回滚 4 处）。原 bug 只是多两张卡（可见冗余），现在是静默蒸发（不可见丢失），严格更差",
+      "fix_hint": "加租约回收：UPDATE recent_thoughts SET status='active' WHERE status='promoting' AND updated_at < now-300，放进 list_active_recent_thoughts 即可；同时 archive_recent_thought 的 WHERE 加上 'promoting'",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "AIONSHOME_DATA_DIR 隔离沙箱，模拟把 status 改成 promoting 后逐条走各路径",
+        "result": "活跃列表 False / 兜底重判 False / 手动归档 False / 同内容重新记被挡 / 再升格 None → 确认无自愈"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "003fc5b47ad47043"
+    },
+    {
+      "id": "AH-1116-02",
+      "title": "会话池容量 3 与 per-conv scope_key 组合，>3 个私聊会话时切会话仍丢增量续写",
+      "severity": "medium",
+      "status": "needs-human",
+      "file": "aion-chat/codex_app_server.py",
+      "line": "594",
+      "trigger": "用户开 >=4 个私聊会话（每会话一个 conv_id -> 一个 session_key）",
+      "impact": "实测跑 conv1..conv4 后池内 keys=['conv2','conv3','conv4']，conv1 被淘汰、整个 Codex app-server 进程被 close。原 AH-1115-06 的用户可见症状在 >3 会话时依然存在，且进程换得比修复前更频繁",
+      "fix_hint": "max_workers 提到 8-12（或按 settings 可配），或改 TTL 回收而非硬上限淘汰",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "依次跑 conv1..conv4 后查 pool._workers",
+        "result": "conv1 被淘汰并被 close"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "待裁决：池容量 vs 换模型频率，取舍要用户定",
+      "locked_digest": "a14029369a2ef20d"
+    },
+    {
+      "id": "AH-1116-03",
+      "title": "恢复流程的「缺失分片警告」是死代码，键名写错永不触发",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "370",
+      "trigger": "manifest 实际键名是 archived_logs，代码读的是 .get('archive') -> 永远 None",
+      "impact": "AH-1115-02 的「静默丢月」检测仍然失效：实测 manifest 记 archived_logs=99、恢复后只有 2 条，**没有告警**",
+      "fix_hint": "改成 .get('archived_logs')，一行",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "对比 backup_service._system_log_counts 写入的键 与 restore 读取的键",
+        "result": "写入 archived_logs / 读取 archive -> 键名不匹配，警告永不触发"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "3f58749ca99e79ba"
+    },
+    {
+      "id": "AH-1116-04",
+      "title": "runtime 失配且旧 worker 仍忙时，旧 worker 被覆盖出池且永不 close（Codex 子进程泄漏）",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/codex_app_server.py",
+      "line": "545-552",
+      "trigger": "同一 session_key 换模型/换 verbosity（command 含 model -> runtime 失配），且旧 turn 未完全收尾",
+      "impact": "实测忙时失配后 pool._workers[session_key] 已指向新 worker，旧 worker 不在池中且 close() 未被调用 -> 旧 Codex 子进程无人回收，close_all() 也扫不到。附带：等 worker._get_lock() 无超时，且发生在 _codex_semaphore() 内部，会占住 Codex 并发槽位",
+      "fix_hint": "失配分支给旧 worker 留引用、空闲后 close；等待改成带超时的 wait_for；不要在未确认空闲时直接覆盖 _workers[session_key]",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "构造 runtime 失配 + busy worker",
+        "result": "旧 worker 失去引用且未被 close"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "b32bec671eeeafaf"
+    },
+    {
+      "id": "AH-1116-05",
+      "title": "私聊记忆搜索二次回复漏传 whisper_mode / include_kitchen",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/routes/chat.py",
+      "line": "3784-3786",
+      "trigger": "耳语模式下模型自发 [MEMORY_SEARCH:...]（send_message / edit_resend / regenerate 三条路都会走到 perform_private_memory_search）",
+      "impact": "耳语模式仍会额外注入「近期想法」；能力块与正常一轮不一致。修复说明文档写「已修」属夸大——只修了 4 个工具函数，第 5 条私聊二次回复路径漏了",
+      "fix_hint": "给 perform_private_memory_search 加 whisper_mode / profile_query / include_kitchen 参数并在 _start_private_memory_search_if_requested 透传",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "捕获 build_context_segments 实收 kwargs",
+        "result": "实收 {'model_key','excluded_capabilities','profile_query'} —— 无 whisper_mode、无 include_kitchen；种入 recent_thought 后耳语模式的消息体里仍含「旧磁带」"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "d1656edc9f0f31c8"
+    },
+    {
+      "id": "AH-1116-06",
+      "title": "_timeline_sender 三套取值并存，主私聊与私聊二次回复指纹对不上",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/routes/chat.py",
+      "line": "3708",
+      "trigger": "主私聊用 'assistant'（context_builder.py:1141），聊天室与私聊二次回复用 'aion'/'connor'（routes/chatroom.py:742、routes/chat.py:3708）",
+      "impact": "指纹把 sender 拼进去，主私聊与二次回复共用同一 scope key -> 同一条消息指纹不同 -> Codex 增量续写在私聊工具二次回复场景永远不命中，每轮重发全量上下文。不是回归，只是没吃到 45fa282 的收益",
+      "fix_hint": "统一取值（需另提改动）",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "对比三处取值的 fingerprint",
+        "result": "'aion\\x00历史消息 - Aion：好的' != 'assistant\\x00...'"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "用户 2026-11-16 决定：不动业务代码，在 AGENTS.md 如实写清现状与读取方约定（真人固定 'user'，读取方统一用 == 'user' 判断）",
+      "locked_digest": "4e3744fbfe097a5f"
+    },
+    {
+      "id": "AH-1116-07",
+      "title": "会话隔离键的优先级是「旧键优先」，与私有化方向相反",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/ai_providers.py",
+      "line": "2003, 2006, 2017",
+      "trigger": "conv_id 优先于 _conv_id；裸 room_id 优先于 _room_log；source 优先于 _source",
+      "impact": "生产 meta 目前只带新键名，暂无实际冲突；将来某处同时带新旧键名会取到旧的 -> 跨会话串号",
+      "fix_hint": "改为新键名优先，并补一条「两键同时存在取新键」的断言",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "直调 _codex_session_scope_key",
+        "result": "{'conv_id':'C_legacy','_conv_id':'C_new'} -> C_legacy；{'room_id':'R_bare','_room_log':{...}} -> R_bare"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "616584a7859982c1"
+    },
+    {
+      "id": "AH-1116-08",
+      "title": "digest 双 JSON 仍是顺序不对称：模型吐两个对象时 thought_reviews 必丢",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/memory.py",
+      "line": "1225-1232",
+      "trigger": "模型先输出 digest JSON 再输出一个独立的 review JSON 对象（顺序与 prompt 期望相反）",
+      "impact": "解析结果只剩 memories/discard_summary -> thought_reviews 丢失 -> 重判静默不生效（AH-1115-11 那轮的第 5 节场景只修了「digest 不被 review 打崩」的一半）",
+      "fix_hint": "predicate 命中后若结果里没有 thought_reviews，再扫一遍 raw 找含该字段的对象并合并进同一 dict",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "三种形态实测：单根对象含两字段=正常；review 在前+digest 在后=review 丢；digest 在前+review 在后=review 丢",
+        "result": "确认顺序不对称"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "需真机跑一次 >=40 条自动 digest，确认模型是否把 thought_reviews 塞进根对象",
+      "locked_digest": "a334ca716de1ec6d"
+    },
+    {
+      "id": "AH-1116-09",
+      "title": "embedding_stale / embedding_ready 是死字段，没人消费，「旧向量配新正文」无提示",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "538-539",
+      "trigger": "正文改了但向量服务挂 -> 保留旧向量",
+      "impact": "库里留下对应旧正文的旧向量 -> 召回时内容与向量不匹配（可能误召回/漏召回）；static/rooms.js:1073-1074 只 showToast 不读 embedding 字段，用户与运维都看不到提示",
+      "fix_hint": "让 UI 读 embedding_stale 并提示；或在正文变更且向量失败时把 embedding 置 NULL 走重建索引流程",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "全仓 grep embedding_stale",
+        "result": "只命中 recent_thoughts.py 与测试，前端未消费"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "5707cee9e8db86a3"
+    },
+    {
+      "id": "AH-1116-10",
+      "title": "卡已建成、状态回写失败时留下孤儿卡，且想法被回滚成可再升格",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "661-690",
+      "trigger": "create_long_term_thought_card 成功（卡已 commit）后，紧接着的 UPDATE status='promoted' 写失败（DB 忙/锁/磁盘）",
+      "impact": "卡数 0->1 但想法回滚成 active -> 下一轮会再建一张内容相同的卡（与 AH-1115-11 同型），第一张成孤儿卡",
+      "fix_hint": "回滚时按 source_conv='autonomy:thought_promote:<id>' 反查并删除刚建的卡；或把建卡与回写状态放进同一事务",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "构造状态回写失败",
+        "result": "卡数 0->1，想法回滚成 active"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "a81543e585a30011"
+    },
+    {
+      "id": "AH-1116-11",
+      "title": "AGY 冷却期间返回可能已失效的旧 slug 集合，会丢掉 effort 维度打到死 slug",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/antigravity_cli.py",
+      "line": "186",
+      "trigger": "find_binary() 找不到二进制时现在返回 list(_catalog)（旧副本）而不是 []",
+      "impact": "上游 _resolve_antigravity_cli_target 拿到这份 slug 集合后把 effort 映射到旧 slug 并丢掉 effort 维度（exact, None），比原来回落成「不映射」更容易打到死 slug",
+      "fix_hint": "二进制缺失时返回空集合，让上层走不映射的保守路径",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "mock find_binary 返回 None",
+        "result": "no-binary rows = [{'model':'cached-model',...}]（旧副本）"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "6719d3e18cd754ba"
+    },
+    {
+      "id": "AH-1116-12",
+      "title": "两条新断言判别力不足：一条恒真、一条没覆盖原 bug 形态",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/test_prompt_optimizations.py",
+      "line": "185（另见 test_context_blocks.py:680）",
+      "trigger": "历史行被任何机制从最终 prompt 剔除但 _timeline_sender 与读法说明仍在",
+      "impact": "assertIn('上次我们去吃那家拉面叫啥来着', cli_prompt) 恒真（最终指令块回显了 original_question），三种情形都通过；test_context_blocks 那条跑在旧代码上只报 TypeError（旧函数无 scope_key 形参），不足以证明能抓原 bug",
+      "fix_hint": "断言带前缀的原文（'历史消息 - 小F：...'）；并补一条直接断言「B 会话含与 A 相同的短消息时 B 的窗口长度不被改变」",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "对三种情形分别跑该断言",
+        "result": "当前实现 / 历史行整段丢失 / 一号 bug，三种都通过"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "bcc619890c459b59"
+    },
+    {
+      "id": "AH-1116-13",
+      "title": "归档端点全部要求回环，手机走局域网打开系统日志会 403，文档与 UI 都没提示",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1810",
+      "trigger": "Android App / 手机浏览器通过 192.168.3.39 或 Tailscale 访问聊天页的系统日志 → 长期档案标签",
+      "impact": "7 个归档端点全部 403，UI 只显示报错，用户不知道「长期档案只能在本机浏览器看」",
+      "fix_hint": "在长期档案标签上提示「只能在本机浏览器查看」，或把只读列表/详情放开、写操作与导出保持本机限制",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "TestClient base_url=http://192.168.3.39:8080 client=('192.168.3.50',50000)",
+        "result": "7 个端点全部 403"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "安全取舍本身正确，缺的是用户可见提示",
+      "locked_digest": "fb3327115c7a4d1b"
+    },
+    {
+      "id": "AH-1116-14",
+      "title": "归档搜索只查索引列，UI 承诺的「搜索错误/工具/内容」搜不到",
+      "severity": "low",
+      "status": "verified",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1054-1061",
+      "trigger": "用错误文本、工具名、正文内容做搜索",
+      "impact": "搜不到，只能按 id/model/room_id 等索引列搜",
+      "fix_hint": "把 error/tool/output 摘要纳入搜索",
+      "evidence": {
+        "verification": "mutation-tested",
+        "cmd": "仓库新增 test_archive_local_only_pii_redaction_and_outbox_clear_safety",
+        "result": "修复后 payload 与 tool_name 都参与 q 搜索"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "707714c",
+      "fix_note": "_build_archive_where 增加 payload LIKE 与 tool_name EXISTS",
+      "locked_digest": "aa7bb4cbf40b9e37"
+    },
+    {
+      "id": "AH-1116-15",
+      "title": "月度分片导出是 O(月份数 × 全表扫描)，峰值内存随归档库线性上涨",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "export_month_archive_bundle",
+      "trigger": "归档库有 28 个月、2 万行、93.6 MB",
+      "impact": "全导出累计 77.6s，每次都把整表（含 payload）物化进 Python 内存",
+      "fix_hint": "SQL 侧按 started_at 区间分组/分页，或一次扫描写出所有月份",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "合成 2 万行 / 28 个月压测",
+        "result": "list_archive_months 0.76s，28 个月全导出累计 77.6s"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "",
+      "fix_note": "保留现状：低优先，不引入破坏性策略",
+      "locked_digest": "7849cdd8a6016e92"
+    },
+    {
+      "id": "AH-1116-16",
+      "title": "脱敏计数重复累加，1 处密钥被记成 3 处",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/system_logs.py",
+      "line": "95-133",
+      "trigger": "一次含 arguments={\"api_key\": ...} 的工具调用",
+      "impact": "UI 显示「已脱敏（3 处）」，纯计数失真；密钥本身已正确脱敏，无安全影响",
+      "fix_hint": "去重计数来源",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "跑一次含 api_key 的工具调用",
+        "result": "redaction_info = {'count': 3, ...}"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "",
+      "fix_note": "保留现状：不影响脱敏本身",
+      "locked_digest": "9680a0965d50a31b"
+    },
+    {
+      "id": "AH-1116-17",
+      "title": "verify_bundle 只校验 manifest 登记的成员，额外成员照写进数据目录",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "106-120",
+      "trigger": "包内塞一个 manifest 没登记的文件",
+      "impact": "照样「校验通过」并落地，「完整性校验通过」这句话名不副实",
+      "fix_hint": "拒绝未登记成员",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "塞 TOTALLY_UNVERIFIED.txt",
+        "result": "校验通过并落地"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "",
+      "fix_note": "保留现状：低优先",
+      "locked_digest": "ded6d127767127e3"
+    },
+    {
+      "id": "AH-1116-18",
+      "title": "备份包内含明文 API Key（settings.json）",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/backup_service.py",
+      "line": "44-52",
+      "trigger": "打包 EXTRA_FILES 含 settings.json，而 config.py 明文存各类 key",
+      "impact": "API Key 明文进 zip 并上传 NAS；REMOTE_DIR 改到 vault 外后又多一个新位置",
+      "fix_hint": "打包前脱敏 settings.json，或明确写入加密备份",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "检查包内成员与 settings.json 内容",
+        "result": "包内确有 files/settings.json，含明文 key"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "",
+      "fix_note": "既有行为（EXTRA_FILES 未变），非本轮引入；另 REMOTE_DIR 注释已更正",
+      "locked_digest": "f83a93354916f2d3"
+    },
+    {
+      "id": "AH-1116-19",
+      "title": "_is_proxy_reachable 只检测回环代理，远程代理不可达仍会照用",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/antigravity_cli.py",
+      "line": "115",
+      "trigger": "AION_AGY_PROXY 指向不可达的远程主机",
+      "impact": "仍然带着坏代理去连，问题依旧",
+      "fix_hint": "扩展到远程地址（但要避免每次调用都等超时）",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "读 _is_proxy_reachable",
+        "result": "非回环 host 直接 return True"
+      },
+      "found_by": "reviewer-mavis-20261115",
+      "commit": "",
+      "fix_note": "保留现状：本地回环探活场景已覆盖",
+      "locked_digest": "af04a90d87192e86"
+    },
+    {
+      "id": "AH-1116-20",
+      "title": "cli_file_storage 默认关闭已在本机生效（静默回退）",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/capabilities.py",
+      "line": "154-161",
+      "trigger": "settings.json 的 ai_prompt_capabilities 里没有 cli_file_storage 键 -> 取 default_enabled=False",
+      "impact": "Codex 的「把文件保存到 uploads 目录」提示不再进上下文；依赖 Codex 自己写文件/存图的流程静默降级",
+      "fix_hint": "确认是否为预期",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "读 settings.json 的 ai_prompt_capabilities",
+        "result": "确认该键缺失，走新的 default_enabled=False"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "保留现状：提交明写的意图",
+      "locked_digest": "0b3797ebfb323535"
+    },
+    {
+      "id": "AH-1116-21",
+      "title": "model_reasoning_summary override 夹带进 Codex 详略度提交",
+      "severity": "low",
+      "status": "wontfix",
+      "file": "aion-chat/ai_providers.py",
+      "line": "1744",
+      "trigger": "9269949 新增 model_reasoning_summary override，取值来自 SETTINGS['codex_reasoning_summary']",
+      "impact": "超出「详略度」范围；取值集合合法（auto/concise/detailed/none），风险低，但没有测试断言命令行里出现该 override",
+      "fix_hint": "补一条断言，或拆到独立提交",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "读 _build_codex_chat_command 与 _codex_reasoning_summary 取值集合",
+        "result": "取值合法，风险低"
+      },
+      "found_by": "reviewer-mavis-20261116",
+      "commit": "",
+      "fix_note": "保留现状：低风险特性",
+      "locked_digest": "fa49b8eab1d3ec9f"
+    }
+  ],
+  "_locked_snapshot": {
+    "AH-1115-01": {
+      "title": "私聊工具二次回复在 CLI 路线丢掉用户原话与历史",
+      "severity": "high",
+      "file": "aion-chat/routes/chat.py",
+      "line": "3917",
+      "trigger": "模型自发 [WEATHER:]/[WEB_SEARCH:]/[POI_SEARCH:]/[查看动态:n] 触发二次回复，且私聊模型走 codex_cli / gemini_cli / antigravity_cli",
+      "impact": "历史行被误标 _ctx=CTX_TRANSCRIPT，被 _build_cli_prompt 当成读法说明吞掉，模型看不到用户问了什么（实测最终 prompt 仅 74 字符，对照组 250）",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "历史行去掉 _ctx，只留 role/content + _timeline_sender；读法说明只留 render_transcript_note() 那一条"
+    },
+    "AH-1115-02": {
+      "title": "恢复流程先替换 chat.db 再删归档库，占锁时崩在半途；分片不全时静默丢月",
+      "severity": "high",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "233-243",
+      "trigger": "目标 system_logs_archive.db 被运行中的服务占用（Windows SQLite 不带 FILE_SHARE_DELETE），或包旁 log-archive/ 分片不完整",
+      "impact": "PermissionError 未捕获，chat.db 已被覆盖而归档没合并；分片不全时归档从 N 个月静默截断，返回码 0 无警告",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "恢复入口前置锁检测；取消无条件 unlink，改幂等合并 + 覆盖度告警"
+    },
+    "AH-1115-03": {
+      "title": "长期日志归档的读取/导出/清空端点没有本机访问限制",
+      "severity": "medium",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1517-1635",
+      "trigger": "家庭 Wi-Fi 上任意设备访问 http://192.168.3.39:8080/api/system-logs/archive/export",
+      "impact": "可下载全部历史 prompt（含人设、召回记忆、用户原话）、模型输出、推理过程；DELETE 可整库清空",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "按 AGENTS.md 复用 Depends(require_local_request)"
+    },
+    "AH-1115-04": {
+      "title": "脱敏只覆盖凭证，手机号/身份证/本机用户路径原样进长期归档库",
+      "severity": "medium",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "42-80",
+      "trigger": "日志正文含手机号、身份证或 C:\\Users\\<用户名> 形式的路径",
+      "impact": "长期归档永久保留 PII 与本机路径；叠加 AH-1115-03 即为局域网可导出的 PII",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "补手机号/身份证/用户目录三类规则"
+    },
+    "AH-1115-05": {
+      "title": "「清空长期档案」连带删掉尚未落盘的 Outbox，造成永久丢日志",
+      "severity": "medium",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1485",
+      "trigger": "后台 worker 滞后或停摆时用户点「清空档案」",
+      "impact": "实测 300 条里 200 条既没归档也没缓存，永久消失",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "清空前检查 Outbox 是否有未消费任务；有则拒绝；删除时只清 snapshot_max_id 之前的行"
+    },
+    "AH-1115-06": {
+      "title": "Codex 会话隔离键恒为 companion_chat，私聊切会话与后台任务互相顶掉",
+      "severity": "medium",
+      "file": "aion-chat/ai_providers.py",
+      "line": "2000-2014",
+      "trigger": "私聊 meta 用的是 _conv_id 而函数读 conv_id；后台 BACKGROUND_CLI_META 没有任何 scope 字段",
+      "impact": "私聊切会话顶掉上一个 Codex 线程（增量续写失效）；后台任务与前台私聊抢同一 worker，前台被整轮阻塞",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "兼容多套键名；后台加独立 source"
+    },
+    "AH-1115-07": {
+      "title": "上下文缓存的滑动窗口锚点全局共享，跨会话短消息导致窗口误跳丢消息",
+      "severity": "medium",
+      "file": "aion-chat/context_blocks.py",
+      "line": "321, 359-375",
+      "trigger": "会话 A 记录了锚点指纹后，另一个会话 B 含内容与 sender 完全相同的短消息",
+      "impact": "B 的窗口被带偏，前若干条消息静默丢弃、缓存前缀也失配",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "锚点按 scope_key 分桶"
+    },
+    "AH-1115-08": {
+      "title": "恢复前只检查「此刻持有文件句柄」，服务在跑但空闲时仍会放行",
+      "severity": "medium",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "138-165",
+      "trigger": "服务在运行但当前没有活跃请求——database.get_db() 是每请求新建连接，此时 chat.db 没有句柄；且 extract_bundle 用 shutil.copy2 原地覆盖（不换 inode）",
+      "impact": "在途请求的旧连接会继续往刚恢复的库里写，混合新旧时间线；锁检测放行",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "改成检测端口/进程占用，或在恢复入口硬性要求先停服务"
+    },
+    "AH-1115-09": {
+      "title": "NAS 不可达或无凭据时，长期归档一个本地分片都不落",
+      "severity": "medium",
+      "file": "aion-chat/backup_service.py",
+      "line": "867-899",
+      "trigger": "NAS 离线或凭据缺失，而 4b7ee2d 已把 system_logs_archive.db 从主备份包里移走",
+      "impact": "NAS 一次故障即同时失去本地分片与包内副本，归档库损坏后无法恢复",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "把月度分片导出提到 NAS 探测之前，无条件先落本地"
+    },
+    "AH-1115-10": {
+      "title": "分片变更检测只看 (条数, 最新时间)，同一条日志原地更新永远同步不到 NAS",
+      "severity": "medium",
+      "file": "aion-chat/backup_service.py",
+      "line": "913-922",
+      "trigger": "同一 log_id 再次写入（running -> success 补 finished_at/duration），started_at 不变",
+      "impact": "NAS 上的月度分片长期是陈旧的",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "变更指纹纳入 max_updated_at"
+    },
+    "AH-1115-11": {
+      "title": "并发升格生成两张内容相同的长期想法卡，其中一张成孤儿卡",
+      "severity": "medium",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "595-644",
+      "trigger": "digest 路径与 autonomy 闲时兜底路径同时 promote 同一条想法，中间隔着一次 embedding 网络调用",
+      "impact": "记忆库出现两张一样的 lan_thought 卡（召回侧有 3-gram 去重，影响是数据冗余而非提示词重复）",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "把抢占做成原子操作"
+    },
+    "AH-1115-12": {
+      "title": "短期想法 3 天去重只看 active/resting，done 之后同内容能再次入库并二次升格",
+      "severity": "medium",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "165-171",
+      "trigger": "一条想法被标记 done/faded/promoted 后，3 天内 autonomy 再次产出逐字相同的内容",
+      "impact": "库里出现两条同内容行，且新行可被再次升格成第二张卡",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "去重条件改回 status!='archived'"
+    },
+    "AH-1115-13": {
+      "title": "编辑长期卡时 embedding 失败会静默清空向量，卡片从此不再被召回",
+      "severity": "low",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "494-507",
+      "trigger": "编辑长期想法卡时 embedding 服务超时/无 key/返回非 200",
+      "impact": "写入 NULL 后召回 SQL 要求 embedding IS NOT NULL，该卡永久退出向量召回，但 UI 看起来一切正常",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "仅在拿到新向量时覆盖 embedding，否则保留旧向量"
+    },
+    "AH-1115-14": {
+      "title": "单条 review 抛错会中止整批重判",
+      "severity": "low",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "747-756",
+      "trigger": "promote_recent_thought 内部 create_room_note 或 DB 抛错",
+      "impact": "同批剩余条目全部不处理，last_reviewed_at 批量标记也不执行，要等下一轮兜底（>=4h）",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "循环内单条 try/except"
+    },
+    "AH-1115-15": {
+      "title": "recent_thoughts 不是注册能力，用户在能力开关里关不掉每轮注入",
+      "severity": "low",
+      "file": "aion-chat/context_builder.py",
+      "line": "297",
+      "trigger": "用户想在能力开关里关闭每轮注入近期想法",
+      "impact": "注入是强制的，只有 whisper 模式或测试里显式传 excluded_capabilities 才会跳过",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "注册成能力项"
+    },
+    "AH-1115-16": {
+      "title": "新写接口 POST /api/rooms/aion/thought-cards 未做本机限制，写入目标会进向量召回",
+      "severity": "low",
+      "file": "aion-chat/routes/rooms.py",
+      "line": "342-394",
+      "trigger": "局域网内可访问 8080 的客户端直接调用",
+      "impact": "可写入用户记忆库，卡片随后被向量召回进模型上下文（提示注入面）",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "挂 require_local_request"
+    },
+    "AH-1115-17": {
+      "title": "AGY 每轮都拉 agy models 目录，失败无冷却则每轮阻塞最多 30s",
+      "severity": "medium",
+      "file": "aion-chat/ai_providers.py",
+      "line": "1562-1570",
+      "trigger": "模型没有 effort 后缀（AGY 常态）且目录拉取失败/超时（代理不可达、未登录）",
+      "impact": "每轮聊天先等一次目录子进程，失败时最多 30s，且并发轮次串行在 _catalog_lock 上",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "失败加冷却窗口"
+    },
+    "AH-1115-18": {
+      "title": "会话池淘汰按 last_used_at，可能挑中正在跑的 worker 直接 close 掉",
+      "severity": "low",
+      "file": "aion-chat/codex_app_server.py",
+      "line": "544-551",
+      "trigger": "池满时按 last_used_at（只在轮次完成后更新）挑最旧的淘汰",
+      "impact": "正在跑的那一轮被打断，回复失败",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "淘汰只挑空闲 worker"
+    },
+    "AH-1116-01": {
+      "title": "'promoting' 中间态没有超时回收，抢占后崩溃的想法永久消失且用户清不掉",
+      "severity": "medium",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "626",
+      "trigger": "抢占 UPDATE 已提交后、create_long_term_thought_card 之前进程被 kill（服务重启/异常退出）；窗口内含一次 embedding 网络调用",
+      "impact": "该行活跃列表看不见、兜底重判不捡、手动归档返回 False、同内容被 3 天去重挡住、也升不了格 → 一条想法永久消失且无任何自愈路径（全仓 grep promoting 只有写/回滚 4 处）。原 bug 只是多两张卡（可见冗余），现在是静默蒸发（不可见丢失），严格更差",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "加租约回收：UPDATE recent_thoughts SET status='active' WHERE status='promoting' AND updated_at < now-300，放进 list_active_recent_thoughts 即可；同时 archive_recent_thought 的 WHERE 加上 'promoting'"
+    },
+    "AH-1116-02": {
+      "title": "会话池容量 3 与 per-conv scope_key 组合，>3 个私聊会话时切会话仍丢增量续写",
+      "severity": "medium",
+      "file": "aion-chat/codex_app_server.py",
+      "line": "594",
+      "trigger": "用户开 >=4 个私聊会话（每会话一个 conv_id -> 一个 session_key）",
+      "impact": "实测跑 conv1..conv4 后池内 keys=['conv2','conv3','conv4']，conv1 被淘汰、整个 Codex app-server 进程被 close。原 AH-1115-06 的用户可见症状在 >3 会话时依然存在，且进程换得比修复前更频繁",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "max_workers 提到 8-12（或按 settings 可配），或改 TTL 回收而非硬上限淘汰"
+    },
+    "AH-1116-03": {
+      "title": "恢复流程的「缺失分片警告」是死代码，键名写错永不触发",
+      "severity": "medium",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "370",
+      "trigger": "manifest 实际键名是 archived_logs，代码读的是 .get('archive') -> 永远 None",
+      "impact": "AH-1115-02 的「静默丢月」检测仍然失效：实测 manifest 记 archived_logs=99、恢复后只有 2 条，**没有告警**",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "改成 .get('archived_logs')，一行"
+    },
+    "AH-1116-04": {
+      "title": "runtime 失配且旧 worker 仍忙时，旧 worker 被覆盖出池且永不 close（Codex 子进程泄漏）",
+      "severity": "medium",
+      "file": "aion-chat/codex_app_server.py",
+      "line": "545-552",
+      "trigger": "同一 session_key 换模型/换 verbosity（command 含 model -> runtime 失配），且旧 turn 未完全收尾",
+      "impact": "实测忙时失配后 pool._workers[session_key] 已指向新 worker，旧 worker 不在池中且 close() 未被调用 -> 旧 Codex 子进程无人回收，close_all() 也扫不到。附带：等 worker._get_lock() 无超时，且发生在 _codex_semaphore() 内部，会占住 Codex 并发槽位",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "失配分支给旧 worker 留引用、空闲后 close；等待改成带超时的 wait_for；不要在未确认空闲时直接覆盖 _workers[session_key]"
+    },
+    "AH-1116-05": {
+      "title": "私聊记忆搜索二次回复漏传 whisper_mode / include_kitchen",
+      "severity": "medium",
+      "file": "aion-chat/routes/chat.py",
+      "line": "3784-3786",
+      "trigger": "耳语模式下模型自发 [MEMORY_SEARCH:...]（send_message / edit_resend / regenerate 三条路都会走到 perform_private_memory_search）",
+      "impact": "耳语模式仍会额外注入「近期想法」；能力块与正常一轮不一致。修复说明文档写「已修」属夸大——只修了 4 个工具函数，第 5 条私聊二次回复路径漏了",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "给 perform_private_memory_search 加 whisper_mode / profile_query / include_kitchen 参数并在 _start_private_memory_search_if_requested 透传"
+    },
+    "AH-1116-06": {
+      "title": "_timeline_sender 三套取值并存，主私聊与私聊二次回复指纹对不上",
+      "severity": "low",
+      "file": "aion-chat/routes/chat.py",
+      "line": "3708",
+      "trigger": "主私聊用 'assistant'（context_builder.py:1141），聊天室与私聊二次回复用 'aion'/'connor'（routes/chatroom.py:742、routes/chat.py:3708）",
+      "impact": "指纹把 sender 拼进去，主私聊与二次回复共用同一 scope key -> 同一条消息指纹不同 -> Codex 增量续写在私聊工具二次回复场景永远不命中，每轮重发全量上下文。不是回归，只是没吃到 45fa282 的收益",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "统一取值（需另提改动）"
+    },
+    "AH-1116-07": {
+      "title": "会话隔离键的优先级是「旧键优先」，与私有化方向相反",
+      "severity": "low",
+      "file": "aion-chat/ai_providers.py",
+      "line": "2003, 2006, 2017",
+      "trigger": "conv_id 优先于 _conv_id；裸 room_id 优先于 _room_log；source 优先于 _source",
+      "impact": "生产 meta 目前只带新键名，暂无实际冲突；将来某处同时带新旧键名会取到旧的 -> 跨会话串号",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "改为新键名优先，并补一条「两键同时存在取新键」的断言"
+    },
+    "AH-1116-08": {
+      "title": "digest 双 JSON 仍是顺序不对称：模型吐两个对象时 thought_reviews 必丢",
+      "severity": "low",
+      "file": "aion-chat/memory.py",
+      "line": "1225-1232",
+      "trigger": "模型先输出 digest JSON 再输出一个独立的 review JSON 对象（顺序与 prompt 期望相反）",
+      "impact": "解析结果只剩 memories/discard_summary -> thought_reviews 丢失 -> 重判静默不生效（AH-1115-11 那轮的第 5 节场景只修了「digest 不被 review 打崩」的一半）",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "predicate 命中后若结果里没有 thought_reviews，再扫一遍 raw 找含该字段的对象并合并进同一 dict"
+    },
+    "AH-1116-09": {
+      "title": "embedding_stale / embedding_ready 是死字段，没人消费，「旧向量配新正文」无提示",
+      "severity": "low",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "538-539",
+      "trigger": "正文改了但向量服务挂 -> 保留旧向量",
+      "impact": "库里留下对应旧正文的旧向量 -> 召回时内容与向量不匹配（可能误召回/漏召回）；static/rooms.js:1073-1074 只 showToast 不读 embedding 字段，用户与运维都看不到提示",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "让 UI 读 embedding_stale 并提示；或在正文变更且向量失败时把 embedding 置 NULL 走重建索引流程"
+    },
+    "AH-1116-10": {
+      "title": "卡已建成、状态回写失败时留下孤儿卡，且想法被回滚成可再升格",
+      "severity": "low",
+      "file": "aion-chat/recent_thoughts.py",
+      "line": "661-690",
+      "trigger": "create_long_term_thought_card 成功（卡已 commit）后，紧接着的 UPDATE status='promoted' 写失败（DB 忙/锁/磁盘）",
+      "impact": "卡数 0->1 但想法回滚成 active -> 下一轮会再建一张内容相同的卡（与 AH-1115-11 同型），第一张成孤儿卡",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "回滚时按 source_conv='autonomy:thought_promote:<id>' 反查并删除刚建的卡；或把建卡与回写状态放进同一事务"
+    },
+    "AH-1116-11": {
+      "title": "AGY 冷却期间返回可能已失效的旧 slug 集合，会丢掉 effort 维度打到死 slug",
+      "severity": "low",
+      "file": "aion-chat/antigravity_cli.py",
+      "line": "186",
+      "trigger": "find_binary() 找不到二进制时现在返回 list(_catalog)（旧副本）而不是 []",
+      "impact": "上游 _resolve_antigravity_cli_target 拿到这份 slug 集合后把 effort 映射到旧 slug 并丢掉 effort 维度（exact, None），比原来回落成「不映射」更容易打到死 slug",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "二进制缺失时返回空集合，让上层走不映射的保守路径"
+    },
+    "AH-1116-12": {
+      "title": "两条新断言判别力不足：一条恒真、一条没覆盖原 bug 形态",
+      "severity": "low",
+      "file": "aion-chat/test_prompt_optimizations.py",
+      "line": "185（另见 test_context_blocks.py:680）",
+      "trigger": "历史行被任何机制从最终 prompt 剔除但 _timeline_sender 与读法说明仍在",
+      "impact": "assertIn('上次我们去吃那家拉面叫啥来着', cli_prompt) 恒真（最终指令块回显了 original_question），三种情形都通过；test_context_blocks 那条跑在旧代码上只报 TypeError（旧函数无 scope_key 形参），不足以证明能抓原 bug",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "断言带前缀的原文（'历史消息 - 小F：...'）；并补一条直接断言「B 会话含与 A 相同的短消息时 B 的窗口长度不被改变」"
+    },
+    "AH-1116-13": {
+      "title": "归档端点全部要求回环，手机走局域网打开系统日志会 403，文档与 UI 都没提示",
+      "severity": "medium",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1810",
+      "trigger": "Android App / 手机浏览器通过 192.168.3.39 或 Tailscale 访问聊天页的系统日志 → 长期档案标签",
+      "impact": "7 个归档端点全部 403，UI 只显示报错，用户不知道「长期档案只能在本机浏览器看」",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "在长期档案标签上提示「只能在本机浏览器查看」，或把只读列表/详情放开、写操作与导出保持本机限制"
+    },
+    "AH-1116-14": {
+      "title": "归档搜索只查索引列，UI 承诺的「搜索错误/工具/内容」搜不到",
+      "severity": "low",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "1054-1061",
+      "trigger": "用错误文本、工具名、正文内容做搜索",
+      "impact": "搜不到，只能按 id/model/room_id 等索引列搜",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "把 error/tool/output 摘要纳入搜索"
+    },
+    "AH-1116-15": {
+      "title": "月度分片导出是 O(月份数 × 全表扫描)，峰值内存随归档库线性上涨",
+      "severity": "low",
+      "file": "aion-chat/system_logs_archive.py",
+      "line": "export_month_archive_bundle",
+      "trigger": "归档库有 28 个月、2 万行、93.6 MB",
+      "impact": "全导出累计 77.6s，每次都把整表（含 payload）物化进 Python 内存",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "SQL 侧按 started_at 区间分组/分页，或一次扫描写出所有月份"
+    },
+    "AH-1116-16": {
+      "title": "脱敏计数重复累加，1 处密钥被记成 3 处",
+      "severity": "low",
+      "file": "aion-chat/system_logs.py",
+      "line": "95-133",
+      "trigger": "一次含 arguments={\"api_key\": ...} 的工具调用",
+      "impact": "UI 显示「已脱敏（3 处）」，纯计数失真；密钥本身已正确脱敏，无安全影响",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "去重计数来源"
+    },
+    "AH-1116-17": {
+      "title": "verify_bundle 只校验 manifest 登记的成员，额外成员照写进数据目录",
+      "severity": "low",
+      "file": "aion-chat/scripts/restore_backup.py",
+      "line": "106-120",
+      "trigger": "包内塞一个 manifest 没登记的文件",
+      "impact": "照样「校验通过」并落地，「完整性校验通过」这句话名不副实",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "拒绝未登记成员"
+    },
+    "AH-1116-18": {
+      "title": "备份包内含明文 API Key（settings.json）",
+      "severity": "low",
+      "file": "aion-chat/backup_service.py",
+      "line": "44-52",
+      "trigger": "打包 EXTRA_FILES 含 settings.json，而 config.py 明文存各类 key",
+      "impact": "API Key 明文进 zip 并上传 NAS；REMOTE_DIR 改到 vault 外后又多一个新位置",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "打包前脱敏 settings.json，或明确写入加密备份"
+    },
+    "AH-1116-19": {
+      "title": "_is_proxy_reachable 只检测回环代理，远程代理不可达仍会照用",
+      "severity": "low",
+      "file": "aion-chat/antigravity_cli.py",
+      "line": "115",
+      "trigger": "AION_AGY_PROXY 指向不可达的远程主机",
+      "impact": "仍然带着坏代理去连，问题依旧",
+      "found_by": "reviewer-mavis-20261115",
+      "fix_hint": "扩展到远程地址（但要避免每次调用都等超时）"
+    },
+    "AH-1116-20": {
+      "title": "cli_file_storage 默认关闭已在本机生效（静默回退）",
+      "severity": "low",
+      "file": "aion-chat/capabilities.py",
+      "line": "154-161",
+      "trigger": "settings.json 的 ai_prompt_capabilities 里没有 cli_file_storage 键 -> 取 default_enabled=False",
+      "impact": "Codex 的「把文件保存到 uploads 目录」提示不再进上下文；依赖 Codex 自己写文件/存图的流程静默降级",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "确认是否为预期"
+    },
+    "AH-1116-21": {
+      "title": "model_reasoning_summary override 夹带进 Codex 详略度提交",
+      "severity": "low",
+      "file": "aion-chat/ai_providers.py",
+      "line": "1744",
+      "trigger": "9269949 新增 model_reasoning_summary override，取值来自 SETTINGS['codex_reasoning_summary']",
+      "impact": "超出「详略度」范围；取值集合合法（auto/concise/detailed/none），风险低，但没有测试断言命令行里出现该 override",
+      "found_by": "reviewer-mavis-20261116",
+      "fix_hint": "补一条断言，或拆到独立提交"
+    }
+  }
+}

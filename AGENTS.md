@@ -135,6 +135,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
   放指令区会隔着状态与资料两整块内容（实测 CLI prompt 里相隔 2005 字符），模型很难把说明和记录对上。
   说明里也必须写明「历史消息里包含你自己之前说过的内容」——历史消息统一渲染成 user 角色
   （`context_builder.py` 的 `render_merged_timeline`），只靠说话人区分 AI 自己和用户。
+- **【铁律】`CTX_TRANSCRIPT` 只能给「唯一一条读法说明」用**：具体的历史对话消息**绝对不要**设
+  `_ctx: CTX_TRANSCRIPT`，只能用 `_timeline_sender` 标记说话人。
+  踩过两次，都是同一个坑：
+  1. `routes/chat.py` 的私聊工具二次回复曾给**每条**历史行打 `_ctx=CTX_TRANSCRIPT`，
+     而 `ai_providers.py::_build_cli_prompt()` 把**任何** `CTX_TRANSCRIPT` 消息当成读法说明赋给
+     `transcript_note`（后写覆盖先写，只剩最后一条）且**不放进对话段** → 私聊在
+     `codex_cli` / `gemini_cli` / `antigravity_cli` 三条 CLI 线路上**丢掉用户原话和整段历史**
+     （实测最终 prompt 只剩 74 字符，聊天室对照组 250）。
+  2. 读法说明本身只有一条，多给几条同样只留一条——**多打标记不会更保险，只会丢历史**。
+  → 新增历史消息时：说话人放 `_timeline_sender`，`_ctx` 一律不放。
+- **`_timeline_sender` 取值现状（2026-11-16 实测，三套并存，暂不改业务代码）**：
+  - **真人一律写 `"user"`**；
+  - AI 侧目前是：历史主私聊 `"assistant"`（`context_builder.py` 的 `render_merged_timeline`）、
+    聊天室与私聊二次回复 `"aion"` / `"connor"`（`routes/chatroom.py`、`routes/chat.py`）；
+  - **读取方统一用 `== "user"` 判断是不是真人**，不要硬编码只认 `"assistant"` 或 `"aion"`；
+  - 现状的已知代价：`context_blocks.timeline_turn_fingerprint()` 把 sender 拼进指纹，
+    主私聊与私聊二次回复对**同一条消息**算出不同指纹 → Codex 增量续写
+    （`ai_providers._find_codex_thread_overlap`）在私聊工具二次回复场景永远对不上，
+    每轮重发全量上下文。这是已知代价、不是回归，真要统一取值再单独提一次改动。
 - **发往供应商前先剥内部元数据**：娱乐室直连 OpenAI 兼容接口，不经过 `build_multimodal_messages` 重建，
   需要自己用 `routes/playground._sanitize_messages()` 过滤 `_ctx` / `_timeline_sender` 这类内部键。
 - **两条线路的技术路线不同（主私聊 vs 聊天室）**，改任一侧前先确认自己在改哪条：
@@ -299,6 +318,77 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
   出现 `FAILED_PRECONDITION: User location is not supported` 时，原因是推理请求直连了国内 IP，
   要在 Clash Verge 打开 TUN（虚拟网卡模式，需服务模式），而不是继续加环境变量。
 - `requirements.txt`：edge-tts 升到 7.3.1。
+## Review 协作协议（2026-11-16 立）
+
+多个 Agent（人 + 模型）之间互相 Review 时，走「**一份台账 + 固定分工 + 固定 brief 模板**」，
+不要靠两份 Markdown 互相对齐章节号——2026-11-15 那轮就是这么干的，结果 6 处"已修"与实际不符。
+
+### 文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `reviews/<date>-<scope>.issues.json` | **唯一台账**。所有 issue 只在这里登记，双方一律引用 `AH-YYYYMMDD-NN` |
+| `reviews/BRIEF-TEMPLATE.md` | 派子代理 / 派另一个 Agent 的 brief 模板 + 交接说明模板 |
+| `scripts/review_ledger.py` | 台账工具：`list` / `todo` / `seal` / `check` / `stats` |
+
+台账用 **JSON**（venv 里没有 PyYAML，别引新依赖）；`scripts/review_ledger.py` 只用标准库。
+
+### 三方分工（越界即无效）
+
+| 角色 | 只做 | 绝不做 |
+| --- | --- | --- |
+| **Review 方** | 登记 issue、独立复现、定严重度、写 evidence | 改业务代码 |
+| **修复方** | 按 issue 改代码、把 `status` 推到 `fixed`、填 `commit` | 改 `severity` / `trigger` / `impact` / `found_by`；顺手重构 |
+| **裁决方（用户）** | 处理 `needs-human`：取舍、是否接受回退 | — |
+
+- **修复方只允许改 `status` / `commit` / `fix_note`**。要改描述字段 = "我不认这条"，走 `needs-human` 交裁决。
+  这条专门防"把问题描述改到看起来像已修"。
+- **禁止用"上一轮第 X 节第 Y 条"互相引用**，一律用 issue ID。
+
+### status 状态机
+
+`open` → `fixing` → `fixed` → `verified`；旁路 `wontfix`（明确不改，记原因）、`needs-human`（要人裁决）。
+
+### 什么叫"验证通过"（`evidence.verification`）
+
+| 值 | 含义 | 可信度 |
+| --- | --- | --- |
+| `static-only` | 只读了代码 | 低，**不能算修好** |
+| `reproduced` | 独立复现了原 bug 场景，确认已消失 | 中 |
+| `mutation-tested` | **旧代码上新测试必失败 + 新代码上必过** | 高 |
+
+只有 `mutation-tested` 才建议标 `verified`。`review_ledger.py seal` 会把描述字段摘要锁进 `locked_digest`，
+之后 `check` 发现描述字段被改会直接报"越权修改"并指出被改的是哪个字段。
+**Review 方把台账交出去之前，先 `seal` 全部 issue**（不是只 seal 已关闭的）——
+否则修复方先把 `status` 从 `open` 改成 `fixed`、再顺手把描述改软，就能绕过检测。
+
+### 取码与隔离纪律（派活时必须写进 brief，不能靠记忆）
+
+- **取码方式随场景变**：改动**已提交** → `git show <hash>:<path>`（主工作区有并行会话在写时，
+  工作区内容 ≠ 提交内容，用工作区文件代表提交内容会让整轮结论作废）；
+  改动**在工作区** → 直接读工作区文件 + `git diff`。
+- **数据隔离**：脚本开头设 `AIONSHOME_DATA_DIR` 指向临时目录（**必须在 import `config` 之前**），
+  并**断言隔离生效后再继续**；禁止碰 `aion-chat/data/`。
+  （2026-11-16 复核时，一个脚本把补丁打在了业务模块上、实际不生效，1 条测试行写进了真实 `chat.db`；
+  已清理干净。补丁要打在 `database.DB_PATH` 或用 `AIONSHOME_DATA_DIR`，不要打在业务模块上。）
+- **测试只跑增量**：`scripts\run-tests.ps1 -Name test_xxx`；既有失败用 baseline 对比判定归属。
+- **只读**：禁止改文件、禁止 `git add` / `commit` / `checkout` / `reset`；收尾自证 `git diff` 为空。
+- **禁止 `git add -A`**（见上文「主工作区会被并行会话写入」）。
+
+### 高危结论必须由 Review 方亲自复现
+
+子代理的结论**不必全复核**，但 `severity: high` 的每一条、以及被标成"已修"的每一条，
+Review 方都要**自己再跑一遍**——子代理也会报错（2026-11-15 那轮我自己就误报了一条
+`[MEMORY:]` 前缀误判，是另一方核实后才纠正的）。
+
+### 交接说明要短
+
+修复方完成后**不写长篇说明文档**，改为：台账里 `status` → `fixed` + 填 `commit`，
+再给一页短摘要：**改了哪些 issue（列 ID）、哪些明确不改及原因、哪些必须真机确认**。
+复核方拿「台账 + 摘要 + diff」就能开工，不必重读上一轮原始报告。
+
+---
+
 ## Git 提交、推送与回滚
 
 - **一个独立功能或修复就提交一次**：完成单个功能/修复并跑过相关增量测试后及时提交，不要把多个无关功能攒成一大包。
