@@ -936,5 +936,222 @@ class AntigravityToolNarrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('工具调用痕迹', str(caught.exception))
 
 
+class _MultiTurnAgyStdin:
+    def __init__(self, process):
+        self.process = process
+        self.closed = False
+
+    def write(self, raw):
+        payload = json.loads(raw.decode('utf-8'))
+        self.process.sent_prompts.append(payload['message']['content'])
+        tnum = len(self.process.sent_prompts)
+        if tnum == 1:
+            self._emit({'event': 'init', 'init': {'agent': agy.AGENT_NAME, 'model': 'gemini-4-argon', 'conversation_id': 'cid_1'}})
+        if self.process.fail_on_turn == tnum:
+            self._emit({'event': 'result', 'result': {'status': 'ERROR', 'error': 'upstream reset'}})
+            return
+        reply = f'第{tnum}轮回复'
+        self._emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': reply}})
+        # Mimic real AGY CLI: Turn 2+ omits `init` and reports cumulative uncached + cached tokens.
+        cum_uncached = 1000 if tnum == 1 else 1000 + (tnum - 1) * 200
+        cum_cached = 0 if tnum == 1 else (tnum - 1) * 800
+        cum_out = tnum * 10
+        self._emit({'event': 'result', 'result': {
+            'status': 'SUCCESS',
+            'response': reply,
+            'conversation_id': 'cid_1',
+            'usage': {
+                'input_tokens': cum_uncached,
+                'output_tokens': cum_out,
+                'thinking_tokens': 0,
+                'cache_read_tokens': cum_cached,
+                'total_tokens': cum_uncached + cum_out,
+            },
+        }})
+
+    def _emit(self, event):
+        self.process.stdout.feed_data((json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8'))
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+
+class _MultiTurnAgyProcess:
+    def __init__(self, *, fail_on_turn=None):
+        self.sent_prompts = []
+        self.fail_on_turn = fail_on_turn
+        self.stdin = _MultiTurnAgyStdin(self)
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_eof()
+        self.returncode = None
+        self.pid = None
+
+    def kill(self):
+        self.returncode = -9
+        self.stdout.feed_eof()
+
+    async def wait(self):
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+class AntigravityPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.permission_patch = patch.object(agy, 'require_chat_permissions', create=True)
+        self.permission_patch.start()
+        self.addCleanup(self.permission_patch.stop)
+
+    async def asyncTearDown(self):
+        await agy.close_antigravity_sessions()
+
+    async def test_persistent_worker_reuses_process_and_computes_delta_usage(self):
+        spawned = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            spawned.append(proc)
+            return proc
+
+        def make_resolver(prompt_text, reuse_if_active):
+            def resolve(active):
+                if active and reuse_if_active:
+                    return prompt_text, [], True, {'turn_count': int(active['turn_count']) + 1}
+                return prompt_text, [], False, {'turn_count': 1}
+            return resolve
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn
+        ):
+            t1 = [e async for e in agy.stream_chat(
+                'agy.exe', 'full-1', 'gemini-4-argon', Path(directory),
+                session_key='agy:room_1:connor', resolve_turn=make_resolver('full-1', False),
+            )]
+            t2 = [e async for e in agy.stream_chat(
+                'agy.exe', 'full-2', 'gemini-4-argon', Path(directory),
+                session_key='agy:room_1:connor', resolve_turn=make_resolver('delta-2', True),
+            )]
+
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0].sent_prompts, ['full-1', 'delta-2'])
+        self.assertIn('第1轮回复', ''.join(e['text'] for e in t1 if e['kind'] == 'text'))
+        self.assertIn('第2轮回复', ''.join(e['text'] for e in t2 if e['kind'] == 'text'))
+        u1 = t1[-1]['usage']
+        u2 = t2[-1]['usage']
+        self.assertEqual(u1['input_tokens'], 1000)
+        self.assertEqual(u1['cache_read_tokens'], 0)
+        self.assertEqual(u2['input_tokens'], 1000)   # 200 uncached + 800 cached
+        self.assertEqual(u2['cache_read_tokens'], 800)
+        self.assertEqual(u2['output_tokens'], 10)
+        self.assertEqual(u2['total_tokens'], 1010)
+
+    async def test_changed_model_or_failed_turn_replaces_worker_cleanly(self):
+        spawned = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess(fail_on_turn=1 if len(spawned) == 1 else None)
+            spawned.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn
+        ):
+            _ = [e async for e in agy.stream_chat(
+                'agy.exe', 'p1', 'gemini-4-argon', Path(directory), session_key='agy:room_cfg',
+            )]
+            with self.assertRaises(agy.AntigravityError):
+                _ = [e async for e in agy.stream_chat(
+                    'agy.exe', 'p2', 'claude-opus-5-5', Path(directory), session_key='agy:room_cfg',
+                )]
+            self.assertEqual(spawned[0].returncode, -9)
+            self.assertEqual(spawned[1].returncode, -9)
+            recovered = [e async for e in agy.stream_chat(
+                'agy.exe', 'p3', 'claude-opus-5-5', Path(directory), session_key='agy:room_cfg',
+            )]
+        self.assertEqual(len(spawned), 3)
+        self.assertIn('第1轮回复', ''.join(e['text'] for e in recovered if e['kind'] == 'text'))
+
+    async def test_call_antigravity_cli_honors_agy_session_cache_switch_and_reuses_chat(self):
+        import ai_providers
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        def build_msgs(conv, mem='记忆1', state='时间: 19:30'):
+            raw = [
+                context_message(CTX_PERSONA, '你是 Lumi'),
+                context_message(CTX_RUNTIME, state),
+                context_message(CTX_MEMORY, mem),
+                context_message(CTX_TRANSCRIPT, '[历史记录说明] 读法'),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        c1 = [
+            {'role': 'user', 'content': '历史消息 - 知：hi\n<meta>发送时间：19:30</meta>', '_timeline_sender': 'user'},
+            {'role': 'user', 'content': '历史消息 - Lumi：在呀\n<meta>发送时间：19:31</meta>', '_timeline_sender': 'connor'},
+            {'role': 'user', 'content': '当前用户消息 - 知：今天开心吗\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'user'},
+        ]
+        m1 = build_msgs(c1)
+
+        with patch('capabilities.is_capability_enabled', return_value=False):
+            self.assertIsNone(ai_providers._build_agy_session_resolver(
+                m1, full_prompt='P1', model='gemini-4-argon', effort='low', agent=agy.AGENT_NAME,
+            ))
+
+        spawned = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            spawned.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy, 'CHAT_WORKSPACE', Path(directory)
+        ), patch.object(
+            ai_providers, '_find_antigravity_binary', return_value='agy.exe'
+        ), patch.object(
+            ai_providers, 'get_cli_version', AsyncMock(return_value='1.5.9')
+        ), patch.object(
+            agy, 'discover_models', AsyncMock(return_value=[])
+        ), patch(
+            'capabilities.is_capability_enabled', return_value=True
+        ), patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn
+        ):
+            meta1 = {'_room_log': {'room_id': 'cr_lumi', 'actor': 'connor'}}
+            out1 = ''.join([
+                c async for c in ai_providers.call_antigravity_cli(m1, 'gemini-4-argon', meta1, effort='low')
+                if isinstance(c, str) and not c.startswith(ai_providers.CLI_STATUS_PREFIX)
+            ])
+            self.assertEqual(out1, '第1轮回复')
+
+            c2 = [
+                *c1[:2],
+                {'role': 'user', 'content': '历史消息 - 知：今天开心吗\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'user'},
+                {'role': 'user', 'content': '历史消息 - Lumi：第1轮回复\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'connor'},
+                {'role': 'user', 'content': '当前用户消息 - 知：那就好\n<meta>发送时间：19:33</meta>', '_timeline_sender': 'user'},
+            ]
+            m2 = build_msgs(c2, mem='记忆2', state='时间: 19:33')
+            meta2 = {'_room_log': {'room_id': 'cr_lumi', 'actor': 'connor'}}
+            out2 = ''.join([
+                c async for c in ai_providers.call_antigravity_cli(m2, 'gemini-4-argon', meta2, effort='low')
+                if isinstance(c, str) and not c.startswith(ai_providers.CLI_STATUS_PREFIX)
+            ])
+            self.assertEqual(out2, '第2轮回复')
+
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(len(spawned[0].sent_prompts), 2)
+        self.assertNotIn('[System Instruction]', spawned[0].sent_prompts[1])
+        self.assertIn('那就好', spawned[0].sent_prompts[1])
+        self.assertEqual(meta2['prompt_tokens'], 1000)
+        self.assertEqual(meta2['raw']['prompt_tokens_details']['cached_tokens'], 800)
+
+
 if __name__ == '__main__':
     unittest.main()

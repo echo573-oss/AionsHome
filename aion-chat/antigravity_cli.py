@@ -1,6 +1,8 @@
 """Official agy subprocess transport and a minimal companion profile."""
 
 import asyncio
+from collections import deque
+import contextlib
 import io
 import json
 import logging
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import AsyncIterator, Awaitable, Callable
 from urllib.parse import urlparse
 
 
@@ -33,6 +36,8 @@ _catalog_time = 0.0
 _catalog_fail_time = 0.0
 _CATALOG_TTL_SECONDS = 300.0
 _CATALOG_FAILURE_COOLDOWN_SECONDS = 60.0
+_DEFAULT_SESSION_IDLE_TTL_SECONDS = 300.0
+_SESSION_POOL_MAX_WORKERS = 3
 _ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
 # AGY 偶尔把「我先去调用工具」这类自言自语混进 agent_response 正文，实测样例：
@@ -487,7 +492,460 @@ def _stage_image(source, target):
     return target
 
 
-async def stream_chat(binary, prompt, model, workspace=CHAT_WORKSPACE, timeout='10m', *, image_paths=(), audio_paths=(), effort=None):
+async def _consume_agy_turn_events(
+    process,
+    *,
+    workspace,
+    agent: str,
+    attachment_paths: tuple | list,
+    stderr_buffer,
+    turn_state: dict,
+):
+    """Consume stream-json lines for a single AGY turn until result or EOF."""
+    raw_visible = ''      # AGY 原样吐出来的正文，用于和最终回复做一致性校验
+    visible = ''          # 摘掉工具旁白后真正给用户看的正文
+    scrubber = _ToolNarrationScrubber()
+    final = None
+
+    async for line in process.stdout:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError as exc:
+            raise AntigravityError('AGY 输出不是官方 stream-json 格式，请检查版本和登录状态') from exc
+        kind = event.get('event')
+        if kind == 'init':
+            config = event.get('init', {})
+            if config.get('agent') != agent:
+                raise AntigravityError('AGY 陪伴配置未生效，已停止本次调用')
+            turn_state['initialized'] = True
+            init_updates = {
+                "response_model": config.get("model"),
+                "model_version": config.get("model_version") or config.get("version"),
+                "environment": {"agent": config.get("agent"), "init_id": config.get("session_id") or config.get("conversation_id")},
+            }
+            clean_updates = {k: v for k, v in init_updates.items() if v}
+            turn_state['init_updates'] = clean_updates
+            if current_log_id() and clean_updates:
+                update_runtime_info(clean_updates)
+            # 1.2.16 advertises the global tool registry here, even with
+            # excludeDefaultComponents enabled; it is not the agent's toolset.
+            yield {'kind': 'activity'}
+        elif kind == 'step_update':
+            step = event.get('step_update', {})
+            if step.get('subagent_info'):
+                if current_log_id():
+                    record_tool_execution(build_tool_execution(
+                        call_id=step.get("step_id") or None,
+                        mechanism="cli_native",
+                        tool_name=step.get("tool_name") or "subagent",
+                        raw_command=step,
+                        parsed_action="blocked_subagent_tool",
+                        arguments=step.get("subagent_info"),
+                        status="error",
+                        error="AGY 陪伴模式出现原生工具调用，已停止：" + step.get('tool_name', 'unknown'),
+                    ))
+                raise AntigravityError('AGY 陪伴模式出现原生工具调用，已停止：' + step.get('tool_name', 'unknown'))
+            if step.get('step_type') == 'tool' or step.get('tool_info'):
+                info = step.get('tool_info') or {}
+                name = step.get('tool_name') or info.get('name')
+                params = info.get('parameters') or {}
+                path = params.get('AbsolutePath') or params.get('Path') or params.get('path') or params.get('file_path') or ''
+                allowed = {_resolve_agent_path(item, workspace) for item in attachment_paths}
+                authorized = bool(name in ('view_file', 'read_file') and path and _resolve_agent_path(path, workspace) in allowed)
+                if not authorized:
+                    err_msg = 'AGY 陪伴模式出现未授权的原生工具调用，已停止：' + (name or 'unknown')
+                    if current_log_id():
+                        record_tool_execution(build_tool_execution(
+                            call_id=step.get("step_id") or info.get("call_id"),
+                            mechanism="cli_native",
+                            tool_name=name or "unknown",
+                            raw_command=step,
+                            parsed_action=name or "unknown",
+                            arguments=params,
+                            status="error",
+                            error=err_msg,
+                        ))
+                    raise AntigravityError(err_msg)
+                if info.get('error'):
+                    err_msg = 'AGY 附件读取失败：' + str(info['error'].get('message', info['error']))
+                    if current_log_id():
+                        record_tool_execution(build_tool_execution(
+                            call_id=step.get("step_id") or info.get("call_id"),
+                            mechanism="cli_native",
+                            tool_name=name or "unknown",
+                            raw_command=step,
+                            parsed_action=name or "unknown",
+                            arguments=params,
+                            status="error",
+                            error=err_msg,
+                        ))
+                    raise AntigravityError(err_msg)
+                if current_log_id():
+                    record_tool_execution(build_tool_execution(
+                        call_id=step.get("step_id") or info.get("call_id"),
+                        mechanism="cli_native",
+                        tool_name=name or "unknown",
+                        raw_command=step,
+                        parsed_action=name or "unknown",
+                        arguments=params,
+                        result=f"authorized attachment read: {path}",
+                        status="success",
+                    ))
+                yield {'kind': 'activity'}
+                continue
+            if step.get('step_type') == 'agent_response' and turn_state.get('initialized'):
+                text = step.get('text_delta') or ''
+                if text:
+                    raw_visible += text
+                    cleaned = scrubber.feed(text)
+                    if cleaned:
+                        visible += cleaned
+                        yield {'kind': 'text', 'text': cleaned}
+                else:
+                    yield {'kind': 'activity'}
+            else:
+                yield {'kind': 'activity'}
+        elif kind == 'result':
+            final = event.get('result', {})
+            if final.get('status') != 'SUCCESS':
+                raise AntigravityError(
+                    _merge_cli_error(final.get('error'), stderr_buffer)
+                    or f"AGY 调用结束：{final.get('status', 'UNKNOWN')}"
+                )
+            if not turn_state.get('initialized'):
+                raise AntigravityError('AGY 缺少初始化事件，无法确认陪伴模式')
+            response = final.get('response') or ''
+            # 一致性校验用原文比对，清洗只影响真正给用户看的那一份
+            if response.startswith(raw_visible):
+                extra = response[len(raw_visible):]
+            elif response != raw_visible:
+                raise AntigravityError('AGY 流式正文与最终回复不一致')
+            else:
+                extra = ''
+            if not raw_visible and not extra:
+                raise AntigravityError('AGY 未收到完整回复，请检查登录、额度和网络')
+            tail = scrubber.feed(extra) + scrubber.flush()
+            if tail:
+                visible += tail
+                yield {'kind': 'text', 'text': tail}
+            if not visible:
+                raise AntigravityError('AGY 只返回了工具调用痕迹，没有可展示的回复，请重试')
+            turn_state['completed'] = True
+            turn_state['final_text'] = visible
+            turn_state['raw_usage'] = dict(final.get('usage') or {})
+            turn_state['conversation_id'] = str(final.get('conversation_id') or '')
+            yield {
+                'kind': 'completed',
+                'usage': dict(final.get('usage') or {}),
+                'conversation_id': str(final.get('conversation_id') or ''),
+            }
+            return
+
+
+def _delta_agy_usage(raw_usage: dict | None, prev_usage: dict | None) -> dict:
+    """将 AGY 多轮会话返回的累计 usage 还原为本轮增量（总提示词=未命中新输入+命中缓存）。"""
+    cur = dict(raw_usage or {})
+    if not prev_usage:
+        return cur
+    delta_uncached = max(0, int(cur.get("input_tokens") or 0) - int(prev_usage.get("input_tokens") or 0))
+    delta_cache = max(0, int(cur.get("cache_read_tokens") or 0) - int(prev_usage.get("cache_read_tokens") or 0))
+    delta_out = max(0, int(cur.get("output_tokens") or 0) - int(prev_usage.get("output_tokens") or 0))
+    delta_think = max(0, int(cur.get("thinking_tokens") or 0) - int(prev_usage.get("thinking_tokens") or 0))
+    turn_input = delta_uncached + delta_cache
+    return {
+        **cur,
+        "input_tokens": turn_input,
+        "output_tokens": delta_out,
+        "thinking_tokens": delta_think,
+        "cache_read_tokens": delta_cache,
+        "total_tokens": turn_input + delta_out,
+    }
+
+
+class _AgySessionWorker:
+    """单个逻辑聊天会话对应的常驻 AGY CLI 子进程。"""
+
+    def __init__(self, command: tuple[str, ...], cwd: str, env: dict):
+        self.command = command
+        self.cwd = cwd
+        self.env = dict(env)
+        self.process = None
+        self.stderr_task: asyncio.Task | None = None
+        self.stderr_buffer: deque[str] = deque(maxlen=32)
+        self.initialized: bool = False
+        self.init_updates: dict = {}
+        self.conversation_id: str = ""
+        self.session_meta: dict | None = None
+        self.prev_usage: dict | None = None
+        self.last_used_at: float = 0.0
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    def matches_runtime(self, command: tuple[str, ...], cwd: str) -> bool:
+        return self.command == command and self.cwd == cwd
+
+    def is_alive(self) -> bool:
+        return self.process is not None and getattr(self.process, "returncode", 0) is None
+
+    async def close(self) -> None:
+        from generation_control import terminate_process_tree
+
+        process = self.process
+        stderr_task = self.stderr_task
+        self.process = None
+        self.stderr_task = None
+        self.initialized = False
+        self.init_updates = {}
+        self.conversation_id = ""
+        self.session_meta = None
+        self.prev_usage = None
+        self.stderr_buffer.clear()
+        if process is not None:
+            await terminate_process_tree(process)
+        if stderr_task is not None:
+            if not stderr_task.done():
+                stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+
+    async def stream_turn(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        workspace: Path,
+        timeout: str,
+        effort: str | None = None,
+        resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
+        on_turn_resolved: Callable[[str, list[str], bool, dict], Awaitable[None] | None] | None = None,
+        idle_ttl_seconds: float = _DEFAULT_SESSION_IDLE_TTL_SECONDS,
+    ) -> AsyncIterator[dict]:
+        from generation_control import own_stream
+
+        async with self._get_lock(), _requests:
+            for attempt in range(2):
+                now = time.monotonic()
+                if self.session_meta and (now - self.last_used_at > idle_ttl_seconds):
+                    await self.close()
+
+                active_state = (
+                    {"conversation_id": self.conversation_id, **self.session_meta}
+                    if (self.is_alive() and self.initialized and self.session_meta)
+                    else None
+                )
+                if resolve_turn is not None:
+                    turn_prompt, turn_images, reuse_session, next_meta = resolve_turn(active_state)
+                else:
+                    turn_prompt, turn_images, reuse_session, next_meta = (prompt, [], False, {})
+
+                reused = bool(reuse_session and self.is_alive() and self.initialized)
+                if not reused and self.is_alive():
+                    await self.close()
+
+                if on_turn_resolved is not None:
+                    res = on_turn_resolved(turn_prompt, list(turn_images), reused, next_meta)
+                    if asyncio.iscoroutine(res):
+                        await res
+
+                from system_logs import record_cli_prompt
+                await record_cli_prompt(
+                    turn_prompt,
+                    instructions_file=Path(workspace) / '.agents' / 'agents' / f'{AGENT_NAME}.md',
+                )
+                if reused and current_log_id() and self.init_updates:
+                    update_runtime_info(self.init_updates)
+
+                if not self.is_alive():
+                    await self.close()
+                    self.process = await asyncio.create_subprocess_exec(
+                        *self.command,
+                        cwd=self.cwd,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        limit=8 * 1024 * 1024,
+                        env=self.env,
+                        **_process_options(),
+                    )
+                    self.stderr_task = asyncio.create_task(_read_stderr(self.process.stderr, self.stderr_buffer))
+
+                self.stderr_buffer.clear()
+                worker = self
+
+                class _TurnCleanup:
+                    def __init__(self):
+                        self.finished = False
+
+                    async def aclose(self):
+                        if not self.finished:
+                            await worker.close()
+
+                turn_cleanup = _TurnCleanup()
+                own_stream(turn_cleanup)
+
+                turn_state = {
+                    'initialized': self.initialized,
+                    'init_updates': dict(self.init_updates),
+                    'completed': False,
+                    'final_text': '',
+                    'raw_usage': {},
+                    'conversation_id': self.conversation_id,
+                }
+                emitted_output = False
+                try:
+                    async with asyncio.timeout(_timeout_seconds(timeout) + 30):
+                        payload = {'event': 'user', 'message': {'content': turn_prompt}}
+                        self.process.stdin.write((json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8'))
+                        await self.process.stdin.drain()
+                        async for ev in _consume_agy_turn_events(
+                            self.process,
+                            workspace=workspace,
+                            agent=AGENT_NAME,
+                            attachment_paths=(),
+                            stderr_buffer=self.stderr_buffer,
+                            turn_state=turn_state,
+                        ):
+                            if ev['kind'] == 'text':
+                                emitted_output = True
+                            if ev['kind'] == 'completed':
+                                self.initialized = bool(turn_state['initialized'])
+                                if turn_state.get('init_updates'):
+                                    self.init_updates = dict(turn_state['init_updates'])
+                                raw_usage = dict(turn_state.get('raw_usage') or {})
+                                delta_usage = _delta_agy_usage(raw_usage, self.prev_usage if reused else None)
+                                self.prev_usage = raw_usage
+                                self.conversation_id = str(turn_state.get('conversation_id') or self.conversation_id)
+                                self.last_used_at = time.monotonic()
+                                updated_meta = dict(next_meta or {})
+                                updated_meta['last_reply_text'] = str(turn_state.get('final_text') or '')
+                                self.session_meta = updated_meta
+                                turn_cleanup.finished = True
+                                yield {
+                                    'kind': 'completed',
+                                    'usage': delta_usage,
+                                    'conversation_id': self.conversation_id,
+                                }
+                                return
+                            yield ev
+                    # stdout EOF before result event
+                    detail = extract_error_line('\n'.join(self.stderr_buffer))
+                    raise AntigravityError(detail or 'AGY 未收到完整回复，请检查登录、额度和网络')
+                except TimeoutError as exc:
+                    await self.close()
+                    raise AntigravityError('AGY 回复超时，请稍后重试') from exc
+                except AntigravityError as exc:
+                    await self.close()
+                    if (
+                        attempt == 0
+                        and not reused
+                        and not emitted_output
+                        and _is_transient_start_failure(exc)
+                    ):
+                        log.warning('AGY 会话创建失败，准备重试：%s', str(exc)[:200])
+                        await asyncio.sleep(2.5)
+                        continue
+                    raise
+                except Exception as exc:
+                    await self.close()
+                    if isinstance(exc, (BrokenPipeError, OSError)):
+                        raise AntigravityError('AGY 进程连接意外断开，请重试') from exc
+                    raise
+                finally:
+                    if not turn_state.get('completed'):
+                        await self.close()
+
+
+class _AgySessionPool:
+    """按逻辑会话键维护常驻 AGY CLI worker，淘汰最久未用的会话。"""
+
+    def __init__(self, max_workers: int = _SESSION_POOL_MAX_WORKERS):
+        self._max_workers = max(1, int(max_workers))
+        self._workers: dict[str, _AgySessionWorker] = {}
+
+    async def stream_turn(
+        self,
+        session_key: str,
+        *,
+        binary: str,
+        model: str,
+        prompt: str,
+        workspace: Path,
+        timeout: str,
+        effort: str | None = None,
+        resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
+        on_turn_resolved: Callable[[str, list[str], bool, dict], Awaitable[None] | None] | None = None,
+        idle_ttl_seconds: float = _DEFAULT_SESSION_IDLE_TTL_SECONDS,
+    ) -> AsyncIterator[dict]:
+        command = tuple(build_chat_command(binary, model, timeout, agent=AGENT_NAME, effort=effort))
+        cwd = str(workspace)
+        env = _cli_env()
+        worker = self._workers.get(session_key)
+        if worker is not None and not worker.matches_runtime(command, cwd):
+            await worker.close()
+            self._workers.pop(session_key, None)
+            worker = None
+        if worker is None:
+            while len(self._workers) >= self._max_workers:
+                oldest_key = min(
+                    self._workers,
+                    key=lambda k: self._workers[k].last_used_at,
+                )
+                old_worker = self._workers.pop(oldest_key)
+                await old_worker.close()
+            worker = _AgySessionWorker(command, cwd, env)
+            self._workers[session_key] = worker
+
+        async for event in worker.stream_turn(
+            model=model,
+            prompt=prompt,
+            workspace=workspace,
+            timeout=timeout,
+            effort=effort,
+            resolve_turn=resolve_turn,
+            on_turn_resolved=on_turn_resolved,
+            idle_ttl_seconds=idle_ttl_seconds,
+        ):
+            yield event
+
+    async def close_all(self) -> None:
+        workers = list(self._workers.values())
+        self._workers.clear()
+        for worker in workers:
+            with contextlib.suppress(Exception):
+                await worker.close()
+
+
+_SESSION_POOL = _AgySessionPool()
+
+
+async def close_antigravity_sessions() -> None:
+    """Close all persistent AGY CLI workers on shutdown or in tests."""
+    await _SESSION_POOL.close_all()
+
+
+async def stream_chat(
+    binary,
+    prompt,
+    model,
+    workspace=CHAT_WORKSPACE,
+    timeout='10m',
+    *,
+    image_paths=(),
+    audio_paths=(),
+    effort=None,
+    session_key: str | None = None,
+    resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
+    on_turn_resolved: Callable[[str, list[str], bool, dict], Awaitable[None] | None] | None = None,
+    idle_ttl_seconds: float = _DEFAULT_SESSION_IDLE_TTL_SECONDS,
+):
     """Stage attachments in the sole read-allowed directory for this turn."""
     from config import antigravity_model_supports_audio
 
@@ -497,6 +955,21 @@ async def stream_chat(binary, prompt, model, workspace=CHAT_WORKSPACE, timeout='
     require_chat_permissions()
     prepare_chat_workspace(workspace, vision=bool(image_paths or audio_paths))
     if not image_paths and not audio_paths:
+        if session_key:
+            async for event in _SESSION_POOL.stream_turn(
+                session_key,
+                binary=binary,
+                model=model,
+                prompt=prompt,
+                workspace=workspace,
+                timeout=timeout,
+                effort=effort,
+                resolve_turn=resolve_turn,
+                on_turn_resolved=on_turn_resolved,
+                idle_ttl_seconds=idle_ttl_seconds,
+            ):
+                yield event
+            return
         async for event in _stream_with_start_retry(
             lambda: _stream_chat(binary, prompt, model, workspace, timeout, effort=effort)):
             yield event
@@ -542,11 +1015,7 @@ async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT
         process = None
         stderr_task = None
         stderr_buffer: list[str] = []
-        raw_visible = ''      # AGY 原样吐出来的正文，用于和最终回复做一致性校验
-        visible = ''          # 摘掉工具旁白后真正给用户看的正文
-        scrubber = _ToolNarrationScrubber()
-        final = None
-        initialized = False
+        turn_state = {'initialized': False, 'completed': False, 'final_text': ''}
         try:
             if attachment_paths:
                 image_manifest.write_text(json.dumps(attachment_paths, ensure_ascii=False), encoding='utf-8')
@@ -566,141 +1035,22 @@ async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT
                     await process.stdin.drain()
                     process.stdin.close()
                     await process.stdin.wait_closed()
-                    async for line in process.stdout:
-                        if not line.strip():
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except ValueError as exc:
-                            raise AntigravityError('AGY 输出不是官方 stream-json 格式，请检查版本和登录状态') from exc
-                        kind = event.get('event')
-                        if kind == 'init':
-                            config = event.get('init', {})
-                            if config.get('agent') != agent:
-                                raise AntigravityError('AGY 陪伴配置未生效，已停止本次调用')
-                            initialized = True
-                            if current_log_id():
-                                init_updates = {
-                                    "response_model": config.get("model"),
-                                    "model_version": config.get("model_version") or config.get("version"),
-                                    "environment": {"agent": config.get("agent"), "init_id": config.get("session_id") or config.get("conversation_id")},
-                                }
-                                update_runtime_info({k: v for k, v in init_updates.items() if v})
-                            # 1.2.16 advertises the global tool registry here, even with
-                            # excludeDefaultComponents enabled; it is not the agent's toolset.
-                            yield {'kind': 'activity'}
-                        elif kind == 'step_update':
-                            step = event.get('step_update', {})
-                            if step.get('subagent_info'):
-                                if current_log_id():
-                                    record_tool_execution(build_tool_execution(
-                                        call_id=step.get("step_id") or None,
-                                        mechanism="cli_native",
-                                        tool_name=step.get("tool_name") or "subagent",
-                                        raw_command=step,
-                                        parsed_action="blocked_subagent_tool",
-                                        arguments=step.get("subagent_info"),
-                                        status="error",
-                                        error="AGY 陪伴模式出现原生工具调用，已停止：" + step.get('tool_name', 'unknown'),
-                                    ))
-                                raise AntigravityError('AGY 陪伴模式出现原生工具调用，已停止：' + step.get('tool_name', 'unknown'))
-                            if step.get('step_type') == 'tool' or step.get('tool_info'):
-                                info = step.get('tool_info') or {}
-                                name = step.get('tool_name') or info.get('name')
-                                params = info.get('parameters') or {}
-                                path = params.get('AbsolutePath') or params.get('Path') or params.get('path') or params.get('file_path') or ''
-                                allowed = {_resolve_agent_path(item, workspace) for item in attachment_paths}
-                                authorized = bool(name in ('view_file', 'read_file') and path and _resolve_agent_path(path, workspace) in allowed)
-                                if not authorized:
-                                    err_msg = 'AGY 陪伴模式出现未授权的原生工具调用，已停止：' + (name or 'unknown')
-                                    if current_log_id():
-                                        record_tool_execution(build_tool_execution(
-                                            call_id=step.get("step_id") or info.get("call_id"),
-                                            mechanism="cli_native",
-                                            tool_name=name or "unknown",
-                                            raw_command=step,
-                                            parsed_action=name or "unknown",
-                                            arguments=params,
-                                            status="error",
-                                            error=err_msg,
-                                        ))
-                                    raise AntigravityError(err_msg)
-                                if info.get('error'):
-                                    err_msg = 'AGY 附件读取失败：' + str(info['error'].get('message', info['error']))
-                                    if current_log_id():
-                                        record_tool_execution(build_tool_execution(
-                                            call_id=step.get("step_id") or info.get("call_id"),
-                                            mechanism="cli_native",
-                                            tool_name=name or "unknown",
-                                            raw_command=step,
-                                            parsed_action=name or "unknown",
-                                            arguments=params,
-                                            status="error",
-                                            error=err_msg,
-                                        ))
-                                    raise AntigravityError(err_msg)
-                                if current_log_id():
-                                    record_tool_execution(build_tool_execution(
-                                        call_id=step.get("step_id") or info.get("call_id"),
-                                        mechanism="cli_native",
-                                        tool_name=name or "unknown",
-                                        raw_command=step,
-                                        parsed_action=name or "unknown",
-                                        arguments=params,
-                                        result=f"authorized attachment read: {path}",
-                                        status="success",
-                                    ))
-                                yield {'kind': 'activity'}
-                                continue
-                            if step.get('step_type') == 'agent_response' and initialized:
-                                text = step.get('text_delta') or ''
-                                if text:
-                                    raw_visible += text
-                                    cleaned = scrubber.feed(text)
-                                    if cleaned:
-                                        visible += cleaned
-                                        yield {'kind': 'text', 'text': cleaned}
-                                else:
-                                    yield {'kind': 'activity'}
-                            else:
-                                yield {'kind': 'activity'}
-                        elif kind == 'result':
-                            final = event.get('result', {})
-                            if final.get('status') != 'SUCCESS':
-                                # CLI 自己在 result 里给的 error 常常只有半截（URL 被截断），
-                                # 完整原因在 stderr 里。两者合并，让报错能看出到底哪里出问题。
-                                raise AntigravityError(
-                                    _merge_cli_error(final.get('error'), stderr_buffer)
-                                    or f"AGY 调用结束：{final.get('status', 'UNKNOWN')}"
-                                )
-                            if not initialized:
-                                raise AntigravityError('AGY 缺少初始化事件，无法确认陪伴模式')
-                            response = final.get('response') or ''
-                            # 一致性校验用原文比对，清洗只影响真正给用户看的那一份
-                            if response.startswith(raw_visible):
-                                extra = response[len(raw_visible):]
-                            elif response != raw_visible:
-                                raise AntigravityError('AGY 流式正文与最终回复不一致')
-                            else:
-                                extra = ''
-                            if not raw_visible and not extra:
-                                raise AntigravityError('AGY 未收到完整回复，请检查登录、额度和网络')
-                            tail = scrubber.feed(extra) + scrubber.flush()
-                            if tail:
-                                visible += tail
-                                yield {'kind': 'text', 'text': tail}
-                            if not visible:
-                                raise AntigravityError('AGY 只返回了工具调用痕迹，没有可展示的回复，请重试')
-                            # The official result completes this turn. CLI shutdown and
-                            # pipe EOF may lag behind; cleanup below owns the process.
-                            yield {'kind': 'completed', 'usage': final.get('usage', {}),
-                                   'conversation_id': final.get('conversation_id', '')}
-                            return
+                    async for ev in _consume_agy_turn_events(
+                        process,
+                        workspace=workspace,
+                        agent=agent,
+                        attachment_paths=attachment_paths,
+                        stderr_buffer=stderr_buffer,
+                        turn_state=turn_state,
+                    ):
+                        yield ev
+                    if turn_state.get('completed'):
+                        return
                 except (BrokenPipeError, OSError):
                     pass
                 await process.wait()
                 stderr = await stderr_task
-                if process.returncode or final is None or not visible:
+                if process.returncode or not turn_state.get('completed') or not turn_state.get('final_text'):
                     detail = extract_error_line(stderr)
                     raise AntigravityError(
                         detail or 'AGY 未收到完整回复，请检查登录、额度和网络'

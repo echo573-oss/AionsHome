@@ -64,6 +64,11 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         default_enabled=True,
     ),
     CapabilityDef(
+        "agy_session_cache", "AGY 会话缓存复用", "context",
+        "无图聊天的 AGY CLI 连续对话复用同一个会话进程并只发送增量消息，提升前缀缓存命中率；发图、后台任务与心树仍走单次干净进程。关闭后立即退回每轮重建进程。",
+        default_enabled=True,
+    ),
+    CapabilityDef(
         "life_diary", "生活日记", "life",
         "从聊天里捕捉本人随口提到的生活片段，按事情发生的那一天写进日记本文件。关闭后停止收集与写入，已写入的日记文件不受影响。",
         default_enabled=False,

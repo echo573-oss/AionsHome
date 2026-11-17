@@ -330,6 +330,11 @@ async def lifespan(app: FastAPI):
                 await close_codex_sessions()
             except Exception:
                 pass
+            try:
+                from antigravity_cli import close_antigravity_sessions
+                await close_antigravity_sessions()
+            except Exception:
+                pass
             await close_embedding_client()
 
 

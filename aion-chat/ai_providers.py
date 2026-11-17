@@ -1597,10 +1597,35 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
         unsupported=("temperature", "top_p", "max_tokens", "seed"),
         notes={k: v for k, v in (("reasoning_effort", effort_note),) if v},
     )
+    stream_kwargs: dict = {
+        "timeout": _antigravity_print_timeout(meta),
+        "image_paths": image_paths,
+        "audio_paths": audio_paths,
+        "effort": agy_effort,
+    }
+    if not has_media:
+        resolve_turn = _build_agy_session_resolver(
+            messages,
+            full_prompt=prompt,
+            model=model,
+            effort=effort_norm,
+            agent=agent_name,
+        )
+        if resolve_turn is not None:
+            async def _on_agy_turn_resolved(_turn_prompt, _turn_images, reused, next_meta):
+                update_runtime_info({
+                    "environment": {
+                        "session_reuse": bool(reused),
+                        "thread_turn": int((next_meta or {}).get("turn_count") or 1),
+                    }
+                })
+
+            stream_kwargs["session_key"] = f"agy:{_codex_session_scope_key(meta)}"
+            stream_kwargs["resolve_turn"] = resolve_turn
+            stream_kwargs["on_turn_resolved"] = _on_agy_turn_resolved
     try:
         async for event in antigravity_cli.stream_chat(
-            binary, prompt, model, timeout=_antigravity_print_timeout(meta), image_paths=image_paths,
-            audio_paths=audio_paths, effort=agy_effort,
+            binary, prompt, model, **stream_kwargs,
         ):
             if event["kind"] == "text":
                 yield event["text"]
@@ -2037,21 +2062,24 @@ def _codex_session_scope_key(meta: dict | None) -> str:
     return "companion_chat"
 
 
-def _build_codex_thread_resolver(
+_AGY_SESSION_MAX_INCREMENTAL_TURNS = 8
+
+
+def _build_cli_session_resolver(
     messages: list,
     *,
+    capability_name: str,
+    max_incremental_turns: int,
     full_prompt: str,
     full_image_paths: tuple[str, ...],
-    model: str,
-    effort: str,
-    verbosity: str,
-    reasoning_summary: str,
+    sig_extra: dict,
+    allow_delta_images: bool = True,
 ):
-    """为符合条件的聊天对话构建同一线程增量续写解析器；不满足时返回 None 走一次性会话。"""
+    """为符合条件的聊天对话构建增量续写解析器；不满足时返回 None 走一次性会话。"""
     try:
         from capabilities import is_capability_enabled
 
-        if not is_capability_enabled("prompt_cache_layout"):
+        if not is_capability_enabled(capability_name):
             return None
     except Exception:
         return None
@@ -2081,10 +2109,7 @@ def _build_codex_thread_resolver(
         return None
 
     sig_payload = {
-        "model": model,
-        "effort": effort,
-        "verbosity": verbosity,
-        "summary": reasoning_summary,
+        **sig_extra,
         "instructions": [
             (context_kind(m), m.get("role"), str(m.get("content") or ""))
             for m in instructions
@@ -2103,7 +2128,7 @@ def _build_codex_thread_resolver(
             prev_sig = active_state.get("instructions_sig")
             if (
                 prev_sig == instructions_sig
-                and 0 < prev_turns < _CODEX_THREAD_MAX_INCREMENTAL_TURNS
+                and 0 < prev_turns < max_incremental_turns
                 and sent_fps
             ):
                 overlap = _find_codex_thread_overlap(sent_fps, conv_fps)
@@ -2119,16 +2144,17 @@ def _build_codex_thread_resolver(
                         )
                     ):
                         delta_messages = list(tail_msgs[1:]) + list(data) + list(state)
-                        delta_prompt = _build_cli_prompt(
-                            delta_messages, include_image_refs=False
-                        )
                         delta_images = list(_collect_cli_image_paths(delta_messages))
-                        next_meta = {
-                            "instructions_sig": instructions_sig,
-                            "conv_fps": conv_fps,
-                            "turn_count": prev_turns + 1,
-                        }
-                        return delta_prompt, delta_images, True, next_meta
+                        if allow_delta_images or not delta_images:
+                            delta_prompt = _build_cli_prompt(
+                                delta_messages, include_image_refs=False
+                            )
+                            next_meta = {
+                                "instructions_sig": instructions_sig,
+                                "conv_fps": conv_fps,
+                                "turn_count": prev_turns + 1,
+                            }
+                            return delta_prompt, delta_images, True, next_meta
 
         fresh_meta = {
             "instructions_sig": instructions_sig,
@@ -2138,6 +2164,53 @@ def _build_codex_thread_resolver(
         return full_prompt, list(full_image_paths), False, fresh_meta
 
     return resolve_turn
+
+
+def _build_agy_session_resolver(
+    messages: list,
+    *,
+    full_prompt: str,
+    model: str,
+    effort: str,
+    agent: str,
+):
+    """为无图 AGY CLI 聊天构建同会话增量续写解析器，由 agy_session_cache 开关控制。"""
+    return _build_cli_session_resolver(
+        messages,
+        capability_name="agy_session_cache",
+        max_incremental_turns=_AGY_SESSION_MAX_INCREMENTAL_TURNS,
+        full_prompt=full_prompt,
+        full_image_paths=(),
+        sig_extra={"model": model, "effort": effort, "agent": agent},
+        allow_delta_images=False,
+    )
+
+
+def _build_codex_thread_resolver(
+    messages: list,
+    *,
+    full_prompt: str,
+    full_image_paths: tuple[str, ...],
+    model: str,
+    effort: str,
+    verbosity: str,
+    reasoning_summary: str,
+):
+    """为符合条件的聊天对话构建同一线程增量续写解析器；不满足时返回 None 走一次性会话。"""
+    return _build_cli_session_resolver(
+        messages,
+        capability_name="prompt_cache_layout",
+        max_incremental_turns=_CODEX_THREAD_MAX_INCREMENTAL_TURNS,
+        full_prompt=full_prompt,
+        full_image_paths=full_image_paths,
+        sig_extra={
+            "model": model,
+            "effort": effort,
+            "verbosity": verbosity,
+            "summary": reasoning_summary,
+        },
+        allow_delta_images=True,
+    )
 
 
 @logged_ai_call("codex_cli")
