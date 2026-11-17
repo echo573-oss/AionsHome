@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "scope": "心树 hearttree 功能：小鲸鱼宠物页整体改写成心树（每人独立上下文、摘要路标、四个出口）+ 岚/Lumi 自主行动进心树。相关提交 0474014 / 2527382 / 2597cfd",
+  "base_commit": "2597cfd",
+  "review_source": "reviews/HEART-TREE-BRIEF.md",
+  "fix_source": "",
+  "recheck_source": "",
+  "updated": "2026-11-17",
+  "scope_files": [
+    "aion-chat/routes/hearttree.py",
+    "aion-chat/static/seeky.html",
+    "aion-chat/static/seeky.js",
+    "aion-chat/static/seeky.css",
+    "aion-chat/test_hearttree.py",
+    "aion-chat/main.py",
+    "aion-chat/autonomy.py",
+    "aion-chat/routes/activity.py",
+    "aion-chat/static/family-dynamics.html",
+    "aion-chat/asset_manifest.py",
+    "aion-chat/entertainment/lobby.html"
+  ],
+  "reviewer_note": "本台账由 Review 方（Codex）登记 issue 并 seal；修复方不预填 issue，避免自封。修复方自陈的风险点写在 reviews/HEART-TREE-BRIEF.md 的「复核重点」里，请独立判断后再决定是否登记为 issue。",
+  "issues": []
+}
