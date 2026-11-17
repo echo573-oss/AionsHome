@@ -93,6 +93,26 @@ foreach ($servicePort in $ports) {
     }
     $targets += $serviceProcess
 }
+if (-not $CheckOnly -and -not $StartOnly) {
+    $seenIds = @{}
+    foreach ($t in $targets) { $seenIds[[int]$t.ProcessId] = $true }
+    $orphanCandidates = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object {
+        $_.CommandLine -match '(?:^|["''\s\\/])main\.py(?:\s|$|["''])' -and
+        -not $seenIds.ContainsKey([int]$_.ProcessId)
+    })
+    $orphanList = @()
+    foreach ($cand in $orphanCandidates) {
+        $candParent = if ($cand.ParentProcessId) { Get-CimInstance Win32_Process -Filter "ProcessId=$($cand.ParentProcessId)" } else { $null }
+        $ownInterpreter = ($cand.ExecutablePath -eq $pythonPath -or ($candParent -and $candParent.ExecutablePath -eq $pythonPath))
+        $ownCommand = $cand.CommandLine -match [regex]::Escape($workspacePath + '\')
+        if ($ownInterpreter -or $ownCommand) {
+            $orphanList += $cand
+            $seenIds[[int]$cand.ProcessId] = $true
+        }
+    }
+    # Stop child interpreters before any uv venv launcher parents.
+    $targets += @($orphanList | Sort-Object { if ($_.ExecutablePath -eq $pythonPath) { 1 } else { 0 } }, ProcessId)
+}
 if ($CheckOnly) {
     Test-HomePages
     Write-Host 'Chat, kitchen and music box: OK.'

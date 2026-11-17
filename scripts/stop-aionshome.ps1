@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$DryRun
 )
 
@@ -7,7 +7,7 @@ $ErrorActionPreference = "SilentlyContinue"
 $targetPorts = @(8080, 8011)
 $directPatterns = @(
     'uvicorn\s+main:app',
-    'python(?:\.exe)?\s+-u\s+main\.py',
+    'python(?:\.exe)?["'']?\s+-u\s+main\.py',
     'aion-chat[\\/]+main\.py',
     'aion-chat[\\/]+mcp_servers[\\/]+home_assistant_server\.py',
     'desktop_pet\.py',

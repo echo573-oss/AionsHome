@@ -976,7 +976,13 @@ class QQSupervisorTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('Page /kitchen is unavailable or served the wrong content.', result.stdout + result.stderr)
 
-    def run_restart_script(self, worker, home=True, unavailable=False, python_present=True, kitchen_status=200, kitchen_content='<div id="kitchenTitle"></div>'):
+    def test_restart_cleans_up_orphan_main_processes_without_port_8080(self):
+        result = self.run_restart_script(worker=False, home=False, orphan_home=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('STOPPED_PROCESS', result.stdout)
+        self.assertIn('STARTED_HOME', result.stdout)
+
+    def run_restart_script(self, worker, home=True, unavailable=False, python_present=True, kitchen_status=200, kitchen_content='<div id="kitchenTitle"></div>', orphan_home=False):
         import os
         import subprocess
         if os.name != 'nt':
@@ -994,7 +1000,28 @@ function Get-NetTCPConnection {
 }
 function Get-CimInstance {
     param($ClassName, $Filter)
+    if ($Filter -eq "Name='python.exe'") {
+        if (-not $orphanHome) { return @() }
+        return @(
+            [pscustomobject]@{
+                ProcessId = 99001
+                ParentProcessId = 0
+                CommandLine = "`"$pythonPath`" -u main.py"
+                ExecutablePath = $pythonPath
+                CreationDate = 'test-orphan-date'
+            }
+        )
+    }
     $id = [int]($Filter -replace 'ProcessId=', '')
+    if ($id -eq 99001) {
+        return [pscustomobject]@{
+            ProcessId = 99001
+            ParentProcessId = 0
+            CommandLine = "`"$pythonPath`" -u main.py"
+            ExecutablePath = $pythonPath
+            CreationDate = 'test-orphan-date'
+        }
+    }
     $command = if ($id -eq 8080) { 'main.py' } else { '-m qq_social.worker' }
     [pscustomobject]@{
         ProcessId = $id
@@ -1049,6 +1076,7 @@ function Test-Path {
 '''
         harness = (f"$root = '{root}'\n$worker = ${str(worker).lower()}\n"
                    f"$homeRunning = ${str(home).lower()}\n$unavailable = ${str(unavailable).lower()}\n"
+                   f"$orphanHome = ${str(orphan_home).lower()}\n"
                    f"$pythonPresent = ${str(python_present).lower()}\n"
                    f"$kitchenStatus = {int(kitchen_status)}\n"
                    f"$kitchenContent = '{kitchen_content}'\n" + harness)

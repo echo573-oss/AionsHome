@@ -16,8 +16,13 @@ permalink: ai-workflow/reports/aionshome-handoff-gemini
 > | --- | --- |
 > | **看看我刚写的这套 Review 协议对不对**（只读，不改业务代码） | **场景 A** |
 > | **去修台账里还没修的问题**（改业务代码） | **场景 B** |
+> | **复核它自己上一轮改的东西**（只读，验"真修好了吗"） | **场景 C** |
 >
 > 两个都给会让 Gemini 搞不清身份（场景 A 里它是 Review 方、场景 B 里它是修复方，规则相反）。
+>
+> **2026-11-16 更新**：场景 A 跑完后，对方把 12 条 open 都改了（业务代码 + 台账 + AGENTS.md），
+> 等于顺手把场景 B 也干了。这些修复目前停在台账的 `fixed`，**还没人独立复核过** →
+> 下一棒应该发**场景 C**，不是场景 B。
 
 ---
 
@@ -105,13 +110,56 @@ permalink: ai-workflow/reports/aionshome-handoff-gemini
 
 ---
 
+## 场景 C：复核上一轮那批修复（只读，验「真修好了吗」）
+
+```
+复核任务（只读，禁止修改任何文件、禁止 git commit/add/checkout/reset）：
+
+仓库 D:\AionsHome，分支 main。台账：reviews\2026-11-15-review.issues.json。
+
+背景：上一轮有 12 条 issue 被修好了（工作区未提交），台账里它们的 status 是 fixed，
+commit 字段是空字符串。它们**还没被独立复核过**——fixed 只是修复方的自述。
+另：上一轮把 15 条原本 verified 的降级成了 fixed，理由是「修复在工作区未提交」，
+这个降级本身是对的，但 commit 被清空了。
+
+取码方式（**这次和之前不同，别用 git show**）：
+本轮修复**在工作区未提交** → 直接读工作区文件 + git diff。
+协议与台账的基准仍是已提交的 85b14f1（git show 85b14f1:<path>）。
+
+先读 AGENTS.md 的「Review 协作协议（2026-11-16 立）」一段。
+
+复核范围：台账里 status 为 fixed 的全部条目（约 13 条 open 修复 + 15 条降级条目）。
+不在范围内：那个并行会话正在改的 MiniMax 主动语音相关内容
+（db343a7 / 124a756 两笔提交，以及 ai_providers.py、static/chat.html、
+static/chatroom.html 里与主动语音无关的部分）——工作区是混的，别把那边的改动算进来。
+
+逐条要做：
+1. 打开台账：python scripts\review_ledger.py todo
+2. 对每条 fixed，用 git diff 看它到底改了什么，然后**自己写脚本复现原 bug 场景**，
+   确认现象真的消失了 —— 不要只读代码就下结论。
+3. 确认无误的，把 status 推到 verified、填 evidence.verification
+   （static-only / reproduced / mutation-tested）、补上 commit 字段（工作区未提交就写
+   "工作区未提交, base:707714c"）。
+4. **不要改** severity / trigger / impact / title / found_by —— 这些已被 seal 锁住，
+   改了 review_ledger.py check 会报「越权修改」并点名。
+5. 顺手修台账的审计问题：被降级条目的 commit 被清空了，按第 3 条补回去。
+
+收尾必须跑：python scripts\review_ledger.py check   （退出码必须是 0）
+
+输出：每条给【严重程度】【文件:行号】【触发条件】【实际影响】【建议修法】；
+已确认与尚需真机确认分开；最后一句结论。
+```
+
+---
+
 ## 哪个场景更常用
 
 | 情况 | 建议 |
 | --- | --- |
 | 刚改完协议、想让另一个模型挑毛病 | **A** |
 | 协议已经定型、想并行推进修 issue | **B** |
-| 两者都要 | 先 A，A 的结论并进台账后再开 B |
+| 对方上一轮已经改完了、现在要验"真修好了吗" | **C**（本轮就是这种情况） |
+| 两者都要 | 先 A，A 的结论并进台账后再开 B；B 完了再开 C |
 
 ## 一条提醒
 
