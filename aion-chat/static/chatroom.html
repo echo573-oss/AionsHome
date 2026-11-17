@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#261F1B">
-<link rel="stylesheet" href="/static/chatroom.css?v=20261114-syslog-filter">
+<link rel="stylesheet" href="/static/chatroom.css?v=20261117-room-header-lan">
 <link rel="stylesheet" href="/static/syslog-archive.css?v=20261114-syslog-archive">
 <link rel="stylesheet" href="/static/ai-message-editor.css?v=20260920">
 <link rel="stylesheet" href="/static/pat.css?v=inline-order-20260910">
@@ -72,7 +72,7 @@
           <button class="reply-once-btn connor" id="replyConnorBtn" onclick="triggerReplyOnce('connor')" style="display:none">第二AI 说</button>
           <button class="ai-chat-btn" id="aiChatBtn" onclick="triggerAiChat()" style="display:none">💬 让他们聊</button>
           <button id="chatSearchBtn" onclick="openChatSearch()" title="搜索聊天记录" hidden aria-hidden="true">搜索</button>
-          <button onclick="openSettings()">⚙️</button>
+          <button type="button" class="room-settings-btn" onclick="openSettings()" aria-label="聊天室设置">&#9881;</button>
         </div>
       </div>
 

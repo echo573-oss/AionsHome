@@ -3659,9 +3659,9 @@ body[data-theme="light"] .message-row.user .msg-content .bubble .markdown-body c
   color: #382618;
 }
 
-/* 白天 Gemini（左 · 浅杏仁奶白 / 晨光白） */
+/* 白天岚（左 · 浅橄榄绿） */
 body[data-theme="light"] .message-row.aion .msg-content :is(.bubble, .ai-message-content) {
-  background: #FFFDF9 !important;
+  background: #EBECD8 !important;
   color: #4A3B32 !important;
   border: 1px solid #EBE0D0 !important;
   box-shadow:
@@ -3881,15 +3881,30 @@ body[data-theme="light"] .toast {
   }
   .chat-header {
     position: fixed;
-    top: max(10px, env(safe-area-inset-top, 0px));
-    left: 8px;
-    right: 8px;
-    border-radius: 14px;
-    padding: 7px 8px;
+    top: max(12px, env(safe-area-inset-top, 0px));
+    left: 12px;
+    right: 12px;
+    box-sizing: border-box;
+    min-height: 52px;
+    padding: 0 7px;
+    border-radius: 15px;
+    gap: 5px;
     z-index: 8;
   }
+  .chat-header .home-btn,
+  .chat-header .menu-btn,
+  .chat-header .header-actions .room-settings-btn {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 10px;
+    font-size: 16px;
+  }
   .messages {
-    padding-top: calc(max(10px, env(safe-area-inset-top, 0px)) + 62px);
+    padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + 60px);
     padding-bottom: 112px;
   }
   .system-event-msg {
@@ -4198,4 +4213,17 @@ body[data-theme="light"] .sidebar-footer .sidebar-home-link:hover {
 body[data-theme="light"] .room-item.active {
   background: rgba(124, 77, 189, 0.10);
   border-color: rgba(124, 77, 189, 0.25);
+}
+
+@media (max-width: 430px) {
+  .chat-header { min-height: 44px; gap: 4px; padding: 0 6px; }
+  .chat-header .home-btn,
+  .chat-header .menu-btn,
+  .chat-header .header-actions .room-settings-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    font-size: 14px;
+  }
+  .chat-header button.room-title { font-size: 14px; }
 }
