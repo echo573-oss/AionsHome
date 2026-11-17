@@ -164,7 +164,7 @@ class MonitorOptOutCardTests(unittest.IsolatedAsyncioTestCase):
 
 class MonitorOptOutCaptureTests(unittest.IsolatedAsyncioTestCase):
     async def test_device_only_capture_never_reads_a_camera_frame(self):
-        with patch.object(camera.manager, "broadcast", new=AsyncMock()), \
+        with patch.object(camera.manager, "broadcast", new=AsyncMock()) as broadcast, \
              patch.object(camera, "cam") as cam, \
              patch("phone_screen.wait_for_phone_screen_after", new=AsyncMock()):
             cam.cfg = {"active_source": "local", "include_pc_screen": False}
@@ -181,9 +181,11 @@ class MonitorOptOutCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("device", context.image_result.source)
         self.assertEqual("ready", context.image_result.status)
         cam.get_capture_jpegs.assert_not_called()
+        # 不看监控就不该再弹监控提醒（桌面提示音 / 手机通知）
+        broadcast.assert_not_awaited()
 
-    async def test_normal_capture_still_reads_the_camera(self):
-        with patch.object(camera.manager, "broadcast", new=AsyncMock()), \
+    async def test_normal_capture_still_read_the_camera_and_alerts(self):
+        with patch.object(camera.manager, "broadcast", new=AsyncMock()) as broadcast, \
              patch.object(camera, "cam") as cam, \
              patch("phone_screen.wait_for_phone_screen_after", new=AsyncMock()):
             cam.cfg = {"active_source": "local", "include_pc_screen": False}
@@ -196,6 +198,8 @@ class MonitorOptOutCaptureTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(context.image_result.device_only)
         self.assertEqual("camera", context.image_result.source)
+        broadcast.assert_awaited_once()
+        self.assertEqual("monitor_alert", broadcast.await_args.args[0]["type"])
 
 
 class MonitorOptOutUiTests(unittest.TestCase):

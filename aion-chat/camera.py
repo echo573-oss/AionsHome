@@ -2342,6 +2342,21 @@ async def acquire_monitor_image(
     return MonitorImageResult(status="unavailable", source="device")
 
 
+def _should_capture_device_desktop() -> bool:
+    """设备上下文模式下要不要截电脑桌面。
+
+    默认：屏幕关闭 / 息屏时不截（黑屏没有可读内容），屏幕亮着就截。
+    可用配置 capture_desktop_when_screen_off 改成"关屏也照截"。
+    """
+    if cam.cfg.get("capture_desktop_when_screen_off", False):
+        return True
+    try:
+        from activity import pc_display_tracker
+        return bool(pc_display_tracker.should_capture_screen())
+    except Exception:
+        return True
+
+
 async def acquire_prompt_monitor_context(
     reason: str,
     *,
@@ -2351,21 +2366,24 @@ async def acquire_prompt_monitor_context(
 ) -> MonitorPromptContext:
     """Play the standard monitor alert and capture one fresh model context.
 
-    camera_enabled=False 时不碰摄像头，只取电脑桌面 / 手机截屏这类设备上下文。
+    camera_enabled=False 时不碰摄像头，也不广播监控提醒（免得桌面响铃、手机弹通知），
+    只取电脑桌面 / 手机截屏这类设备上下文。
     """
-    await manager.broadcast({
-        "type": "monitor_alert",
-        "data": build_monitor_alert_data(alert_content, **(alert_extra or {})),
-    })
+    if camera_enabled:
+        await manager.broadcast({
+            "type": "monitor_alert",
+            "data": build_monitor_alert_data(alert_content, **(alert_extra or {})),
+        })
 
     if not camera_enabled:
         phone_screen_requested_at = time.time()
         from phone_screen import wait_for_phone_screen_after
         await wait_for_phone_screen_after(phone_screen_requested_at)
+        want_desktop = _should_capture_device_desktop()
         device_jpeg = cam.get_screen_only_jpeg(
             phone_screen_after=phone_screen_requested_at,
-            force_desktop=True,
-            force_pc_screen=True,
+            force_desktop=want_desktop,
+            force_pc_screen=want_desktop,
         )
         image_result = MonitorImageResult(
             status="ready" if device_jpeg else "unavailable",
