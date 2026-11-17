@@ -57,5 +57,34 @@
 
 ---
 
+## 心树 hearttree 专项（台账与 brief 已备好，Codex 直接开工）
+
+> 背景：小鲸鱼宠物页整体改写成「心树」（每人独立上下文 + 摘要路标 + 四个出口 + AI 自主行动接入）。
+> 台账 `reviews/2026-11-17-hearttree.issues.json` **已建好、issues 为空**（修复方不预填，避免自封）；
+> 派活内容全在 `reviews/HEART-TREE-BRIEF.md`（含复核重点、设计决策、取码与隔离纪律）。
+
+复制这段发给 **Codex**：
+
+```text
+请复核 D:\AionsHome 的「心树 hearttree」功能。
+
+必读：
+1. D:\AionsHome\reviews\HEART-TREE-BRIEF.md —— 范围、取码方式、隔离防线、复核重点、设计决策（哪些不是 bug）。
+2. D:\AionsHome\AGENTS.md 的「Review 协作协议」章节。
+3. 台账 D:\AionsHome\reviews\2026-11-17-hearttree.issues.json（issues 目前为空，由你登记）。
+
+要求：
+1. 你是 Review 方：把发现的问题登记进上面那个台账（编号 AH-20261117-NN），写好 trigger / impact / fix_hint / evidence，
+   自己写脚本复现（脚本放 %TEMP%，开头必须先设 AIONSHOME_DATA_DIR 并做 config.DATA_DIR / config.DB_PATH / database.DB_PATH 三重断言），
+   禁止碰 aion-chat/data/，禁止修改任何业务代码与测试文件。
+2. 取码用 git show 2597cfd:<path>（本轮全部已提交；主工作区有并行会话在写，别拿工作区文件当提交内容）。
+3. 只跑增量测试（scripts\run-tests.ps1 -Name test_hearttree -Quiet 等），不要跑全量。
+4. 交付前 seal 全部条目：python scripts\review_ledger.py --ledger reviews\2026-11-17-hearttree.issues.json seal
+5. 单独 commit 台账（严禁 git add -A）。
+6. 最后用大白话告诉我：共几条高/中/低危、哪些需要我拍板、封存提交号是多少、这批代码能不能收。
+```
+
+---
+
 ## 收工提醒（用户侧）
 - 复核通过后，如运行中的服务需要吃进新代码，双击根目录 `重启小家与QQ.bat` 即可生效。
