@@ -145,6 +145,7 @@ ICON_SLOTS: list[dict[str, Any]] = [
     {"key": "playground", "label": "娱乐室", "default_url": "/public/home-icons-v4/playground.svg", "source_rel": "home-icons-v4/playground.svg", "aliases": ["playground", "娱乐室"]},
     {"key": "repair", "label": "维修室", "default_url": "/public/home-icons-v4/repair.svg", "source_rel": "home-icons-v4/repair.svg", "aliases": ["repair", "维修室"]},
     {"key": "river", "label": "河", "default_url": "/public/home-icons-v4/river.svg", "source_rel": "home-icons-v4/river.svg", "aliases": ["river", "河", "《河》"]},
+    {"key": "memory-nebula", "label": "记忆星云", "default_url": "/public/home-icons-v4/memory-nebula.svg", "source_rel": "home-icons-v4/memory-nebula.svg", "aliases": ["memorynebula", "memory-nebula", "记忆星云", "星云"]},
 ]
 
 CATEGORY_SPECS: dict[str, tuple[str, list[dict[str, Any]]]] = {
