@@ -149,6 +149,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
   判定走 `camera._should_capture_device_desktop()` → `activity.pc_display_tracker.should_capture_screen()`
   （物理关 / state off / 状态未知且空闲 ≥10 分钟 → 不截）。
   UI 在「监控摄像头」页「包含电脑桌面」下面那行，接口 `PUT /api/cam/config` 的同名字段。
+- **自主醒来的设备上下文也能彻底关掉（2026-11-17）**：`autonomy_actor_configs.device_context_enabled`
+  （默认 1 = 醒来会给电脑桌面 / 手机截屏这类设备上下文；0 = 一点画面都不给）。
+  读取在 `autonomy_state.get_actor_config()`，写入走 `update_actor_config(device_context_enabled=...)`，
+  API 是 `PUT /api/idle-autonomy/{actor}/config` 的同名字段。
+  生效点同 `monitor_enabled`：`autonomy.IdleAutonomyManager.run_actor_once()` →
+  `_capture_autonomy_monitor_context(device_context_enabled=...)` → `camera.acquire_prompt_monitor_context()`。
+  两个开关都关 = 自主醒来不截摄像头、不截桌面、不截手机截屏，提示语变成
+  「本次自主醒来没有取得任何画面（未启用截图）」，且不广播 `monitor_alert`。
 - **QQ 群聊改成按需启动（2026-11-17）**：设置项 `settings.json` 的 `qq_social_autostart`
   （默认 1 = 随小家自动拉起 QQ worker；0 = 不拉起也不保活）。
   读取在 `config.qq_social_autostart_enabled()`，`main.py` 的 lifespan 里据此决定要不要
