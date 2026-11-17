@@ -37,6 +37,22 @@ class MonitorOptOutConfigTests(unittest.IsolatedAsyncioTestCase):
             (await autonomy_state.get_actor_config("aion", db=self.db))["monitor_enabled"]
         )
 
+    async def test_device_context_switch_defaults_on_and_persists(self):
+        for actor in autonomy_state.ACTOR_IDS:
+            config = await autonomy_state.get_actor_config(actor, db=self.db)
+            self.assertTrue(config["device_context_enabled"])
+
+        await autonomy_state.update_actor_config(
+            "aion", device_context_enabled=False, db=self.db
+        )
+
+        self.assertFalse(
+            (await autonomy_state.get_actor_config("aion", db=self.db))["device_context_enabled"]
+        )
+        self.assertTrue(
+            (await autonomy_state.get_actor_config("connor", db=self.db))["device_context_enabled"]
+        )
+
     async def test_other_updates_keep_the_monitor_switch(self):
         await autonomy_state.update_actor_config(
             "aion", monitor_enabled=False, db=self.db
@@ -60,7 +76,7 @@ class MonitorOptOutWakeTests(unittest.IsolatedAsyncioTestCase):
         }
         calls: list[bool] = []
 
-        async def capture(_actor, *, camera_enabled=True):
+        async def capture(_actor, *, camera_enabled=True, device_context_enabled=True):
             calls.append(camera_enabled)
             return camera.MonitorPromptContext(
                 image_result=camera.MonitorImageResult(
@@ -131,6 +147,21 @@ class MonitorOptOutPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不拍摄摄像头画面", prompt)
         self.assertNotIn("CAMERA VIEW", prompt)
 
+    async def test_no_frame_wake_tells_the_model_there_is_no_picture(self):
+        messages = await self._ask(
+            camera.MonitorImageResult(
+                status="unavailable",
+                source="none",
+                device_only=True,
+                no_image_context="[本次没有任何画面] 本次自主醒来没有取得任何画面。",
+            )
+        )
+
+        prompt = "\n".join(str(m.get("content") or "") for m in messages)
+        self.assertIn("没有取得任何画面", prompt)
+        self.assertNotIn("CAMERA VIEW", prompt)
+        self.assertNotIn("不拍摄摄像头画面", prompt)
+
     async def test_camera_wake_still_explains_the_camera_layout(self):
         messages = await self._ask(
             camera.MonitorImageResult(
@@ -163,6 +194,27 @@ class MonitorOptOutCardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MonitorOptOutCaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_capture_at_all_when_device_context_is_off(self):
+        with patch.object(camera.manager, "broadcast", new=AsyncMock()) as broadcast, \
+             patch.object(camera, "cam") as cam, \
+             patch("phone_screen.wait_for_phone_screen_after", new=AsyncMock()) as wait:
+            cam.cfg = {"active_source": "local", "include_pc_screen": False}
+
+            context = await camera.acquire_prompt_monitor_context(
+                "autonomy_wake",
+                alert_content="岚自主醒来查看实时情况",
+                camera_enabled=False,
+                device_context_enabled=False,
+            )
+
+        self.assertEqual("none", context.image_result.source)
+        self.assertEqual("unavailable", context.image_result.status)
+        self.assertEqual("", context.prompt_attachment)
+        self.assertIsNone(context.snapshot_attachment)
+        cam.get_screen_only_jpeg.assert_not_called()
+        wait.assert_not_awaited()
+        broadcast.assert_not_awaited()
+
     async def test_device_only_capture_never_reads_a_camera_frame(self):
         with patch.object(camera.manager, "broadcast", new=AsyncMock()) as broadcast, \
              patch.object(camera, "cam") as cam, \
@@ -209,7 +261,9 @@ class MonitorOptOutUiTests(unittest.TestCase):
         )
 
         self.assertIn('data-monitor="1"', page)
+        self.assertIn('data-device-context="1"', page)
         self.assertIn("monitor_enabled", page)
+        self.assertIn("device_context_enabled", page)
         self.assertIn("醒来时查看摄像头画面", page)
 
 

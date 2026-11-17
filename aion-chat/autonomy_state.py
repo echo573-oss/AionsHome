@@ -108,6 +108,7 @@ async def ensure_autonomy_tables(db) -> None:
             relationship_started_on TEXT,
             actions_json TEXT NOT NULL DEFAULT '{}',
             monitor_enabled INTEGER NOT NULL DEFAULT 1,
+            device_context_enabled INTEGER NOT NULL DEFAULT 1,
             timer_started_at REAL,
             next_wake_at REAL,
             created_at REAL NOT NULL,
@@ -127,6 +128,11 @@ async def ensure_autonomy_tables(db) -> None:
         # 1 = 自主醒来会抓摄像头画面；0 = 只给设备上下文，不拍摄像头
         await db.execute(
             "ALTER TABLE autonomy_actor_configs ADD COLUMN monitor_enabled INTEGER NOT NULL DEFAULT 1"
+        )
+    if "device_context_enabled" not in config_columns:
+        # 1 = 自主醒来会给电脑桌面 / 手机截屏这类设备上下文；0 = 一点画面都不给
+        await db.execute(
+            "ALTER TABLE autonomy_actor_configs ADD COLUMN device_context_enabled INTEGER NOT NULL DEFAULT 1"
         )
     await db.execute(
         """
@@ -189,6 +195,11 @@ def _config_from_row(row) -> dict:
         if "monitor_enabled" in columns
         else True
     )
+    device_context_enabled = (
+        bool(row["device_context_enabled"])
+        if "device_context_enabled" in columns
+        else True
+    )
     return {
         "actor": row["actor_id"],
         "enabled": bool(row["enabled"]),
@@ -197,6 +208,7 @@ def _config_from_row(row) -> dict:
         "relationship_started_on": row["relationship_started_on"] or None,
         "actions": _decode_actions(row["actions_json"], row["actor_id"]),
         "monitor_enabled": monitor_enabled,
+        "device_context_enabled": device_context_enabled,
         "timer_started_at": float(row["timer_started_at"]) if row["timer_started_at"] is not None else None,
         "next_wake_at": float(row["next_wake_at"]) if row["next_wake_at"] is not None else None,
         "updated_at": float(row["updated_at"]),
@@ -229,6 +241,7 @@ async def update_actor_config(
     relationship_started_on: str | None = None,
     actions: dict[str, bool] | None = None,
     monitor_enabled: bool | None = None,
+    device_context_enabled: bool | None = None,
     db=None,
 ) -> dict:
     actor = normalize_actor(actor)
@@ -259,6 +272,11 @@ async def update_actor_config(
             if monitor_enabled is None
             else bool(monitor_enabled)
         )
+        next_device_context_enabled = (
+            current.get("device_context_enabled", True)
+            if device_context_enabled is None
+            else bool(device_context_enabled)
+        )
         now = time.time()
         timer_started_at = current.get("timer_started_at")
         next_wake_at = current.get("next_wake_at")
@@ -271,10 +289,11 @@ async def update_actor_config(
             next_wake_at = now + random.randint(min_minutes, max_minutes) * 60
         await db.execute(
             "UPDATE autonomy_actor_configs SET enabled=?,min_interval_minutes=?,max_interval_minutes=?,relationship_started_on=?,actions_json=?,"
-            "monitor_enabled=?,timer_started_at=?,next_wake_at=?,updated_at=? WHERE actor_id=?",
+            "monitor_enabled=?,device_context_enabled=?,timer_started_at=?,next_wake_at=?,updated_at=? WHERE actor_id=?",
             (
                 int(next_enabled), min_minutes, max_minutes, next_relationship_started_on,
                 json.dumps(next_actions, ensure_ascii=False), int(next_monitor_enabled),
+                int(next_device_context_enabled),
                 timer_started_at, next_wake_at, now, actor,
             ),
         )

@@ -482,7 +482,13 @@ async def _ask_actor_json(actor: str, instruction: str, *, limit: int = 30) -> d
         image_result = monitor_context.image_result
         user_name = _actor_label("user")
         device_only = bool(getattr(image_result, "device_only", False))
-        if device_only:
+        if str(getattr(image_result, "source", "")) == "none":
+            monitor_prompt = (
+                "[本次自主醒来实时环境]\n"
+                "本次自主醒来没有取得任何画面（未启用截图）。"
+                "不要描述或推断画面内容，只根据聊天记录与运行时状态判断。"
+            )
+        elif device_only:
             monitor_prompt = (
                 "[本次自主醒来实时环境]\n"
                 "本次自主醒来按设置不拍摄摄像头画面，只提供设备上下文"
@@ -513,7 +519,12 @@ async def _ask_actor_json(actor: str, instruction: str, *, limit: int = 30) -> d
     return data
 
 
-async def _capture_autonomy_monitor_context(actor: str, *, camera_enabled: bool = True):
+async def _capture_autonomy_monitor_context(
+    actor: str,
+    *,
+    camera_enabled: bool = True,
+    device_context_enabled: bool = True,
+):
     from camera import (
         MonitorImageResult,
         MonitorPromptContext,
@@ -528,6 +539,7 @@ async def _capture_autonomy_monitor_context(actor: str, *, camera_enabled: bool 
             alert_content=f"{actor_name}自主醒来查看实时情况",
             alert_extra={"origin": actor, "origin_name": actor_name},
             camera_enabled=camera_enabled,
+            device_context_enabled=device_context_enabled,
         )
     except Exception as exc:
         return MonitorPromptContext(
@@ -2966,6 +2978,7 @@ class IdleAutonomyManager:
                 monitor_context = await _capture_autonomy_monitor_context(
                     actor,
                     camera_enabled=bool(current_cfg.get("monitor_enabled", True)),
+                    device_context_enabled=bool(current_cfg.get("device_context_enabled", True)),
                 )
                 try:
                     await _save_autonomy_monitor_card(actor, monitor_context)

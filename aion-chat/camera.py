@@ -2363,11 +2363,13 @@ async def acquire_prompt_monitor_context(
     alert_content: str,
     alert_extra: dict | None = None,
     camera_enabled: bool = True,
+    device_context_enabled: bool = True,
 ) -> MonitorPromptContext:
     """Play the standard monitor alert and capture one fresh model context.
 
     camera_enabled=False 时不碰摄像头，也不广播监控提醒（免得桌面响铃、手机弹通知），
-    只取电脑桌面 / 手机截屏这类设备上下文。
+    只取电脑桌面 / 手机截屏这类设备上下文；
+    device_context_enabled=False 时连设备上下文也不给，什么画面都不截。
     """
     if camera_enabled:
         await manager.broadcast({
@@ -2375,7 +2377,19 @@ async def acquire_prompt_monitor_context(
             "data": build_monitor_alert_data(alert_content, **(alert_extra or {})),
         })
 
-    if not camera_enabled:
+    if not camera_enabled and not device_context_enabled:
+        # 一点画面都不给：不截摄像头，也不截桌面 / 手机截屏。
+        image_result = MonitorImageResult(
+            status="unavailable",
+            source="none",
+            no_image_context=(
+                "[本次没有任何画面]\n"
+                "本次自主醒来没有取得任何画面（未启用截图）。"
+                "不得描述或推断画面内容，请只根据聊天记录与运行时状态回应。"
+            ),
+            device_only=True,
+        )
+    elif not camera_enabled:
         phone_screen_requested_at = time.time()
         from phone_screen import wait_for_phone_screen_after
         await wait_for_phone_screen_after(phone_screen_requested_at)

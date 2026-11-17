@@ -31,6 +31,8 @@ class ActorConfigUpdate(BaseModel):
     actions: Optional[dict[str, bool]] = None
     # False = 自主醒来不拍摄摄像头画面，只给设备上下文
     monitor_enabled: Optional[bool] = None
+    # False = 连电脑桌面 / 手机截屏这类设备上下文也不给
+    device_context_enabled: Optional[bool] = None
 
 
 class NicheCardUpdate(BaseModel):
@@ -162,6 +164,7 @@ async def update_actor(actor: str, body: ActorConfigUpdate):
         max_interval_minutes=body.max_interval_minutes,
         actions=body.actions,
         monitor_enabled=body.monitor_enabled,
+        device_context_enabled=body.device_context_enabled,
     )
     payload = await autonomy_status_payload()
     await manager.broadcast({"type": "autonomy_state_changed", "data": payload})
