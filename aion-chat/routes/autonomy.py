@@ -29,6 +29,8 @@ class ActorConfigUpdate(BaseModel):
     min_interval_minutes: Optional[int] = None
     max_interval_minutes: Optional[int] = None
     actions: Optional[dict[str, bool]] = None
+    # False = 自主醒来不拍摄摄像头画面，只给设备上下文
+    monitor_enabled: Optional[bool] = None
 
 
 class NicheCardUpdate(BaseModel):
@@ -159,6 +161,7 @@ async def update_actor(actor: str, body: ActorConfigUpdate):
         min_interval_minutes=body.min_interval_minutes,
         max_interval_minutes=body.max_interval_minutes,
         actions=body.actions,
+        monitor_enabled=body.monitor_enabled,
     )
     payload = await autonomy_status_payload()
     await manager.broadcast({"type": "autonomy_state_changed", "data": payload})

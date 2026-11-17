@@ -760,10 +760,10 @@ class CameraMonitor:
             # 监控活跃时 ~30fps，空闲时 ~10fps 减少 CPU
             time.sleep(0.033 if self.monitoring else 0.1)
 
-    def _capture_screen(self, *, force: bool = False) -> np.ndarray | None:
+    def _capture_screen(self, *, force: bool = False, allow_when_disabled: bool = False) -> np.ndarray | None:
         """截取主屏幕画面，缩放到与摄像头同宽，返回 BGR numpy 数组。"""
         try:
-            if not self.cfg.get("include_pc_screen", False):
+            if not allow_when_disabled and not self.cfg.get("include_pc_screen", False):
                 return None
             if not force and not self._should_capture_pc_screen():
                 return None
@@ -1042,11 +1042,16 @@ class CameraMonitor:
         *,
         force_pc_screen: bool = False,
         phone_screen_after: float | None = None,
+        force_desktop: bool = False,
     ) -> bytes | None:
-        """摄像头未开启时，仅截取 PC 屏幕 + 手机截屏，返回 JPEG bytes。"""
+        """摄像头未开启时，仅截取 PC 屏幕 + 手机截屏，返回 JPEG bytes。
+
+        force_desktop=True 时，即使「包含电脑桌面截图」没开也照样截电脑桌面，
+        供「只要设备上下文、不要摄像头画面」的场景使用。
+        """
         screen = None
-        if self.cfg.get("include_pc_screen", False):
-            screen = self._capture_screen(force=force_pc_screen)
+        if force_desktop or self.cfg.get("include_pc_screen", False):
+            screen = self._capture_screen(force=force_pc_screen, allow_when_disabled=force_desktop)
         if screen is not None:
             screen = self._overlay_phone_screen(
                 screen,
@@ -2213,6 +2218,8 @@ class MonitorImageResult:
     request_id: str = ""
     no_image_context: str = ""
     error: str = ""
+    # True = 本次按配置刻意不拍摄摄像头画面，只提供设备上下文
+    device_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -2340,14 +2347,33 @@ async def acquire_prompt_monitor_context(
     *,
     alert_content: str,
     alert_extra: dict | None = None,
+    camera_enabled: bool = True,
 ) -> MonitorPromptContext:
-    """Play the standard monitor alert and capture one fresh model context."""
+    """Play the standard monitor alert and capture one fresh model context.
+
+    camera_enabled=False 时不碰摄像头，只取电脑桌面 / 手机截屏这类设备上下文。
+    """
     await manager.broadcast({
         "type": "monitor_alert",
         "data": build_monitor_alert_data(alert_content, **(alert_extra or {})),
     })
 
-    if cam.cfg.get("active_source", "local") == "phone":
+    if not camera_enabled:
+        phone_screen_requested_at = time.time()
+        from phone_screen import wait_for_phone_screen_after
+        await wait_for_phone_screen_after(phone_screen_requested_at)
+        device_jpeg = cam.get_screen_only_jpeg(
+            phone_screen_after=phone_screen_requested_at,
+            force_desktop=True,
+            force_pc_screen=True,
+        )
+        image_result = MonitorImageResult(
+            status="ready" if device_jpeg else "unavailable",
+            source="device",
+            jpeg=device_jpeg,
+            device_only=True,
+        )
+    elif cam.cfg.get("active_source", "local") == "phone":
         image_result = await acquire_monitor_image(reason)
     else:
         phone_screen_requested_at = time.time()

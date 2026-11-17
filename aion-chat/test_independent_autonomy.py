@@ -234,7 +234,7 @@ class IndependentAutonomyTests(unittest.IsolatedAsyncioTestCase):
         )
         order = []
 
-        async def capture(_actor):
+        async def capture(_actor, **kwargs):
             order.append("capture")
             return monitor_context
 

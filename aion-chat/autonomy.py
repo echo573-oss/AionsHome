@@ -268,7 +268,7 @@ def _idle_event_home_title(row, shown_diary_ids: set[str], shown_moment_ids: set
             meta,
         )
     if action == "seeky_interaction":
-        # 心树内容只有本人可见，活动流里只说"去待了一会儿"，不露说了什么。
+        # 心树内容只有本人可见，事件里只说"去待了一会儿"，不露说了什么。
         return f"{_actor_label(row['actor'])}在自己的心树里待了一会儿"
     if action == "home_dynamics_result":
         return None
@@ -481,13 +481,22 @@ async def _ask_actor_json(actor: str, instruction: str, *, limit: int = 30) -> d
 
         image_result = monitor_context.image_result
         user_name = _actor_label("user")
-        monitor_prompt = (
-            "[本次自主醒来实时环境]\n"
-            f"这是系统在你本次自主醒来时为你取得的实时画面。{build_monitor_layout_guidance(bool(cam.cfg.get('include_pc_screen', False)))}"
-            "先结合画面和更新事实判断现在发生了什么，再决定是否继续上次意图；"
-            "现实变化可以让你放弃原计划。看不清或没有对应画面时必须明确不确定，不得编造。"
-        )
-        if image_result.source == "device":
+        device_only = bool(getattr(image_result, "device_only", False))
+        if device_only:
+            monitor_prompt = (
+                "[本次自主醒来实时环境]\n"
+                "本次自主醒来按设置不拍摄摄像头画面，只提供设备上下文"
+                "（电脑桌面 / 手机截屏），用于判断对方的设备使用情况。"
+                "不得描述或推断摄像头画面里看不到的东西。"
+            )
+        else:
+            monitor_prompt = (
+                "[本次自主醒来实时环境]\n"
+                f"这是系统在你本次自主醒来时为你取得的实时画面。{build_monitor_layout_guidance(bool(cam.cfg.get('include_pc_screen', False)))}"
+                "先结合画面和更新事实判断现在发生了什么，再决定是否继续上次意图；"
+                "现实变化可以让你放弃原计划。看不清或没有对应画面时必须明确不确定，不得编造。"
+            )
+        if image_result.source == "device" and not device_only:
             monitor_prompt += f"本次没有可用摄像头画面，只能根据设备上下文判断{user_name}的设备使用情况。"
         if image_result.no_image_context:
             monitor_prompt += image_result.no_image_context
@@ -504,7 +513,7 @@ async def _ask_actor_json(actor: str, instruction: str, *, limit: int = 30) -> d
     return data
 
 
-async def _capture_autonomy_monitor_context(actor: str):
+async def _capture_autonomy_monitor_context(actor: str, *, camera_enabled: bool = True):
     from camera import (
         MonitorImageResult,
         MonitorPromptContext,
@@ -518,6 +527,7 @@ async def _capture_autonomy_monitor_context(actor: str):
             "autonomy_wake",
             alert_content=f"{actor_name}自主醒来查看实时情况",
             alert_extra={"origin": actor, "origin_name": actor_name},
+            camera_enabled=camera_enabled,
         )
     except Exception as exc:
         return MonitorPromptContext(
@@ -526,11 +536,17 @@ async def _capture_autonomy_monitor_context(actor: str):
                 source="device",
                 no_image_context=PHONE_CAMERA_NO_IMAGE_CONTEXT,
                 error=f"autonomy_capture_failed:{type(exc).__name__}",
+                device_only=not camera_enabled,
             ),
         )
 
 
 async def _save_autonomy_monitor_card(actor: str, monitor_context) -> dict | None:
+    # 没拿到摄像头画面就别说"查看了监控"——只给设备上下文时不插这张卡片
+    image_result = getattr(monitor_context, "image_result", None)
+    if image_result is None or getattr(image_result, "source", "") != "camera":
+        return None
+
     actor_name = _actor_label(actor)
     content = f"{actor_name}查看了监控"
     attachments = (
@@ -1265,14 +1281,8 @@ async def _run_seeky_interaction(actor: str) -> dict:
     target = outcome.get("target") or "stay"
     if target == "private_note":
         detail_bits.append("把一段内容写进了自己的私人页。")
-    elif target == "diary":
-        detail_bits.append("把一段内容写进了自己的日记页。")
-    elif target == "locked":
-        detail_bits.append("把一段内容写进了自己的暗号页。")
     elif target == "thought":
         detail_bits.append("把一段内容存成了近期想法。")
-    elif target == "private_chat":
-        detail_bits.append("从心树带了一段回来跟你说了。")
     else:
         detail_bits.append("这次没有带走什么，都留在树里。")
 
@@ -2948,11 +2958,15 @@ class IdleAutonomyManager:
             timer = cfg if manual else await claim_due_wake(actor, now=time.time())
             if not timer:
                 return {"ok": False, "actor": actor, "skipped": "not due"}
-            if not (await get_actor_config(actor)).get("enabled"):
+            current_cfg = await get_actor_config(actor)
+            if not current_cfg.get("enabled"):
                 return {"ok": False, "actor": actor, "skipped": "disabled"}
             idle_minutes = max(0, int((time.time() - latest_user) // 60)) if latest_user else 0
             try:
-                monitor_context = await _capture_autonomy_monitor_context(actor)
+                monitor_context = await _capture_autonomy_monitor_context(
+                    actor,
+                    camera_enabled=bool(current_cfg.get("monitor_enabled", True)),
+                )
                 try:
                     await _save_autonomy_monitor_card(actor, monitor_context)
                 except Exception as exc:
