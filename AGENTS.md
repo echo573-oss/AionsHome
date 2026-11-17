@@ -141,6 +141,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
   **注意**：这条路径**不查 `cam_check` 能力开关**（那个只管模型在聊天里主动发 `[CAM_CHECK]`）；
   自主醒来是服务端主动取帧。关掉 `monitor_enabled` 后 `_ask_actor_json` 的提示会换成
   「本次自主醒来按设置不拍摄摄像头画面」，且没有摄像头画面时不再插「查看了监控」的卡片。
+  **同时必须不广播 `monitor_alert`**（`camera.acquire_prompt_monitor_context()` 里广播写在
+  `if camera_enabled:` 内）——否则桌面会播 `AionMonitoralart.mp3`、手机端会弹高优先级通知，
+  提示还写着「自主醒来查看实时情况」，属于关不掉的假提醒。
+- **设备上下文的桌面截图也归显示状态管（2026-11-17）**：`cam_config.json` 的
+  `capture_desktop_when_screen_off`（默认 0 = 屏幕关闭 / 息屏时不截电脑桌面）。
+  判定走 `camera._should_capture_device_desktop()` → `activity.pc_display_tracker.should_capture_screen()`
+  （物理关 / state off / 状态未知且空闲 ≥10 分钟 → 不截）。
+  UI 在「监控摄像头」页「包含电脑桌面」下面那行，接口 `PUT /api/cam/config` 的同名字段。
+- **QQ 群聊改成按需启动（2026-11-17）**：设置项 `settings.json` 的 `qq_social_autostart`
+  （默认 1 = 随小家自动拉起 QQ worker；0 = 不拉起也不保活）。
+  读取在 `config.qq_social_autostart_enabled()`，`main.py` 的 lifespan 里据此决定要不要
+  `asyncio.create_task(supervise_qq_social())`。
+  **关闭后不影响手动连接**：QQ 页面点连接走 `routes/qq_social.py` 的 `connect_saved_credentials()`，
+  那里会 `reset_retries()` + `ensure_started()`，仍能按需启动 worker。
+  重启脚本 `restart-home-qq.ps1` 也不再碰 QQ 端口（18788/8788）和 `/api/qq-social/status`。
+- **SIWC sidecar 改成按需启动（2026-11-17）**：设置项 `settings.json` 的 `siwc_autostart`
+  （默认 1 = 随小家重启拉起；0 = 不拉起，主线走 Codex app server 时用不上）。
+  读取在 `config.siwc_autostart_enabled()`，实际拉起方是 `scripts/start-siwc-sidecar.ps1`，
+  由 `aion-chat/restart-home-qq.ps1` 按开关调用（sidecar 本身在 `D:\AionsHome-siwc-sidecar`，
+  端口 18765）。
+  **功能保留**：想用时把 `siwc_autostart` 改回 true 再重启，或手动跑
+  `scripts/start-siwc-sidecar.ps1`；设置页的「ChatGPT 计划用量（SIWC）」卡片也还在。
 - 测试隔离、同秒翻页与记忆库跳转修复、AGY CLI 代理环境变量传递、以及历史漂移测试清理均已提交入库。
 - **上下文构建已统一**：`context_blocks.py` 定义统一上下文结构（人设与规则 / 能力 / 运行时状态 / 记忆 / 外部资料 / 真实对话），
   分三条通道：**指令**（system 角色）、**状态**（时间 / 日程 / 位置 / 设备等当下事实，user 角色 + 状态标注，
