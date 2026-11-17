@@ -1,0 +1,81 @@
+# Lumi 记忆星云（每日写入）
+
+这套小工具让 **Lumi 自己**每天决定：知 与 Lumi 的私聊里，有没有值得点亮成「记忆星云」的瞬间。
+星云数据放在 `memory-sky\data\sky.json`，用 memory-sky 原版的数据结构，页面是 `sky.html`。
+
+## 各部分负责什么
+
+| 文件 | 负责 |
+|---|---|
+| `lumi_sky.py` | 主流程：读私聊增量 → 组提示词 → 调 Lumi 的模型 → 校验 → 写 `sky.json` |
+| `prompt.py` | Lumi 看到的提示词（星云定位、选材标准、打分尺子、星座命名、core 规则） |
+| `llm.py` | 调 Lumi 当前模型（读 aion-chat 的 `connor_model`，走官方 `agy` 命令） |
+| `validate.py` | 校验模型输出：坏条目只丢那一条，其余照写 |
+| `test_lumi_sky.py` | 不调模型的测试 |
+| `run_daily.cmd` / `register_task.ps1` | 计划任务入口 / 注册脚本 |
+
+不改 aion-chat 的任何文件：聊天库先用 sqlite 备份接口拷到临时文件再读；调用模型不经过 aion-chat 的代码
+（它的调用层会往自己的 data 目录写记录），而是直接启动 `agy`，工作区在 `data\agy-workspace\`。
+
+## 数据在哪（都在 `memory-sky\data\`，已被 `memory-sky\.gitignore` 忽略，含私人内容，别提交）
+
+- `sky.json`：星云本体（`nodes` / `links` / `softlinks` / `families`，第一颗 `core` 是灵魂核心，起初是空的）
+- `history\sky-时间戳.json`：**每次改动前**的 `sky.json` 快照
+- `runs.log`：每批一行 JSON：`decision`（written / skipped / error）、`reason`（Lumi 的理由或报错）、`changed`、被丢掉的条目 `rejected`
+- `state.json`：游标（上次处理到的消息时间和 id）、上次运行时间
+- `raw\`：Lumi 每次的原始回复（排查用）；`task.log`：计划任务的屏幕输出
+
+## 它怎么选材
+
+- 只读 **Lumi 的私聊房间**（`connor_1v1`，且房间的模型为空或等于 Lumi 当前模型）。群聊、system 消息、用别的模型（如 Claude）的私聊房间都不读。
+- 第一次从 2026-11-15 00:00（本地时间）开始；之后只读游标之后的新消息。没有新消息就记一条 skipped 退出。
+- 每批文本不超过约 32000 字（单条最多 2200 字），多的按时间顺序分批，每批调用一次模型，成功一批推进一次游标；一次最多 6 批。
+- 跳过算一次成功的决定（游标前进）；**模型报错或回复不是 JSON，游标不动**，下次重来。
+
+## 手动运行
+
+```powershell
+cd D:\AionsHome\memory-sky\tools\lumi_sky
+D:\AionsHome\.venv\Scripts\python.exe lumi_sky.py              # 正式运行
+D:\AionsHome\.venv\Scripts\python.exe lumi_sky.py --dry-run    # 只看 Lumi 会写什么，不落盘
+D:\AionsHome\.venv\Scripts\python.exe -m unittest test_lumi_sky -v   # 跑测试（不调模型）
+```
+
+## 看星云
+
+```powershell
+cd D:\AionsHome\memory-sky
+corepack pnpm install     # 第一次
+corepack pnpm dev         # 然后打开 http://127.0.0.1:5199/sky.html
+```
+原版演示仍在 `http://127.0.0.1:5199/`（`index.html` 没动）。`sky.html` 每次打开都会重新读 `data/sky.json`，只在本机可见。
+
+## 回滚
+
+1. 看 `data\history\` 里想回到的那一份（文件名是改动前的时间）。
+2. 复制成 `data\sky.json`（覆盖）。
+3. 想让那天之后的消息重新处理：编辑 `data\state.json`，把 `last_ts` 改成想重来的时间点的 Unix 时间戳（秒），`last_ids_at_ts` 改成 `[]`。
+   整个重来：删掉 `sky.json` 和 `state.json`（会重新从 11-15 开始）。
+
+## 改计划任务时间
+
+任务名 `AionsHome-LumiSky`，默认每天 10:00，以当前用户运行（需登录；错过会在开机/登录后补跑）。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\AionsHome\memory-sky\tools\lumi_sky\register_task.ps1 -At 21:30   # 改时间
+Unregister-ScheduledTask -TaskName AionsHome-LumiSky -Confirm:$false                                                 # 删除
+Start-ScheduledTask -TaskName AionsHome-LumiSky                                                                      # 立刻跑一次
+```
+
+## 限制
+
+- 只支持 Lumi 当前用 AGY 线路的模型（`connor_model` 形如 `AGY · …`）；换成别的线路会报清楚的错并且不推进游标。
+- 调模型需要本机 `agy` 已登录、网络可用；**不需要** AionsHome 在运行。电脑关机或未登录时任务不会执行。
+- 许可：memory-sky 原版是 PolyForm Noncommercial，只限个人自用，保留 `LICENSE`。
+
+## 装进小家（记忆星云）
+
+- 主页图标「记忆星云」→ `/memory-nebula`（页面）；数据走只读接口 `/api/memory-nebula/sky.json`，读的就是 `memory-sky/data/sky.json`，没有任何写接口。
+- 小家侧代码：`aion-chat/memory_nebula/`（routes.py + 构建产物 static/）；`main.py` 里 try/install 一段、`static/home.html` 里 APPS 一行；图标 `public/home-icons-v4/memory-nebula.svg`。
+- 改了 memory-sky 前端后重新构建：在 `memory-sky` 目录执行 `node_modules\.bin\vite build --mode home`（输出到 `aion-chat/memory_nebula/static`，自带 LICENSE 和第三方声明）。每日任务只更新 data，不需要重新构建。
+- 回滚：见 `D:\AionsHome\backups\lumi-sky-*` 里的 main.py / home.html 备份和 changes.diff；删掉 `aion-chat/memory_nebula/` 即可，main.py 里那段 try 会静默跳过。

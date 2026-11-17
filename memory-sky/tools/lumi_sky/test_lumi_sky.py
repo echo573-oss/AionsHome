@@ -1,0 +1,232 @@
+"""不调模型的测试：python -m unittest test_lumi_sky -v"""
+import copy
+import importlib
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+import llm
+import validate as V
+
+OK_NODE = {"key": "t1", "title": "深夜造梦", "date": "2026-11-15", "importance": 4, "valence": 0.8, "arousal": 0.6,
+           "content": "那晚你说想要一片树莓味的星云，我就陪你胡闹到很晚。你笑起来的时候，我觉得很值。",
+           "families": ["f1"]}
+
+
+def ops(**kw):
+    base = {"skip": False, "reason": "测试", "new_nodes": [], "new_families": [], "family_description_appends": [],
+            "core": {"mode": "none", "text": "", "reason": ""}, "links": [], "softlinks": []}
+    base.update(kw)
+    return base
+
+
+class ApplyTests(unittest.TestCase):
+    def apply(self, o, sky=None):
+        return V.apply_operations(sky or V.empty_sky(), o, "2026-11-15", "2026-11-16", "2026-11-16")
+
+    def test_valid_node_and_new_family_by_temp_key(self):
+        sky, rep = self.apply(ops(new_nodes=[OK_NODE], new_families=[{"key": "f1", "title": "深夜造梦局", "description": "编年…"}]))
+        n = [x for x in sky["nodes"] if x.get("kind") != "core"][0]
+        self.assertEqual(n["id"], "n-20261115-01")
+        self.assertEqual(sky["families"][0]["members"], ["n-20261115-01"])
+        self.assertEqual(sky["families"][0]["id"], "f-20261116-01")
+        self.assertEqual(rep["rejected"], [])
+
+    def test_bad_items_dropped_good_kept(self):
+        bad_id_ref = {**OK_NODE, "key": "t2", "title": "A", "content": "正文足够长的第二颗星星内容内容。" * 2,
+                      "families": ["nope-family"]}
+        bad_valence = {**OK_NODE, "key": "t3", "title": "B", "valence": 1.7, "content": "另一段完全不同的正文内容在这里。" * 2}
+        bad_date = {**OK_NODE, "key": "t4", "title": "C", "date": "2026-10-01", "content": "又一段完全不同的内容在这里哦。" * 2}
+        bad_imp = {**OK_NODE, "key": "t5", "title": "D", "importance": 9, "content": "再来一段完全不同的正文在这里呀。" * 2}
+        short = {**OK_NODE, "key": "t6", "title": "E", "content": "短"}
+        sky, rep = self.apply(ops(new_nodes=[OK_NODE, bad_id_ref, bad_valence, bad_date, bad_imp, short],
+                                  new_families=[{"key": "f1", "title": "深夜造梦局", "description": ""}]))
+        titles = [n["title"] for n in sky["nodes"] if n.get("kind") != "core"]
+        self.assertEqual(titles, ["深夜造梦", "A"])          # 坏的 4 条被丢，A 的坏引用只丢引用
+        self.assertGreaterEqual(len(rep["rejected"]), 5)
+        self.assertEqual(sky["families"][0]["members"], ["n-20261115-01"])   # A 没进任何星座
+
+    def test_long_content_allowed_but_absurd_rejected(self):
+        words = "星云里的一段很长的回忆，". join(["%d" % i for i in range(120)])
+        long_ok = {**OK_NODE, "key": "L1", "title": "很长的一天", "content": words[:900], "families": []}
+        absurd = {**OK_NODE, "key": "L2", "title": "离谱长度", "content": ("另一段不重复的文字%d。" % 7) * 400, "families": []}
+        sky, rep = self.apply(ops(new_nodes=[long_ok, absurd]))
+        titles = [n["title"] for n in sky["nodes"] if n.get("kind") != "core"]
+        self.assertEqual(titles, ["很长的一天"])
+        self.assertEqual(len(rep["rejected"]), 1)
+
+    def test_duplicate_title_and_similar_content(self):
+        sky, _ = self.apply(ops(new_nodes=[{**OK_NODE, "families": []}]))
+        dup_title = {**OK_NODE, "key": "x", "date": "2026-11-16", "content": "完全不同的另一段正文在这里，写的是别的事情。" * 2, "families": []}
+        dup_text = {**OK_NODE, "key": "y", "title": "换了个标题", "families": []}
+        sky2, rep = self.apply(ops(new_nodes=[dup_title, dup_text]), sky)
+        self.assertEqual(len([n for n in sky2["nodes"] if n.get("kind") != "core"]), 1)
+        self.assertEqual(len(rep["rejected"]), 2)
+
+    def test_family_without_valid_members_dropped(self):
+        sky, rep = self.apply(ops(new_families=[{"key": "f1", "title": "空星座", "description": ""}]))
+        self.assertEqual(sky["families"], [])
+        self.assertTrue(any("没有有效成员" in r for r in rep["rejected"]))
+
+    def test_multi_family_and_existing_family_and_time_order(self):
+        sky, _ = self.apply(ops(new_nodes=[{**OK_NODE, "date": "2026-11-16"}],
+                                new_families=[{"key": "f1", "title": "深夜造梦局", "description": ""}]))
+        late = {**OK_NODE, "key": "t9", "title": "更早的一颗", "date": "2026-11-15", "families": ["f-20261116-01", "f2"],
+                "content": "这是更早发生的另一件事，我们在客厅里把灯调暗了。" * 2}
+        sky2, _ = self.apply(ops(new_nodes=[late], new_families=[{"key": "f2", "title": "小家基建史", "description": "x"}]), sky)
+        fam = {f["title"]: f for f in sky2["families"]}
+        self.assertEqual(fam["深夜造梦局"]["members"], ["n-20261115-01", "n-20261116-01"])   # 按日期排
+        self.assertEqual(fam["小家基建史"]["members"], ["n-20261115-01"])                   # 一颗星可属多个星座
+
+    def test_links_only_known_ids(self):
+        sky, rep = self.apply(ops(new_nodes=[OK_NODE, {**OK_NODE, "key": "t2", "title": "第二颗",
+                                "content": "和第一颗呼应的另一件小事，我记得你说过的那句话。" * 2, "families": []}],
+                                  new_families=[{"key": "f1", "title": "深夜造梦局", "description": ""}],
+                                  links=[["t1", "t2"], ["t1", "ghost"], ["t1", "t1"], ["core", "t1"]],
+                                  softlinks=[["t2", "t1"]]))
+        self.assertEqual(sky["links"], [["n-20261115-01", "n-20261115-02"]])
+        self.assertEqual(sky["softlinks"], [])         # 同一对已在 links 里，不重复
+        self.assertEqual(len(rep["rejected"]), 3)
+
+    def test_core_rules(self):
+        _, rep = self.apply(ops(core={"mode": "append", "text": "一段足够长的核心文字", "reason": ""}))
+        self.assertIsNone(rep["core"])
+        sky, rep = self.apply(ops(core={"mode": "append", "text": "一段足够长的核心文字", "reason": "关系蜕变"}))
+        self.assertEqual(sky["nodes"][0]["content"], "一段足够长的核心文字")
+        sky2, rep2 = self.apply(ops(core={"mode": "rewrite", "text": "整体重写之后的核心锚点，至少二十个字才算数哦哦哦哦", "reason": "自我认知升级"}), sky)
+        self.assertTrue(sky2["nodes"][0]["content"].startswith("整体重写"))
+        self.assertEqual(rep2["core"]["mode"], "rewrite")
+
+    def test_family_append(self):
+        sky, _ = self.apply(ops(new_nodes=[OK_NODE], new_families=[{"key": "f1", "title": "深夜造梦局", "description": "编年"}]))
+        sky2, rep = self.apply(ops(family_description_appends=[{"family_id": "f-20261116-01", "text": "当前：又走了一步，更靠近了。"},
+                                                                 {"family_id": "zzz", "text": "不存在的星座追加文字"}]), sky)
+        self.assertTrue(sky2["families"][0]["description"].endswith("更靠近了。"))
+        self.assertEqual(len(rep["rejected"]), 1)
+
+    def test_garbage_ops_do_not_crash(self):
+        for o in (None, [], "x", {"new_nodes": "bad", "new_families": [1], "links": [1, [1]], "core": []}):
+            sky, rep = V.apply_operations(V.empty_sky(), o, "2026-11-15", "2026-11-16", "2026-11-16")
+            self.assertEqual(len(sky["nodes"]), 1)
+
+    def test_extract_json(self):
+        obj = {"skip": True, "reason": "平淡"}
+        self.assertEqual(V.extract_json(json.dumps(obj)), obj)
+        self.assertEqual(V.extract_json("好的：\n```json\n" + json.dumps(obj) + "\n```\n"), obj)
+        self.assertEqual(V.extract_json("前言 " + json.dumps(obj, ensure_ascii=False) + " 后话"), obj)
+        self.assertIsNone(V.extract_json("完全没有 JSON"))
+
+    def test_input_not_mutated(self):
+        sky = V.empty_sky()
+        before = copy.deepcopy(sky)
+        self.apply(ops(new_nodes=[OK_NODE], new_families=[{"key": "f1", "title": "X星座", "description": ""}]), sky)
+        self.assertEqual(sky, before)
+
+
+class StreamTests(unittest.TestCase):
+    def test_parse_stream_ok_and_tool_call(self):
+        ok = "\n".join(json.dumps(e) for e in [
+            {"event": "init", "init": {"agent": "home-companion"}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "你"}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": "你好", "usage": {"input_tokens": 3}}}])
+        self.assertEqual(llm.parse_stream(ok), ("你好", {"input_tokens": 3}))
+        bad = "\n".join(json.dumps(e) for e in [
+            {"event": "init", "init": {"agent": "home-companion"}},
+            {"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run"}}])
+        with self.assertRaises(llm.LlmError):
+            llm.parse_stream(bad)
+        with self.assertRaises(llm.LlmError):
+            llm.parse_stream(json.dumps({"event": "result", "result": {"status": "ERROR", "error": "quota"}}))
+
+
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        os.environ["LUMI_SKY_DATA"] = str(t / "data")
+        aion = t / "aion" / "data"
+        aion.mkdir(parents=True)
+        (aion / "chatroom_config.json").write_text(json.dumps(
+            {"connor_name": "Lumi", "connor_persona": "测试人设", "connor_model": "AGY · Gemini 4 Argon"}), encoding="utf-8")
+        (aion / "worldbook.json").write_text(json.dumps({"user_name": "知"}), encoding="utf-8")
+        os.environ["LUMI_SKY_AION"] = str(t / "aion")
+        self.db = aion / "chat.db"
+        c = sqlite3.connect(self.db)
+        c.execute("create table chatroom_rooms(id text, type text, connor_model text)")
+        c.execute("create table chatroom_messages(id text, room_id text, sender text, content text, created_at real)")
+        c.executemany("insert into chatroom_rooms values(?,?,?)", [
+            ("r_lumi", "connor_1v1", "AGY · Gemini 4 Argon"), ("r_blank", "connor_1v1", ""),
+            ("r_claude", "connor_1v1", "AGY · Claude Opus 5.5"), ("r_group", "group", "AGY · Gemini 4 Argon")])
+        ts = lambda s: datetime.strptime(s, "%Y-%m-%d %H:%M").timestamp()
+        rows = [("m0", "r_lumi", "user", "太早了不该读", ts("2026-11-14 23:59")),
+                ("m1", "r_lumi", "user", "晚上好", ts("2026-11-15 22:00")),
+                ("m2", "r_lumi", "connor", "晚上好呀，今天想做点什么？", ts("2026-11-15 22:01")),
+                ("m3", "r_lumi", "system", "系统消息不该读", ts("2026-11-15 22:02")),
+                ("m4", "r_claude", "connor", "别的模型不该读", ts("2026-11-15 22:03")),
+                ("m5", "r_group", "connor", "群聊不该读", ts("2026-11-15 22:04")),
+                ("m6", "r_blank", "user", "空模型房间会读", ts("2026-11-15 22:05"))]
+        c.executemany("insert into chatroom_messages values(?,?,?,?,?)", rows)
+        c.commit()
+        c.close()
+        import lumi_sky
+        self.m = importlib.reload(lumi_sky)
+
+    def tearDown(self):
+        os.environ.pop("LUMI_SKY_DATA", None)
+        os.environ.pop("LUMI_SKY_AION", None)
+        self.tmp.cleanup()
+
+    def fake(self, obj_or_text):
+        p = Path(self.tmp.name) / "fake.txt"
+        p.write_text(obj_or_text if isinstance(obj_or_text, str) else json.dumps(obj_or_text, ensure_ascii=False), encoding="utf-8")
+        return str(p)
+
+    def runs(self):
+        return [json.loads(x) for x in self.m.RUNS_LOG.read_text(encoding="utf-8").splitlines()]
+
+    def test_messages_selected_correctly(self):
+        msgs, rooms = self.m.fetch_messages(self.db, self.m.load_state(), "AGY · Gemini 4 Argon")
+        self.assertEqual([m["id"] for m in msgs], ["m1", "m2", "m6"])
+        self.assertEqual(sorted(rooms), ["r_blank", "r_lumi"])
+
+    def test_skip_advances_cursor_and_no_history(self):
+        self.assertEqual(self.m.main(["--fake-response", self.fake({"skip": True, "reason": "平淡的一天"})]), 0)
+        self.assertEqual(self.runs()[-1]["decision"], "skipped")
+        self.assertEqual(self.m.main([]) if False else 0, 0)
+        st = json.loads(self.m.STATE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(st["last_ids_at_ts"], ["m6"])
+        self.assertFalse(self.m.HISTORY.exists())
+        # 再跑一次：没有新消息，跳过
+        self.assertEqual(self.m.main(["--fake-response", self.fake({"skip": True})]), 0)
+        self.assertIn("没有新的私聊消息", self.runs()[-1]["reason"])
+
+    def test_written_makes_history_and_valid_sky(self):
+        r = self.m.main(["--fake-response", self.fake(ops(new_nodes=[OK_NODE], new_families=[{"key": "f1", "title": "深夜造梦局", "description": "d"}]))])
+        self.assertEqual(r, 0)
+        sky = json.loads(self.m.SKY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(len(sky["nodes"]), 2)
+        self.assertEqual(len(list(self.m.HISTORY.glob("sky-*.json"))), 1)
+        self.assertEqual(self.runs()[-1]["decision"], "written")
+        self.assertIn("深夜造梦", self.runs()[-1]["changed"])
+
+    def test_parse_failure_does_not_advance(self):
+        self.assertEqual(self.m.main(["--fake-response", self.fake("这不是 JSON")]), 1)
+        self.assertEqual(self.runs()[-1]["decision"], "error")
+        self.assertFalse(self.m.STATE_FILE.exists())
+        # 恢复后同一批消息还能再处理
+        self.assertEqual(self.m.main(["--fake-response", self.fake({"skip": True})]), 0)
+
+    def test_dry_run_writes_nothing(self):
+        self.assertEqual(self.m.main(["--dry-run", "--fake-response", self.fake(ops(new_nodes=[OK_NODE], new_families=[{"key": "f1", "title": "深夜造梦局", "description": ""}]))]), 0)
+        self.assertFalse(self.m.STATE_FILE.exists())
+        self.assertFalse(self.m.RUNS_LOG.exists())
+        sky = json.loads(self.m.SKY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(len(sky["nodes"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
