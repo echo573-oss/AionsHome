@@ -453,6 +453,33 @@ async def close_thread(owner_id: str, thread_id: str) -> dict:
     return await get_thread(owner, thread_id) or {}
 
 
+async def previous_thread(owner_id: str) -> dict | None:
+    """最近一棵"别的"树：上一段对话还在那儿，可以回去接着说。
+
+    不要求它写过摘要——"继续上次话题"指的是回到上次说话的那棵树。
+    """
+    await _ensure_schema()
+    owner = _owner(owner_id)
+    threads = await list_threads(owner)
+    current = next((item for item in threads if item["status"] == "open"), None)
+    current_id = (current or {}).get("id", "")
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        rows = await (await db.execute(
+            "SELECT thread_id, COUNT(*) AS n, MAX(created_at) AS last_at FROM hearttree_messages "
+            "WHERE owner_id=? GROUP BY thread_id", (owner,)
+        )).fetchall()
+    counts = {row["thread_id"]: (int(row["n"] or 0), float(row["last_at"] or 0)) for row in rows}
+    candidates = [
+        item for item in threads
+        if item["id"] != current_id and counts.get(item["id"], (0, 0))[0] > 0
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: counts.get(item["id"], (0, 0))[1], reverse=True)
+    return candidates[0]
+
+
 async def unfinished_threads(
     owner_id: str,
     limit: int = 5,
@@ -955,6 +982,7 @@ async def bootstrap():
         "config": config,
         "threads": threads,
         "current": current,
+        "previous": await previous_thread(owner),
         "messages": messages,
         "unfinished": pending,
         "unfinished_total": unfinished_total,
@@ -998,6 +1026,7 @@ async def list_threads_endpoint():
     return {
         "threads": threads,
         "current": current,
+        "previous": await previous_thread(owner),
         "unfinished": pending,
         "unfinished_total": len([
             item for item in threads

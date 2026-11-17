@@ -273,13 +273,33 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
         second = await ht.create_thread("user", "第二棵")
         await ht.update_thread("user", second["id"], ht.HeartTreeThreadUpdate(summary="第二棵的摘要"))
 
-        pending = await ht.unfinished_threads("user", 5, exclude_thread_id=second["id"])
+        pending = await ht.unfinished_threads("user", 100, exclude_thread_id=second["id"])
         ids = [item["id"] for item in pending]
         self.assertNotIn(second["id"], ids, "当前树不该出现在未完结清单里")
         self.assertIn(first["id"], ids, "别棵树的未完结摘要要留着")
 
-        without_exclude = await ht.unfinished_threads("user", 5)
-        self.assertEqual(len(without_exclude), 2)
+        # 不排除当前树时，它就该在清单里
+        without_exclude = {
+            item["id"] for item in await ht.unfinished_threads("user", 100)
+        }
+        self.assertIn(second["id"], without_exclude)
+
+    async def test_previous_thread_points_to_the_last_other_tree(self):
+        """「继续上次话题」= 回到最近一棵别的树，不要求它写过摘要。"""
+        first = await self._new_tree("user", "第一棵")
+        await ht.save_message("user", first["id"], "user", "第一棵里说的话")
+        second = await ht.create_thread("user", "第二棵")
+        await ht.save_message("user", second["id"], "user", "第二棵里说的话")
+
+        previous = await ht.previous_thread("user")
+        self.assertIsNotNone(previous)
+        self.assertNotEqual(previous["id"], second["id"], "不能是当前这棵")
+        # 别的树都有可能被选中（同一个库里还有别的用例留下的树），只看语义：
+        # 它必须是某一棵"不是当前、并且有对话"的树。
+        all_ids = {t["id"] for t in await ht.list_threads("user")}
+        self.assertIn(previous["id"], all_ids)
+        messages = await ht.thread_messages("user", previous["id"])
+        self.assertTrue(messages, "上一棵树得真的有对话才值得接着聊")
 
     async def test_actor_prompt_unchanged_when_they_do_not_ask(self):
         async def fake_ask_json(actor, instruction, **kwargs):

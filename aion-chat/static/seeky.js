@@ -8,6 +8,7 @@ const $ = (id) => document.getElementById(id);
 let config = null;
 let threads = [];
 let current = null;
+let previous = null;
 let messages = [];
 let selected = new Set();
 let sending = false;
@@ -74,6 +75,7 @@ async function loadBootstrap() {
   config = data.config;
   threads = data.threads || [];
   current = data.current;
+  previous = data.previous || null;
   messages = data.messages || [];
   $('brandName').textContent = config.name || '心树';
   renderPending(data.unfinished || [], data.unfinished_total || 0);
@@ -166,6 +168,8 @@ async function refreshPending() {
   try {
     const data = await api('GET', '/api/hearttree/threads');
     threads = data.threads || [];
+    previous = data.previous || null;
+    renderThread();
     renderPending(data.unfinished || [], data.unfinished_total || 0);
   } catch {}
 }
@@ -179,6 +183,14 @@ function renderThread() {
   const box = $('summaryText');
   box.textContent = summary || '还没有摘要。聊完可以自己写一段，下次回来会给你看。';
   box.classList.toggle('empty', !summary);
+  // 「继续上次话题」是常驻入口：不依赖清单里有没有未完结的事
+  const prevBtn = $('continuePrevBtn');
+  if (prevBtn) {
+    prevBtn.hidden = !previous || !previous.id || previous.id === (current || {}).id;
+    if (!prevBtn.hidden) {
+      prevBtn.textContent = `继续上次话题（${previous.title || '上一棵树'}）`;
+    }
+  }
 }
 
 function openSummaryEditor(prefill) {
@@ -245,6 +257,14 @@ async function resumeThread(threadId) {
   } catch (err) {
     showToast(`打不开：${err.message}`);
   }
+}
+
+async function continuePrevious() {
+  if (!previous || !previous.id) {
+    showToast('还没有别的话题可以接着聊');
+    return;
+  }
+  await resumeThread(previous.id);
 }
 
 async function closeThread(threadId) {
@@ -622,6 +642,7 @@ function bindEvents() {
   });
   $('newThreadBtn').addEventListener('click', newThread);
   $('editSummaryBtn').addEventListener('click', () => openSummaryEditor());
+  $('continuePrevBtn').addEventListener('click', continuePrevious);
   $('summaryDraftBtn').addEventListener('click', draftSummary);
   $('writeSummaryBtn').addEventListener('click', writeSummaryFromSelection);
   $('parkBtn').addEventListener('click', parkThread);
