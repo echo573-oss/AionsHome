@@ -109,7 +109,13 @@ if (-not $StartOnly) {
     foreach ($serviceProcess in $targets) {
         $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($serviceProcess.ProcessId)"
         if ($current -and $current.CreationDate -eq $serviceProcess.CreationDate) {
-            Stop-Process -Id $serviceProcess.ProcessId -ErrorAction Stop
+            # 进程可能在检查之后自行退出（子进程先走一步很常见）。
+            # 这种"已经不在了"不该中断整个重启，只有真的停不掉才报错。
+            try {
+                Stop-Process -Id $serviceProcess.ProcessId -ErrorAction Stop
+            } catch {
+                if (Get-Process -Id $serviceProcess.ProcessId -ErrorAction SilentlyContinue) { throw }
+            }
         }
     }
 }

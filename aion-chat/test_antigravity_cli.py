@@ -200,6 +200,72 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
             events = [event async for event in agy.stream_chat('fake', 'hello', '', Path(directory))]
         self.assertEqual([e['kind'] for e in events], ['activity', 'activity', 'text', 'completed'])
 
+    async def test_session_start_failure_is_retried_once(self):
+        # AGY 新建会话时若本地 trajectory 库被另一个 opener 占用，会返回空
+        # conversation id。这种失败发生在生成之前，重试一次即可恢复。
+        failed = FakeProcess([
+            {'event': 'init', 'init': {'agent': agy.AGENT_NAME}},
+            {'event': 'result', 'result': {
+                'status': 'ERROR',
+                'error': 'error: failed to start conversation: backend returned an empty conversation id',
+            }},
+        ])
+        succeeded = FakeProcess([
+            {'event': 'init', 'init': {'agent': agy.AGENT_NAME}},
+            {'event': 'result', 'result': {'status': 'SUCCESS', 'response': '好了'}},
+        ])
+        calls = []
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            return failed if len(calls) == 1 else succeeded
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', fake_exec
+        ), patch.object(agy.asyncio, 'sleep', AsyncMock()):
+            events = [event async for event in agy.stream_chat('fake', 'hello', '', Path(directory))]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([e['kind'] for e in events], ['activity', 'activity', 'text', 'completed'])
+
+    async def test_non_transient_failure_is_not_retried(self):
+        process = FakeProcess([
+            {'event': 'init', 'init': {'agent': agy.AGENT_NAME}},
+            {'event': 'result', 'result': {'status': 'ERROR', 'error': 'quota exceeded'}},
+        ])
+        calls = []
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            return process
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', fake_exec
+        ), patch.object(agy.asyncio, 'sleep', AsyncMock()):
+            with self.assertRaises(agy.AntigravityError):
+                [event async for event in agy.stream_chat('fake', 'hello', '', Path(directory))]
+        self.assertEqual(len(calls), 1)
+
+    async def test_repeated_session_start_failure_gives_up_after_retries(self):
+        process = FakeProcess([
+            {'event': 'init', 'init': {'agent': agy.AGENT_NAME}},
+            {'event': 'result', 'result': {
+                'status': 'ERROR',
+                'error': 'error: failed to start conversation: backend returned an empty conversation id',
+            }},
+        ])
+        calls = []
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            return process
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', fake_exec
+        ), patch.object(agy.asyncio, 'sleep', AsyncMock()):
+            with self.assertRaises(agy.AntigravityError):
+                [event async for event in agy.stream_chat('fake', 'hello', '', Path(directory))]
+        self.assertEqual(len(calls), 2)
+
     async def test_chat_waits_for_agy_retry_in_both_stream_modes_only(self):
         import ai_providers
         from dataclasses import replace

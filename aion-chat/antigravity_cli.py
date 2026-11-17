@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
+log = logging.getLogger(__name__)
 AGENT_NAME = 'home-companion'
 VISION_AGENT_NAME = 'home-companion-vision'
 from config import DATA_DIR; CHAT_WORKSPACE = DATA_DIR / 'antigravity-login'
@@ -420,6 +422,35 @@ def _merge_cli_error(cli_error, stderr_buffer) -> str:
     return merged
 
 
+# AGY 用本地 SQLite 记录 trajectory，新建会话时如果这个库正被另一个 opener
+# 占用，就会返回空的 conversation id，前端表现为「本次回复失败」。
+# 这类失败发生在生成开始之前，重试是安全的。
+_TRANSIENT_START_ERRORS = (
+    'failed to start conversation',
+    'empty conversation id',
+    'another opener',
+)
+
+
+def _is_transient_start_failure(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(marker in text for marker in _TRANSIENT_START_ERRORS)
+
+
+async def _stream_with_start_retry(make_stream, *, attempts: int = 2, delay: float = 2.5):
+    """AGY 偶发「会话创建失败」时自动重试一次。"""
+    for attempt in range(max(1, attempts)):
+        try:
+            async for event in make_stream():
+                yield event
+            return
+        except AntigravityError as exc:
+            if attempt + 1 >= attempts or not _is_transient_start_failure(exc):
+                raise
+            log.warning('AGY 会话创建失败，准备重试：%s', str(exc)[:200])
+            await asyncio.sleep(delay)
+
+
 def _resolve_agent_path(raw, workspace) -> str:
     """把 AGY 报上来的路径解析成可比较的绝对路径。
 
@@ -466,7 +497,8 @@ async def stream_chat(binary, prompt, model, workspace=CHAT_WORKSPACE, timeout='
     require_chat_permissions()
     prepare_chat_workspace(workspace, vision=bool(image_paths or audio_paths))
     if not image_paths and not audio_paths:
-        async for event in _stream_chat(binary, prompt, model, workspace, timeout, effort=effort):
+        async for event in _stream_with_start_retry(
+            lambda: _stream_chat(binary, prompt, model, workspace, timeout, effort=effort)):
             yield event
         return
     images_directory.mkdir(parents=True, exist_ok=True)
@@ -495,8 +527,9 @@ async def stream_chat(binary, prompt, model, workspace=CHAT_WORKSPACE, timeout='
             prompt = '[System Instruction]\n' + attachment_header + '\n\n' + prompt[len('[System Instruction]\n'):]
         else:
             prompt = '[System Instruction]\n' + attachment_header + '\n\n' + prompt
-        async for event in _stream_chat(binary, prompt, model, workspace, timeout,
-                                       agent=VISION_AGENT_NAME, attachment_paths=tuple(staged), effort=effort):
+        async for event in _stream_with_start_retry(
+            lambda: _stream_chat(binary, prompt, model, workspace, timeout,
+                                 agent=VISION_AGENT_NAME, attachment_paths=tuple(staged), effort=effort)):
             yield event
 
 
