@@ -3,27 +3,26 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Seeky</title>
+<title>心树 hearttree</title>
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/public/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#8bdfff">
-<link rel="stylesheet" href="/static/seeky.css">
+<link rel="stylesheet" href="/static/seeky.css?v=20261117-5">
 </head>
 <body data-theme="light">
   <div class="seeky-app">
     <header class="top-bar">
-      <button class="icon-btn" id="menuBtn" title="小技能">☰</button>
+      <button class="icon-btn" id="menuBtn" title="菜单">☰</button>
       <div class="brand">
-        <img src="/public/funIcon_0022_Seeky.png" alt="Seeky">
         <div>
-          <div class="brand-name" id="brandName">Seeky</div>
-          <div class="brand-subtitle">Cyber Pet / Data Whale</div>
+          <div class="brand-name" id="brandName">心树</div>
+          <div class="brand-subtitle">hearttree · 只有你看得见</div>
         </div>
       </div>
       <div class="top-actions">
-        <button class="icon-btn" id="historyBtn" title="聊天记录">☷</button>
+        <button class="icon-btn" id="historyBtn" title="话题记录">☷</button>
         <button class="icon-btn" id="settingsBtn" title="设置">⚙</button>
       </div>
     </header>
@@ -31,76 +30,60 @@
     <aside class="side-drawer" id="sideDrawer">
       <div class="drawer-head">
         <div>
-          <div class="drawer-title">小技能</div>
-          <div class="drawer-subtitle">之后会装进 Seeky 的工具箱</div>
+          <div class="drawer-title">心树</div>
+          <div class="drawer-subtitle">接住和梳理；带走与否由你决定</div>
         </div>
         <button class="icon-btn small" id="closeMenuBtn" title="关闭">×</button>
       </div>
-      <button class="drawer-item skill-btn archived" data-skill="记忆整理" disabled title="暂时封存">记忆整理（封存）</button>
-      <button class="drawer-item skill-btn" data-skill="股市雷达">股市雷达</button>
-      <button class="drawer-item skill-btn" data-skill="新闻捕手">新闻捕手</button>
-      <button class="drawer-item skill-btn" data-skill="日常工具">日常工具</button>
+      <button class="drawer-item" id="drawerSettingsBtn">心树设置</button>
+      <button class="drawer-item" id="drawerHistoryBtn">话题记录</button>
       <div class="drawer-divider"></div>
-      <button class="drawer-item" id="drawerSettingsBtn">Seeky 设置</button>
+      <div class="drawer-note">
+        这里只有你和心树。岚、Lumi 各有自己的一棵，彼此看不见。
+      </div>
       <button class="drawer-item" id="homeBtn">返回娱乐室</button>
     </aside>
 
-    <main class="pet-room">
-      <section class="pet-stage">
-        <div class="care-dock" aria-label="Seeky 照顾面板">
-          <button class="care-action" id="feedBtn" type="button">
-            <span class="care-action-icon">●</span>
-            <span>喂食</span>
-          </button>
-          <div class="care-stats">
-            <div class="care-stat" id="fullnessStat">
-              <span class="care-stat-icon">◐</span>
-              <span class="care-stat-label">饱饱</span>
-              <span class="care-meter"><i></i></span>
-            </div>
-            <div class="care-stat" id="cleanStat">
-              <span class="care-stat-icon">◇</span>
-              <span class="care-stat-label">干净</span>
-              <span class="care-meter"><i></i></span>
-            </div>
-            <div class="care-stat" id="happyStat">
-              <span class="care-stat-icon">✦</span>
-              <span class="care-stat-label">开心</span>
-              <span class="care-meter"><i></i></span>
-            </div>
-          </div>
-        </div>
-
-        <div class="aquarium" aria-label="Seeky 的小水族箱">
-          <div class="tank-light"></div>
-          <div class="pet-status" id="petStatus">ONLINE</div>
-          <div class="tank-bubbles" aria-hidden="true">
-            <span></span><span></span><span></span><span></span><span></span>
-          </div>
-          <div class="tank-food-layer" id="foodLayer" aria-hidden="true"></div>
-          <div class="tank-waste-layer" id="wasteLayer" aria-label="水族箱清理区"></div>
-          <div class="tank-plants" aria-hidden="true">
-            <span class="plant plant-a"></span>
-            <span class="plant plant-b"></span>
-            <span class="plant plant-c"></span>
-          </div>
-          <div class="tank-stones" aria-hidden="true"></div>
-          <div class="pet-pop-bubble" id="petPopBubble" aria-live="polite"></div>
-          <div class="pet-orbit">
-            <div class="pet-glow"></div>
-            <div class="pet-avatar seeky-sprite" id="petAvatar" role="img" aria-label="Seeky"></div>
-          </div>
-        </div>
-
-        <div class="pet-nameplate">
-          <div class="pet-name" id="petName">Seeky</div>
-        </div>
-
-        <div class="speech-bubble" id="speechBubble">我在这里，等你叫我。</div>
+    <main class="heart-room">
+      <section class="pending-panel" id="pendingPanel" hidden>
+        <div class="section-title">你留下的、还没结束的事</div>
+        <div class="pending-list" id="pendingList"></div>
+        <div class="pending-more" id="pendingMore" hidden></div>
       </section>
 
+      <section class="thread-panel">
+        <div class="thread-head">
+          <div class="thread-title" id="threadTitle">这棵树</div>
+          <button class="ghost-btn small" id="newThreadBtn" type="button">开新话题</button>
+        </div>
+        <div class="summary-card">
+          <div class="summary-label">上次摘要 · 你自己写的路标</div>
+          <div class="summary-text" id="summaryText">还没有摘要。聊完可以自己写一段，下次回来会给你看。</div>
+          <div class="summary-actions">
+            <button class="ghost-btn small" id="editSummaryBtn" type="button">写 / 改摘要</button>
+            <button class="ghost-btn small" id="parkBtn" type="button">先搁着</button>
+            <button class="ghost-btn small" id="finishBtn" type="button">这件事结束了</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="chat-scroll" id="chatScroll">
+        <div class="chat-list" id="chatList"></div>
+      </section>
+
+      <div class="extract-bar" id="extractBar" hidden>
+        <span class="extract-count" id="extractCount">已选 0 段</span>
+        <button class="ghost-btn small" type="button" id="writeSummaryBtn">写摘要</button>
+        <button class="ghost-btn small" type="button" data-extract="stay">留在树里</button>
+        <button class="ghost-btn small" type="button" data-extract="private_note">存私人页</button>
+        <button class="ghost-btn small" type="button" data-extract="diary">存日记页</button>
+        <button class="ghost-btn small" type="button" data-extract="locked">存暗号页</button>
+        <button class="ghost-btn small" type="button" data-extract="todo">存最近惦记的事</button>
+        <button class="ghost-btn small" id="extractCancelBtn" type="button">取消</button>
+      </div>
+
       <form class="composer" id="composer">
-        <textarea id="messageInput" rows="1" maxlength="4000" placeholder="和 Seeky 说话..."></textarea>
+        <textarea id="messageInput" rows="1" maxlength="4000" placeholder="在心树里说点什么..."></textarea>
         <button class="send-btn" id="sendBtn" type="submit" title="发送">➤</button>
       </form>
     </main>
@@ -108,20 +91,19 @@
     <aside class="history-panel" id="historyPanel">
       <div class="panel-head">
         <div>
-          <div class="panel-title">聊天记录</div>
-          <div class="panel-subtitle" id="historyHint">Seeky 的独立长期窗口</div>
+          <div class="panel-title">话题记录</div>
+          <div class="panel-subtitle">每次换话题，旧的那棵会封存起来</div>
         </div>
         <button class="icon-btn small" id="closeHistoryBtn" title="关闭">×</button>
       </div>
       <div class="history-list" id="historyList"></div>
-      <button class="ghost-btn" id="clearBtn">清空记录</button>
     </aside>
 
     <aside class="config-panel" id="configPanel">
       <div class="panel-head">
         <div>
-          <div class="panel-title">Seeky 设置</div>
-          <div class="panel-subtitle">名字、人设和聊天模型</div>
+          <div class="panel-title">心树设置</div>
+          <div class="panel-subtitle">提示词、模型和它记住多少</div>
         </div>
         <button class="icon-btn small" id="closeSettingsBtn" title="关闭">×</button>
       </div>
@@ -132,8 +114,19 @@
       </label>
 
       <label class="field">
-        <span>聊天模型</span>
+        <span>心树模型</span>
         <select id="configModelSelect"></select>
+      </label>
+
+      <label class="field">
+        <span>推理等级</span>
+        <select id="effortSelect">
+          <option value="low">低</option>
+          <option value="medium">中</option>
+          <option value="high">高</option>
+          <option value="xhigh">很高</option>
+          <option value="max">最高</option>
+        </select>
       </label>
 
       <label class="field compact-field">
@@ -142,65 +135,54 @@
       </label>
 
       <label class="field persona-field">
-        <span>人设</span>
+        <span>这棵树的调子</span>
         <textarea id="personaInput" spellcheck="false"></textarea>
+        <small class="field-hint">每棵树都会自动带上「屋子里住着谁」和「当前跟你说话的是你」；这里改的只是这棵树用什么调子回应你。</small>
       </label>
 
       <button class="save-btn" id="saveConfigBtn">保存设置</button>
     </aside>
 
-    <aside class="review-panel" id="memoryReviewPanel">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">记忆整理</div>
-          <div class="panel-subtitle">只生成草案，确认后才改主记忆库</div>
+    <dialog class="modal" id="summaryModal">
+      <form method="dialog" class="modal-inner">
+        <div class="modal-title" id="summaryModalTitle">上次摘要</div>
+        <div class="modal-hint">这段是你自己的路标：当时理清了什么、带走了什么、还留下什么问题或动作。心树不替你写——但你可以让它先起个草稿，再自己改。</div>
+        <textarea id="summaryInput" rows="7" maxlength="2000" placeholder="例如：理清了……带走了……还差……"></textarea>
+        <div class="modal-actions">
+          <button class="ghost-btn" id="summaryDraftBtn" type="button">让心树起个草稿</button>
+          <button class="ghost-btn" value="cancel" type="submit">取消</button>
+          <button class="save-btn" id="summarySaveBtn" value="save" type="submit">保存</button>
         </div>
-        <button class="icon-btn small" id="closeMemoryReviewBtn" title="关闭">×</button>
-      </div>
+      </form>
+    </dialog>
 
-      <div class="review-intro">
-        从已经整理过的历史记忆中提炼长期重点。确认应用后，会用更少的长期记忆替换这个时间窗里的旧摘要。
-      </div>
-
-      <div class="review-mode-fields" id="compressFields">
-        <label class="field review-date-field">
-          <span>开始（05:00）</span>
-          <input id="compressStartDateInput" type="date">
-        </label>
-        <label class="field review-date-field">
-          <span>结束（次日 05:00）</span>
-          <input id="compressEndDateInput" type="date">
-        </label>
-        <label class="field review-date-field">
-          <span>压缩强度</span>
-          <select id="compressStrengthSelect">
-            <option value="normal">温和</option>
-            <option value="strict" selected>严格</option>
-            <option value="major">核心</option>
-          </select>
-        </label>
-      </div>
-
-      <div class="review-toolbar">
-        <button class="save-btn" id="createReviewBtn">生成压缩草案</button>
-        <button class="ghost-btn" id="saveReviewBtn">保存修改</button>
-      </div>
-
-      <div class="review-status" id="reviewStatus">还没有整理草案。</div>
-      <div class="review-list" id="reviewList"></div>
-
-      <div class="review-footer">
-        <button class="ghost-btn" id="discardReviewBtn">废弃草案</button>
-        <button class="danger-btn" id="applyReviewBtn">确认应用</button>
-      </div>
-    </aside>
+    <dialog class="modal" id="extractModal">
+      <form method="dialog" class="modal-inner">
+        <div class="modal-title" id="extractModalTitle">带走这一段</div>
+        <div class="modal-hint" id="extractModalHint">下面预填的是你选中的原话。存之前可以自己改写：只留一句、重写一遍、或者删掉不想留的都可以。存进去的是**你写的这版**，原树里的对话一个字都不会动。</div>
+        <textarea id="extractTextInput" rows="8" maxlength="4000" placeholder="在这里写下你要带走的"></textarea>
+        <div id="extractPassphraseBlock" hidden>
+          <label class="field">
+            <span>暗号</span>
+            <input id="passphraseInput" type="text" maxlength="80" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>暗号提示（可留空）</span>
+            <input id="passphraseHintInput" type="text" maxlength="160" autocomplete="off">
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button class="ghost-btn" value="cancel" type="submit">取消</button>
+          <button class="save-btn" id="extractSaveBtn" value="save" type="submit">存成新的一篇</button>
+        </div>
+      </form>
+    </dialog>
 
     <div class="drawer-backdrop" id="drawerBackdrop"></div>
   </div>
 
   <div class="toast" id="toast"></div>
   <script src="/static/theme.js?v=theme-20260606"></script>
-  <script src="/static/family-event-client.js"></script>
-  <script src="/static/seeky.js"></script>
+  <script src="/static/seeky.js?v=20261117-5"></script>
 </body>
 </html>

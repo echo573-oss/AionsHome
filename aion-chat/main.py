@@ -98,6 +98,7 @@ from rps import router as rps_router
 from routes import doudizhu as doudizhu_routes
 from routes import table_games as table_games_routes
 from routes import seeky as seeky_routes
+from routes import hearttree as hearttree_routes
 from routes import wallet as wallet_routes
 from routes import connor_wallet as connor_wallet_routes
 from routes import health as health_routes
@@ -464,6 +465,7 @@ try:
 except Exception as exc:
     print(f"[coread_door] module unavailable: {type(exc).__name__}")
 app.include_router(seeky_routes.router)
+app.include_router(hearttree_routes.router)
 app.include_router(wallet_routes.router)
 app.include_router(connor_wallet_routes.router)
 app.include_router(health_routes.router)

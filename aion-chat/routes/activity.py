@@ -259,8 +259,8 @@ def _idle_event_timeline_title(row, actor: str, shown_diary_ids: set[str], shown
     if action == "wake_summary":
         return wake_summary_timeline_title(row["title"], actor, meta)
     if action == "seeky_interaction":
-        phrase = SEEKY_EVENT_PHRASES.get(str(meta.get("seeky_action") or ""))
-        return f"{actor}对Seeky{phrase}" if phrase else row["title"]
+        # 心树内容只有本人可见，活动流里只说"去待了一会儿"，不露说了什么。
+        return f"{actor}在自己的心树里待了一会儿"
     if action == "home_dynamics_result":
         return None
     if action in ("billiards_invite", "billiards_result"):

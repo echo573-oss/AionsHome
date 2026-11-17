@@ -62,7 +62,7 @@ def _capture_activity_thought(data: dict) -> None:
 ACTION_DEFS = {
     "rest": "什么都不做，继续休息",
     "private_chat": "主动联系用户说点此刻想说的话",
-    "seeky_interaction": "和宠物鲸鱼 Seeky 互动",
+    "seeky_interaction": "进自己的心树待一会儿（只有你自己看得到）",
     "role_chat": "和另一个家庭成员自然聊聊",
     "billiards_play": "邀请另一位家庭成员打一局休闲台球（算法负责击球，可以边打边聊）",
     "home_dynamics": "查看近期家庭动态",
@@ -268,8 +268,8 @@ def _idle_event_home_title(row, shown_diary_ids: set[str], shown_moment_ids: set
             meta,
         )
     if action == "seeky_interaction":
-        phrase = SEEKY_EVENT_PHRASES.get(str(meta.get("seeky_action") or ""))
-        return f"{_actor_label(row['actor'])}对Seeky{phrase}" if phrase else row["title"]
+        # 心树内容只有本人可见，活动流里只说"去待了一会儿"，不露说了什么。
+        return f"{_actor_label(row['actor'])}在自己的心树里待了一会儿"
     if action == "home_dynamics_result":
         return None
     if action in ("billiards_invite", "billiards_result"):
@@ -328,12 +328,9 @@ async def append_idle_event(
     if _AUTONOMY_WAKE_INTERNAL.get() and not metadata.get("autonomy_public_summary"):
         metadata = {**metadata, "autonomy_wake_internal": True}
     if action == "select" and metadata.get("selected_action") == "seeky_interaction":
-        title = f"{_actor_label(actor)}和 Seeky 进行了互动"
+        title = f"{_actor_label(actor)}进了自己的心树"
     elif action == "seeky_interaction":
-        seeky_action = str(metadata.get("seeky_action") or "").strip()
-        action_phrase = SEEKY_EVENT_PHRASES.get(seeky_action)
-        if action_phrase:
-            title = f"{_actor_label(actor)}对Seeky{action_phrase}"
+        title = f"{_actor_label(actor)}在自己的心树里待了一会儿"
     event = {
         "id": f"idle_{int(now * 1000)}_{time.time_ns() % 100000}",
         "actor": actor,
@@ -1245,45 +1242,48 @@ async def _run_friend_visit(actor: str) -> dict[str, object]:
 
 
 async def _run_seeky_interaction(actor: str) -> dict:
-    from routes import seeky as seeky_routes
+    """闲时唤醒：进自己的心树待一会儿。
 
-    recent = await seeky_routes._recent_messages(20)
-    recent_text = "\n".join(
-        f"[{time.strftime('%H:%M', time.localtime(m['created_at']))}] {m['role']}: {m['content']}"
-        for m in recent
-    ) or "（暂无 Seeky 记录）"
-    action_options = "\n".join(f"- {key}: {label}" for key, label in SEEKY_ACTIONS.items())
-    data = await _ask_actor_json(actor, (
-        "[和 Seeky 互动]\n"
-        "你要和家庭宠物 Seeky 互动一次。请从动作中选择一项，并留下一句话。"
-        "这是你们共同饲养的宠物，动作只作为角色互动记录。只返回 JSON。\n\n"
-        f"可选动作：\n{action_options}\n\n"
-        f"Seeky 最近20条记录：\n{recent_text}\n\n"
-        '格式：{"seeky_action":"feed/clean/play/tease/scare/tap_glass/threaten之一","line":"你留下的一句话"}'
-    ))
-    action = str(data.get("seeky_action") or "").strip()
-    if action not in SEEKY_ACTIONS:
-        action = random.choice(list(SEEKY_ACTIONS))
-    line = _clip(str(data.get("line") or ""), 400) or f"{_actor_label(actor)}来看看你。"
-    label = SEEKY_ACTIONS[action]
+    心树只有本人看得到；这里不把对话内容写进事件，知看到的只是"去待了一会儿"。
+    """
+    from routes import hearttree as hearttree_routes
+
     actor_name = _actor_label(actor)
-    user_record = f"[{actor_name}{label}] {line}"
-    await seeky_routes._save_message(actor, user_record)
+    try:
+        result = await hearttree_routes.hearttree_visit(actor)
+    except Exception as exc:
+        print(f"[hearttree] {actor} 进心树失败: {type(exc).__name__}: {exc}")
+        return {"ok": False, "message": f"进心树失败：{type(exc).__name__}"}
+    if not result.get("ok"):
+        return {"ok": False, "message": result.get("message") or "进心树失败"}
 
-    config = await seeky_routes._get_config()
-    messages = await seeky_routes._build_prompt(config)
-    messages.append({"role": "user", "content": "请根据上一条互动，作为 Seeky 自然回复一句。"})
-    reply = await _collect(stream_ai(messages, config["model"], {}))
-    if not reply:
-        reply = "Seeky 静了一下，又轻轻晃了晃。"
-    seeky_msg = await seeky_routes._save_message("assistant", _clip(reply, 600))
+    rounds = int(result.get("rounds") or 0)
+    outcome = result.get("outcome") or {}
+    detail_bits = [f"聊了 {rounds} 轮。"]
+    if outcome.get("summary"):
+        detail_bits.append("写下了自己的上次摘要。")
+    target = outcome.get("target") or "stay"
+    if target == "private_note":
+        detail_bits.append("把一段内容写进了自己的私人页。")
+    elif target == "diary":
+        detail_bits.append("把一段内容写进了自己的日记页。")
+    elif target == "locked":
+        detail_bits.append("把一段内容写进了自己的暗号页。")
+    elif target == "thought":
+        detail_bits.append("把一段内容存成了近期想法。")
+    elif target == "private_chat":
+        detail_bits.append("从心树带了一段回来跟你说了。")
+    else:
+        detail_bits.append("这次没有带走什么，都留在树里。")
+
     event = await append_idle_event(
-        actor, "seeky_interaction", f"{actor_name}{label}了 Seeky",
-        f"{user_record}\nSeeky：{seeky_msg['content']}",
-        target_type="seeky", result_type="seeky_message", result_id=seeky_msg["id"],
-        metadata={"seeky_action": action},
+        actor, "seeky_interaction", f"{actor_name}在自己的心树里待了一会儿",
+        "".join(detail_bits),
+        target_type="hearttree", result_type="hearttree_visit",
+        result_id=result.get("thread_id") or "",
+        metadata={"hearttree_rounds": rounds, "hearttree_takeaway": target},
     )
-    return {"event": event, "seeky_reply": seeky_msg}
+    return {"event": event, "hearttree": result}
 
 
 async def _run_role_chat(actor: str, selected: dict | None = None) -> dict:
@@ -2807,7 +2807,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     action_titles = {
         "rest": f"{actor_name}觉得暂时没什么想做，继续休息了",
         "private_chat": f"{actor_name}说了一句话",
-        "seeky_interaction": f"{actor_name}照顾了 Seeky",
+        "seeky_interaction": f"{actor_name}在自己的心树里待了一会儿",
         "role_chat": f"{actor_name}和另一位家庭成员聊了聊",
         "billiards_play": f"{actor_name}邀请另一位家庭成员打台球",
         "home_dynamics": f"{actor_name}查看了家庭动态",

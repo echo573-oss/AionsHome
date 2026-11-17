@@ -122,6 +122,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 
 ## 当前状态（2026-11-16）
 
+- **自主醒来的监控画面有独立开关（2026-11-17）**：`autonomy_actor_configs.monitor_enabled`
+  （默认 1 = 醒来会抓摄像头画面；0 = 不碰摄像头，只给电脑桌面 / 手机截屏这类设备上下文）。
+  读取在 `autonomy_state.get_actor_config()`，写入走 `update_actor_config(monitor_enabled=...)`，
+  API 是 `PUT /api/idle-autonomy/{actor}/config`，UI 在「家庭动态」页每个角色的配置里。
+  生效点在 `autonomy.IdleAutonomyManager.run_actor_once()` → `_capture_autonomy_monitor_context(camera_enabled=...)`
+  → `camera.acquire_prompt_monitor_context(camera_enabled=...)`。
+  **注意**：这条路径**不查 `cam_check` 能力开关**（那个只管模型在聊天里主动发 `[CAM_CHECK]`）；
+  自主醒来是服务端主动取帧。关掉 `monitor_enabled` 后 `_ask_actor_json` 的提示会换成
+  「本次自主醒来按设置不拍摄摄像头画面」，且没有摄像头画面时不再插「查看了监控」的卡片。
 - 测试隔离、同秒翻页与记忆库跳转修复、AGY CLI 代理环境变量传递、以及历史漂移测试清理均已提交入库。
 - **上下文构建已统一**：`context_blocks.py` 定义统一上下文结构（人设与规则 / 能力 / 运行时状态 / 记忆 / 外部资料 / 真实对话），
   分三条通道：**指令**（system 角色）、**状态**（时间 / 日程 / 位置 / 设备等当下事实，user 角色 + 状态标注，
@@ -400,3 +409,136 @@ Review 方都要**自己再跑一遍**——子代理也会报错（2026-11-15 �
 - **回滚优先 `git revert`**：已提交的改动用 `git revert <hash>` 做反向提交，避免 `git reset --hard` 丢历史或强推。
   - 若目标提交改过 `database.py` 表结构，回滚代码前先备份 `aion-chat/data/chat.db`（git 只管代码，不管真实数据）。
   - 回滚代码后记得用 `重启小家与QQ.bat` 真正换进程；如涉及 `static/` 下 js/css，留意 `?v=` 版本号避免浏览器和 App 吃旧缓存。
+
+## 记忆压缩链路与 Seeky「记忆整理」的现状（2026-11-16）
+
+- **压缩走日历三级阶梯，不要另起炉灶**：`aion-chat/memory_compression.py` 实现 stage0 原子记忆 → stage1 日记忆 → stage2 周记忆 → stage3 月记忆，
+  保留期分别是周期结束后 7 / 90 / 365 天；旧原料**归档**（`archive_state='cold'`）而不是删除，
+  `memory_compression_batches` / `_batch_inputs` / `_batch_outputs` 三张表记录「哪条原料压成哪条产物」，出问题可回溯。
+  触发入口在 `memory_compression_scheduler.py` 与 `routes/memories.py`。
+- **2026-11-16 实测进度**：main daily 完成 22 批（706 条原料 → 435 条产物），现有 360 条日记忆覆盖 2026-08-30 → 11-08；
+  chatroom daily 完成 1 批（9 → 6）。**周压缩、月压缩尚无候选**，不是坏了——周要满 90 天、月要满 365 天，最早的数据才 2 个多月。
+  主库规模：`memories` 1192 条（active 原子 126、cold 原料 706、日记忆 360）。
+- **Seeky「记忆整理」保持封存，不要解禁**：它的压缩模式按 `type` 找 `digest` / `seeky_digest` / `seeky_compressed`，
+  而现行层级标记是 `compression_stage` + `period_kind`（`type` 只有 `daily` / `important` / `fact`），**口径不匹配，解封也是空跑**；
+  且它走 `DELETE FROM memories` 硬删，不接归档溯源，比日历链路风险更高。
+  入口就是 `static/seeky.html` 里那个 `disabled` 的「记忆整理（封存）」按钮。
+- **Seeky 唯一没被覆盖的能力**：replace / source review 模式会回到原始 `messages` + `chatroom_messages` 重读原话再提炼，
+  这是日历压缩没有的（它只压已有记忆）。若以后真要启用 Seeky 记忆整理，**只保留这一条**，
+  并且要单独提改动 + 先在 `chat.db` 副本上验证。
+- 记这条是因为已经评估过一次：2026-11-16 结论是「继续封存、不动代码」，别重复评估、也别顺手启用。
+
+## 心树 hearttree（2026-11-17 新功能，替代原 Seeky 宠物页）
+
+- **入口**：`/hearttree`（`/seeky` 仍可达，同一份页面）。前端 `aion-chat/static/seeky.html` / `seeky.js` / `seeky.css`
+  **已从宠物页整体改写**；后端新文件 `aion-chat/routes/hearttree.py`（前缀 `/api/hearttree`），在 `main.py` 注册。
+  **旧 `routes/seeky.py` 保留不动**（含已封存的"记忆整理"半边），前端已不再调用它的聊天接口。
+- **三张新表**（只属于心树，不进 `memories` / `chatroom_memories`）：
+  `hearttree_threads`（话题 + 本人写的摘要 + 状态 open/closed）、`hearttree_messages`（角色 user/assistant/aion/connor/source）、
+  `hearttree_configs`（每人一份人设/模型/effort/上下文长度）。旧 `seeky_messages` 4 条已一次性迁到知的第一棵树。
+- **隔离靠服务端，不靠前端**：HTTP 接口的 owner **固定为 user**，岚 / Lumi 的心树只能由服务端内部写入
+  （`routes/hearttree.py::hearttree_visit`），所以没有"改个参数就读到别人心树"的路径。
+- **摘要由本人维护**：心树不代写、不裁定。入口列「你留下的、还没结束的事」（`summary_state='open'` 的最多 5 条，
+  多于 5 条只提示"还有 N 件没标结束"，不静默吞）。三个动作：
+  **接着聊**（`POST /threads/{id}/resume`，把该树变回当前树）/ **已经结束了**（`POST /threads/{id}/close`，
+  封存并从入口沉进历史）/ **说点别的**（发送时 `include_summary=false` + `include_history=false`，
+  上次的完整对话不自动影响本轮）。多棵开着时以 `updated_at` 排序取当前树。
+- **出口一律"另存"**：`POST /api/hearttree/extract` 的 target ∈ `private_note` / `diary` / `locked` / `todo`，
+  **永远新建**，不回写、不覆盖原来的日记页或私人页；暗号页必须带 `passphrase`（缺暗号直接 422）。
+  知的日记/暗号页**必须显式给 readers**——`rooms._default_readers` 对 owner='user' 的非 private 笔记返回 `[]`，
+  不传就是没人能读。`referenced_note_id` 可以只读关联来源笔记。
+- **AI 侧（岚 / Lumi）**：`autonomy.py` 的自主行动 `seeky_interaction` 已改成"进自己的心树待一会儿"
+  （action key 保留不变，避免 `actions_json` 持久化迁移）；它们闲时醒来 → 进心树 → **最多 20 轮**
+  （硬上限 `MAX_AI_ROUNDS`，自己觉得够了就加 `[心树结束]` 标记）→ 收尾时**自己写摘要**并决定
+  带走（留在树里 / 自己的私人页 / 自己的日记页 / 近期想法），**剩下的默认留在树里**。
+  知看不到内容，事件里只写"XX在自己的心树里待了一会儿"。
+- **AI 引用房间素材的规矩**：**AI 自己挑 0~3 篇**（先只给目录，再按选择加载正文），然后**自己写"要注入的内容"**，
+  心树那边只看到 AI 亲手写下的那一段——**原始正文不整篇进心树上下文**。暗号页**不带**。
+  注入块必须标明来源作者（"这是你自己写的" / "这是知写给你的"）。
+- **默认模型**：`AGY · Claude Opus 5.5`，推理等级 `medium`（`hearttree_configs.effort`，
+  经 `stream_ai` 的 `meta["reasoning_effort"]` 传到 AGY CLI 的 `--effort`）。
+- **测试**：`aion-chat/test_hearttree.py`（10 例：隔离 / 摘要 / 三动作 / 上下文边界 / 三出口另存 / 素材注入）。
+
+### 每人各自设定心树提示词（2026-11-17 补）
+
+- **数据层本来就是每人一份**：`hearttree_configs` 以 `owner_id` 为主键（name / persona / model / effort / context_limit / prompt_updated_at）。
+  岚、Lumi 第一次进心树时自动建自己那行；`hearttree_visit(actor)` 读的是**她自己那行**的提示词 → 三棵树的调子互不影响。
+- **两个入口**：
+  1. **知替她们配** —— 家庭动态页每个角色「配置」里有一栏「心树提示词」（`static/family-dynamics.html` 的 `renderRoles` +
+     `loadHeartTreePrompt` + `saveActor`），展开配置时从 `GET /api/hearttree/config/{owner}` 懒加载，保存走
+     `PUT /api/hearttree/config/{owner}`。
+  2. **她们自己改** —— `hearttree_visit` 进树前调 `_maybe_update_own_prompt(actor)`，问本人"要不要改这棵树的提示词"，
+     本人写新版本就整段替换（只许改人设，不许改模型 / effort）。
+- **隔离没破**：这两个接口**只返回配置、只写配置**，永远不返回任何人的心树对话内容；
+  能读心树内容的 HTTP 接口仍然只有 `owner='user'` 那套（`/api/hearttree/messages` / `/send`）。
+- **防漂移**：本人自改有 **3 天冷却**（看 `hearttree_configs.prompt_updated_at`，不是 `updated_at`——
+  用 `updated_at` 会挡住**第一次**自改，因为配置行刚建时它就是创建时间）。
+- **配置写入是"局部合并"**：`HeartTreeConfigUpdate` 字段全为 `Optional`，`update_config` 只覆盖传了的字段，
+  没传的保持原样（否则只改提示词会把 model / effort 冲掉）。
+- **每棵树的提示词 = 三段**（2026-11-17 定版）：
+  1. **调子**（每人自己那段，页面可编辑）：知和岚同一版；Lumi 是"陪她打滚、吐槽、拆穿嘴硬"那版。
+  2. **屋子有谁**（`HOUSEHOLD_LINE`，代码里共用一份，三棵树一模一样）：
+     "这屋子里住着四个人：知（人类）、岚（AI）、Lumi（AI），还有你——心树。话题里可能会提到他们中的任何一个。"
+  3. **当前跟你说话的是谁**（代码按 owner 生成，不写进提示词，免得三处手写、改一次漏一处）。
+- **刻意不写"不替他下结论"这类边界规则**：每棵树本来就隔离、拿不到别人的内容，
+  边界靠权限而不是靠嘱咐；写太多反而让心树变得像心理咨询室、说话变短变拘谨。
+- 页面设置里的字段叫「这棵树的调子」，下面有一行只读说明讲清背景是固定的。
+
+### 心树出口是"自己写"，不是"选段照搬"（2026-11-17 定版）
+
+- 知选中的片段只是**预填**。点出口后弹一个面板，textarea 里已经填好你选中的原话，
+  **你可以改写、只留一句、重写一遍、删掉不想留的**；存进去的是**你写的这版**，
+  心树里的原对话一个字都不动。
+- 出口名 → 房间笔记状态名的映射写在 `extract_endpoint` 里（`private_note` → `private`，
+  `diary` → `diary`，`locked` → `locked`）。**两套名字不是一回事**：
+  之前直接传 `body.target` 当 status 用，导致三个出口全部 422（"不支持的笔记类型"）。
+- 暗号页额外要暗号（缺暗号 422）；面板里的暗号/提示字段只有选暗号页时才出现。
+- "留在树里"= 什么都不存，只把选中取消掉。
+
+### AGY CLI 是串行的：心树和 Lumi 的聊天不会并发（2026-11-17 核实）
+
+- `antigravity_cli.py` 里 `_requests = asyncio.Semaphore(1)`，`_stream_chat` 用 `async with _requests:` 包住整个子进程生命周期
+  → **服务进程内所有 AGY 调用（聊天室 Lumi、心树回话、别的页面）严格排队，同一时刻只有一个 agy.exe 在跑**。
+  心树用 `AGY · Claude Opus 5.5`、Lumi 聊天用 `AGY · Gemini 4 Argon`，模型不同不影响：每次调用都是独立子进程 + 独立会话。
+- 因此**不会出现 "another opener"（AGY 的 trajectory SQLite 被另一个 opener 占用）**——那只在**两个进程**同时用 AGY 时才会发生
+  （例如服务在跑 + 命令行手动跑心树脚本），已有 `_stream_with_start_retry`（2.5 秒重试一次）兜底。
+- **要留意的副作用是排队**：Lumi 正在回消息时，心树回复会等她说完；反过来也一样。
+  一次完整心树访问 = 最多 20 轮 × 1 次 Opus 调用 ≈ 几分钟，**这期间 Lumi 在聊天室发消息会明显变慢**。
+  真要隔离就得给心树单独的 AGY 进程/工作区（复杂度和风险都高），先观察实际排队情况。
+- 共享工作区 `CHAT_WORKSPACE = DATA_DIR/antigravity-login`：agent 配置文件每次都重写（内容相同，无害）；
+  图片走每次调用独立的 `tempfile.TemporaryDirectory(prefix='turn-')`，不打架。
+
+### 心树摘要草稿（2026-11-17 加）
+
+- `POST /api/hearttree/summary-draft`：让心树根据当前话题的对话起一段**第一人称摘要草稿**，只回给页面、**不落库**；
+  存不存、怎么改由本人决定（草稿 ≠ 代写）。
+- 页面：摘要弹窗里「让心树起个草稿」按钮；动作条里「写摘要」= 把选中内容预填进摘要框再改。
+- 知 2026-11-17 已存了第一棵树的摘要（"刚搬进来的时候"已封存，当前话题"新话题"有摘要）。
+
+### 心树的第四个出口：开小窗跟知说（2026-11-17 加）
+
+- 岚 / Lumi 在心树聊完收尾时，除了"留在树里 / 私人页 / 日记页 / 近期想法"，
+  还可以选 **`private_chat`**：把这次挑中的某段内容，**写成它想跟知说的话**，
+  作为一条消息发到**它们的单聊**（岚 → 主私聊；Lumi → 她的私聊房间）。
+  实现：`_send_hearttree_to_private()` → `autonomy._save_private_message(owner, content, force_private=True)`，
+  并记一条家庭动态"XX从心树带了一段回来跟你说"。
+- **带什么、怎么说由 AI 自己决定**（它在收尾 JSON 里自己写 `content`），不是整段搬运。
+- 提示词已加进 `AI_USAGE_HINT` 和收尾 instruction；"留在树里"仍然是默认（不带走就什么都不发）。
+- **注意**：这个出口会真的给知发消息。自主行动触发时可能在你不知情的情况下收到一条——
+  这是设计意图（"她自己选择把哪些东西带回来跟我聊"），但频率受自主行动的间隔限制（60–210 分钟一次）。
+- **收尾可以同时选多个出口**：`takeaway` 可以是单个对象，也可以是数组
+  `{"takeaway":[{"target":"private_note","content":"…"},{"target":"private_chat","content":"…"}]}`，
+  每个数组元素各带一个出口。2026-11-17 补的：原来只能选一个，岚/Lumi 想"既写私人页又跟你说话"做不到。
+- **实测记录（2026-11-17）**：强制岚走了一次心树（2 轮，她自己挑了 2 篇房间笔记带进来），
+  收尾选了 **stay**（"暂时没有要带走的话"）→ **没有给你发消息**。
+  也就是说它不会每次都来烦你；"开小窗"是它自己决定要不要用的。
+  单聊发送路径单独验过：消息落在 `messages`（岚 → `conv_lan_raw_0019` 主私聊）+ 家庭动态"XX从心树带了一段回来跟你说"，测试数据已清。
+
+### 暗号页出口（AI 侧补齐，2026-11-17）
+
+- 知那侧本来就有"存暗号页"（`extract_endpoint` 的 target='locked'，要自己填暗号 + 提示）。
+- **AI 侧这次补上了**：收尾 takeaway 的 target 枚举加上 `locked`，
+  AI 自己给 `passphrase`（暗号）+ `hint`（提示）——暗号页的读者是知（`_default_readers` 对 aion/connor 给 ['user']）。
+- **兜底**：AI 选了 locked 却没给暗号 → 自动退回私人页，**内容不丢**（不能因为缺暗号把内容写没了）。
+- 测试：`test_actor_can_write_a_locked_page_with_its_own_passphrase`、
+  `test_locked_without_passphrase_falls_back_to_private_note`。

@@ -1,0 +1,395 @@
+"""心树 hearttree 的回归测试。
+
+覆盖：每人隔离、摘要由本人维护、三个动作、上下文边界、三个出口（另存不覆盖）、
+AI 自己挑房间素材并自己写"要注入的内容"。
+"""
+
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import aiosqlite
+
+import autonomy
+import post_sentinel
+import rooms
+from database import get_db, init_db
+from routes import hearttree as ht
+
+
+class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await init_db()
+        await ht._ensure_schema()
+        async with get_db() as db:
+            await rooms.ensure_rooms_schema(db)
+        await post_sentinel.ensure_schema()
+
+    async def _new_tree(self, owner: str, title: str = "测试") -> dict:
+        return await ht.ensure_thread(owner, title)
+
+    async def test_owner_context_never_leaks_to_others(self):
+        """岚在树里说的话，不许出现在知的上下文里。"""
+        user_tree = await self._new_tree("user")
+        aion_tree = await self._new_tree("aion")
+        await ht.save_message("aion", aion_tree["id"], "aion", "岚的悄悄话")
+        await ht.save_message("user", user_tree["id"], "user", "知说的话")
+
+        prompt = await ht.build_prompt("user", user_tree["id"])
+        joined = "\n".join(str(m.get("content", "")) for m in prompt)
+        self.assertNotIn("岚的悄悄话", joined)
+        self.assertIn("知说的话", joined)
+
+        aion_prompt = await ht.build_prompt("aion", aion_tree["id"])
+        aion_joined = "\n".join(str(m.get("content", "")) for m in aion_prompt)
+        self.assertIn("岚的悄悄话", aion_joined)
+        self.assertNotIn("知说的话", aion_joined)
+
+    async def test_summary_is_owned_and_can_be_closed(self):
+        """摘要是本人写的；标为结束后就从入口清单沉下去。"""
+        tree = await self._new_tree("user")
+        await ht.update_thread("user", tree["id"], ht.HeartTreeThreadUpdate(
+            summary="理清了一件事，还剩一个问题。",
+        ))
+        pending = await ht.unfinished_threads("user", 5)
+        self.assertTrue(any(item["id"] == tree["id"] for item in pending))
+
+        await ht.close_thread("user", tree["id"])
+        pending_after = await ht.unfinished_threads("user", 5)
+        self.assertFalse(any(item["id"] == tree["id"] for item in pending_after))
+
+    async def test_new_thread_closes_the_previous_one(self):
+        """开新话题会封存旧树；接着聊会把旧树重新变回当前。"""
+        first = await self._new_tree("user", "第一棵")
+        second = await ht.create_thread("user", "第二棵")
+        self.assertEqual((await ht.get_thread("user", first["id"]))["status"], "closed")
+        self.assertEqual((await ht.get_thread("user", second["id"]))["status"], "open")
+
+        await ht.switch_thread("user", first["id"])
+        self.assertEqual((await ht.get_thread("user", first["id"]))["status"], "open")
+        self.assertEqual((await ht.get_thread("user", second["id"]))["status"], "closed")
+
+    async def test_history_can_be_dropped_for_a_fresh_round(self):
+        """说点别的时，上次的完整对话不自动影响本轮。"""
+        tree = await self._new_tree("user")
+        await ht.save_message("user", tree["id"], "user", "上次说的事")
+        await ht.update_thread("user", tree["id"], ht.HeartTreeThreadUpdate(summary="上次摘要"))
+
+        full = await ht.build_prompt("user", tree["id"], include_summary=True, include_history=True)
+        bare = await ht.build_prompt("user", tree["id"], include_summary=False, include_history=False)
+        full_text = "\n".join(str(m.get("content", "")) for m in full)
+        bare_text = "\n".join(str(m.get("content", "")) for m in bare)
+        self.assertIn("上次说的事", full_text)
+        self.assertIn("上次摘要", full_text)
+        self.assertNotIn("上次说的事", bare_text)
+        self.assertNotIn("上次摘要", bare_text)
+
+    async def test_extract_saves_a_new_note_without_touching_the_original(self):
+        """带走的内容一律另存成新的一篇，原来的日记/私人页一个字都不动。"""
+        original = await rooms.create_room_note(
+            "user", status="private", title="原来的私人页", content="原来的内容",
+        )
+        note = await ht.write_room_note("user", "心树里聊出来的一段", "新的一篇", status="private")
+        self.assertNotEqual(note["id"], original["id"])
+
+        detail = await rooms.get_room_note_detail("user", original["id"], viewer_id="user", mark_opened=False)
+        self.assertEqual(detail["content"], "原来的内容")
+
+    async def test_diary_and_locked_targets(self):
+        """日记页要有读者；暗号页必须给暗号。"""
+        diary = await ht.write_room_note("user", "写给岚的日记", "日记", status="diary")
+        self.assertEqual(diary["status"], "diary")
+        self.assertTrue(diary.get("readers"), "日记页必须有人能读")
+
+        locked = await ht.write_room_note(
+            "user", "暗号内容", "暗号", status="locked",
+            passphrase="海边的风", passphrase_hint="那天闻到的味道",
+        )
+        self.assertEqual(locked["status"], "locked")
+
+        with self.assertRaises(Exception):
+            await ht.write_room_note("user", "没暗号", "暗号", status="locked")
+
+    async def test_extract_endpoint_saves_each_target(self):
+        """出口接口本身要能用（出口名和房间笔记状态名不是一回事）。"""
+        private = await ht.extract_endpoint(ht.HeartTreeExtractRequest(
+            target="private_note", content="写进私人页的一段", title="t",
+        ))
+        self.assertTrue(private["ok"])
+        self.assertEqual(private["note"]["status"], "private")
+
+        diary = await ht.extract_endpoint(ht.HeartTreeExtractRequest(
+            target="diary", content="写给岚的日记", title="t",
+        ))
+        self.assertEqual(diary["note"]["status"], "diary")
+
+        locked = await ht.extract_endpoint(ht.HeartTreeExtractRequest(
+            target="locked", content="暗号内容", title="t", passphrase="海边的风",
+        ))
+        self.assertEqual(locked["note"]["status"], "locked")
+
+        with self.assertRaises(Exception):
+            await ht.extract_endpoint(ht.HeartTreeExtractRequest(
+                target="locked", content="没暗号", title="t",
+            ))
+
+    async def test_room_sources_are_chosen_and_written_by_the_actor(self):
+        """AI 自己挑 0~3 篇，并自己写"要注入的内容"；原文不整篇进心树。"""
+        private_note = await rooms.create_room_note(
+            "aion", status="private", title="那天没说完的事", content="我今天有点烦，但说不清是什么。",
+        )
+        directory = [{
+            "note_id": private_note["id"], "date": "2026-11-17", "status": "private",
+            "title": "那天没说完的事", "mood": "", "owner_name": "岚",
+        }]
+
+        async def fake_context(actor):
+            return {
+                "own_with_new_comments": [], "own_recent": directory,
+                "own_random_older": [], "invited_diaries": [],
+            }
+
+        async def fake_load(actor, ids):
+            return [{
+                "id": private_note["id"], "owner_id": "aion", "status": "private",
+                "title": "那天没说完的事", "day_key": "2026-11-17", "mood": "",
+                "content": "我今天有点烦，但说不清是什么。",
+            }]
+
+        async def fake_ask_json(actor, instruction, **kwargs):
+            if "read_note_ids" in instruction:
+                return {"read_note_ids": [private_note["id"]]}
+            return {"inject": [{
+                "note_id": private_note["id"],
+                "text": "我烦的是：说不清自己在烦什么。",
+            }]}
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json), \
+             patch.object(rooms, "build_actor_room_visit_context", fake_context), \
+             patch.object(rooms, "load_selected_notes_for_actor", fake_load):
+            sources = await ht.collect_room_sources("aion")
+
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0]["owner_name"], "岚")
+        self.assertIn("说不清自己在烦什么", sources[0]["text"])
+
+        tree = await self._new_tree("aion")
+        for item in sources:
+            await ht.save_message("aion", tree["id"], "source", item["text"], meta=dict(item))
+        prompt = await ht.build_prompt("aion", tree["id"])
+        joined = "\n".join(str(m.get("content", "")) for m in prompt)
+        self.assertIn("这是你自己写的", joined)
+        self.assertIn("说不清自己在烦什么", joined)
+        self.assertNotIn("我今天有点烦，但说不清是什么。", joined)
+
+    async def test_source_block_marks_who_wrote_it(self):
+        """别人写给自己的内容，心树要分得清。"""
+        tree = await self._new_tree("aion")
+        await ht.save_message("aion", tree["id"], "source", "知写给你的那段", meta={
+            "note_id": "rn_user_x", "owner_id": "user", "owner_name": "知",
+            "date": "2026-11-18", "status": "diary", "title": "给你", "text": "知写给你的那段",
+        })
+        prompt = await ht.build_prompt("aion", tree["id"])
+        joined = "\n".join(str(m.get("content", "")) for m in prompt)
+        self.assertIn("这是知写给你的", joined)
+
+    async def test_locked_pages_are_not_brought_into_the_tree(self):
+        """暗号页不进心树。"""
+        async def fake_context(actor):
+            return {
+                "own_with_new_comments": [{
+                    "note_id": "rn_locked", "date": "2026-11-17", "status": "locked",
+                    "title": "暗号页", "mood": "",
+                }],
+                "own_recent": [], "own_random_older": [], "invited_diaries": [],
+            }
+
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {"read_note_ids": ["rn_locked"]}
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json), \
+             patch.object(rooms, "build_actor_room_visit_context", fake_context), \
+             patch.object(rooms, "load_selected_notes_for_actor", AsyncMock(return_value=[])):
+            sources = await ht.collect_room_sources("aion")
+        self.assertEqual(sources, [])
+
+    async def test_config_is_per_owner(self):
+        """三棵树各有一份提示词，互不影响。"""
+        await ht.update_config("aion", ht.HeartTreeConfigUpdate(
+            name="岚的心树", persona="只属于岚的树", model="", context_limit=20,
+        ))
+        aion_config = await ht.get_config("aion")
+        user_config = await ht.get_config("user")
+        self.assertEqual(aion_config["name"], "岚的心树")
+        self.assertEqual(user_config["name"], "心树")
+        self.assertEqual(aion_config["context_limit"], 20)
+
+    async def test_partial_update_keeps_other_fields(self):
+        """只改提示词时，不能把模型 / 推理等级冲掉。"""
+        await ht.update_config("connor", ht.HeartTreeConfigUpdate(
+            name="Lumi 的树", persona="原来的提示词", model="", effort="high", context_limit=30,
+        ))
+        before = await ht.get_config("connor")
+        after = await ht.update_config("connor", ht.HeartTreeConfigUpdate(persona="新的提示词"))
+        self.assertEqual(after["persona"], "新的提示词")
+        self.assertEqual(after["model"], before["model"])
+        self.assertEqual(after["effort"], before["effort"])
+        self.assertEqual(after["context_limit"], before["context_limit"])
+        self.assertEqual(after["name"], before["name"])
+
+    async def test_writing_another_owner_config_does_not_touch_their_tree(self):
+        """知能给岚配提示词，但读不到、也改不到岚树里的任何内容。"""
+        aion_tree = await self._new_tree("aion")
+        await ht.save_message("aion", aion_tree["id"], "aion", "岚的悄悄话")
+        before = await ht.thread_messages("aion", aion_tree["id"])
+
+        await ht.update_config("aion", ht.HeartTreeConfigUpdate(persona="给岚的树换个调子"))
+        aion_config = await ht.get_config("aion")
+        self.assertEqual(aion_config["persona"], "给岚的树换个调子")
+
+        after = await ht.thread_messages("aion", aion_tree["id"])
+        self.assertEqual(len(after), len(before), "改配置不应该动她们树里的内容")
+        self.assertIn("岚的悄悄话", [m["content"] for m in after])
+
+    async def test_actor_can_rewrite_own_prompt(self):
+        """本人可以自己改自己的心树提示词；冷却期内不再问第二遍。"""
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {"new_persona": "我想让这棵树更安静一点。"}
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
+            result = await ht._maybe_update_own_prompt("aion")
+        self.assertTrue(result["changed"])
+        self.assertEqual((await ht.get_config("aion"))["persona"], "我想让这棵树更安静一点。")
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
+            again = await ht._maybe_update_own_prompt("aion")
+        self.assertFalse(again["changed"])
+        self.assertEqual(again["reason"], "cool_down")
+
+    async def test_actor_prompt_unchanged_when_they_do_not_ask(self):
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {"new_persona": ""}
+
+        before = await ht.get_config("aion")
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
+            result = await ht._maybe_update_own_prompt("aion")
+        self.assertFalse(result["changed"])
+        self.assertEqual((await ht.get_config("aion"))["persona"], before["persona"])
+
+    async def test_actor_can_bring_a_piece_back_to_private_chat(self):
+        """心树聊完，AI 自己挑一段发给知（走单聊通道）。"""
+        sent = {}
+
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {
+                "summary": "这次理清了。",
+                "takeaway": {"target": "private_chat", "content": "知，我刚才在树里想到一件事。"},
+            }
+
+        async def fake_save_private_message(actor, content, attachments=None, **kwargs):
+            sent["actor"] = actor
+            sent["content"] = content
+            sent["force_private"] = kwargs.get("force_private")
+            return {"id": "msg_test_1"}
+
+        async def fake_append_event(*args, **kwargs):
+            return {"id": "idle_test_1"}
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json), \
+             patch.object(autonomy, "_save_private_message", fake_save_private_message), \
+             patch.object(autonomy, "append_idle_event", fake_append_event):
+            tree = await self._new_tree("aion")
+            outcome = await ht._finish_hearttree_visit("aion", tree["id"], ["岚：说点什么"])
+
+        self.assertEqual(outcome["target"], "private_chat")
+        self.assertEqual(sent["actor"], "aion")
+        self.assertEqual(sent["content"], "知，我刚才在树里想到一件事。")
+        self.assertTrue(sent["force_private"], "必须走单聊，不能落到群聊")
+
+    async def test_actor_takeaway_defaults_to_staying_in_the_tree(self):
+        """不带走 = 留在树里，什么都不发。"""
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {"summary": "这次只是说说。", "takeaway": {"target": "stay", "content": ""}}
+
+        async def fake_save_private_message(*args, **kwargs):
+            raise AssertionError("留在树里时不该发单聊")
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json), \
+             patch.object(autonomy, "_save_private_message", fake_save_private_message):
+            tree = await self._new_tree("connor")
+            outcome = await ht._finish_hearttree_visit("connor", tree["id"], ["Lumi：说点什么"])
+        self.assertEqual(outcome["target"], "stay")
+
+    async def test_actor_can_take_several_exits_at_once(self):
+        """收尾可以同时选多个出口：既写私人页，又跟你开个小窗。"""
+        sent = {}
+
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {
+                "summary": "两件事都做了。",
+                "takeaway": [
+                    {"target": "private_note", "content": "给自己留的一段。"},
+                    {"target": "private_chat", "content": "知，我想跟你说个事。"},
+                ],
+            }
+
+        async def fake_save_private_message(actor, content, attachments=None, **kwargs):
+            sent["content"] = content
+            return {"id": "msg_test_2"}
+
+        async def fake_append_event(*args, **kwargs):
+            return {"id": "idle_test_2"}
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json), \
+             patch.object(autonomy, "_save_private_message", fake_save_private_message), \
+             patch.object(autonomy, "append_idle_event", fake_append_event):
+            tree = await self._new_tree("aion")
+            outcome = await ht._finish_hearttree_visit("aion", tree["id"], ["岚：说点什么"])
+
+        self.assertEqual(len(outcome["taken"]), 2)
+        self.assertEqual(outcome["target"], "private_note")
+        self.assertEqual(sent["content"], "知，我想跟你说个事。")
+
+    async def test_actor_can_write_a_locked_page_with_its_own_passphrase(self):
+        """暗号页：AI 自己设暗号，还能留一句提示给知。"""
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {
+                "summary": "藏了一个东西。",
+                "takeaway": {
+                    "target": "locked",
+                    "content": "这段只给猜中暗号的人看。",
+                    "passphrase": "临冬城的雪",
+                    "hint": "北方那棵树上的东西",
+                },
+            }
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
+            tree = await self._new_tree("aion")
+            outcome = await ht._finish_hearttree_visit("aion", tree["id"], ["岚：说点什么"])
+
+        self.assertEqual(outcome["target"], "locked")
+        notes = await rooms.list_room_notes("aion", viewer_id="aion")
+        locked = [n for n in notes["items"] if n.get("status") == "locked"]
+        self.assertEqual(len(locked), 1)
+        self.assertTrue(locked[0].get("has_passphrase"), "暗号页必须真的设了暗号")
+        self.assertEqual(locked[0]["passphrase_hint"], "北方那棵树上的东西")
+
+    async def test_locked_without_passphrase_falls_back_to_private_note(self):
+        """AI 没给暗号就不能成暗号页：退回私人页，内容不丢。"""
+        async def fake_ask_json(actor, instruction, **kwargs):
+            return {
+                "summary": "想藏一下。",
+                "takeaway": {"target": "locked", "content": "这段不给暗号。"},
+            }
+
+        with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
+            tree = await self._new_tree("connor")
+            outcome = await ht._finish_hearttree_visit("connor", tree["id"], ["Lumi：说点什么"])
+
+        self.assertEqual(outcome["target"], "private_note")
+        notes = await rooms.list_room_notes("connor", viewer_id="connor")
+        self.assertEqual(len([n for n in notes["items"] if n.get("status") == "locked"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
