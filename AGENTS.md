@@ -582,3 +582,11 @@ Review 方都要**自己再跑一遍**——子代理也会报错（2026-11-15 �
 - **兜底**：AI 选了 locked 却没给暗号 → 自动退回私人页，**内容不丢**（不能因为缺暗号把内容写没了）。
 - 测试：`test_actor_can_write_a_locked_page_with_its_own_passphrase`、
   `test_locked_without_passphrase_falls_back_to_private_note`。
+
+### 心树入口两块的分工（2026-11-17 修）
+
+- **「上次摘要」卡 = 当前这棵树的摘要**（只有一块，永远显示当前树）。
+- **「你留下的、还没结束的事」清单 = 别棵树的未完结摘要**（最多 5 张，超过只提示"还有 N 件"）。
+- **清单必须排除当前树**，否则同一段摘要会同时出现在两块里（用户报的 bug）。
+  后端 `unfinished_threads(..., exclude_thread_id=...)` + 前端 `renderPending` 双重过滤。
+- 点「接着聊」→ 那棵树变成当前树 → 它的摘要从清单**挪到摘要卡**，清单里换成原来当前树那份——两块始终各显示各的。

@@ -453,12 +453,22 @@ async def close_thread(owner_id: str, thread_id: str) -> dict:
     return await get_thread(owner, thread_id) or {}
 
 
-async def unfinished_threads(owner_id: str, limit: int = 5) -> list[dict]:
-    """本人留下、还没结束的事（入口卡片）。"""
+async def unfinished_threads(
+    owner_id: str,
+    limit: int = 5,
+    *,
+    exclude_thread_id: str = "",
+) -> list[dict]:
+    """本人留下、还没结束的事（入口卡片）。
+
+    **要排除当前这棵树**：当前树的摘要已经显示在下面的「上次摘要」卡里，
+    再列一遍就是同一段话出现两次。
+    """
     threads = await list_threads(owner_id)
     items = [
         item for item in threads
         if item.get("summary") and item.get("summary_state") != "done"
+        and item.get("id") != exclude_thread_id
     ]
     items.sort(key=lambda item: float(item.get("summary_updated_at") or item.get("updated_at") or 0), reverse=True)
     return items[:limit]
@@ -934,17 +944,20 @@ async def bootstrap():
         current = await ensure_thread(owner, "第一次来")
         threads = await list_threads(owner)
     messages = await thread_messages(owner, current["id"], 300)
-    pending = await unfinished_threads(owner, 5)
+    pending = await unfinished_threads(owner, 5, exclude_thread_id=current["id"])
+    # 总数也排除当前这棵：当前树的摘要由「上次摘要」卡负责显示。
+    unfinished_total = len([
+        item for item in threads
+        if item.get("summary") and item.get("summary_state") != "done"
+        and item["id"] != current["id"]
+    ])
     return {
         "config": config,
         "threads": threads,
         "current": current,
         "messages": messages,
         "unfinished": pending,
-        "unfinished_total": len([
-            item for item in threads
-            if item.get("summary") and item.get("summary_state") != "done"
-        ]),
+        "unfinished_total": unfinished_total,
     }
 
 
@@ -978,13 +991,18 @@ async def write_owner_config_endpoint(owner: str, body: HeartTreeConfigUpdate):
 async def list_threads_endpoint():
     owner = "user"
     threads = await list_threads(owner)
-    pending = await unfinished_threads(owner, 5)
+    current = next((item for item in threads if item["status"] == "open"), None)
+    pending = await unfinished_threads(
+        owner, 5, exclude_thread_id=(current or {}).get("id", "")
+    )
     return {
         "threads": threads,
+        "current": current,
         "unfinished": pending,
         "unfinished_total": len([
             item for item in threads
             if item.get("summary") and item.get("summary_state") != "done"
+            and item["id"] != (current or {}).get("id", "")
         ]),
     }
 

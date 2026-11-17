@@ -266,6 +266,21 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(again["changed"])
         self.assertEqual(again["reason"], "cool_down")
 
+    async def test_unfinished_list_excludes_the_current_thread(self):
+        """当前这棵树的摘要已经显示在摘要卡里，未完结清单不能重复列一遍。"""
+        first = await self._new_tree("user", "第一棵")
+        await ht.update_thread("user", first["id"], ht.HeartTreeThreadUpdate(summary="第一棵的摘要"))
+        second = await ht.create_thread("user", "第二棵")
+        await ht.update_thread("user", second["id"], ht.HeartTreeThreadUpdate(summary="第二棵的摘要"))
+
+        pending = await ht.unfinished_threads("user", 5, exclude_thread_id=second["id"])
+        ids = [item["id"] for item in pending]
+        self.assertNotIn(second["id"], ids, "当前树不该出现在未完结清单里")
+        self.assertIn(first["id"], ids, "别棵树的未完结摘要要留着")
+
+        without_exclude = await ht.unfinished_threads("user", 5)
+        self.assertEqual(len(without_exclude), 2)
+
     async def test_actor_prompt_unchanged_when_they_do_not_ask(self):
         async def fake_ask_json(actor, instruction, **kwargs):
             return {"new_persona": ""}

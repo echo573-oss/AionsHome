@@ -114,12 +114,15 @@ function renderPending(items, total) {
   const panel = $('pendingPanel');
   const list = $('pendingList');
   list.innerHTML = '';
-  if (!items.length) {
+  // 当前这棵树的摘要已经显示在下面的「上次摘要」卡里，不在这里重复列一遍。
+  const currentId = current ? current.id : '';
+  const shown = (items || []).filter((item) => item.id !== currentId);
+  if (!shown.length) {
     panel.hidden = true;
     return;
   }
   panel.hidden = false;
-  items.forEach((item) => {
+  shown.forEach((item) => {
     const card = document.createElement('div');
     card.className = 'pending-card';
     const meta = document.createElement('div');
