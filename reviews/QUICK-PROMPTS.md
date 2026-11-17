@@ -86,5 +86,28 @@
 
 ---
 
+### 心树专项 · 追加一轮（审完直接改，省一轮往返）
+
+> 前提：Codex 已经按上面那段做完 review、**台账已 seal、issue 已登记**。
+> 这一轮让他**接着把 issue 修掉**，修完只把 `status` 推到 `fixed`。
+
+复制这段发给 **Codex**：
+
+```text
+请按台账 reviews\2026-11-17-hearttree.issues.json 把已登记的 issue 全部修掉。
+
+要求：
+1. 先跑 python scripts\review_ledger.py --ledger reviews\2026-11-17-hearttree.issues.json todo 看待修项。
+2. 逐条修，每条都要补/跑过对应的增量单测（scripts\run-tests.ps1 -Name test_hearttree -Quiet 之类，不要跑全量）。
+3. 只允许改台账条目的 status='fixed'、commit、fix_note。
+   **严禁**修改 title / severity / file / line / trigger / impact / found_by / fix_hint，
+   **严禁**动 _locked_snapshot / locked_digest，**严禁**自己把 status 推到 verified
+   （verified 留给独立复核方——自己修自己验等于没验）。
+4. 严禁 git add -A，按路径显式提交代码与台账更新。
+5. 修完用大白话告诉我：修了哪几条（issue ID → commit）、哪些没修及原因、以及有没有新发现的问题。
+```
+
+---
+
 ## 收工提醒（用户侧）
 - 复核通过后，如运行中的服务需要吃进新代码，双击根目录 `重启小家与QQ.bat` 即可生效。

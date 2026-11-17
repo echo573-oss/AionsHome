@@ -157,3 +157,17 @@ assert Path(database.DB_PATH).resolve().parent == tmp_data.resolve()
 7. 最后一句结论：这批代码能不能收
 
 不要为了凑数量提无依据的意见；没发现真问题就明说，并说明你验证过的关键路径。
+
+---
+
+## 追加授权（review 之后直接修）
+
+台账 seal 之后，**你可以接着把 issue 修掉**，省一轮往返：
+
+- 逐条修，每条补/跑过对应的增量单测（`scripts\run-tests.ps1 -Name test_hearttree -Quiet` 之类）
+- 只允许改台账条目的 `status` → `fixed`、`commit`、`fix_note`
+- **严禁**改 `title` / `severity` / `file` / `line` / `trigger` / `impact` / `found_by` / `fix_hint`，
+  严禁动 `_locked_snapshot` / `locked_digest`
+- **严禁自己把 status 推到 `verified`** —— verified 留给独立复核方。
+  自己修自己验等于没验（2026-11-15 那轮 6 处「已修」与实际不符就是这么来的）。
+- 严禁 `git add -A`，按路径显式提交代码与台账更新。
