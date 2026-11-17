@@ -140,6 +140,97 @@ async def _persist_theater_assistant_message(
     return persisted
 
 
+# ── 重新生成多版本（swipes） ──
+# 设计同小说章节 versions：版本列表以 JSON 存在记录本身上（theater_messages.variants），
+# content / reasoning_content 永远等于当前选中的版本，所以上下文、TTS、导出等旧逻辑无需改动。
+# variants 为空表示旧消息只有一版（向后兼容，第一次重新生成时再把原文收进列表）。
+THEATER_MAX_VARIANTS = 10
+
+
+def _parse_variants(raw) -> list:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return []
+    return [v for v in data if isinstance(v, dict)] if isinstance(data, list) else []
+
+
+def _public_message(row) -> dict:
+    """数据库行 → 前端消息：解析附件，只暴露版本数量和当前序号，不下发全部版本正文。"""
+    d = dict(row)
+    try:
+        d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
+    except Exception:
+        d["attachments"] = []
+    variants = _parse_variants(d.pop("variants", ""))
+    count = len(variants) or 1
+    try:
+        index = int(d.get("variant_index") or 0)
+    except (TypeError, ValueError):
+        index = 0
+    d["variant_count"] = count
+    d["variant_index"] = min(max(index, 0), count - 1)
+    return d
+
+
+def _variant_snapshot(content: str, reasoning_content: str, created_at: float, model: str = "") -> dict:
+    return {
+        "content": content or "",
+        "reasoning_content": reasoning_content or "",
+        "created_at": created_at,
+        "model": model or "",
+    }
+
+
+async def _has_later_user_message(db, conv_id: str, created_at: float) -> bool:
+    cur = await db.execute(
+        "SELECT 1 FROM theater_messages WHERE conv_id=? AND role='user' AND created_at>? LIMIT 1",
+        (conv_id, created_at),
+    )
+    return await cur.fetchone() is not None
+
+
+async def _persist_theater_regenerated_variant(
+    conv_id: str,
+    msg_id: str,
+    content: str,
+    created_at: float,
+    reasoning_content: str = "",
+    model: str = "",
+) -> Optional[dict]:
+    """把新生成的回复追加为该消息的一个新版本并设为当前版本；消息已被删除则返回 None。"""
+    import aiosqlite
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM theater_messages WHERE id=? AND conv_id=? AND role='assistant'",
+            (msg_id, conv_id),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return None
+        variants = _parse_variants(row["variants"])
+        if not variants:
+            variants = [_variant_snapshot(row["content"], row["reasoning_content"] or "", row["created_at"])]
+        variants.append(_variant_snapshot(content, reasoning_content, created_at, model))
+        variants = variants[-THEATER_MAX_VARIANTS:]
+        index = len(variants) - 1
+        await db.execute(
+            "UPDATE theater_messages SET content=?, reasoning_content=?, variants=?, variant_index=? WHERE id=?",
+            (content, reasoning_content, json.dumps(variants, ensure_ascii=False), index, msg_id),
+        )
+        await db.execute(
+            "UPDATE theater_conversations SET updated_at=? WHERE id=?",
+            (created_at, conv_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        updated = await cur.fetchone()
+    return _public_message(updated) if updated else None
+
+
 class _StreamingReasoningMeta(dict):
     """Mirror reasoning_content assignments into the theater SSE queue."""
 
@@ -208,6 +299,10 @@ class MsgCreate(BaseModel):
 
 class MsgUpdate(BaseModel):
     content: str
+
+
+class VariantSelect(BaseModel):
+    index: int
 
 
 class TheaterRegenerateRequest(BaseModel):
@@ -355,12 +450,7 @@ async def list_messages(conv_id: str, limit: int = Query(50, ge=1, le=500), befo
             )
         rows = await cur.fetchall()
         rows = list(reversed(rows))
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
-            result.append(d)
-        return result
+        return [_public_message(r) for r in rows]
 
 
 @router.delete("/messages/{msg_id}")
@@ -389,18 +479,75 @@ async def update_message(msg_id: str, body: MsgUpdate):
     await theater_studio.invalidate_message(msg_id)
     async with get_db() as db:
         db.row_factory = __import__("aiosqlite").Row
-        await db.execute("UPDATE theater_messages SET content=? WHERE id=?", (body.content, msg_id))
+        cur = await db.execute("SELECT variants, variant_index FROM theater_messages WHERE id=?", (msg_id,))
+        existing = await cur.fetchone()
+        variants = _parse_variants(existing["variants"]) if existing else []
+        if variants:
+            # 编辑的是当前选中的那一版
+            index = min(max(int(existing["variant_index"] or 0), 0), len(variants) - 1)
+            variants[index]["content"] = body.content
+            await db.execute(
+                "UPDATE theater_messages SET content=?, variants=? WHERE id=?",
+                (body.content, json.dumps(variants, ensure_ascii=False), msg_id),
+            )
+        else:
+            await db.execute("UPDATE theater_messages SET content=? WHERE id=?", (body.content, msg_id))
         await db.commit()
         cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
         msg = await cur.fetchone()
         if msg:
-            d = dict(msg)
-            try:
-                d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
-            except Exception:
-                d["attachments"] = []
-            await manager.broadcast({"type": "theater_msg_updated", "data": d})
+            await manager.broadcast({"type": "theater_msg_updated", "data": _public_message(msg)})
     return {"ok": True}
+
+
+@router.get("/messages/{msg_id}")
+async def get_message(msg_id: str):
+    async with get_db() as db:
+        db.row_factory = __import__("aiosqlite").Row
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        row = await cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="theater message not found")
+    return _public_message(row)
+
+
+@router.post("/messages/{msg_id}/variant")
+async def select_message_variant(msg_id: str, body: VariantSelect):
+    """左右翻版本：把指定版本设为当前版本，之后的上下文都用它。"""
+    live = theater_studio._live.get(msg_id)
+    if live and not live.get("done"):
+        raise HTTPException(status_code=409, detail="这条回复正在生成中")
+    async with get_db() as db:
+        db.row_factory = __import__("aiosqlite").Row
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        row = await cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="theater message not found")
+        if row["role"] != "assistant":
+            raise HTTPException(status_code=400, detail="only AI messages have versions")
+        variants = _parse_variants(row["variants"])
+        if not variants:
+            variants = [_variant_snapshot(row["content"], row["reasoning_content"] or "", row["created_at"])]
+        if body.index < 0 or body.index >= len(variants):
+            raise HTTPException(status_code=400, detail="version index out of range")
+        if await _has_later_user_message(db, row["conv_id"], row["created_at"]):
+            raise HTTPException(status_code=409, detail="之后已经继续对话，这条回复的版本已锁定")
+        current = min(max(int(row["variant_index"] or 0), 0), len(variants) - 1)
+        if body.index == current:
+            return _public_message(row)
+        chosen = variants[body.index]
+        await db.execute(
+            "UPDATE theater_messages SET content=?, reasoning_content=?, variant_index=? WHERE id=?",
+            (chosen.get("content", ""), chosen.get("reasoning_content", ""), body.index, msg_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        updated = _public_message(await cur.fetchone())
+    # 语音缓存属于旧版本正文，切换后作废
+    _cancel_theater_tts_message(msg_id)
+    await theater_studio.invalidate_message(msg_id)
+    await manager.broadcast({"type": "theater_msg_updated", "data": updated})
+    return updated
 
 
 # ══════════════════════════════════════════════════
@@ -570,11 +717,14 @@ async def send_message(conv_id: str, body: MsgCreate):
     return StreamingResponse(generate(), media_type="text/event-stream")
 
 
-# ── 重新生成 ──
+# ── 重新生成（保留多个版本，可左右翻） ──
 @router.post("/conversations/{conv_id}/regenerate")
 async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
                              context_limit: int = 20, temperature: Optional[float] = None,
                              tts_enabled: bool = False, tts_voice: str = ""):
+    live = theater_studio._live.get(body.message_id)
+    if live and not live.get("done"):
+        raise HTTPException(status_code=409, detail="这条回复正在生成中")
     async with get_db() as db:
         db.row_factory = __import__("aiosqlite").Row
         cur = await db.execute("SELECT model, persona_id FROM theater_conversations WHERE id=?", (conv_id,))
@@ -583,7 +733,7 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
             raise HTTPException(status_code=404, detail="theater conversation not found")
 
         cur = await db.execute(
-            "SELECT role FROM theater_messages WHERE id=? AND conv_id=?",
+            "SELECT role, created_at FROM theater_messages WHERE id=? AND conv_id=?",
             (body.message_id, conv_id),
         )
         target = await cur.fetchone()
@@ -591,20 +741,24 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
             raise HTTPException(status_code=404, detail="theater message not found")
         if target["role"] != "assistant":
             raise HTTPException(status_code=400, detail="only AI messages can be regenerated")
+        target_created_at = target["created_at"]
 
         model_key = body.model.strip() or conv["model"] or DEFAULT_MODEL
         persona_id = body.persona_id
         now = time.time()
-        await db.execute("DELETE FROM theater_messages WHERE id=?", (body.message_id,))
+        # 旧回复不再删除：原地生成新版本，旧版本留在 variants 里可以翻回去
         await db.execute(
             "UPDATE theater_conversations SET model=?, persona_id=?, updated_at=? WHERE id=?",
             (model_key, persona_id, now, conv_id),
         )
         await db.commit()
 
+        # 上下文只取这条回复之前的消息（与原位置一致，不把它挪到末尾）
         cur = await db.execute(
-            "SELECT role, content, attachments FROM theater_messages WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT ?",
-            (conv_id, context_limit),
+            "SELECT role, content, attachments FROM theater_messages "
+            "WHERE conv_id=? AND role IN ('user','assistant') AND created_at<? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (conv_id, target_created_at, context_limit),
         )
         rows = await cur.fetchall()
         history = []
@@ -616,15 +770,12 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
                 d["attachments"] = []
             history.append(d)
 
-    _cancel_theater_tts_message(body.message_id)
-    await theater_studio.invalidate_message(body.message_id)
+    ai_msg_id = body.message_id
+    _cancel_theater_tts_message(ai_msg_id)
+    await theater_studio.invalidate_message(ai_msg_id)
     await asyncio.to_thread(
-        delete_message_audio_files, [body.message_id], THEATER_TTS_CACHE_DIR
+        delete_message_audio_files, [ai_msg_id], THEATER_TTS_CACHE_DIR
     )
-    await manager.broadcast({
-        "type": "theater_msg_deleted",
-        "data": {"id": body.message_id, "conv_id": conv_id},
-    })
 
     # 只保留最后一条用户消息的附件
     last_user_idx = -1
@@ -653,7 +804,6 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
     if prefix:
         history = prefix + history
 
-    ai_msg_id = f"tm_{int(time.time() * 1000)}_regen"
     _q: asyncio.Queue = asyncio.Queue()
     theater_studio.begin_live(ai_msg_id, conv_id)
     usage_meta: dict = _StreamingReasoningMeta(_q)
@@ -679,7 +829,7 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
     async def _bg_generate():
         full_text = ""
         try:
-            await _q.put({"id": ai_msg_id, "type": "start"})
+            await _q.put({"id": ai_msg_id, "type": "start", "regenerate": True})
             async def content_stream():
                 async for chunk in stream_ai(
                     history,
@@ -704,26 +854,35 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
                 full_text = f"{full_text}\n\n[{stream_result.notice}]"
 
             full_text = full_text.strip()
-
-            now2 = time.time()
             reasoning_content = str(usage_meta.get("reasoning_content") or "").strip()
-            message_persisted = await _persist_theater_assistant_message(
-                conv_id, ai_msg_id, full_text, now2, reasoning_content
-            )
 
-            if not message_persisted:
+            if not full_text and not reasoning_content:
+                # 什么都没生成：不追加空版本，让前端恢复显示原来的当前版本
+                async with get_db() as db:
+                    db.row_factory = __import__("aiosqlite").Row
+                    cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (ai_msg_id,))
+                    row = await cur.fetchone()
+                if row:
+                    await manager.broadcast({"type": "theater_msg_updated", "data": _public_message(row)})
+                await _q.put({"type": "error", "message": "没有生成内容，已保留原来的版本"})
                 return
 
-            ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
-                      "content": full_text, "created_at": now2, "attachments": [],
-                      "reasoning_content": reasoning_content}
-            await manager.broadcast({"type": "theater_msg_created", "data": ai_msg})
+            now2 = time.time()
+            ai_msg = await _persist_theater_regenerated_variant(
+                conv_id, ai_msg_id, full_text, now2, reasoning_content, model_key
+            )
+            if not ai_msg:
+                return
+
+            await manager.broadcast({"type": "theater_msg_updated", "data": ai_msg})
 
             await _q.put({
                 "type": "debug",
                 "model": model_key,
                 "msg_id": ai_msg_id,
                 "usage": usage_meta if usage_meta else None,
+                "variant_index": ai_msg["variant_index"],
+                "variant_count": ai_msg["variant_count"],
             })
         except Exception:
             import traceback

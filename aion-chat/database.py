@@ -527,6 +527,12 @@ async def init_db():
             await db.execute("ALTER TABLE theater_messages ADD COLUMN reasoning_content TEXT DEFAULT ''")
         except:
             pass
+        # 迁移：重新生成多版本（swipes）。variants 为空 = 旧消息只有一版，content 永远是当前选中版本
+        for col, defn in (("variants", "TEXT DEFAULT ''"), ("variant_index", "INTEGER DEFAULT 0")):
+            try:
+                await db.execute(f"ALTER TABLE theater_messages ADD COLUMN {col} {defn}")
+            except:
+                pass
         await db.execute("CREATE INDEX IF NOT EXISTS idx_theater_msg_conv ON theater_messages(conv_id, created_at)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS date_sessions (
