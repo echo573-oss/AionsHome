@@ -464,8 +464,13 @@ try:
     enable_coread_door_assets()
 except Exception as exc:
     print(f"[coread_door] module unavailable: {type(exc).__name__}")
+# Optional: Lumi memory nebula (read-only view of memory-sky/data/sky.json); failures must not block startup.
+try:
+    from memory_nebula.routes import install as install_memory_nebula
+    install_memory_nebula(app)
+except Exception as exc:
+    print(f"[memory_nebula] module unavailable: {type(exc).__name__}")
 app.include_router(seeky_routes.router)
-app.include_router(hearttree_routes.router)
 app.include_router(wallet_routes.router)
 app.include_router(connor_wallet_routes.router)
 app.include_router(health_routes.router)
@@ -483,6 +488,7 @@ from routes import compositions as composition_routes
 app.include_router(composition_routes.router)
 app.include_router(english_corner_routes.router)
 app.include_router(wechat_routes.router)
+app.include_router(hearttree_routes.router)
 app.include_router(qq_social_routes.router)
 app.include_router(sync_routes.router)
 app.include_router(app_supervision_routes.router)
@@ -702,6 +708,7 @@ async def table_games_page():
     return FileResponse(BASE_DIR / "static" / "table-games.html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 @app.get("/seeky")
+@app.get("/hearttree")
 async def seeky_page():
     return FileResponse(BASE_DIR / "static" / "seeky.html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 

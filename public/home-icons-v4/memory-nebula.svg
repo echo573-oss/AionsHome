@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile-nebula" x2=".78" y2="1">
+      <stop stop-color="#ece6f6"/>
+      <stop offset="1" stop-color="#d6cbea"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="32" fill="url(#tile-nebula)"/>
+  <svg x="19" y="19" width="90" height="90" viewBox="0 0 48 48" fill="none" color="#5f4a85" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="24" cy="42" rx="14" ry="2" fill="currentColor" opacity=".12" stroke="none"/>
+    <path d="M24 9l3.6 8.2 8.9.9-6.7 5.9 1.9 8.7L24 28.2l-7.7 4.5 1.9-8.7-6.7-5.9 8.9-.9Z" fill="#f7efd6" stroke-width="1.55"/>
+    <path d="M9 36c6 3 14 2 21-2" stroke="#9a86c4" stroke-width="1.35"/>
+    <circle cx="11" cy="13" r="1.8" fill="#c9b7ec" stroke-width="1.1"/>
+    <circle cx="38" cy="12" r="1.3" fill="#c9b7ec" stroke-width="1"/>
+    <circle cx="39" cy="31" r="2" fill="#f7efd6" stroke-width="1.1"/>
+    <path d="M11 13l8 4M38 12l-6 5" stroke="#9a86c4" stroke-width="1" opacity=".7"/>
+  </svg>
+</svg>
