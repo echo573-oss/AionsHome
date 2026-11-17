@@ -271,6 +271,7 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 <link id="aion-theme-css" rel="stylesheet" href="/static/theme.css?v=20260905-theater-v2">
 <link rel="stylesheet" href="/static/chat-day-glass.css?v=20261102-2">
 <link rel="stylesheet" href="/static/theater-studio.css?v=20261102-dayglass1">
+<link rel="stylesheet" href="/static/theater-lore.css?v=20261117-lore1">
 <link rel="stylesheet" href="/static/image-viewer.css?v=20261024">
 <script src="/static/image-viewer.js?v=20261024"></script>
 </head>
@@ -888,6 +889,7 @@ function renderMessages() {
         ${!isUser ? `<span class="msg-word-count" title="正文字数（不含空白和思考过程）">${messageWordCount(m.content)} 字</span>` : ''}
       </div>
       <div class="msg-bubbles">${bubblesHtml}</div>
+      ${!isUser && window.TheaterLore ? TheaterLore.hitsHtml(m) : ''}
       ${attHtml}
     </div>`;
   }
@@ -1119,6 +1121,10 @@ async function send() {
           window._typeInterval = _typeInterval;
         }
 
+        if (data.type === 'lore' && aiMsgId) {
+          window.TheaterLore?.updateHits(aiMsgId, data.hits || []);
+        }
+
         if (data.type === 'reasoning' && aiMsgId) {
           updateStreamingReasoning(aiMsgId, data.content || '');
         }
@@ -1202,6 +1208,7 @@ async function regenerateMsg(aiMsgId) {
             if (existing) {
               existing.content = '';
               existing.reasoning_content = '';
+              existing.lore_hits = [];
               existing._streaming = true;
             } else {
               currentMessages.push({
@@ -1219,6 +1226,10 @@ async function regenerateMsg(aiMsgId) {
               <span class="typing-dots"><span></span><span></span><span></span></span>
             </div></div>`;
           }
+        }
+
+        if (data.type === 'lore' && newAiMsgId) {
+          window.TheaterLore?.updateHits(newAiMsgId, data.hits || []);
         }
 
         if (data.type === 'reasoning' && newAiMsgId) {
@@ -2126,5 +2137,6 @@ document.addEventListener('DOMContentLoaded', () => {
 <script src="/static/theater-reading.js?v=20261028"></script>
 <script src="/static/theater-export.js?v=20261028"></script>
 <script src="/static/theater-studio.js?v=20261105-last-window"></script>
+<script src="/static/theater-lore.js?v=20261117-lore1"></script>
 </body>
 </html>

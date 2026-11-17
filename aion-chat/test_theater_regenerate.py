@@ -27,7 +27,8 @@ def _create_fixture(db_path: Path):
             attachments TEXT DEFAULT '[]',
             reasoning_content TEXT DEFAULT '',
             variants TEXT DEFAULT '',
-            variant_index INTEGER DEFAULT 0
+            variant_index INTEGER DEFAULT 0,
+            lore_hits TEXT DEFAULT ''
         );
         INSERT INTO theater_conversations VALUES
             ('tc_regen', 'test', 'old-persona', 'old-model', 1, 1);

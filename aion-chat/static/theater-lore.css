@@ -1,0 +1,42 @@
+/* 小剧场 · 世界书 / 角色卡导入 */
+.lore-hits { margin:4px 0 0 2px; font-size:11px; color:var(--text3); max-width:100%; }
+.lore-hits summary { cursor:pointer; list-style:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; opacity:.8; }
+.lore-hits summary::-webkit-details-marker { display:none; }
+.lore-hits summary:hover { opacity:1; color:var(--text2); }
+.lore-hits ul { margin:4px 0 0; padding-left:18px; line-height:1.8; }
+.lore-hits li span { color:var(--text3); }
+.lore-dialog { width:min(860px,calc(100vw - 26px)); }
+.lore-dialog form { display:flex; flex-direction:column; }
+.lore-toolbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.lore-toolbar select { flex:1; min-width:160px; width:auto !important; }
+.lore-attach { display:flex; gap:18px; flex-wrap:wrap; margin-top:14px; padding:10px 12px; border:1px dashed var(--border); border-radius:10px; }
+.lore-attach label, .lore-checks label { display:flex !important; align-items:center; gap:6px; margin:0 !important; color:var(--text) !important; font-size:13px !important; cursor:pointer; }
+.lore-grid { display:grid; grid-template-columns:1fr 1fr; gap:0 12px; }
+.lore-grid-3 { grid-template-columns:1fr 1fr auto; align-items:end; }
+.lore-grid-4 { grid-template-columns:1fr 1fr 1fr auto; align-items:end; }
+.lore-checks { display:flex; gap:12px; padding-bottom:12px; }
+.lore-entries-head { display:flex; justify-content:space-between; align-items:center; margin:18px 0 8px; }
+.lore-entries { display:flex; flex-direction:column; gap:8px; }
+.lore-entry { border:1px solid var(--border); border-radius:10px; padding:8px 12px; background:var(--surface2); }
+.lore-entry > summary { cursor:pointer; display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+.lore-entry > summary small { color:var(--text3); font-size:11px; }
+.lore-entry > summary em { font-style:normal; font-size:10px; color:var(--accent); border:1px solid var(--accent); border-radius:6px; padding:0 5px; }
+.lore-entry-title { font-size:13px; color:var(--text); }
+.lore-entry-actions { display:flex; justify-content:flex-end; margin-top:8px; }
+.lore-test { margin-top:18px; }
+.lore-test summary { cursor:pointer; font-size:12px; color:var(--text2); }
+.lore-test textarea { min-height:60px !important; margin:8px 0; }
+.lore-test-result ul { padding-left:18px; font-size:12px; line-height:1.8; }
+.lore-status { margin-right:auto; align-self:center; font-size:12px; color:var(--text2); }
+.lore-persona-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-top:8px; font-size:12px; color:var(--text2); }
+.lore-row-label { color:var(--text2); }
+.lore-chip { display:inline-flex !important; align-items:center; gap:4px; margin:0 !important; padding:2px 8px; border:1px solid var(--border); border-radius:999px; cursor:pointer; color:var(--text) !important; }
+.lore-chip input { width:auto !important; margin:0; }
+.lore-link { background:none; border:none; color:var(--accent); cursor:pointer; font-size:12px; padding:0; }
+.lore-greet { flex-basis:100%; color:var(--text3); }
+.lore-card-notes { flex-basis:100%; color:var(--text3); }
+.lore-card-notes > div { max-height:120px; overflow:auto; margin-top:4px; line-height:1.7; }
+#loreCardBtn { flex-shrink:0; border:1px dashed var(--border); background:var(--surface2); color:var(--text); border-radius:8px; padding:8px 12px; cursor:pointer; }
+@media (max-width:640px) {
+  .lore-grid, .lore-grid-3, .lore-grid-4 { grid-template-columns:1fr; }
+}

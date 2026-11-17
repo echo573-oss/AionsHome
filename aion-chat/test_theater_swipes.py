@@ -45,6 +45,7 @@ class TheaterSwipeTests(unittest.IsolatedAsyncioTestCase):
         # 迁移后的列（真实环境由 init_db 补上）
         conn.execute("ALTER TABLE theater_messages ADD COLUMN variants TEXT DEFAULT ''")
         conn.execute("ALTER TABLE theater_messages ADD COLUMN variant_index INTEGER DEFAULT 0")
+        conn.execute("ALTER TABLE theater_messages ADD COLUMN lore_hits TEXT DEFAULT ''")
         conn.commit()
         conn.close()
         self.cache = root / "tts"
