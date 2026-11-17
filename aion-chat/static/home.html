@@ -665,10 +665,11 @@ const HOME_LAYOUT_SYNC_URL = '/api/home/layout';
 let PAGE_COLUMNS = 4;
 const PAGE_ROW_HEIGHT = 82;
 const PAGE_ROW_GAP = 14;
-const MIN_FREE_PAGES = 3;
 let appLayout = {};
 let pageCapacity = 12;
 let pageCount = 1;
+let visiblePages = [0];
+let pendingFocusPage = null;
 let currentPage = 0;
 let localLayoutFromStorage = false;
 let layoutSaveTimer = null;
@@ -872,10 +873,19 @@ function getHighestUsedCell(layout = appLayout) {
   return values.length ? Math.max(...values) : -1;
 }
 
-function getPageCountForLayout() {
-  const highest = getHighestUsedCell();
-  const usedPages = highest >= 0 ? Math.floor(highest / pageCapacity) + 1 : 1;
-  return Math.max(MIN_FREE_PAGES, usedPages + 1);
+// 平时只显示有图标的页；长按拖动时才在末尾临时多出一页空白，拖完自动消失。
+function getVisiblePages() {
+  const used = new Set();
+  Object.values(appLayout).forEach(cell => {
+    if (Number.isInteger(cell) && cell >= 0) used.add(Math.floor(cell / pageCapacity));
+  });
+  if (dragState.active && Number.isInteger(dragState.dropCell)) {
+    used.add(Math.floor(dragState.dropCell / pageCapacity));
+  }
+  const pages = [...used].sort((a, b) => a - b);
+  if (!pages.length) pages.push(0);
+  if (dragState.active) pages.push(pages[pages.length - 1] + 1);
+  return pages;
 }
 
 function makeCellMap() {
@@ -911,13 +921,19 @@ function renderApps() {
   document.documentElement.style.setProperty('--home-page-columns', PAGE_COLUMNS);
   document.documentElement.style.setProperty('--home-page-rows', rows);
   pageCapacity = PAGE_COLUMNS * rows;
-  pageCount = getPageCountForLayout();
+  visiblePages = getVisiblePages();
+  pageCount = visiblePages.length;
+  if (pendingFocusPage != null) {
+    const focusIndex = visiblePages.indexOf(pendingFocusPage);
+    if (focusIndex >= 0) currentPage = focusIndex;
+    pendingFocusPage = null;
+  }
   currentPage = Math.min(currentPage, pageCount - 1);
   const cellMap = makeCellMap();
   const dockApps = APPS.filter(app => app.dock);
 
-  track.innerHTML = Array.from({ length: pageCount }, (_, pageIndex) => `
-    <div class="app-page" data-page-index="${pageIndex}">
+  track.innerHTML = visiblePages.map((pageIndex, visualIndex) => `
+    <div class="app-page" data-page-index="${pageIndex}" data-visual-index="${visualIndex}">
       ${Array.from({ length: pageCapacity }, (_, slot) => appCellHTML(cellMap.get(pageIndex * pageCapacity + slot), pageIndex * pageCapacity + slot)).join('')}
     </div>
   `).join('');
@@ -1144,7 +1160,7 @@ function cellFromPoint(x, y) {
   const el = document.elementFromPoint(x, y);
   const slot = el?.closest('.app-slot');
   if (slot) return Number(slot.dataset.cell);
-  const page = el?.closest('.app-page') || document.querySelector(`.app-page[data-page-index="${currentPage}"]`);
+  const page = el?.closest('.app-page') || document.querySelector(`.app-page[data-visual-index="${currentPage}"]`);
   return page ? cellFromPagePoint(page, x, y) : dragState.dropCell;
 }
 
@@ -1187,7 +1203,7 @@ function scheduleDragPageTurn(x) {
   dragState.edgeTarget = target;
   dragState.edgeTimer = setTimeout(() => {
     setCurrentPage(target);
-    const page = document.querySelector(`.app-page[data-page-index="${target}"]`);
+    const page = document.querySelector(`.app-page[data-visual-index="${target}"]`);
     if (page) setDragDropCell(cellFromPagePoint(page, dragState.lastX, dragState.lastY));
     clearEdgeTurnTimer();
   }, 520);
@@ -1219,6 +1235,7 @@ function endIconDrag(save) {
     if (targetId && Number.isInteger(sourceCell)) appLayout[targetId] = sourceCell;
     appLayout[appId] = dropCell;
     appLayout = normalizeLayout(appLayout);
+    pendingFocusPage = Math.floor(dropCell / pageCapacity);
     layoutRevision += 1;
     saveLayout();
     suppressClicksUntil = Date.now() + 420;
