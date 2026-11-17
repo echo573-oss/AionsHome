@@ -41,7 +41,7 @@ logging.getLogger("uvicorn.access").addFilter(_QuietCamFilter())
 logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
-from config import BASE_DIR, DATA_DIR, PUBLIC_DIR, UPLOADS_DIR, ALBUM_IMAGES_DIR, IMAGE_ANCHORS_DIR, SONGS_DIR, CODEX_UPLOADS_DIR, SCREENSHOTS_DIR, load_cam_config
+from config import BASE_DIR, DATA_DIR, PUBLIC_DIR, UPLOADS_DIR, ALBUM_IMAGES_DIR, IMAGE_ANCHORS_DIR, SONGS_DIR, CODEX_UPLOADS_DIR, SCREENSHOTS_DIR, load_cam_config, qq_social_autostart_enabled
 from database import init_db, get_db
 from active_window_state import restore_active_windows
 from ws import manager
@@ -268,7 +268,13 @@ async def lifespan(app: FastAPI):
     ha_event_listener.start()
     wechat_mode_dispatcher.start()
     openclaw_weixin_runtime.start()
-    qq_social_task = asyncio.create_task(supervise_qq_social())
+    if qq_social_autostart_enabled():
+        qq_social_task = asyncio.create_task(supervise_qq_social())
+    else:
+        # 用户暂时不用 QQ 群聊：不拉起也不保活 QQ worker。
+        # 需要时在「QQ 群聊」页点连接，仍会按需启动。
+        qq_social_task = asyncio.create_task(asyncio.sleep(0))
+        print("[qq_social] 自动启动已关闭（设置项 qq_social_autostart）")
     security_access_service.start(manager.broadcast)
     try:
         from billiards.service import get_service as billiards_service

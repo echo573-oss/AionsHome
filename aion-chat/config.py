@@ -94,6 +94,25 @@ def save_settings(data: dict):
 
 SETTINGS = load_settings()
 
+
+def qq_social_autostart_enabled() -> bool:
+    """QQ 群聊是否随小家自动启动。
+
+    关闭后小家不再守护 QQ worker（不拉起、不保活）；
+    用户在「QQ 群聊」页手动点连接时仍会按需启动。
+    """
+    return bool(SETTINGS.get("qq_social_autostart", True))
+
+
+def siwc_autostart_enabled() -> bool:
+    """SIWC sidecar 是否随小家自动启动。
+
+    现在主线走 Codex app server，SIWC 用不上；关掉后重启脚本不再拉起 sidecar，
+    功能本身保留（设置改回 true，或手动跑 scripts/start-siwc-sidecar.ps1）。
+    """
+    return bool(SETTINGS.get("siwc_autostart", True))
+
+
 SENTINEL_ROUTES = {"original", "codex_luna"}
 CODEX_VERBOSITY_LEVELS = ("low", "medium", "high")
 
@@ -667,6 +686,8 @@ DEFAULT_CAM_CFG = {
     "auto_interval_max": 20,
     "max_screenshots": 200,
     "include_pc_screen": False,
+    # 屏幕关闭/息屏时是否仍要截电脑桌面（默认不截：黑屏没有可读内容）
+    "capture_desktop_when_screen_off": False,
     "monitor_enabled": False,
     "quiet_hours_enabled": False,
     "quiet_hours_start": "00:00",

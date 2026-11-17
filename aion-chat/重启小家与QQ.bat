@@ -1,13 +1,13 @@
 @echo off
 chcp 65001 >nul
-title Restart Home and QQ
+title Restart AionsHome
 cd /d "%~dp0"
 if /I "%~1"=="-CheckOnly" (
     powershell.exe -NoProfile -File "%~dp0restart-home-qq.ps1" -CheckOnly
     exit /b
 )
 echo.
-echo 正在重启小家和 QQ，请稍等。正在生成的回复可能中断，无需等待群聊停止。
+echo 正在重启小家，请稍等。正在生成的回复可能中断。
 echo.
 powershell.exe -NoProfile -File "%~dp0restart-home-qq.ps1" %*
 if errorlevel 1 (

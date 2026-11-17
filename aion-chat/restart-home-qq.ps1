@@ -1,6 +1,6 @@
 param([switch]$CheckOnly, [switch]$StartOnly)
 
-# User-run reload helper. Include the old QQ port for upgrades.
+# User-run reload helper. QQ 群聊已改为按需启动，这里只管小家主服务。
 $ErrorActionPreference = 'Stop'
 $workspacePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $pythonPath = Join-Path $workspacePath '.venv\Scripts\python.exe'
@@ -31,6 +31,10 @@ function Test-HomePages {
 }
 
 function Show-SiwcStatus {
+    if (-not $script:SiwcAutostart) {
+        Write-Host 'SIWC sidecar autostart is off; skipping sidecar launch and health check.'
+        return
+    }
     try {
         $health = Invoke-RestMethod "$baseUrl/api/siwc/health" -TimeoutSec 3
         if (-not $health.ok) { throw 'Unhealthy sidecar' }
@@ -38,6 +42,21 @@ function Show-SiwcStatus {
     } catch {
         Write-Warning 'SIWC health check failed. Other model routes can still be used.'
     }
+}
+
+function Get-SiwcAutostart {
+    # SIWC（ChatGPT 计划用量）改成按需启动：默认开着，设置项关掉就不再拉起。
+    $settingsPath = Join-Path $serverPath 'data\settings.json'
+    try {
+        if (Test-Path -LiteralPath $settingsPath) {
+            $raw = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8
+            $parsed = $raw | ConvertFrom-Json
+            if ($null -ne $parsed.siwc_autostart) { return [bool]$parsed.siwc_autostart }
+        }
+    } catch {
+        Write-Warning 'Could not read siwc_autostart from settings.json; keeping it on.'
+    }
+    return $true
 }
 
 function Test-LocalProxyPort {
@@ -75,7 +94,9 @@ function Clear-DeadProxyVars {
 }
 
 $targets = @()
-$ports = if ($StartOnly -or $CheckOnly) { @(8080) } else { @(8080, 18788, 8788) }
+$script:SiwcAutostart = Get-SiwcAutostart
+# QQ 群聊改成按需启动（设置项 qq_social_autostart），这个脚本不再碰 QQ worker 的端口。
+$ports = @(8080)
 foreach ($servicePort in $ports) {
     $listener = Get-NetTCPConnection -LocalPort $servicePort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $listener) { continue }
@@ -85,10 +106,7 @@ foreach ($servicePort in $ports) {
     $ownInterpreter = ($serviceProcess.ExecutablePath -eq $pythonPath -or $parentProcess.ExecutablePath -eq $pythonPath)
     $ownCommand = $serviceProcess.CommandLine -match [regex]::Escape($workspacePath + '\')
     if ((-not $ownInterpreter -and -not $ownCommand) -or
-        ($servicePort -eq 8080 -and $serviceProcess.CommandLine -notmatch '(?:main\.py|uvicorn\s+main:app)') -or
-        ($servicePort -ne 8080 -and $serviceProcess.CommandLine -notmatch 'qq_social\.worker')) {
-        # The legacy port may have been taken by an unrelated app since upgrading.
-        if ($servicePort -eq 8788) { continue }
+        $serviceProcess.CommandLine -notmatch '(?:main\.py|uvicorn\s+main:app)') {
         throw "Port $servicePort belongs to an unexpected process; nothing was stopped."
     }
     $targets += $serviceProcess
@@ -120,12 +138,15 @@ if ($CheckOnly) {
     exit 0
 }
 
-if (Test-Path -LiteralPath $siwcStarter -PathType Leaf) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $siwcStarter
+if ($script:SiwcAutostart) {
+    if (Test-Path -LiteralPath $siwcStarter -PathType Leaf) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $siwcStarter
+    } else {
+        Write-Warning 'SIWC launcher is missing.'
+    }
 } else {
-    Write-Warning 'SIWC launcher is missing.'
-}
-if (-not $StartOnly) {
+    Write-Host 'SIWC sidecar autostart is off; skipping sidecar launch.'
+}if (-not $StartOnly) {
     foreach ($serviceProcess in $targets) {
         $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($serviceProcess.ProcessId)"
         if ($current -and $current.CreationDate -eq $serviceProcess.CreationDate) {
@@ -186,15 +207,6 @@ do {
         Test-HomePages
         Write-Host "Chat, kitchen and music box: OK. $baseUrl"
         Show-SiwcStatus
-        if (-not $StartOnly) {
-            try {
-                $status = Invoke-RestMethod "$baseUrl/api/qq-social/status" -TimeoutSec 3
-                if ($null -eq $status.settings.bring_home) { throw 'Unexpected QQ status' }
-                Write-Host 'QQ status endpoint: OK. Check account connection on the QQ page.'
-            } catch {
-                Write-Warning 'QQ status endpoint did not respond. Check the QQ page.'
-            }
-        }
         exit 0
     } catch {
         $lastFailure = $_.Exception.Message
