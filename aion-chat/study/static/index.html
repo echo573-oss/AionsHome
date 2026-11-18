@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f3e6cf">
+  <title>书房</title>
+  <link rel="stylesheet" href="/study-assets/study.css">
+</head>
+<body>
+  <nav class="masthead">
+    <a class="quiet" href="/">‹ 小家</a>
+    <span class="brand">小家 · 书房</span>
+    <a class="read-btn" id="goRead" href="#" target="_blank" rel="noopener" aria-disabled="true">去读书 ↗</a>
+  </nav>
+  <main class="room">
+    <header class="room-head">
+      <h1>书房</h1>
+      <p class="lead">书在共读室里读，批注和对话在这里慢慢翻。</p>
+    </header>
+    <section class="shelf-bar">
+      <label class="book-pick">
+        <span class="sr">选择书</span>
+        <select id="bookSelect"></select>
+      </label>
+      <button class="ghost" id="inviteBtn" type="button">邀请共读</button>
+    </section>
+    <p class="shelf-note" id="shelfNote"></p>
+    <div class="invite" id="invitePanel" hidden></div>
+    <nav class="tabs" id="tabs" role="tablist"></nav>
+    <section id="list" class="list" aria-live="polite"></section>
+    <p class="status" id="status" hidden></p>
+  </main>
+  <script src="/study-assets/study.js"></script>
+</body>
+</html>

@@ -475,6 +475,14 @@ try:
     enable_coread_door_assets()
 except Exception as exc:
     print(f"[coread_door] module unavailable: {type(exc).__name__}")
+# Optional: 书房 (per-person annotations over the shared coread); failures must not block startup.
+try:
+    from study.routes import install as install_study
+    install_study(app)
+    from asset_manifest import enable_study_assets
+    enable_study_assets()
+except Exception as exc:
+    print(f"[study] module unavailable: {type(exc).__name__}")
 # Optional: Lumi memory nebula (read-only view of memory-sky/data/sky.json); failures must not block startup.
 try:
     from memory_nebula.routes import install as install_memory_nebula

@@ -16,6 +16,7 @@ _CACHED_MANIFEST: dict | None = None
 _BILLIARDS_ENABLED = False
 _SPICY_BOARD_ENABLED = False
 _COREAD_DOOR_ENABLED = False
+_STUDY_ENABLED = False
 
 
 def enable_billiards_assets():
@@ -34,6 +35,12 @@ def enable_coread_door_assets():
     """Advertise the shared reading-room door only after its HTTP routes were installed."""
     global _COREAD_DOOR_ENABLED
     _COREAD_DOOR_ENABLED = True
+
+
+def enable_study_assets():
+    """Advertise the study room only after its HTTP routes were installed."""
+    global _STUDY_ENABLED
+    _STUDY_ENABLED = True
 
 _DOCUMENT_ROUTES = {
     "/": "home.html",
@@ -107,6 +114,9 @@ def _iter_client_assets():
     door = BASE_DIR / "coread_door" / "static"
     if _COREAD_DOOR_ENABLED and (door / "index.html").is_file():
         yield "/reading", door / "index.html", "document"
+    study = BASE_DIR / "study" / "static"
+    if _STUDY_ENABLED and (study / "index.html").is_file():
+        yield "/study", study / "index.html", "document"
     for route, filename in _DOCUMENT_ROUTES.items():
         path = static_dir / filename
         if path.is_file():
@@ -123,12 +133,15 @@ def _iter_client_assets():
     for directory, prefix in ((BASE_DIR / "entertainment", "/entertainment-assets/"),
                               (pool, "/billiards-assets/"),
                               (velvet, "/spicy-board-assets/"),
-                              (door, "/coread-door-assets/")):
+                              (door, "/coread-door-assets/"),
+                              (BASE_DIR / "study" / "static", "/study-assets/")):
         if directory == pool and not _BILLIARDS_ENABLED:
             continue
         if directory == velvet and not _SPICY_BOARD_ENABLED:
             continue
         if directory == door and not _COREAD_DOOR_ENABLED:
+            continue
+        if directory.parent.name == "study" and not _STUDY_ENABLED:
             continue
         for path in directory.rglob("*"):
             if not path.is_file():
