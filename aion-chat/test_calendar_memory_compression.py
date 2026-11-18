@@ -42,7 +42,7 @@ class CalendarCompressionCandidateTests(unittest.IsolatedAsyncioTestCase):
             )
             await db.execute(
                 "CREATE TABLE chatroom_memories ("
-                "id TEXT PRIMARY KEY, room_id TEXT, scope TEXT, content TEXT NOT NULL, "
+                "id TEXT PRIMARY KEY, room_id TEXT, scope TEXT DEFAULT 'connor', content TEXT NOT NULL, "
                 "keywords TEXT, importance REAL, embedding BLOB, source_start_ts REAL, "
                 "source_end_ts REAL, created_at REAL, unresolved INTEGER DEFAULT 0, "
                 "source_msg_id TEXT, memory_kind TEXT DEFAULT 'daily', "
@@ -526,12 +526,13 @@ class CalendarCompressionRunTests(unittest.IsolatedAsyncioTestCase):
                         "period": "2026-07-08",
                         "memories": [
                             {
-                                "content": "2026-07-08，完成了值得保留的一件事。",
+                                "content": "2026-07-08，完成一事",
                                 "keywords": ["项目"],
                                 "importance": 0.55,
                                 "source_memory_ids": ["M1", "M1"],
                             }
                         ],
+                        "keep_ids": ["M2"],
                     }
                 ]
             }
@@ -547,7 +548,7 @@ class CalendarCompressionRunTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["input_count"], 2)
-        self.assertEqual(result["output_count"], 1)
+        self.assertEqual(result["output_count"], 2)
         sent_prompt = model_call.await_args.args[1]
         self.assertNotIn('"id"', sent_prompt)
         self.assertNotIn("private:", sent_prompt)
@@ -562,7 +563,7 @@ class CalendarCompressionRunTests(unittest.IsolatedAsyncioTestCase):
             output = await (
                 await db.execute(
                     "SELECT id, archive_state, compression_stage, period_kind, compression_batch_id "
-                    "FROM memories WHERE id NOT LIKE 'old-%'"
+                    "FROM memories WHERE id NOT LIKE 'old-%' AND content='2026-07-08，完成一事'"
                 )
             ).fetchone()
             input_links = await (
@@ -1026,6 +1027,313 @@ class KeepIdsAndCapRemovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(kept[0][3]), ["orig-1"])
         self.assertEqual(kept[0][4], raw_blob)
         self.assertEqual(cold_orig[0], "cold")
+
+
+class LedgerRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import memory_compression
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "ledger_reg.db"
+        self.connect = lambda: aiosqlite.connect(self.path)
+        async with self.connect() as db:
+            await db.execute(
+                "CREATE TABLE memories ("
+                "id TEXT PRIMARY KEY, content TEXT, type TEXT DEFAULT 'daily', "
+                "source_conv TEXT DEFAULT 'c1', keywords TEXT DEFAULT '', "
+                "importance REAL DEFAULT 0.5, embedding BLOB, created_at REAL, "
+                "source_start_ts REAL, source_end_ts REAL, source_msg_id TEXT DEFAULT '[\"m1\"]', "
+                "unresolved INTEGER DEFAULT 0, evidence_summary TEXT DEFAULT '', "
+                "evidence_detail_level TEXT DEFAULT 'summary', "
+                "compression_stage INTEGER DEFAULT 0, compression_batch_id TEXT DEFAULT '', "
+                "source_memory_ids TEXT)"
+            )
+            await db.execute(
+                "CREATE TABLE chatroom_memories ("
+                "id TEXT PRIMARY KEY, room_id TEXT DEFAULT 'r1', "
+                "scope TEXT DEFAULT 'connor', content TEXT DEFAULT '', keywords TEXT DEFAULT '', "
+                "importance REAL DEFAULT 0.5, embedding BLOB, created_at REAL, "
+                "source_start_ts REAL, source_end_ts REAL, source_msg_id TEXT DEFAULT '[]', "
+                "memory_kind TEXT DEFAULT 'daily', unresolved INTEGER DEFAULT 0, "
+                "evidence_summary TEXT DEFAULT '', evidence_detail_level TEXT DEFAULT 'summary', "
+                "compression_stage INTEGER DEFAULT 0, compression_batch_id TEXT DEFAULT '', "
+                "source_memory_ids TEXT)"
+            )
+            await db.commit()
+        with patch.object(memory_compression, "get_db", self.connect):
+            await memory_compression.ensure_calendar_compression_schema()
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_chatroom_monthly_compression_isolates_group_scope_in_both_orders(self):
+        import chatroom
+        import memory_compression
+        from ws import manager
+
+        when = local_ts("2026-02-10 10:00")
+        p_start, p_end = memory_compression._month_bounds(when)[1], memory_compression._month_bounds(when)[2]
+        w_start, w_end = memory_compression._week_bounds(when)[1], memory_compression._week_bounds(when)[2]
+        now_ts = local_ts("2026-08-01 05:00")
+        for order_tag, connor_id, group_id in (
+            ("connor-first", "00_connor_wk", "zz_group_wk"),
+            ("group-first", "zz_connor_wk", "00_group_wk"),
+        ):
+            async with self.connect() as db:
+                await db.execute("DELETE FROM chatroom_memories")
+                await db.execute(
+                    "INSERT INTO chatroom_memories (id,room_id,scope,content,created_at,source_start_ts,source_end_ts,"
+                    "memory_kind,compression_stage,archive_state,period_kind,period_start_ts,period_end_ts) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (connor_id, "room-connor", "connor", "Lumi 专属本周散步记录", when, when, when, "daily", 2, "active", "week", w_start, w_end),
+                )
+                await db.execute(
+                    "INSERT INTO chatroom_memories (id,room_id,scope,content,created_at,source_start_ts,source_end_ts,"
+                    "memory_kind,compression_stage,archive_state,period_kind,period_start_ts,period_end_ts) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (group_id, "room-group", "group", "旧群聊禁入数据不应该进Lumi", when + 60, when + 60, when + 60, "daily", 2, "active", "week", w_start, w_end),
+                )
+                await db.commit()
+
+            prompts = []
+
+            async def fake_model(model_key, prompt):
+                prompts.append(prompt)
+                return {"periods": [{"period": "2026-02", "keep_ids": ["M1"], "memories": []}]}
+
+            with self.subTest(order=order_tag), patch.object(
+                memory_compression, "get_db", self.connect
+            ), patch.object(memory_compression, "MODELS", {"cheap": {"provider": "test"}}), patch.object(
+                memory_compression, "_call_compression_model", fake_model
+            ), patch.object(
+                memory_compression, "_embedding_for_content", AsyncMock(return_value=None)
+            ), patch.object(
+                memory_compression, "load_worldbook", return_value={"user_name": "小雨"}
+            ), patch.object(
+                chatroom, "load_chatroom_config", return_value={"connor_name": "Lumi"}
+            ), patch.object(
+                chatroom, "_read_connor_persona", return_value=""
+            ), patch.object(
+                manager, "broadcast", AsyncMock()
+            ):
+                result = await memory_compression.run_calendar_compression("chatroom", "monthly", "cheap", now_ts=now_ts)
+            self.assertTrue(result["ok"])
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("Lumi 专属本周散步记录", prompts[0])
+            self.assertNotIn("旧群聊禁入数据不应该进Lumi", prompts[0])
+            async with self.connect() as db:
+                rows = await (
+                    await db.execute(
+                        "SELECT id, scope, room_id, archive_state, period_kind, content FROM chatroom_memories"
+                    )
+                ).fetchall()
+            by_row = {r[0]: r for r in rows}
+            # Group row must stay untouched in group scope and active.
+            self.assertEqual((by_row[group_id][1], by_row[group_id][2], by_row[group_id][3]), ("group", "room-group", "active"))
+            # Created monthly card must stay in connor scope and keep room-connor.
+            active_connor_months = [r for r in rows if r[1] == "connor" and r[3] == "active" and r[4] == "month"]
+            self.assertEqual(len(active_connor_months), 1)
+            self.assertEqual(active_connor_months[0][2], "room-connor")
+
+        # Also ensure two connor inputs in different rooms preserve per-source room_id instead of batch[0].
+        async with self.connect() as db:
+            await db.execute("DELETE FROM chatroom_memories")
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,room_id,scope,content,created_at,source_start_ts,source_end_ts,"
+                "memory_kind,compression_stage,archive_state,period_kind,period_start_ts,period_end_ts) "
+                "VALUES ('c-room-a','room-a','connor','房A长线回忆需要保留下来的一段较完整记录描述内容',?,?,?, 'daily',2,'active','week',?,?)",
+                (when, when, when, w_start, w_end),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,room_id,scope,content,created_at,source_start_ts,source_end_ts,"
+                "memory_kind,compression_stage,archive_state,period_kind,period_start_ts,period_end_ts) "
+                "VALUES ('c-room-b','room-b','connor','房B独立长线',?,?,?, 'daily',2,'active','week',?,?)",
+                (when + 10, when + 10, when + 10, w_start, w_end),
+            )
+            await db.commit()
+        with patch.object(memory_compression, "get_db", self.connect), patch.object(
+            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+        ), patch.object(
+            memory_compression,
+            "_call_compression_model",
+            AsyncMock(return_value={"periods": [{"period": "2026-02", "keep_ids": ["M2"], "memories": []}]}),
+        ), patch.object(
+            memory_compression, "_embedding_for_content", AsyncMock(return_value=None)
+        ), patch.object(
+            memory_compression, "load_worldbook", return_value={"user_name": "小雨"}
+        ), patch.object(
+            chatroom, "load_chatroom_config", return_value={"connor_name": "Lumi"}
+        ), patch.object(
+            chatroom, "_read_connor_persona", return_value=""
+        ), patch.object(
+            manager, "broadcast", AsyncMock()
+        ):
+            res2 = await memory_compression.run_calendar_compression("chatroom", "monthly", "cheap", now_ts=now_ts)
+        self.assertTrue(res2["ok"])
+        async with self.connect() as db:
+            kept_row = await (
+                await db.execute(
+                    "SELECT room_id, scope FROM chatroom_memories WHERE archive_state='active' AND period_kind='month'"
+                )
+            ).fetchone()
+        self.assertEqual(tuple(kept_row), ("room-b", "connor"))
+
+    async def test_concurrent_cold_archive_or_edit_during_model_call_aborts_writeback(self):
+        import memory_compression
+        from ws import manager
+
+        when = local_ts("2026-02-10 10:00")
+        w_start, w_end = memory_compression._week_bounds(when)[1], memory_compression._week_bounds(when)[2]
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id,content,type,created_at,source_start_ts,source_end_ts,"
+                "compression_stage,archive_state,period_kind,period_start_ts,period_end_ts) "
+                "VALUES ('wk-1','待整理周卡原文内容比较完整长一些','daily',?,?,?,2,'active','week',?,?)",
+                (when, when, when, w_start, w_end),
+            )
+            await db.commit()
+
+        async def cold_while_running(model_key, prompt):
+            async with self.connect() as db:
+                await db.execute("UPDATE memories SET archive_state='cold', embedding=NULL WHERE id='wk-1'")
+                await db.commit()
+            return {"periods": [{"period": "2026-02", "keep_ids": ["M1"], "memories": []}]}
+
+        with patch.object(memory_compression, "get_db", self.connect), patch.object(
+            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+        ), patch.object(memory_compression, "_call_compression_model", cold_while_running), patch.object(
+            memory_compression, "load_worldbook", return_value={"user_name": "小雨", "ai_name": "岚"}
+        ), patch.object(manager, "broadcast", AsyncMock()):
+            res = await memory_compression.run_calendar_compression(
+                "main", "monthly", "cheap", now_ts=local_ts("2026-08-01 05:00")
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "inputs_changed")
+        async with self.connect() as db:
+            active_cnt = (await (await db.execute("SELECT COUNT(*) FROM memories WHERE COALESCE(archive_state,'active')='active'")).fetchone())[0]
+            batch_cnt = (await (await db.execute("SELECT COUNT(*) FROM memory_compression_batches")).fetchone())[0]
+        self.assertEqual((active_cnt, batch_cnt), (0, 0))
+
+    async def test_daily_incomplete_coverage_rejects_without_cold_archiving(self):
+        import memory_compression
+        from ws import manager
+
+        when = local_ts("2026-07-08 10:00")
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id,content,created_at,source_start_ts,source_end_ts) VALUES ('d1','独立件事一要完整记住它',?,?,?)",
+                (when, when, when),
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,created_at,source_start_ts,source_end_ts) VALUES ('d2','独立件事二不能悄悄丢掉',?,?,?)",
+                (when + 10, when + 10, when + 10),
+            )
+            await db.commit()
+
+        with patch.object(memory_compression, "get_db", self.connect), patch.object(
+            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+        ), patch.object(
+            memory_compression,
+            "_call_compression_model",
+            AsyncMock(return_value={"periods": [{"period": "2026-07-08", "keep_ids": ["M1"], "memories": []}]}),
+        ), patch.object(
+            memory_compression, "load_worldbook", return_value={"user_name": "小雨", "ai_name": "岚"}
+        ), patch.object(manager, "broadcast", AsyncMock()):
+            res = await memory_compression.run_calendar_compression(
+                "main", "daily", "cheap", now_ts=local_ts("2026-07-16 05:00")
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "incomplete_daily_coverage")
+        async with self.connect() as db:
+            rows = await (await db.execute("SELECT id, archive_state FROM memories ORDER BY id")).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("d1", "active"), ("d2", "active")])
+
+    async def test_keep_ids_preserves_unresolved_and_evidence_in_both_stores(self):
+        import chatroom
+        import memory_compression
+        from ws import manager
+
+        when = local_ts("2026-07-08 10:00")
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id,content,created_at,source_start_ts,source_end_ts,unresolved,evidence_summary,evidence_detail_level) "
+                "VALUES ('m-keep','未解线索A',?,?,?,1,'TODO_EVIDENCE','raw')",
+                (when, when, when),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,room_id,scope,content,created_at,source_start_ts,source_end_ts,memory_kind,unresolved,evidence_summary,evidence_detail_level) "
+                "VALUES ('c-keep','r1','connor','Lumi未解线索B',?,?,?,'daily',1,'TODO_C_EVIDENCE','raw')",
+                (when, when, when),
+            )
+            await db.commit()
+
+        model = AsyncMock(return_value={"periods": [{"period": "2026-07-08", "keep_ids": ["M1"], "memories": []}]})
+        with patch.object(memory_compression, "get_db", self.connect), patch.object(
+            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+        ), patch.object(memory_compression, "_call_compression_model", model), patch.object(
+            memory_compression, "load_worldbook", return_value={"user_name": "小雨", "ai_name": "岚"}
+        ), patch.object(
+            chatroom, "load_chatroom_config", return_value={"connor_name": "Lumi"}
+        ), patch.object(chatroom, "_read_connor_persona", return_value=""), patch.object(
+            manager, "broadcast", AsyncMock()
+        ):
+            self.assertTrue((await memory_compression.run_calendar_compression("main", "daily", "cheap", now_ts=local_ts("2026-07-16 05:00")))["ok"])
+            self.assertTrue((await memory_compression.run_calendar_compression("chatroom", "daily", "cheap", now_ts=local_ts("2026-07-16 05:00")))["ok"])
+
+        async with self.connect() as db:
+            main_kept = await (await db.execute("SELECT unresolved, evidence_summary, evidence_detail_level FROM memories WHERE archive_state='active'")).fetchone()
+            cr_kept = await (await db.execute("SELECT unresolved, evidence_summary, evidence_detail_level FROM chatroom_memories WHERE archive_state='active'")).fetchone()
+        self.assertEqual(tuple(main_kept), (1, "TODO_EVIDENCE", "raw"))
+        self.assertEqual(tuple(cr_kept), (1, "TODO_C_EVIDENCE", "raw"))
+
+    async def test_monthly_preview_blocks_cross_month_sunday_and_preserves_end_only_timespan(self):
+        import memory_compression
+        from ws import manager
+
+        when_feb = local_ts("2026-02-09 10:00")
+        w_start, w_end = memory_compression._week_bounds(when_feb)[1], memory_compression._week_bounds(when_feb)[2]
+        # Sunday March 1 belongs to week 2026-02-23 ~ 2026-03-01, which starts in February!
+        sun_mar1 = local_ts("2026-03-01 10:00")
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id,content,created_at,source_start_ts,source_end_ts,compression_stage,archive_state,period_kind,period_start_ts,period_end_ts) "
+                "VALUES ('feb-wk','二月周卡完整记录正文内容需要留着',?,?,?,2,'active','week',?,?)",
+                (when_feb + 4 * 86400, None, when_feb, w_start, w_end),
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,created_at,source_start_ts,source_end_ts,compression_stage,archive_state,period_kind) "
+                "VALUES ('mar1-sun','三月一日周日日卡',?,?,?,1,'active','day')",
+                (sun_mar1, sun_mar1, sun_mar1),
+            )
+            await db.commit()
+
+        now_ts = local_ts("2026-08-01 05:00")
+        with patch.object(memory_compression, "get_db", self.connect):
+            blocked = await memory_compression.compression_preview("main", "monthly", now_ts=now_ts)
+        self.assertEqual((blocked["can_run"], blocked["period_count"]), (False, 0))
+
+        # Remove Sunday blocker; verify source_end_ts-only input never creates source_start_ts > source_end_ts.
+        async with self.connect() as db:
+            await db.execute("UPDATE memories SET archive_state='cold' WHERE id='mar1-sun'")
+            await db.commit()
+        with patch.object(memory_compression, "get_db", self.connect), patch.object(
+            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+        ), patch.object(
+            memory_compression,
+            "_call_compression_model",
+            AsyncMock(return_value={"periods": [{"period": "2026-02", "memories": [{"content": "二月月卡摘要", "source_memory_ids": ["M1"]}]}]}),
+        ), patch.object(
+            memory_compression, "_embedding_for_content", AsyncMock(return_value=None)
+        ), patch.object(
+            memory_compression, "load_worldbook", return_value={"user_name": "小雨", "ai_name": "岚"}
+        ), patch.object(manager, "broadcast", AsyncMock()):
+            res = await memory_compression.run_calendar_compression("main", "monthly", "cheap", now_ts=now_ts)
+        self.assertTrue(res["ok"])
+        async with self.connect() as db:
+            mo = await (await db.execute("SELECT source_start_ts, source_end_ts FROM memories WHERE archive_state='active' AND period_kind='month'")).fetchone()
+        self.assertIsNotNone(mo[0])
+        self.assertLessEqual(mo[0], mo[1])
+        self.assertEqual((mo[0], mo[1]), (when_feb, when_feb))
 
 
 if __name__ == "__main__":

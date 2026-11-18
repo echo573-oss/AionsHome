@@ -187,6 +187,12 @@ class MemoryEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.memory_id for r in cold_hits], ['cold-secret'])
         self.assertIn('冷档案命中', cold_hits[0].hit_reasons)
 
+        with patch.object(search, 'get_embedding', AsyncMock(return_value=None)):
+            invalid_date_hits = await search.search_actor_memories(
+                'aion', [search.MemorySearchRequest('星河面馆', date_text='9999-12')]
+            )
+        self.assertEqual(invalid_date_hits, [])
+
 
 if __name__ == '__main__':
     unittest.main()

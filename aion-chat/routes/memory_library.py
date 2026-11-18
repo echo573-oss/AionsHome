@@ -291,7 +291,9 @@ async def mailbox_action(store: Store, mem_id: str, body: MailboxAction):
         elif body.action == 'downgrade_daily':
             kind_col = "type='daily'" if store == 'main' else "memory_kind='daily'"
             await db.execute(
-                f"UPDATE {_table(store)} SET {kind_col}, compression_stage=1, period_kind='day', "
+                f"UPDATE {_table(store)} SET {kind_col}, "
+                "compression_stage = CASE WHEN COALESCE(compression_stage,0)<1 THEN 1 ELSE compression_stage END, "
+                "period_kind='day', "
                 f"review_state='confirmed', reviewed_at=? WHERE id=? AND {_scope(store)}",
                 (now, mem_id),
             )

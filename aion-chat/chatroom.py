@@ -15,7 +15,7 @@ from model_json import extract_digest_json_object, extract_json_object
 from memory import (
     get_embedding, cosine_similarity, _pack_embedding, _unpack_embedding, _keyword_match_score,
     _memory_time_payload, _format_raw_evidence_block,
-    _select_lineage_source_rows, _resolve_lineage_source_ids,
+    _select_lineage_source_rows, _resolve_lineage_source_groups, _evidence_filter_keywords,
     clean_timeline_query_text, dedupe_memories, any_memory_overlap,
     DEFAULT_RECALL_THRESHOLD, _MAIN_SELF_EN_TOKENS, _CHATROOM_SELF_EN_TOKENS,
     _build_keyword_df, _filter_salient_recall,
@@ -714,6 +714,32 @@ async def build_surfacing_chatroom_memories(
     return result, surfaced_ids
 
 
+async def _fetch_chatroom_source_rows(source_ids: list[str], name_map: dict[str, str]) -> list[dict]:
+    rows = []
+    if not source_ids:
+        return rows
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        for source_id in source_ids:
+            if ":" not in source_id:
+                continue
+            prefix, raw_id = source_id.split(":", 1)
+            if prefix != "chatroom":
+                continue
+            cur = await db.execute(
+                "SELECT sender, content, created_at FROM chatroom_messages WHERE id=? AND sender != 'system'",
+                (raw_id,),
+            )
+            row = await cur.fetchone()
+            if row:
+                rows.append({
+                    "name": name_map.get(row["sender"], row["sender"]),
+                    "content": row["content"],
+                    "created_at": row["created_at"],
+                })
+    return rows
+
+
 @timed("memory_sources")
 async def fetch_chatroom_source_details(memories: list[dict], keywords: list[str]) -> str:
     """
@@ -732,35 +758,32 @@ async def fetch_chatroom_source_details(memories: list[dict], keywords: list[str
             evidence_blocks.append('[外出回忆来源]\n' + str(mem.get('evidence_summary') or '来源原文未保留'))
             continue
         source_ids = _source_ids_for_chatroom_memory(mem)
-        traced_lineage = False
-        if not source_ids:
-            source_ids = await _resolve_lineage_source_ids("chatroom", mem, get_db)
-            traced_lineage = bool(source_ids)
         if source_ids:
-            rows = []
-            async with get_db() as db:
-                db.row_factory = aiosqlite.Row
-                for source_id in source_ids:
-                    if ":" not in source_id:
-                        continue
-                    prefix, raw_id = source_id.split(":", 1)
-                    if prefix != "chatroom":
-                        continue
-                    cur = await db.execute(
-                        "SELECT sender, content, created_at FROM chatroom_messages WHERE id=? AND sender != 'system'",
-                        (raw_id,),
-                    )
-                    row = await cur.fetchone()
-                    if row:
-                        rows.append({
-                            "name": name_map.get(row["sender"], row["sender"]),
-                            "content": row["content"],
-                            "created_at": row["created_at"],
-                        })
+            rows = await _fetch_chatroom_source_rows(source_ids, name_map)
             if rows:
-                if traced_lineage:
-                    rows = _select_lineage_source_rows(rows, keywords)
                 evidence_blocks.append(_format_raw_evidence_block(mem, rows))
+                continue
+        exact_ids, approx_ids = await _resolve_lineage_source_groups("chatroom", mem, get_db)
+        if exact_ids or approx_ids:
+            filter_kws = _evidence_filter_keywords(mem, keywords)
+            appended = False
+            if exact_ids:
+                exact_rows = await _fetch_chatroom_source_rows(exact_ids, name_map)
+                exact_rows = _select_lineage_source_rows(exact_rows, filter_kws, allow_unmatched=True)
+                if exact_rows:
+                    evidence_blocks.append(_format_raw_evidence_block(mem, exact_rows))
+                    appended = True
+            if approx_ids:
+                approx_rows = await _fetch_chatroom_source_rows(approx_ids, name_map)
+                approx_rows = _select_lineage_source_rows(approx_rows, filter_kws, allow_unmatched=False)
+                if approx_rows:
+                    evidence_blocks.append(
+                        _format_raw_evidence_block(
+                            mem, approx_rows, label="旧批次中按主题找到的原文（非精确关联）："
+                        )
+                    )
+                    appended = True
+            if appended or exact_ids:
                 continue
         fallback_memories.append(mem)
     if not fallback_memories or not keywords:

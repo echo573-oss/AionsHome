@@ -140,17 +140,35 @@ def _parse_date(value: str, anchor: datetime) -> datetime | None:
             pass
     match = re.fullmatch(r"(\d{1,2})月(\d{1,2})日?", value)
     if match:
-        return datetime(
-            anchor.year, int(match.group(1)), int(match.group(2)), 5,
-            tzinfo=anchor.astimezone().tzinfo,
-        )
+        try:
+            return datetime(
+                anchor.year, int(match.group(1)), int(match.group(2)), 5,
+                tzinfo=anchor.astimezone().tzinfo,
+            )
+        except ValueError:
+            return None
     return None
 
 
-def _month_bounds(year: int, month: int, tz) -> tuple[datetime, datetime]:
-    start = datetime(year, month, 1, tzinfo=tz)
+def _month_bounds(year: int, month: int, tz) -> tuple[datetime, datetime] | None:
+    if not (1 <= month <= 12):
+        return None
     next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
-    return start, datetime(next_year, next_month, 1, tzinfo=tz)
+    if not (1 <= year <= 9999) or not (1 <= next_year <= 9999):
+        return None
+    try:
+        return datetime(year, month, 1, tzinfo=tz), datetime(next_year, next_month, 1, tzinfo=tz)
+    except ValueError:
+        return None
+
+
+def _year_bounds(year: int, tz) -> tuple[datetime, datetime] | None:
+    if not (1 <= year <= 9998):
+        return None
+    try:
+        return datetime(year, 1, 1, tzinfo=tz), datetime(year + 1, 1, 1, tzinfo=tz)
+    except ValueError:
+        return None
 
 
 def _parse_period_window(value: str, anchor: datetime) -> tuple[datetime, datetime] | None:
@@ -159,9 +177,9 @@ def _parse_period_window(value: str, anchor: datetime) -> tuple[datetime, dateti
         return None
     tz = anchor.astimezone().tzinfo
     if value in {"今年", "本年"}:
-        return datetime(anchor.year, 1, 1, tzinfo=tz), datetime(anchor.year + 1, 1, 1, tzinfo=tz)
+        return _year_bounds(anchor.year, tz)
     if value == "去年":
-        return datetime(anchor.year - 1, 1, 1, tzinfo=tz), datetime(anchor.year, 1, 1, tzinfo=tz)
+        return _year_bounds(anchor.year - 1, tz)
     if value in {"本月", "这个月"}:
         return _month_bounds(anchor.year, anchor.month, tz)
     if value in {"上个月", "上月"}:
@@ -170,13 +188,10 @@ def _parse_period_window(value: str, anchor: datetime) -> tuple[datetime, dateti
         return _month_bounds(anchor.year, anchor.month - 1, tz)
     match = re.fullmatch(r"(\d{4})年?", value)
     if match:
-        year = int(match.group(1))
-        return datetime(year, 1, 1, tzinfo=tz), datetime(year + 1, 1, 1, tzinfo=tz)
+        return _year_bounds(int(match.group(1)), tz)
     match = re.fullmatch(r"(\d{4})[-/年](\d{1,2})月?", value)
     if match:
-        year, month = int(match.group(1)), int(match.group(2))
-        if 1 <= month <= 12:
-            return _month_bounds(year, month, tz)
+        return _month_bounds(int(match.group(1)), int(match.group(2)), tz)
     return None
 
 
@@ -186,8 +201,15 @@ def _parse_date_bounds(value: str, anchor: datetime) -> tuple[datetime, datetime
         return period
     day = _parse_date(value, anchor)
     if day:
-        return day, day + timedelta(days=1)
+        try:
+            return day, day + timedelta(days=1)
+        except (ValueError, OverflowError):
+            return None
     return None
+
+
+def _has_explicit_time_filter(request: MemorySearchRequest) -> bool:
+    return bool(str(request.date_text or "").strip() or str(request.range_text or "").strip())
 
 
 def resolve_memory_time_window(
@@ -200,11 +222,25 @@ def resolve_memory_time_window(
             start_bounds = _parse_date_bounds(parts[0], anchor)
             end_bounds = _parse_date_bounds(parts[1], anchor)
             if start_bounds and end_bounds:
-                return start_bounds[0].timestamp(), end_bounds[1].timestamp()
+                try:
+                    start_ts = start_bounds[0].timestamp()
+                    end_ts = end_bounds[1].timestamp()
+                except (ValueError, OverflowError, OSError):
+                    return None, None
+                if start_ts < end_ts:
+                    return start_ts, end_ts
+        return None, None
     if request.date_text:
         bounds = _parse_date_bounds(request.date_text, anchor)
         if bounds:
-            return bounds[0].timestamp(), bounds[1].timestamp()
+            try:
+                start_ts = bounds[0].timestamp()
+                end_ts = bounds[1].timestamp()
+            except (ValueError, OverflowError, OSError):
+                return None, None
+            if start_ts < end_ts:
+                return start_ts, end_ts
+        return None, None
     return None, None
 
 
@@ -242,6 +278,8 @@ def rank_memory_rows(
         date_matched = False
         for request_index, request in enumerate(requests):
             window_start, window_end = resolve_memory_time_window(request, now=now)
+            if _has_explicit_time_filter(request) and (window_start is None or window_end is None):
+                continue
             if window_start is not None and window_end is not None:
                 if occurred_end < window_start or occurred >= window_end:
                     continue
@@ -564,7 +602,12 @@ async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest
             terms = list(dict.fromkeys(request.query.casefold().split()))[:6]
             if not terms:
                 continue
-            start, end = bounds or resolve_memory_time_window(request, now=now)
+            if bounds is not None:
+                start, end = bounds
+            else:
+                start, end = resolve_memory_time_window(request, now=now)
+                if _has_explicit_time_filter(request) and (start is None or end is None):
+                    continue
             for kind, sql, speaker, window, scope in _history_sources(actor):
                 conditions = [scope, '(' + ' OR '.join('instr(lower(m.content),?)>0' for _ in terms) + ')']
                 params = list(terms)

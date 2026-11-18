@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 
 
 def _shifted_datetime(ts: float) -> datetime:
-    return datetime.fromtimestamp(float(ts)) - timedelta(hours=DAY_START_HOUR)
+    return datetime.fromtimestamp(max(float(ts or 0), 86400.0)) - timedelta(hours=DAY_START_HOUR)
 
 
 def memory_day_for_ts(ts: float) -> str:
@@ -104,7 +104,7 @@ async def migrate_legacy_daily_capsules() -> dict:
 
         cur = await db.execute(
             "SELECT id, content, created_at, source_start_ts, source_end_ts "
-            "FROM chatroom_memories WHERE memory_kind='daily' "
+            "FROM chatroom_memories WHERE memory_kind='daily' AND scope='connor' "
             "AND COALESCE(archive_state,'active')='active' "
             "AND COALESCE(compression_stage,0) IN (1,2) "
             "AND COALESCE(period_kind,'')=''"
@@ -115,7 +115,7 @@ async def migrate_legacy_daily_capsules() -> dict:
             cur = await db.execute(
                 "UPDATE chatroom_memories SET compression_stage=1, period_kind='day', "
                 "period_start_ts=?, period_end_ts=? "
-                "WHERE id=? AND COALESCE(period_kind,'')=''",
+                "WHERE id=? AND scope='connor' AND COALESCE(period_kind,'')=''",
                 (start, end, row["id"]),
             )
             counts["chatroom"] += max(0, int(cur.rowcount or 0))
@@ -270,9 +270,7 @@ async def _candidate_rows(target: str, level: str) -> list[dict]:
         db.row_factory = aiosqlite.Row
         if target == "main":
             cur = await db.execute(
-                "SELECT id, content, type, created_at, source_conv, embedding, keywords, importance, "
-                "source_start_ts, source_end_ts, source_msg_id, compression_stage, "
-                "period_kind, period_start_ts, period_end_ts "
+                "SELECT * "
                 "FROM memories WHERE LOWER(type) IN ('daily','digest','seeky_digest','seeky_compressed') "
                 f"AND {where_sql} "
                 "ORDER BY COALESCE(period_start_ts, source_start_ts, created_at) ASC",
@@ -280,10 +278,8 @@ async def _candidate_rows(target: str, level: str) -> list[dict]:
             )
         else:
             cur = await db.execute(
-                "SELECT id, room_id, scope, content, embedding, keywords, importance, created_at, "
-                "source_start_ts, source_end_ts, source_msg_id, memory_kind, compression_stage, "
-                "period_kind, period_start_ts, period_end_ts "
-                "FROM chatroom_memories WHERE memory_kind='daily' "
+                "SELECT * "
+                "FROM chatroom_memories WHERE memory_kind='daily' AND scope='connor' "
                 f"AND {where_sql} "
                 "ORDER BY COALESCE(period_start_ts, source_start_ts, created_at) ASC",
                 tuple(params),
@@ -292,7 +288,7 @@ async def _candidate_rows(target: str, level: str) -> list[dict]:
 
 
 async def normalize_downgraded_fact(db, table: str, mem_id: str) -> None:
-    """将从长期事实改回日常的压缩产物标记为已过日整理，避免再次回流单日压缩。"""
+    """将从提炼事实或周/月卡改回日常的压缩产物锁到至少已过日整理，避免再次回流压缩。"""
     if table not in {"memories", "chatroom_memories"}:
         return
     try:
@@ -303,9 +299,9 @@ async def normalize_downgraded_fact(db, table: str, mem_id: str) -> None:
         return
     await db.execute(
         f"UPDATE {table} "
-        "SET compression_stage = CASE WHEN COALESCE(compression_stage,0)=0 THEN 1 ELSE compression_stage END, "
+        "SET compression_stage = CASE WHEN COALESCE(compression_stage,0)<1 THEN 1 ELSE compression_stage END, "
         "period_kind = 'day' "
-        "WHERE id=? AND COALESCE(period_kind,'')='fact'",
+        "WHERE id=? AND COALESCE(period_kind,'') IN ('fact','week','month')",
         (mem_id,),
     )
 
@@ -328,7 +324,8 @@ async def compression_preview(
     elif level == "monthly":
         for source_level in ("weekly", "daily"):
             for row in await _candidate_rows(target, source_level):
-                blocked_periods.add(_period_for_row("monthly", row)[0])
+                week_start_ts = _week_bounds(_row_event_ts(row))[1]
+                blocked_periods.add(_month_bounds(week_start_ts)[0])
     grouped: dict[str, dict] = {}
     for row in await _candidate_rows(target, level):
         label, start, end = _period_for_row(level, row)
@@ -754,22 +751,39 @@ def _source_time_span(
     fallback_start: float,
     fallback_end: float,
 ) -> tuple[float, float]:
-    """根据引用的来源记忆计算真实发生起止时间，避免把实际时刻抹平成 05:00 周期边界。"""
+    """根据引用的来源记忆计算真实发生起止时间，避免缺失单端时写出倒置范围。"""
     starts: list[float] = []
     ends: list[float] = []
     for mem_id in source_ids or ():
         row = rows_by_id.get(mem_id)
         if not row:
             continue
-        start = float(row.get("source_start_ts") or row.get("period_start_ts") or row.get("created_at") or 0)
-        end = float(row.get("source_end_ts") or start or row.get("period_end_ts") or 0)
+        s_start = float(row.get("source_start_ts") or 0)
+        s_end = float(row.get("source_end_ts") or 0)
+        if s_start > 0 or s_end > 0:
+            start = s_start if s_start > 0 else s_end
+            end = s_end if s_end > 0 else s_start
+        else:
+            p_start = float(row.get("period_start_ts") or 0)
+            p_end = float(row.get("period_end_ts") or 0)
+            if p_start > 0 or p_end > 0:
+                start = p_start if p_start > 0 else p_end
+                end = p_end if p_end > 0 else p_start
+            else:
+                created = float(row.get("created_at") or 0)
+                start = end = created
+        if start > end:
+            start, end = end, start
         if start > 0:
             starts.append(start)
         if end > 0:
             ends.append(end)
-    if not starts:
-        return fallback_start, fallback_end
-    return min(starts), max(ends or starts)
+    if not starts and not ends:
+        lo, hi = float(fallback_start), float(fallback_end)
+        return (hi, lo) if lo > hi else (lo, hi)
+    lo = min(starts or ends)
+    hi = max(ends or starts)
+    return (hi, lo) if lo > hi else (lo, hi)
 
 
 async def _insert_output(
@@ -803,8 +817,25 @@ async def _insert_output(
         parents = list(dict.fromkeys(parents))
     actual_start = period_start_ts if source_start_ts is None else source_start_ts
     actual_end = period_end_ts if source_end_ts is None else source_end_ts
+    if actual_start and actual_end and actual_start > actual_end:
+        actual_start, actual_end = actual_end, actual_start
     now = time.time()
+    kept_original = bool(item.get("kept_original"))
+    unresolved_val = int(item.get("unresolved") or 0) if kept_original else 0
+    evidence_summary_val = (
+        str(item.get("evidence_summary") or "")
+        if kept_original
+        else f"由{period_kind}压缩批次整理，可沿批次查看冷档案来源。"
+    )
+    evidence_detail_val = (
+        str(item.get("evidence_detail_level") or "summary") if kept_original else "summary"
+    )
     if target == "main":
+        source_conv_val = (
+            str((template_row or {}).get("source_conv") or "calendar_memory_compression")
+            if kept_original
+            else "calendar_memory_compression"
+        )
         await db.execute(
             "INSERT INTO memories ("
             "id, content, type, created_at, source_conv, embedding, keywords, importance, "
@@ -817,17 +848,17 @@ async def _insert_output(
                 item["content"],
                 "important" if durable else "daily",
                 period_start_ts or now,
-                "calendar_memory_compression",
+                source_conv_val,
                 packed,
                 json.dumps(item["keywords"], ensure_ascii=False),
                 item["importance"],
                 actual_start,
                 actual_end,
-                0,
+                unresolved_val,
                 json.dumps([], ensure_ascii=False),
                 0 if durable else stage,
-                f"由{period_kind}压缩批次整理，可沿批次查看冷档案来源。",
-                "summary",
+                evidence_summary_val,
+                evidence_detail_val,
                 "active",
                 "fact" if durable else period_kind,
                 period_start_ts,
@@ -838,6 +869,8 @@ async def _insert_output(
         )
     else:
         template_row = template_row or {}
+        if template_row.get("scope") and template_row.get("scope") != "connor":
+            raise ValueError("Compression output has disallowed chatroom scope")
         await db.execute(
             "INSERT INTO chatroom_memories ("
             "id, room_id, scope, content, keywords, importance, embedding, source_start_ts, "
@@ -848,7 +881,7 @@ async def _insert_output(
             (
                 memory_id,
                 template_row.get("room_id") or "connor_unified",
-                template_row.get("scope") or "connor",
+                "connor",
                 item["content"],
                 ",".join(item["keywords"]),
                 item["importance"],
@@ -856,12 +889,12 @@ async def _insert_output(
                 actual_start,
                 actual_end,
                 period_start_ts or now,
-                0,
+                unresolved_val,
                 json.dumps([], ensure_ascii=False),
                 "long_term" if durable else "daily",
                 0 if durable else stage,
-                f"由{period_kind}压缩批次整理，可沿批次查看冷档案来源。",
-                "summary",
+                evidence_summary_val,
+                evidence_detail_val,
                 "active",
                 "fact" if durable else period_kind,
                 period_start_ts,
@@ -887,6 +920,53 @@ async def run_calendar_compression(
         return await _run_calendar_compression(
             target, level, model_key, now_ts=now_ts, progress_callback=progress_callback
         )
+
+
+async def _verify_inputs_unchanged(
+    db, target: str, input_ids: list[str], by_id: dict[str, dict]
+) -> bool:
+    """在写入事务内逐条复核源记录仍活跃且语义字段未在模型运行期间被修改。"""
+    if not input_ids:
+        return True
+    table = "memories" if target == "main" else "chatroom_memories"
+    placeholders = ",".join("?" for _ in input_ids)
+    scope_sql = " AND scope='connor'" if target == "chatroom" else ""
+    cur = await db.execute(f"SELECT * FROM {table} WHERE id IN ({placeholders}){scope_sql}", tuple(input_ids))
+    rows = {str(r["id"]): dict(r) for r in await cur.fetchall()}
+    if len(rows) != len(input_ids):
+        return False
+    for mem_id in input_ids:
+        current = rows.get(mem_id)
+        snap = by_id.get(mem_id)
+        if not current or not snap:
+            return False
+        if (current.get("archive_state") or "active") != "active":
+            return False
+        if int(current.get("compression_stage") or 0) != int(snap.get("compression_stage") or 0):
+            return False
+        if str(current.get("period_kind") or "") != str(snap.get("period_kind") or ""):
+            return False
+        if str(current.get("content") or "") != str(snap.get("content") or ""):
+            return False
+        if str(current.get("keywords") or "") != str(snap.get("keywords") or ""):
+            return False
+        cur_imp = round(float(current["importance"]) if current.get("importance") is not None else 0.5, 6)
+        snap_imp = round(float(snap["importance"]) if snap.get("importance") is not None else 0.5, 6)
+        if cur_imp != snap_imp:
+            return False
+        if "unresolved" in current and int(current.get("unresolved") or 0) != int(snap.get("unresolved") or 0):
+            return False
+        if "evidence_summary" in current and str(current.get("evidence_summary") or "") != str(snap.get("evidence_summary") or ""):
+            return False
+        if target == "main":
+            if str(current.get("type") or "").lower() != str(snap.get("type") or "").lower():
+                return False
+        else:
+            if str(current.get("memory_kind") or "") != str(snap.get("memory_kind") or ""):
+                return False
+            if str(current.get("scope") or "") != "connor":
+                return False
+    return True
 
 
 async def _run_calendar_compression(
@@ -1004,9 +1084,36 @@ async def _run_calendar_compression(
                         'message': '本批来源关联缺失或无效，未写入；原记忆保持活跃。',
                         'input_count': total_inputs, 'output_count': total_outputs}
             item['source_memory_ids'] = list(dict.fromkeys(source_references[parent] for parent in parents))
+        if target == "chatroom":
+            all_source_ids = [
+                *[mid for period in period_chunk for item in period_outputs[period["label"]] for mid in (item.get("source_memory_ids") or [])],
+                *[mid for period in period_chunk for mid in keep_ids_by_period[period["label"]]],
+                *[mid for item in durable_facts for mid in (item.get("source_memory_ids") or [])],
+            ]
+            if any(str((by_id.get(mid) or {}).get("scope") or "") != "connor" for mid in all_source_ids):
+                return {'ok': False, 'reason': 'invalid_source_lineage',
+                        'message': '本批来源作用域不匹配，未写入；原记忆保持活跃。',
+                        'input_count': total_inputs, 'output_count': total_outputs}
+        if level == "daily":
+            for period in period_chunk:
+                expected_ids = set(period["memory_ids"])
+                covered_ids = set(keep_ids_by_period.get(period["label"], []))
+                for item in period_outputs.get(period["label"], []):
+                    covered_ids.update(item.get("source_memory_ids") or [])
+                for item in durable_facts:
+                    covered_ids.update(mid for mid in (item.get("source_memory_ids") or []) if mid in expected_ids)
+                if not expected_ids.issubset(covered_ids):
+                    return {
+                        "ok": False,
+                        "reason": "incomplete_daily_coverage",
+                        "message": "日整理未覆盖当日全部输入记忆，为防静默丢失未写入；原记忆保持活跃。",
+                        "input_count": total_inputs,
+                        "output_count": total_outputs,
+                    }
         prepared = []
         for period in period_chunk:
             for item in period_outputs.get(period["label"], []):
+                src_ids = item.get("source_memory_ids") or []
                 prepared.append(
                     {
                         "item": item,
@@ -1014,6 +1121,7 @@ async def _run_calendar_compression(
                         "durable": False,
                         "embedding": await _embedding_for_content(item["content"]),
                         "raw_embedding": None,
+                        "template_row": by_id.get(src_ids[0]) if src_ids else {},
                     }
                 )
             for mem_id in keep_ids_by_period.get(period["label"], []):
@@ -1025,16 +1133,22 @@ async def _run_calendar_compression(
                             "keywords": _clean_keywords(orig.get("keywords")),
                             "importance": float(orig.get("importance") if orig.get("importance") is not None else 0.5),
                             "source_memory_ids": [mem_id],
+                            "unresolved": int(orig.get("unresolved") or 0),
+                            "evidence_summary": str(orig.get("evidence_summary") or ""),
+                            "evidence_detail_level": str(orig.get("evidence_detail_level") or "summary"),
+                            "kept_original": True,
                         },
                         "period": period,
                         "durable": False,
                         "embedding": None,
                         "raw_embedding": orig.get("embedding"),
+                        "template_row": orig,
                     }
                 )
         overall_start = min(period["period_start_ts"] for period in period_chunk)
         overall_end = max(period["period_end_ts"] for period in period_chunk)
         for item in durable_facts:
+            src_ids = item.get("source_memory_ids") or []
             prepared.append(
                 {
                     "item": item,
@@ -1045,15 +1159,25 @@ async def _run_calendar_compression(
                     "durable": True,
                     "embedding": await _embedding_for_content(item["content"]),
                     "raw_embedding": None,
+                    "template_row": by_id.get(src_ids[0]) if src_ids else {},
                 }
             )
 
         batch_id = f"mcb_{time.time_ns()}"
         input_ids = [mem_id for period in period_chunk for mem_id in period["memory_ids"]]
-        template_row = by_id[input_ids[0]] if input_ids else {}
         async with get_db() as db:
+            db.row_factory = aiosqlite.Row
             try:
                 await db.execute("BEGIN IMMEDIATE")
+                if not await _verify_inputs_unchanged(db, target, input_ids, by_id):
+                    await db.rollback()
+                    return {
+                        "ok": False,
+                        "reason": "inputs_changed",
+                        "message": "压缩期间部分源记忆已被修改、冷藏或调整分类，本批未写入；请刷新后重试。",
+                        "input_count": total_inputs,
+                        "output_count": total_outputs,
+                    }
                 await db.execute(
                     "INSERT INTO memory_compression_batches ("
                     "id, target, level, model_key, status, period_start_ts, period_end_ts, "
@@ -1102,7 +1226,7 @@ async def _run_calendar_compression(
                         period_end_ts=output["period"]["period_end_ts"],
                         embedding=output["embedding"],
                         durable=output["durable"],
-                        template_row=template_row,
+                        template_row=output.get("template_row"),
                         allowed_source_ids=input_ids if output["durable"] else output["period"]["memory_ids"],
                         source_start_ts=src_start,
                         source_end_ts=src_end,
@@ -1116,9 +1240,10 @@ async def _run_calendar_compression(
                     output_ids.append(mem_id)
                 placeholders = ",".join("?" for _ in input_ids)
                 table = "memories" if target == "main" else "chatroom_memories"
+                scope_sql = " AND scope='connor'" if target == "chatroom" else ""
                 await db.execute(
                     f"UPDATE {table} SET archive_state='cold', archived_at=?, embedding=NULL "
-                    f"WHERE id IN ({placeholders}) AND COALESCE(archive_state,'active')='active'",
+                    f"WHERE id IN ({placeholders}){scope_sql} AND COALESCE(archive_state,'active')='active'",
                     (time.time(), *input_ids),
                 )
                 await db.execute(

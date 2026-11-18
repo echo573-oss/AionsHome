@@ -21,6 +21,7 @@
     forwardingItem: null,
     sourcesCache: new Map(),
     expandedSources: new Set(),
+    requestSeq: 0,
   };
 
   const $ = id => document.getElementById(id);
@@ -97,7 +98,8 @@
   }
 
   function renderSourcesBlock(item) {
-    const key = `${state.store}:${item.id}`;
+    const itemStore = item._store || state.store;
+    const key = `${itemStore}:${item.id}`;
     if (!state.expandedSources.has(key)) return '';
     const cached = state.sourcesCache.get(key);
     if (!cached) {
@@ -170,19 +172,20 @@
     }
 
     listEl.innerHTML = state.items.map(item => {
+      const itemStore = item._store || state.store;
       const cat = item.mailbox_category || 'important';
       const catLabel = item.mailbox_category_label || CATEGORY_LABELS[cat] || '记忆';
       const confirmed = item.review_state === 'confirmed';
-      const sourceOpen = state.expandedSources.has(`${state.store}:${item.id}`);
+      const sourceOpen = state.expandedSources.has(`${itemStore}:${item.id}`);
       const rangeStr = item.source_start_ts && item.source_end_ts && Math.abs(item.source_end_ts - item.source_start_ts) >= 3600
         ? `${formatTs(item.source_start_ts)} ～ ${formatTs(item.source_end_ts)}`
         : formatTime(item);
       const confirmBtn = confirmed
         ? ''
-        : `<button class="mb-btn confirm" type="button" data-action="confirm" data-id="${esc(item.id)}">✓ 确认</button>`;
+        : `<button class="mb-btn confirm" type="button" data-action="confirm" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">✓ 确认</button>`;
 
       return `
-        <article class="mailbox-card" data-id="${esc(item.id)}">
+        <article class="mailbox-card" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">
           <div class="mailbox-head">
             <span class="mailbox-cat ${esc(cat)}">${esc(catLabel)}</span>
             <span class="mailbox-status ${confirmed ? 'confirmed' : ''}">${confirmed ? '已签收' : '待确认'}</span>
@@ -199,11 +202,11 @@
           ${item.evidence_summary ? `<div class="mailbox-evidence">依据：${esc(item.evidence_summary)}</div>` : ''}
           <div class="mailbox-actions">
             ${confirmBtn}
-            <button class="mb-btn" type="button" data-action="edit" data-id="${esc(item.id)}">✎ 修改</button>
-            <button class="mb-btn" type="button" data-action="downgrade_daily" data-id="${esc(item.id)}">↓ 降为日常</button>
-            <button class="mb-btn" type="button" data-action="cold_archive" data-id="${esc(item.id)}">❄ 冷藏</button>
-            <button class="mb-btn" type="button" data-action="forward" data-id="${esc(item.id)}">💬 转发聊天</button>
-            <button class="mb-btn sources" type="button" data-action="sources" data-id="${esc(item.id)}">${sourceOpen ? '收起来源' : '查看来源'}</button>
+            <button class="mb-btn" type="button" data-action="edit" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">✎ 修改</button>
+            <button class="mb-btn" type="button" data-action="downgrade_daily" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">↓ 降为日常</button>
+            <button class="mb-btn" type="button" data-action="cold_archive" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">❄ 冷藏</button>
+            <button class="mb-btn" type="button" data-action="forward" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">💬 转发聊天</button>
+            <button class="mb-btn sources" type="button" data-action="sources" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">${sourceOpen ? '收起来源' : '查看来源'}</button>
           </div>
           ${renderSourcesBlock(item)}
         </article>
@@ -212,15 +215,33 @@
   }
 
   async function loadMailbox() {
-    const params = new URLSearchParams({
+    const seq = ++state.requestSeq;
+    const snap = {
+      store: state.store,
       status: state.status,
       category: state.category,
       q: state.q,
-      page: String(state.page),
+      page: state.page,
+    };
+    const params = new URLSearchParams({
+      status: snap.status,
+      category: snap.category,
+      q: snap.q,
+      page: String(snap.page),
       limit: String(state.limit),
     });
-    const data = await api(`/api/memory-library/${state.store}/mailbox?${params.toString()}`);
-    state.items = data.items || [];
+    const data = await api(`/api/memory-library/${snap.store}/mailbox?${params.toString()}`);
+    if (
+      seq !== state.requestSeq ||
+      snap.store !== state.store ||
+      snap.status !== state.status ||
+      snap.category !== state.category ||
+      snap.q !== state.q ||
+      snap.page !== state.page
+    ) {
+      return;
+    }
+    state.items = (data.items || []).map(item => ({ ...item, _store: snap.store }));
     state.page = data.page || 1;
     state.totalPages = Math.max(1, Math.ceil((data.total || 0) / (data.limit || state.limit)));
     state.counts = data.counts || { week: 0, month: 0, fact: 0, important: 0 };
@@ -237,12 +258,14 @@
     refreshUnread();
   }
 
-  async function handleAction(action, id) {
-    const item = state.items.find(x => x.id === id);
+  async function handleAction(action, id, btnStore) {
+    const targetStore = btnStore || state.store;
+    const item = state.items.find(x => x.id === id && (x._store || state.store) === targetStore);
     if (!item) return;
+    const itemStore = item._store || targetStore;
 
     if (action === 'sources') {
-      const key = `${state.store}:${id}`;
+      const key = `${itemStore}:${id}`;
       if (state.expandedSources.has(key)) {
         state.expandedSources.delete(key);
         renderList();
@@ -253,8 +276,8 @@
       if (!state.sourcesCache.has(key)) {
         try {
           const [detail, sources] = await Promise.all([
-            api(`/api/memory-library/${state.store}/${encodeURIComponent(id)}`),
-            api(`/api/memory-library/${state.store}/${encodeURIComponent(id)}/sources`),
+            api(`/api/memory-library/${itemStore}/${encodeURIComponent(id)}`),
+            api(`/api/memory-library/${itemStore}/${encodeURIComponent(id)}/sources`),
           ]);
           state.sourcesCache.set(key, { detail, sources });
         } catch (err) {
@@ -266,7 +289,7 @@
     }
 
     if (action === 'edit') {
-      openEditDialog(item);
+      openEditDialog(item, itemStore);
       return;
     }
 
@@ -283,7 +306,7 @@
     }
 
     try {
-      await api(`/api/memory-library/${state.store}/${encodeURIComponent(id)}/mailbox-action`, {
+      await api(`/api/memory-library/${itemStore}/${encodeURIComponent(id)}/mailbox-action`, {
         method: 'POST',
         body: JSON.stringify({ action }),
       });
@@ -318,15 +341,16 @@
     select.value = options.some(([v]) => v === currentKind) ? currentKind : options[0][0];
   }
 
-  function openEditDialog(item) {
-    state.editingItem = item;
+  function openEditDialog(item, itemStore) {
+    const targetStore = itemStore || item._store || state.store;
+    state.editingItem = { ...item, _store: targetStore };
     $('editContent').value = item.content || '';
     $('editKeywords').value = item.keywords || '';
     $('editImportance').value = Number(item.importance ?? 0.5).toFixed(2);
     $('editEvidence').value = item.evidence_summary || '';
     $('editUnresolved').checked = Boolean(item.unresolved);
     $('editError').textContent = '';
-    populateKindOptions(state.store, item.memory_kind || 'long_term');
+    populateKindOptions(targetStore, item.memory_kind || 'long_term');
     $('editDialog').showModal();
   }
 
@@ -335,6 +359,8 @@
     const catLabel = item.mailbox_category_label || CATEGORY_LABELS[item.mailbox_category] || '记忆';
     const timeLabel = formatTime(item);
     $('forwardText').value = `[记忆信箱·${catLabel}] (${timeLabel})\n${item.content || ''}\n\n想和你聊聊这条记忆：`;
+    const errEl = $('forwardError');
+    if (errEl) errEl.textContent = '';
     $('forwardDialog').showModal();
   }
 
@@ -344,14 +370,32 @@
       showToast('转发内容不能为空');
       return;
     }
+    const errEl = $('forwardError');
+    if (errEl) errEl.textContent = '';
+    const payload = JSON.stringify({
+      target,
+      memory_id: state.forwardingItem?.id || '',
+      text,
+      created_at: Date.now(),
+    });
+    let saved = false;
     try {
-      localStorage.setItem('aion_memory_forward_draft', JSON.stringify({
-        target,
-        memory_id: state.forwardingItem?.id || '',
-        text,
-        created_at: Date.now(),
-      }));
-    } catch (_) {}
+      localStorage.setItem('aion_memory_forward_draft', payload);
+      if (typeof localStorage.getItem !== 'function' || localStorage.getItem('aion_memory_forward_draft') === payload) {
+        saved = true;
+      }
+    } catch (_) {
+      saved = false;
+    }
+    if (!saved) {
+      if (errEl) {
+        errEl.textContent = '无法保存草稿到浏览器本地存储，原文已保留在上方输入框中，请手动复制后再前往聊天页。';
+      }
+      $('forwardText').focus();
+      $('forwardText').select?.();
+      showToast('草稿保存失败，已保留原文请手动复制');
+      return;
+    }
     $('forwardDialog').close();
 
     if (window.parent && window.parent !== window) {
@@ -438,7 +482,7 @@
   $('mailboxList').addEventListener('click', ev => {
     const btn = ev.target.closest('[data-action][data-id]');
     if (!btn) return;
-    handleAction(btn.dataset.action, btn.dataset.id);
+    handleAction(btn.dataset.action, btn.dataset.id, btn.dataset.store);
   });
 
   $('closeEditDialog').addEventListener('click', () => $('editDialog').close());
@@ -455,6 +499,7 @@
     ev.preventDefault();
     const item = state.editingItem;
     if (!item) return;
+    const targetStore = item._store || state.store;
     const content = $('editContent').value.trim();
     if (!content) {
       $('editError').textContent = '内容不能为空';
@@ -464,7 +509,7 @@
     saveBtn.disabled = true;
     $('editError').textContent = '';
     try {
-      await api(`/api/memory-library/${state.store}/${encodeURIComponent(item.id)}`, {
+      await api(`/api/memory-library/${targetStore}/${encodeURIComponent(item.id)}`, {
         method: 'PUT',
         body: JSON.stringify({
           content,
@@ -476,7 +521,7 @@
         }),
       });
       $('editDialog').close();
-      state.sourcesCache.delete(`${state.store}:${item.id}`);
+      state.sourcesCache.delete(`${targetStore}:${item.id}`);
       showToast('已保存修改并签收');
       await loadMailbox();
     } catch (err) {

@@ -183,9 +183,11 @@ async def _fetch_source_rows_by_ids(source_ids: list[str], user_name: str, ai_na
     return rows
 
 
-def _format_raw_evidence_block(mem: dict, rows: list[dict], limit: int = 700) -> str:
+def _format_raw_evidence_block(
+    mem: dict, rows: list[dict], limit: int = 700, *, label: str = "来源原文："
+) -> str:
     head = _memory_line_with_evidence(mem)
-    lines = [head, "  来源原文："]
+    lines = [head, f"  {label}"]
     for row in rows:
         ts = datetime.fromtimestamp(float(row["created_at"])).strftime("%m-%d %H:%M")
         text = re.sub(r"\s+", " ", str(row.get("content") or "")).strip()
@@ -674,11 +676,17 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
     return matched, debug_top6
 
 
-def _select_lineage_source_rows(rows: list[dict], keywords: list[str] | None, limit: int = 8) -> list[dict]:
-    """压缩血缘跨越多条对话时，优先筛选命中关键词的原文并限制注入条数。"""
-    if len(rows) <= limit:
-        return rows
+def _select_lineage_source_rows(
+    rows: list[dict],
+    keywords: list[str] | None,
+    limit: int = 8,
+    *,
+    allow_unmatched: bool = True,
+) -> list[dict]:
+    """压缩血缘跨越多条对话时，优先筛选命中关键词的原文；近似来源严禁无匹配回退。"""
     kw_lower = [str(k).strip().lower() for k in (keywords or []) if str(k).strip()]
+    if allow_unmatched and len(rows) <= limit:
+        return rows
     if kw_lower:
         matched = [
             row for row in rows
@@ -686,22 +694,62 @@ def _select_lineage_source_rows(rows: list[dict], keywords: list[str] | None, li
         ]
         if matched:
             return matched[:limit]
-    return rows[:limit]
+    return rows[:limit] if allow_unmatched else []
+
+
+def _normalize_lineage_msg_id(target: str, mem: dict, value) -> str:
+    source_id = str(value or "").strip()
+    if not source_id:
+        return ""
+    if ":" not in source_id:
+        prefix = (
+            "chatroom"
+            if target == "chatroom" or str(mem.get("source_conv") or "").startswith("chatroom:")
+            else "private"
+        )
+        return f"{prefix}:{source_id}"
+    return source_id
+
+
+async def _resolve_lineage_source_groups(
+    target: str, mem: dict, local_get_db
+) -> tuple[list[str], list[str]]:
+    """分别收集精确血缘与旧批次近似血缘的消息 ID，避免混同为精确原文。"""
+    mem_id = str(mem.get("id") or "").strip()
+    if not mem_id:
+        return [], []
+    try:
+        import database as _database_mod
+        from memory_compression import resolve_source_memories
+
+        db_override = local_get_db if local_get_db is not _database_mod.get_db else None
+        originals = await resolve_source_memories(target, mem_id, db_getter=db_override)
+    except Exception:
+        return [], []
+
+    exact_ids: list[str] = []
+    approx_ids: list[str] = []
+    for item in originals:
+        bucket = exact_ids if item.get("lineage_exact", True) else approx_ids
+        for value in _json_list(item.get("source_msg_id")):
+            norm_id = _normalize_lineage_msg_id(target, item, value)
+            if norm_id and norm_id not in bucket:
+                bucket.append(norm_id)
+    approx_ids = [sid for sid in approx_ids if sid not in set(exact_ids)]
+    return exact_ids, approx_ids
+
+
+def _evidence_filter_keywords(mem: dict, keywords: list[str] | None) -> list[str]:
+    cleaned = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+    if cleaned:
+        return cleaned
+    return [k for k in _parse_memory_keywords(mem.get("keywords")) if k]
 
 
 async def _resolve_lineage_source_ids(target: str, mem: dict, local_get_db) -> list[str]:
     """当压缩卡片自身未直挂 source_msg_id 时，沿冷档案血缘找回底层消息 ID。"""
-    mem_id = str(mem.get("id") or "").strip()
-    if not mem_id:
-        return []
-    try:
-        import database as _database_mod
-        from memory_compression import resolve_source_message_ids
-
-        db_override = local_get_db if local_get_db is not _database_mod.get_db else None
-        return await resolve_source_message_ids(target, mem_id, db_getter=db_override)
-    except Exception:
-        return []
+    exact_ids, approx_ids = await _resolve_lineage_source_groups(target, mem, local_get_db)
+    return list(dict.fromkeys([*exact_ids, *approx_ids]))
 
 
 # ── 记忆证据：优先精确原文，旧数据回退范围筛选 ─────────────
@@ -724,16 +772,32 @@ async def fetch_source_details(memories: list[dict], keywords: list[str]) -> str
             evidence_blocks.append('[外出回忆来源]\n' + str(mem.get('evidence_summary') or '来源原文未保留'))
             continue
         source_ids = _source_ids_for_memory(mem)
-        traced_lineage = False
-        if not source_ids:
-            source_ids = await _resolve_lineage_source_ids("main", mem, get_db)
-            traced_lineage = bool(source_ids)
         if source_ids:
             rows = await _fetch_source_rows_by_ids(source_ids, user_name, ai_name)
             if rows:
-                if traced_lineage:
-                    rows = _select_lineage_source_rows(rows, keywords)
                 evidence_blocks.append(_format_raw_evidence_block(mem, rows))
+                continue
+        exact_ids, approx_ids = await _resolve_lineage_source_groups("main", mem, get_db)
+        if exact_ids or approx_ids:
+            filter_kws = _evidence_filter_keywords(mem, keywords)
+            appended = False
+            if exact_ids:
+                exact_rows = await _fetch_source_rows_by_ids(exact_ids, user_name, ai_name)
+                exact_rows = _select_lineage_source_rows(exact_rows, filter_kws, allow_unmatched=True)
+                if exact_rows:
+                    evidence_blocks.append(_format_raw_evidence_block(mem, exact_rows))
+                    appended = True
+            if approx_ids:
+                approx_rows = await _fetch_source_rows_by_ids(approx_ids, user_name, ai_name)
+                approx_rows = _select_lineage_source_rows(approx_rows, filter_kws, allow_unmatched=False)
+                if approx_rows:
+                    evidence_blocks.append(
+                        _format_raw_evidence_block(
+                            mem, approx_rows, label="旧批次中按主题找到的原文（非精确关联）："
+                        )
+                    )
+                    appended = True
+            if appended or exact_ids:
                 continue
         fallback_memories.append(mem)
 

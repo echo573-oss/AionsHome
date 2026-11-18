@@ -674,6 +674,7 @@ let pageCount = 1;
 let visiblePages = [0];
 let pendingFocusPage = null;
 let currentPage = 0;
+const _homeBadgeState = { moments: false, diary: false, 'memory-mailbox': false };
 let localLayoutFromStorage = false;
 let layoutSaveTimer = null;
 let layoutRevision = 0;
@@ -945,6 +946,7 @@ function renderApps() {
     : '';
   dock.innerHTML = dockApps.map(app => appHTML(app, { grid: false })).join('');
   updatePager(false);
+  window.KitchenCards?.refreshBadge?.();
 }
 
 function appCellHTML(cell, cellIndex) {
@@ -959,6 +961,7 @@ function appCellHTML(cell, cellIndex) {
 function appHTML(app, options = {}) {
   const disabled = !app.url;
   const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : app.id === 'diary' ? 'id="roomsBadge"' : app.id === 'memory-mailbox' ? 'id="memoryMailboxBadge"' : '';
+  const badgeShow = Boolean(_homeBadgeState[app.id]);
   const skinKey = app.url === '/lounge-board' ? 'lounge-board' : app.id;
   const iconSrc = window.AionSkin ? window.AionSkin.getHomeIcon(skinKey, app.icon) : app.icon;
   const isSvg = String(iconSrc || '').split('?')[0].toLowerCase().endsWith('.svg');
@@ -970,7 +973,7 @@ function appHTML(app, options = {}) {
        data-grid-app="${options.grid ? '1' : '0'}"
        ${options.grid ? `data-cell="${options.cell}"` : ''}
        aria-label="${escapeAttr(app.name)}">
-      <div class="icon-img"><img class="${isSvg ? 'is-svg-icon' : ''}" src="${escapeAttr(iconSrc)}" alt="${escapeAttr(app.name)}" draggable="false"><div class="badge-dot" ${badgeId}></div></div>
+      <div class="icon-img"><img class="${isSvg ? 'is-svg-icon' : ''}" src="${escapeAttr(iconSrc)}" alt="${escapeAttr(app.name)}" draggable="false"><div class="badge-dot${badgeShow ? ' show' : ''}" ${badgeId}></div></div>
       <span class="icon-label">${app.name}</span>
     </button>`;
 }
@@ -1438,8 +1441,9 @@ async function checkMomentsUnread() {
   try {
     const res = await fetch('/api/moments/unread');
     const data = await res.json();
+    _homeBadgeState.moments = Boolean(data.has_unread);
     const badge = document.getElementById('momentsBadge');
-    if (badge) badge.classList.toggle('show', data.has_unread);
+    if (badge) badge.classList.toggle('show', _homeBadgeState.moments);
   } catch(e) {}
 }
 checkMomentsUnread();
@@ -1450,16 +1454,18 @@ async function checkRoomsUnread() {
   try {
     const res = await fetch('/api/rooms/unread');
     const data = await res.json();
+    _homeBadgeState.diary = Boolean(data.has_unread);
     const badge = document.getElementById('roomsBadge');
-    if (badge) badge.classList.toggle('show', Boolean(data.has_unread));
+    if (badge) badge.classList.toggle('show', _homeBadgeState.diary);
   } catch(e) {}
 }
 async function checkMemoryMailboxUnread() {
   try {
     const res = await fetch('/api/memory-library/mailbox/unread');
     const data = await res.json();
+    _homeBadgeState['memory-mailbox'] = Number(data.count || 0) > 0;
     const badge = document.getElementById('memoryMailboxBadge');
-    if (badge) badge.classList.toggle('show', Number(data.count || 0) > 0);
+    if (badge) badge.classList.toggle('show', _homeBadgeState['memory-mailbox']);
   } catch(e) {}
 }
 checkRoomsUnread();

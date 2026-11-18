@@ -261,7 +261,7 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 200)
         wk_item = res.json()['item']
         self.assertEqual((wk_item['memory_kind'], wk_item['compression_stage'], wk_item['period_kind'], wk_item['review_state']),
-                         ('daily', 1, 'day', 'confirmed'))
+                         ('daily', 2, 'day', 'confirmed'))
         self.assertEqual(self.client.get('/api/memory-library/main/mailbox?status=all&category=week').json()['total'], 0)
 
         # Cold archive drops embedding and marks confirmed
@@ -278,3 +278,110 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
         edited = self.client.get('/api/memory-library/chatroom/cr-imp').json()['item']
         self.assertEqual(edited['review_state'], 'confirmed')
         self.assertEqual(self.client.get('/api/memory-library/mailbox/unread').json()['chatroom'], 1)
+
+    async def test_downgrading_week_and_month_never_regresses_stage_into_weekly_recompression(self):
+        old_when = 1_700_000_000.0
+        async with self.connect() as db:
+            for tbl in ('memories', 'chatroom_memories'):
+                await db.execute(f'UPDATE {tbl} SET created_at=? WHERE created_at < 1000000', (old_when,))
+            for col, spec in (('period_start_ts', 'REAL'), ('period_end_ts', 'REAL')):
+                for tbl in ('memories', 'chatroom_memories'):
+                    cols = {r[1] for r in await (await db.execute(f'PRAGMA table_info({tbl})')).fetchall()}
+                    if col not in cols:
+                        await db.execute(f'ALTER TABLE {tbl} ADD COLUMN {col} {spec}')
+            await db.execute(
+                "INSERT INTO memories (id,content,type,created_at,source_start_ts,source_end_ts,period_start_ts,period_end_ts,"
+                "period_kind,compression_stage,archive_state) VALUES ('old-wk','周卡A','daily',?,?,?,?,?,'week',2,'active')",
+                (old_when, old_when, old_when, old_when, old_when + 86400),
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,type,created_at,source_start_ts,source_end_ts,period_start_ts,period_end_ts,"
+                "period_kind,compression_stage,archive_state) VALUES ('old-mo','月卡B','daily',?,?,?,?,?,'month',3,'active')",
+                (old_when, old_when, old_when, old_when, old_when + 86400),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,content,scope,created_at,source_start_ts,source_end_ts,period_start_ts,period_end_ts,"
+                "memory_kind,period_kind,compression_stage,archive_state) VALUES ('cr-mo','Lumi月卡','connor',?,?,?,?,?,'daily','month',3,'active')",
+                (old_when, old_when, old_when, old_when, old_when + 86400),
+            )
+            await db.commit()
+
+        wk_down = self.client.post('/api/memory-library/main/old-wk/mailbox-action', json={'action': 'downgrade_daily'}).json()['item']
+        mo_down = self.client.post('/api/memory-library/main/old-mo/mailbox-action', json={'action': 'downgrade_daily'}).json()['item']
+        cr_down = self.client.post('/api/memory-library/chatroom/cr-mo/mailbox-action', json={'action': 'downgrade_daily'}).json()['item']
+        self.assertEqual((wk_down['compression_stage'], wk_down['period_kind']), (2, 'day'))
+        self.assertEqual((mo_down['compression_stage'], mo_down['period_kind']), (3, 'day'))
+        self.assertEqual((cr_down['compression_stage'], cr_down['period_kind']), (3, 'day'))
+
+        future_now = old_when + 200 * 86400
+        for store in ('main', 'chatroom'):
+            for lvl in ('daily', 'weekly', 'monthly'):
+                preview = await memory_compression.compression_preview(store, lvl, now_ts=future_now)
+                all_ids = [mid for p in preview['periods'] for mid in p['memory_ids']]
+                for downgraded_id in ('old-wk', 'old-mo', 'cr-mo'):
+                    self.assertNotIn(downgraded_id, all_ids)
+
+    async def test_passive_source_details_filter_and_label_legacy_approximate_batches(self):
+        import memory as main_mem
+        import chatroom as cr_mem
+
+        async with self.connect() as db:
+            await db.executemany(
+                "INSERT INTO messages (id,conv_id,role,content,created_at) VALUES (?,?,?,?,?)",
+                [
+                    ('p-hit', 'c1', 'user', '一起喝了桂花乌龙茶', 100),
+                    ('p-noise', 'c1', 'user', '今天路过菜市场买了个西瓜', 101),
+                ],
+            )
+            await db.executemany(
+                "INSERT INTO chatroom_messages (id,room_id,sender,content,created_at) VALUES (?,?,?,?,?)",
+                [
+                    ('cm-hit', 'private', 'user', 'Lumi聊到桂花香很舒服', 100),
+                    ('cm-noise', 'private', 'user', 'Lumi帮我看了天气预报', 101),
+                ],
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,archive_state,source_msg_id) VALUES ('raw-hit','喝桂花茶','cold','[\"private:p-hit\"]')"
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,archive_state,source_msg_id) VALUES ('raw-noise','买西瓜','cold','[\"private:p-noise\"]')"
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,archive_state,compression_stage,compression_batch_id,source_memory_ids) "
+                "VALUES ('legacy-main','喝了桂花茶','active',1,'legacy-b',NULL)"
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,content,scope,archive_state,source_msg_id) VALUES ('cr-hit','闻到桂花','connor','cold','[\"chatroom:cm-hit\"]')"
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,content,scope,archive_state,source_msg_id) VALUES ('cr-noise','看天气','connor','cold','[\"chatroom:cm-noise\"]')"
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,content,scope,archive_state,compression_stage,compression_batch_id,source_memory_ids) "
+                "VALUES ('legacy-cr','聊到桂花香','connor','active',1,'legacy-cr-b',NULL)"
+            )
+            await db.executemany(
+                "INSERT INTO memory_compression_batch_inputs (batch_id,store,memory_id) VALUES (?,?,?)",
+                [
+                    ('legacy-b', 'main', 'raw-hit'),
+                    ('legacy-b', 'main', 'raw-noise'),
+                    ('legacy-cr-b', 'chatroom', 'cr-hit'),
+                    ('legacy-cr-b', 'chatroom', 'cr-noise'),
+                ],
+            )
+            await db.commit()
+
+        with patch.object(main_mem, 'get_db', self.connect), patch.object(
+            main_mem, 'load_worldbook', return_value={'user_name': '用户', 'ai_name': '岚'}
+        ), patch.object(cr_mem, 'get_db', self.connect), patch.object(
+            cr_mem, 'get_chatroom_names', return_value=('用户', '岚', 'Lumi')
+        ):
+            main_detail = await main_mem.fetch_source_details([{'id': 'legacy-main', 'content': '喝了桂花茶', 'created_at': 100}], ['桂花'])
+            cr_detail = await cr_mem.fetch_chatroom_source_details([{'id': 'legacy-cr', 'content': '聊到桂花香', 'created_at': 100}], ['桂花'])
+
+        self.assertIn('非精确关联', main_detail)
+        self.assertIn('桂花乌龙茶', main_detail)
+        self.assertNotIn('西瓜', main_detail)
+        self.assertIn('非精确关联', cr_detail)
+        self.assertIn('桂花香很舒服', cr_detail)
+        self.assertNotIn('天气预报', cr_detail)
