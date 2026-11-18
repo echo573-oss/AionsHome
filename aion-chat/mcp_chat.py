@@ -20,7 +20,7 @@ from system_logs import (
 
 _chooser_trace_ctx: ContextVar[dict | None] = ContextVar("mcp_chooser_trace", default=None)
 
-MAX_TOOLS = 8
+MAX_TOOLS = 16
 MAX_TOOL_REPLY = 5000
 ModelStream = Callable[[list[dict], str], AsyncIterable[str]]
 _WRITE_INTENT = re.compile(r"写入|创建|新建|追加|保存|记下来|记录到|添加|更新|编辑|修改|create|write|append|save|update", re.I)

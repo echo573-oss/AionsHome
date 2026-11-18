@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#ff8359">
-<link rel="stylesheet" href="/static/playground.css">
+<link rel="stylesheet" href="/static/playground.css?v=20261118">
 </head>
 <body data-theme="dark">
 
@@ -23,14 +23,20 @@
     <button class="pg-manage-btn" id="manageBtn" onclick="toggleManagePanel()" title="管理服务器">⚙</button>
   </header>
 
+  <!-- 服务器卡片列表 -->
+  <section class="pg-server-section">
+    <div class="pg-section-title">MCP 服务器</div>
+    <div class="pg-server-cards" id="serverCards"></div>
+  </section>
+
   <!-- 服务器管理面板（遮罩弹窗） -->
   <div class="pg-manage-overlay" id="manageOverlay" style="display:none;" onclick="if(event.target===this)toggleManagePanel()">
     <div class="pg-manage-panel">
-      <div class="pg-manage-title">管理 MCP 服务器</div>
+      <div class="pg-manage-head"><div class="pg-manage-title">管理 MCP 服务器</div><button type="button" class="pg-manage-close" onclick="toggleManagePanel()" aria-label="关闭">✕</button></div>
       <div class="pg-manage-list" id="manageList"></div>
       <div class="pg-chat-tools-editor" id="chatToolsEditor" style="display:none;"></div>
-      <div class="pg-manage-add">
-        <div class="pg-manage-add-title">添加新服务器</div>
+      <details class="pg-manage-add">
+        <summary class="pg-manage-add-title">＋ 添加新服务器</summary>
         <input type="text" class="pg-manage-input" id="addName" placeholder="名称，如「R论坛」">
         <input type="text" class="pg-manage-input" id="addUrl" placeholder="MCP 地址，如 http://NAS内网IP:端口/mcp">
         <select class="pg-manage-input" id="addType">
@@ -48,7 +54,7 @@
                placeholder="填写 Token" style="display:none;" autocomplete="off" aria-label="认证信息">
         <div class="pg-auth-note">认证值保存在本机 data/mcp_servers.json；请勿把该文件提交到 Git。</div>
         <button class="pg-manage-add-btn" onclick="addServer()">添加</button>
-      </div>
+      </details>
     </div>
   </div>
 
@@ -95,6 +101,6 @@
 </div>
 
 <script src="/static/theme.js?v=theme-20260606"></script>
-<script src="/static/playground.js"></script>
+<script src="/static/playground.js?v=20261118"></script>
 </body>
 </html>

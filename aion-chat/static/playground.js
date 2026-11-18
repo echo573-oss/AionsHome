@@ -135,17 +135,53 @@ function updateStatusCard(connected, name, tools) {
 }
 
 // ── 工具面板 ──
+// 与 mcp_client.py 的名称筛选规则保持一致（仅用于展示）
+const PG_READ_VERBS = new Set(["read","list","search","find","query","fetch","lookup","view","get","status"]);
+const PG_WRITE_VERBS = new Set(["write","edit","delete","remove","append","update","create","move","execute","exec","post","put","send","transfer","pay","order","modify","patch","run","invoke","submit","password","secret","credential","token","key"]);
+const PG_WRITE_ALLOWED = new Set(["write","create","append","add","update"]);
+const PG_WRITE_FORBIDDEN = new Set(["delete","remove","drop","clear","erase","overwrite","execute","exec","eval","run","shell","command","script","payment","pay","purchase","order","transfer","send","login","auth","password","secret","credential","token","key","publish","post","email","message","share","invite","upload","admin","permission","grant","config","settings"]);
+function classifyTool(name) {
+  const parts = String(name || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const has = set => parts.some(p => set.has(p));
+  if (has(PG_READ_VERBS) && !has(PG_WRITE_VERBS)) return 'read';
+  if (has(PG_WRITE_ALLOWED) && !has(PG_WRITE_FORBIDDEN)) return 'write';
+  return 'none';
+}
+
 function renderTools(tools) {
   toolsList.innerHTML = '';
   toolCount.textContent = tools.length;
-
-  tools.forEach(t => {
-    const tag = document.createElement('span');
-    tag.className = 'pg-tool-tag';
-    tag.textContent = t.name;
-    tag.title = t.description || t.name;
-    toolsList.appendChild(tag);
-  });
+  const groups = [
+    ['read', '读取', '可授权岚和 Lumi 在聊天里使用'],
+    ['write', '写入', '可授权，每次使用都要你确认'],
+    ['none', '不开放', '聊天里不能用，只在「出发」探索时使用'],
+  ];
+  for (const [kind, label, hint] of groups) {
+    const items = tools.filter(t => classifyTool(t.name) === kind);
+    if (!items.length) continue;
+    const group = document.createElement('div');
+    group.className = 'pg-tool-group';
+    const head = document.createElement('div');
+    head.className = 'pg-tool-group-head';
+    const badge = document.createElement('span');
+    badge.className = 'pg-tool-badge pg-tool-badge-' + kind;
+    badge.textContent = label + ' ' + items.length;
+    const note = document.createElement('span');
+    note.className = 'pg-tool-group-hint';
+    note.textContent = hint;
+    head.append(badge, note);
+    const tags = document.createElement('div');
+    tags.className = 'pg-tool-group-tags';
+    items.forEach(t => {
+      const tag = document.createElement('span');
+      tag.className = 'pg-tool-tag pg-tool-tag-' + kind;
+      tag.textContent = t.name;
+      tag.title = t.description || t.name;
+      tags.appendChild(tag);
+    });
+    group.append(head, tags);
+    toolsList.appendChild(group);
+  }
 
   toolsPanel.style.display = '';
   toolsList.classList.remove('collapsed');
@@ -532,12 +568,19 @@ async function editChatReadTools(serverName, actor = "aion", mode = "read") {
   const heading = document.createElement('strong');
   heading.textContent = serverName + (mode === 'write' ? ' · 写入审批授权' : ' · 日常聊天读取工具');
   editor.appendChild(heading);
+  const closeEditor = document.createElement('button');
+  closeEditor.type = 'button';
+  closeEditor.className = 'pg-editor-close';
+  closeEditor.textContent = '收起';
+  closeEditor.addEventListener('click', () => { editor.style.display = 'none'; editor.replaceChildren(); });
+  editor.appendChild(closeEditor);
+  setTimeout(() => editor.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0);
   const roleLabel = document.createElement('label');
   roleLabel.className = 'pg-manage-row-detail';
   roleLabel.textContent = '授权角色：';
   const roleSelect = document.createElement('select');
   roleSelect.className = 'pg-manage-input';
-  for (const [value, label] of [['aion', '岚'], ['connor', 'Connor']]) {
+  for (const [value, label] of [['aion', '岚'], ['connor', 'Lumi']]) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = label;
@@ -575,13 +618,25 @@ async function editChatReadTools(serverName, actor = "aion", mode = "read") {
       empty.textContent = '没有可授权的只读候选工具';
       editor.appendChild(empty);
     }
+    if (data.tools?.length) {
+      const toggleAll = document.createElement('button');
+      toggleAll.type = 'button';
+      toggleAll.className = 'pg-manage-add-btn pg-select-all-btn';
+      toggleAll.textContent = '全选 / 全不选';
+      toggleAll.addEventListener('click', () => {
+        const boxes = Array.from(editor.querySelectorAll('input[type="checkbox"]'));
+        const allOn = boxes.every(b => b.checked);
+        boxes.forEach(b => { b.checked = !allOn; });
+      });
+      editor.appendChild(toggleAll);
+    }
     const button = document.createElement('button');
     button.className = 'pg-manage-add-btn';
     button.textContent = mode === 'write' ? '保存写入审批授权' : '保存聊天读取权限';
     button.addEventListener('click', async () => {
       const tools = Array.from(editor.querySelectorAll('input[type="checkbox"]:checked'))
         .map(input => input.value);
-      const maxTools = mode === 'write' ? 5 : 8;
+      const maxTools = mode === 'write' ? 5 : 16;
       if (tools.length > maxTools) {
         alert('最多选择 ' + maxTools + ' 个工具');
         return;
@@ -680,3 +735,97 @@ async function removeServer(name) {
     alert('删除失败: ' + e.message);
   }
 }
+
+// ── 2026-11 优化：服务器卡片列表（替代下拉框，保留原有连接逻辑） ──
+const serverCardsEl = document.getElementById('serverCards');
+let serverCardsBusy = '';
+
+async function renderServerCards() {
+  if (!serverCardsEl) return;
+  let servers = [];
+  try {
+    const resp = await fetch('/api/playground/servers');
+    servers = (await resp.json()).servers || [];
+  } catch (e) {
+    serverCardsEl.innerHTML = '<div class="pg-server-empty">服务器列表加载失败，刷新试试</div>';
+    return;
+  }
+  serverCardsEl.innerHTML = '';
+  if (!servers.length) {
+    serverCardsEl.innerHTML = '<div class="pg-server-empty">还没有服务器，点右上角 ⚙ 添加</div>';
+    return;
+  }
+  servers.forEach(s => {
+    const card = document.createElement('div');
+    card.className = 'pg-server-card'
+      + (s.connected ? ' connected' : '')
+      + (s.name === currentServer ? ' selected' : '')
+      + (s.enabled === false ? ' disabled' : '');
+
+    const dot = document.createElement('div');
+    dot.className = 'pg-server-dot';
+
+    const info = document.createElement('div');
+    info.className = 'pg-server-info';
+    const name = document.createElement('div');
+    name.className = 'pg-server-name';
+    name.textContent = s.name;
+    const meta = document.createElement('div');
+    meta.className = 'pg-server-meta';
+    const typeLabel = s.type === 'http' ? 'HTTP' : 'SSE';
+    meta.textContent = typeLabel + ' · ' + (s.connected ? `已连接 · ${s.tool_count || 0} 个工具` : '未连接');
+    info.append(name, meta);
+
+    const btn = document.createElement('button');
+    btn.className = 'pg-connect-btn' + (s.connected ? ' connected' : '');
+    btn.textContent = serverCardsBusy === s.name ? '连接中…' : (s.connected ? '断开' : '连接');
+    btn.disabled = !!serverCardsBusy;
+    btn.onclick = (e) => { e.stopPropagation(); connectServerCard(s.name, s.connected); };
+
+    card.onclick = () => selectServerCard(s.name, s.connected);
+    card.append(dot, info, btn);
+    serverCardsEl.appendChild(card);
+  });
+}
+
+function selectServerCard(name, connectedOnServer) {
+  if (name !== currentServer) {
+    serverSelect.value = name;
+    serverSelect.dispatchEvent(new Event('change'));
+  }
+  currentServer = name;
+  isConnected = !!connectedOnServer;
+  renderServerCards();
+}
+
+async function connectServerCard(name, connectedOnServer) {
+  if (serverCardsBusy) return;
+  selectServerCard(name, connectedOnServer);
+  serverCardsBusy = connectedOnServer ? '' : name;
+  await renderServerCards();
+  try {
+    await toggleConnect();
+  } finally {
+    serverCardsBusy = '';
+    await renderServerCards();
+  }
+}
+
+// 列表增删后同步刷新卡片
+const _pgOrigLoadServers = loadServers;
+loadServers = async function () {
+  await _pgOrigLoadServers();
+  await renderServerCards();
+};
+
+// 整页滚动后，运行日志更新时自动滚到底部（用户在底部附近时）
+(function () {
+  const target = document.getElementById('liveLog');
+  if (!target || !window.MutationObserver) return;
+  new MutationObserver(() => {
+    const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 400;
+    if (nearBottom) window.scrollTo({ top: document.body.scrollHeight });
+  }).observe(target, { childList: true, subtree: true });
+})();
+
+renderServerCards();

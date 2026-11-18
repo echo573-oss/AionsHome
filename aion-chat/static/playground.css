@@ -652,3 +652,99 @@ body:not([data-theme="dark"]) .pg-manage-input option {
   line-height: 1.5;
   opacity: 0.58;
 }
+
+/* ── 2026-11 优化：整页可滚动、服务器卡片列表、配色间距统一 ── */
+html, body { height: auto; min-height: 100%; overflow-x: hidden; overflow-y: auto; }
+body:not([data-theme="dark"]) { background: #f6efe7; color: #3a2e22; }
+.pg-app { height: auto; min-height: 100dvh; }
+.pg-header { position: sticky; top: 0; z-index: 20; }
+.pg-server-select, .pg-status-card { display: none !important; }
+.pg-manage-btn { margin-left: auto; }
+
+.pg-server-section { margin: 16px 16px 0; }
+.pg-section-title {
+  font-size: 12px; font-weight: 600; opacity: 0.6;
+  margin: 0 4px 8px; letter-spacing: 0.02em;
+}
+.pg-server-cards { display: flex; flex-direction: column; gap: 10px; }
+.pg-server-card {
+  display: flex; align-items: center; gap: 12px;
+  padding: 14px 16px; border-radius: 14px;
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(255,255,255,0.08);
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s, transform 0.1s;
+}
+.pg-server-card:active { transform: scale(0.99); }
+.pg-server-card.selected {
+  border-color: rgba(255,131,89,0.55);
+  background: rgba(255,131,89,0.08);
+}
+body:not([data-theme="dark"]) .pg-server-card {
+  background: rgba(255,255,255,0.8);
+  border-color: rgba(0,0,0,0.07);
+  box-shadow: 0 2px 8px rgba(80,50,20,0.05);
+}
+body:not([data-theme="dark"]) .pg-server-card.selected {
+  border-color: rgba(255,131,89,0.6);
+  background: #fff6f1;
+}
+.pg-server-card.disabled { opacity: 0.5; }
+.pg-server-dot {
+  width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
+  background: rgba(150,150,160,0.55);
+}
+.pg-server-card.connected .pg-server-dot {
+  background: #4caf50; box-shadow: 0 0 0 4px rgba(76,175,80,0.18);
+}
+.pg-server-info { flex: 1; min-width: 0; }
+.pg-server-name {
+  font-weight: 600; font-size: 15px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pg-server-meta {
+  font-size: 12px; opacity: 0.6; margin-top: 3px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pg-server-card .pg-connect-btn:disabled { opacity: 0.6; cursor: default; }
+.pg-server-empty { text-align: center; font-size: 13px; opacity: 0.6; padding: 18px 0; }
+
+.pg-tools-panel { margin: 12px 16px 0; }
+.pg-tools-list { max-height: none; }
+.pg-log-area {
+  flex: 1 0 auto; overflow: visible; min-height: 240px;
+  padding: 16px; gap: 10px;
+}
+.pg-input-bar {
+  position: sticky; bottom: 0; z-index: 20;
+  background: rgba(6,9,31,0.88);
+  backdrop-filter: blur(12px);
+}
+body:not([data-theme="dark"]) .pg-input-bar { background: rgba(255,250,245,0.92); }
+
+
+/* ── 2026-11-18 管理弹窗精简 + 工具分类 ── */
+.pg-manage-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.pg-manage-head .pg-manage-title { margin:0; }
+.pg-manage-close { background:transparent; border:none; color:inherit; opacity:.6; font-size:18px; cursor:pointer; padding:4px 8px; border-radius:8px; }
+.pg-manage-close:hover { opacity:1; background:rgba(127,127,127,.15); }
+details.pg-manage-add > summary { cursor:pointer; list-style:none; user-select:none; }
+details.pg-manage-add > summary::-webkit-details-marker { display:none; }
+details.pg-manage-add:not([open]) > summary { margin-bottom:0; }
+details.pg-manage-add[open] > summary { margin-bottom:10px; }
+details.pg-manage-add { display:block; }
+details.pg-manage-add[open] { display:flex; flex-direction:column; gap:8px; }
+.pg-chat-tools-editor { position:relative; }
+.pg-editor-close { position:absolute; top:10px; right:10px; background:transparent; border:1px solid rgba(127,127,127,.35); color:inherit; border-radius:8px; font-size:12px; padding:2px 10px; cursor:pointer; }
+.pg-tools-list { display:flex; flex-direction:column; gap:12px; }
+.pg-tools-list.collapsed { display:none; }
+.pg-tool-group-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap; }
+.pg-tool-badge { font-size:12px; font-weight:600; padding:2px 8px; border-radius:999px; }
+.pg-tool-badge-read { background:rgba(76,175,80,.16); color:#3f9a45; }
+.pg-tool-badge-write { background:rgba(255,131,89,.18); color:#e0683f; }
+.pg-tool-badge-none { background:rgba(127,127,127,.16); color:#8a8a8a; }
+.pg-tool-group-hint { font-size:12px; opacity:.6; }
+.pg-tool-group-tags { display:flex; flex-wrap:wrap; gap:6px; }
+.pg-tool-tag-read { border-color:rgba(76,175,80,.45) !important; }
+.pg-tool-tag-write { border-color:rgba(255,131,89,.55) !important; }
+.pg-tool-tag-none { opacity:.6; }

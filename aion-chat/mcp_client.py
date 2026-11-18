@@ -74,7 +74,7 @@ def _is_known_tool_transport_failure(error: Exception) -> bool:
     return False
 
 # 只读名称仅用于筛选，用户还须逐个授权实际工具。
-_READ_VERBS = {"read", "list", "search", "find", "query", "fetch", "lookup", "view"}
+_READ_VERBS = {"read", "list", "search", "find", "query", "fetch", "lookup", "view", "get", "status"}
 _WRITE_VERBS = {
     "write", "edit", "delete", "remove", "append", "update", "create",
     "move", "execute", "exec", "post", "put", "send", "transfer",
@@ -439,10 +439,10 @@ class MCPManager:
     ) -> list[str]:
         if actor not in {"aion", "connor"}:
             raise ValueError("未知角色，无法授予工具权限")
-        if not isinstance(tool_names, list) or len(tool_names) > 8 or any(
+        if not isinstance(tool_names, list) or len(tool_names) > 16 or any(
             not isinstance(item, str) for item in tool_names
         ):
-            raise ValueError("一次最多选择 8 个读取工具")
+            raise ValueError("一次最多选择 16 个读取工具")
         names = list(dict.fromkeys(tool_names))
         if names:
             if not self.is_connected(server_name):
