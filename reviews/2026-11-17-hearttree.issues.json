@@ -60,6 +60,66 @@
       "commit": "5149d28",
       "fix_note": "请求明确被拒绝时撤回临时气泡并恢复未被新草稿占用的输入及不带上次选项；连接中断时提示先核对，不自动重发。前端测试 9 项通过，未独立复核。",
       "locked_digest": "152550e066384047"
+    },
+    {
+      "id": "AH-20261117-03",
+      "status": "open",
+      "file": "aion-chat/routes/hearttree.py",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "title": "自主心树原文可能进入唤醒接口和共享模型日志",
+      "severity": "high",
+      "line": 1252,
+      "trigger": "AI 自主进心树；模型调用经过公共日志封装，手动唤醒返回活动结果",
+      "impact": "本应留在树里的正文和摘要可能出现在浏览器响应或共享诊断记录",
+      "fix_hint": "限制公共唤醒结果只含活动摘要，隔离共享日志与 CLI 会话，防止通用想法保存绕过显式出口",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "test_hearttree.HeartTreeTests.test_private_visit_stays_out_of_api_events_logs_and_memories",
+        "result": "在基准 02237fc 的隔离环境用模拟文本复测，共享日志发布函数旧版被调用 6 次；结果透传另经代码核对。"
+      },
+      "locked_digest": "a1c156692aaa23fb"
+    },
+    {
+      "id": "AH-20261117-04",
+      "status": "open",
+      "file": "aion-chat/routes/hearttree.py",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "title": "断线后重发同一条消息可能重复保存和生成",
+      "severity": "medium",
+      "line": 1073,
+      "trigger": "第一次请求已经写入，客户端没有收到最终确认，又重发同一条",
+      "impact": "同一原文可能在同一话题存多次，也会重复启动模型",
+      "fix_hint": "持久化请求标识，合并在途请求、重放已存回复；同一页面恢复原文与原上下文选项",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "test_hearttree.HeartTreeTests.test_send_retry_joins_running_reply_and_replays_saved_result",
+        "result": "以 02237fc 的隔离环境运行同一标识重试测试，旧版不识别请求标识，可再次发起生成。"
+      },
+      "locked_digest": "ccfa2ef4ba8d6563"
+    },
+    {
+      "id": "AH-20261117-05",
+      "status": "open",
+      "file": "aion-chat/routes/hearttree.py",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "title": "自主心树轮次硬上限、结束标记和摘要写入不符合约定",
+      "severity": "low",
+      "line": 1297,
+      "trigger": "内部调用传入大于上限的轮数，或正文普通句子出现心树结束字样；收尾产生非空摘要",
+      "impact": "轮数可能超上限或提前结束，摘要在一次访问中重复写入",
+      "fix_hint": "硬限制轮数，只认句末指定标记，收尾摘要只写一次",
+      "evidence": {
+        "verification": "static-only",
+        "cmd": "",
+        "result": "基准 02237fc 未限 max_rounds 上限，正则匹配无方括号正文，摘要更新块重复。"
+      },
+      "locked_digest": "342047dec6987546"
     }
   ],
   "_locked_snapshot": {
@@ -82,6 +142,36 @@
       "impact": "用户要重打，重试还可能带进本来不要的旧内容",
       "found_by": "Codex",
       "fix_hint": "明确拒绝时撤回临时气泡，保留草稿和一次性设置；未知结果不自动重发"
+    },
+    "AH-20261117-03": {
+      "title": "自主心树原文可能进入唤醒接口和共享模型日志",
+      "severity": "high",
+      "file": "aion-chat/routes/hearttree.py",
+      "line": 1252,
+      "trigger": "AI 自主进心树；模型调用经过公共日志封装，手动唤醒返回活动结果",
+      "impact": "本应留在树里的正文和摘要可能出现在浏览器响应或共享诊断记录",
+      "found_by": "Codex",
+      "fix_hint": "限制公共唤醒结果只含活动摘要，隔离共享日志与 CLI 会话，防止通用想法保存绕过显式出口"
+    },
+    "AH-20261117-04": {
+      "title": "断线后重发同一条消息可能重复保存和生成",
+      "severity": "medium",
+      "file": "aion-chat/routes/hearttree.py",
+      "line": 1073,
+      "trigger": "第一次请求已经写入，客户端没有收到最终确认，又重发同一条",
+      "impact": "同一原文可能在同一话题存多次，也会重复启动模型",
+      "found_by": "Codex",
+      "fix_hint": "持久化请求标识，合并在途请求、重放已存回复；同一页面恢复原文与原上下文选项"
+    },
+    "AH-20261117-05": {
+      "title": "自主心树轮次硬上限、结束标记和摘要写入不符合约定",
+      "severity": "low",
+      "file": "aion-chat/routes/hearttree.py",
+      "line": 1297,
+      "trigger": "内部调用传入大于上限的轮数，或正文普通句子出现心树结束字样；收尾产生非空摘要",
+      "impact": "轮数可能超上限或提前结束，摘要在一次访问中重复写入",
+      "found_by": "Codex",
+      "fix_hint": "硬限制轮数，只认句末指定标记，收尾摘要只写一次"
     }
   }
 }
