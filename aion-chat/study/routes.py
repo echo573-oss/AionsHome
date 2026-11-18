@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import config as study_config
-from . import store, threads
+from . import passage, store, threads
 from .coread_client import CoreadError, client
 
 log = logging.getLogger("study")
@@ -118,6 +118,62 @@ async def book_view(book_id: int):
     state["shelf"] = records[int(book_id)]
     state["people"] = _people()
     return JSONResponse(state, headers=NO_CACHE)
+
+
+
+@router.get("/api/study/books/{book_id}/context")
+async def context(book_id: int, focus: int = 0, start: int | None = None, count: int | None = None):
+    """A short passage around one paragraph, or an exact slice for incremental loading."""
+    if start is None or count is None:
+        probe = await _owner(f"/v1/books/{book_id}/slice?start=0&count=1")
+        total = int((probe or {}).get("total") or ((probe or {}).get("book") or {}).get("total_paragraphs") or 0)
+        start, count = passage.initial_window(focus, total)
+    else:
+        start = max(0, int(start))
+        count = max(1, min(int(count), passage.MAX_SLICE))
+    data = await _owner(f"/v1/books/{book_id}/slice?start={start}&count={count}")
+    book = (data or {}).get("book") or {}
+    total = int((data or {}).get("total") or book.get("total_paragraphs") or 0)
+    paras = (data or {}).get("paragraphs") or []
+    for row in paras:
+        _paragraphs[(int(book_id), int(row["idx"]))] = str(row.get("content") or "")
+    authorship = await asyncio.to_thread(store.authors, book_id)
+    comments = threads.normalize((data or {}).get("comments") or [], authorship, study_config.lumi_prefix())
+    built = threads.build(comments)
+    thread_of = {}
+    for t in built["threads"]:
+        thread_of.setdefault(t["paragraph_idx"], []).append(t["key"])
+    replies_of = {}
+    for card in (item for lst in built["cards"].values() for item in lst):
+        replies_of[card["id"]] = card["responses"]
+    out = []
+    for row in paras:
+        idx = int(row["idx"])
+        text = str(row.get("content") or "")
+        notes = [c for c in comments if c["paragraph_idx"] == idx and c["reply_to"] is None]
+        out.append({
+            "idx": idx,
+            "content": text,
+            "marks": passage.highlight_ranges(idx, text, comments),
+            "notes": [{
+                "id": n["id"], "speaker": n["speaker"], "content": n["content"],
+                "selected_text": n["selected_text"], "visibility": n["visibility"],
+                "created_at": n["created_at"], "responses": replies_of.get(n["id"], 0),
+            } for n in notes],
+            "threads": thread_of.get(idx, []),
+            "thread": (thread_of.get(idx) or [None])[0],
+        })
+    first = int(paras[0]["idx"]) if paras else start
+    last = int(paras[-1]["idx"]) if paras else start - 1
+    flags = passage.edges(first, last, total)
+    return JSONResponse({
+        "book": {"id": book.get("id", book_id), "title": book.get("title") or "", "total": total},
+        "focus": passage.clamp_focus(focus, total),
+        "start": first,
+        "last": last,
+        "paragraphs": out,
+        **flags,
+    }, headers=NO_CACHE)
 
 
 @router.post("/api/study/books/{book_id}/reply")

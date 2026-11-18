@@ -7,11 +7,14 @@
 
   const PERSONAL = ['user', 'aion', 'connor'];
   const POLL_MS = 5000;
+  const STEP = 5;
   const state = {
     people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [],
     tab: 'user', bookId: null, view: null, version: '', coreadUrl: '',
     drafts: {}, targets: {}, openComposer: null, focusKey: null, flash: null,
+    contextFocus: null, returnTo: {}, listScroll: 0,
   };
+  const ctx = { focus: null, start: 0, last: -1, total: 0, title: '', paragraphs: [], at_start: true, at_end: false, loading: false };
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const when = (t) => {
@@ -30,17 +33,99 @@
     return data;
   }
 
-  /* ── hash state ─────────────────────────────── */
+  /* ── hash / history ─────────────────────────── */
   function readHash() {
     const q = new URLSearchParams(location.hash.slice(1));
     if (q.get('tab')) state.tab = q.get('tab');
     if (q.get('book')) state.bookId = Number(q.get('book'));
     state.flash = q.get('thread') || null;
+    state.returnTo = {};
+    if (q.get('thread')) state.returnTo.thread = q.get('thread');
+    if (q.get('card')) state.returnTo.card = q.get('card');
+    state.contextFocus = q.get('p') != null && q.get('p') !== '' ? Number(q.get('p')) : null;
   }
-  function writeHash() {
+  function listHash() {
     const q = new URLSearchParams({ tab: state.tab });
     if (state.bookId) q.set('book', state.bookId);
-    history.replaceState(null, '', '#' + q.toString());
+    if (state.returnTo.thread) q.set('thread', state.returnTo.thread);
+    if (state.returnTo.card) q.set('card', state.returnTo.card);
+    return '#' + q.toString();
+  }
+  function contextHash(focus) {
+    const q = new URLSearchParams({ tab: state.tab, p: String(focus) });
+    if (state.bookId) q.set('book', state.bookId);
+    if (state.returnTo.thread) q.set('thread', state.returnTo.thread);
+    if (state.returnTo.card) q.set('card', state.returnTo.card);
+    return '#' + q.toString();
+  }
+  function writeListHash() {
+    history.replaceState({ study: 'list', scroll: state.listScroll, returnTo: state.returnTo }, '', listHash());
+  }
+
+  function inContext() { return !$('context').hidden; }
+
+  function showBrowse() {
+    $('context').hidden = true;
+    $('browse').hidden = false;
+  }
+  function showContextShell() {
+    $('browse').hidden = true;
+    $('context').hidden = false;
+  }
+
+  function restorePlace() {
+    const thread = state.returnTo.thread || state.flash;
+    const card = state.returnTo.card;
+    let el = null;
+    if (state.tab === 'discuss' && thread) el = document.getElementById('t-' + thread);
+    if (!el && card) el = document.querySelector('#list [data-id="' + card + '"]');
+    if (el) {
+      el.scrollIntoView({ block: 'start', behavior: 'auto' });
+      el.classList.add('flash');
+      setTimeout(() => el.classList.remove('flash'), 1600);
+    } else if (state.listScroll) {
+      window.scrollTo(0, state.listScroll);
+    }
+    state.flash = null;
+  }
+
+  async function syncFromLocation() {
+    const wasContext = inContext();
+    const prevFocus = ctx.focus;
+    readHash();
+    renderShelf();
+    if (state.contextFocus != null && state.bookId) {
+      showContextShell();
+      if (!wasContext || prevFocus !== state.contextFocus || !ctx.paragraphs.length) {
+        await loadContext(state.contextFocus);
+      }
+      return;
+    }
+    showBrowse();
+    render();
+    restorePlace();
+  }
+
+  function openContext(idx, from) {
+    state.returnTo = from || {};
+    state.listScroll = window.scrollY;
+    writeListHash();
+    state.contextFocus = idx;
+    history.pushState({ study: 'context', focus: idx }, '', contextHash(idx));
+    showContextShell();
+    loadContext(idx).catch((e) => { status(e.message); showBrowse(); });
+  }
+
+  function closeContext() {
+    if (history.state && history.state.study === 'context') {
+      history.back();
+      return;
+    }
+    state.contextFocus = null;
+    writeListHash();
+    showBrowse();
+    render();
+    restorePlace();
   }
 
   /* ── shelf ──────────────────────────────────── */
@@ -91,11 +176,14 @@
     if (m.status === 'error') return `<span class="mark" title="${esc(m.detail || '')}">${n} 没接上</span>`;
     return '';
   }
-  function quoteHtml(c, idx) {
+  function quoteHtml(c, idx, from) {
     const quote = c.selected_text || c.quote || '';
-    if (quote) return `<p class="quote" data-open="1">「${esc(quote)}」</p>`;
+    const attrs = `class="quote${quote ? '' : ' excerpt'}" data-open="${idx}" title="看上下文"`
+      + (from && from.thread ? ` data-from-thread="${esc(from.thread)}"` : '')
+      + (from && from.card ? ` data-from-card="${esc(from.card)}"` : '');
+    if (quote) return `<p ${attrs}>「${esc(quote)}」</p>`;
     const ex = (state.view.excerpts || {})[idx];
-    return ex ? `<p class="quote excerpt" data-open="1">${esc(ex)}${ex.length >= 240 ? '…' : ''}</p>` : '';
+    return ex ? `<p ${attrs}>${esc(ex)}${ex.length >= 240 ? '…' : ''}</p>` : '';
   }
   function whoHtml(c, extra) {
     return `<div class="who"><span class="dot ${c.speaker}"></span><b>${esc(state.names[c.speaker] || c.speaker)}</b><span>${when(c.created_at)}</span>${extra || ''}</div>`;
@@ -120,9 +208,11 @@
     else if (c.thread) foot += `<button type="button" data-thread="${c.thread}">同段有讨论 ›</button>`;
     else foot += `<button type="button" data-compose="${key}" data-target="${c.id}">回复</button>`;
     const marks = marksFor(c.id).map(markHtml).join('');
+    const from = { card: String(c.id) };
+    if (c.thread) from.thread = c.thread;
     return `<article class="card" data-id="${c.id}">
       ${whoHtml(c, privTag(c))}
-      ${quoteHtml(c, c.paragraph_idx)}
+      ${quoteHtml(c, c.paragraph_idx, from)}
       <p class="text">${esc(c.content)}</p>
       ${marks ? `<div class="marks">${marks}</div>` : ''}
       <div class="foot">${foot}</div>
@@ -145,7 +235,7 @@
       </div>`;
     }).join('');
     return `<article class="card thread" id="t-${t.key}" data-thread-key="${t.key}">
-      ${quoteHtml(t, t.paragraph_idx)}
+      ${quoteHtml(t, t.paragraph_idx, { thread: t.key })}
       ${msgs}
       ${composerHtml(key, target)}
     </article>`;
@@ -183,7 +273,7 @@
         : `<div class="empty">${esc(state.names[state.tab])} 还没在这本书里写批注。</div>`;
     }
     restoreFocus();
-    if (state.flash && state.tab === 'discuss') {
+    if (state.flash && state.tab === 'discuss' && !inContext()) {
       const el = document.getElementById('t-' + state.flash);
       if (el) { el.scrollIntoView({ block: 'start', behavior: 'smooth' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1600); }
       state.flash = null;
@@ -196,6 +286,135 @@
     if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
   }
 
+  /* ── context view ───────────────────────────── */
+  function markedText(text, marks) {
+    if (!marks || !marks.length) return esc(text);
+    const cuts = marks
+      .map((m) => ({ start: Math.max(0, m.start), end: Math.min(text.length, m.end), speaker: m.speaker }))
+      .filter((m) => m.end > m.start)
+      .sort((a, b) => a.start - b.start || b.end - a.end);
+    let out = '', i = 0;
+    for (const m of cuts) {
+      if (m.start < i) continue;
+      out += esc(text.slice(i, m.start));
+      out += `<mark class="hl ${esc(m.speaker || '')}">${esc(text.slice(m.start, m.end))}</mark>`;
+      i = m.end;
+    }
+    return out + esc(text.slice(i));
+  }
+
+  function renderContext() {
+    const bookLabel = ctx.title ? `《${ctx.title}》` : '';
+    const pos = ctx.total ? `${ctx.start + 1}–${ctx.last + 1} / ${ctx.total} 段` : '';
+    $('ctxTitle').textContent = [bookLabel, pos].filter(Boolean).join(' · ');
+    const before = $('ctxBefore');
+    const after = $('ctxAfter');
+    before.disabled = ctx.at_start || ctx.loading;
+    after.disabled = ctx.at_end || ctx.loading;
+    before.textContent = ctx.at_start ? '已经到开头了' : '再往前';
+    after.textContent = ctx.at_end ? '已经到结尾了' : '再往后';
+    $('ctxParas').innerHTML = ctx.paragraphs.map((p) => {
+      const notes = (p.notes || []).map((n) => {
+        const q = n.selected_text ? `<p class="q">「${esc(n.selected_text)}」</p>` : '';
+        const more = n.responses ? `<span class="tag">${n.responses} 条回应</span>` : '';
+        return `<div class="ctx-note">${whoHtml(n, (n.visibility !== 'shared' ? privTag(n) : '') + more)}${q}<p class="text">${esc(n.content)}</p></div>`;
+      }).join('');
+      const go = p.thread ? `<div class="ctx-actions"><button type="button" class="linkish" data-goto-thread="${esc(p.thread)}">去讨论 ›</button></div>` : '';
+      return `<article class="ctx-para${p.idx === ctx.focus ? ' is-focus' : ''}" data-idx="${p.idx}" id="ctx-p-${p.idx}">
+        <div class="ctx-idx">第 ${p.idx + 1} 段</div>
+        <div class="text">${markedText(p.content, p.marks)}</div>
+        ${notes ? `<div class="ctx-notes">${notes}</div>` : ''}
+        ${p.idx === ctx.focus ? go : ''}
+      </article>`;
+    }).join('') || '<div class="empty">这一段暂时读不到。</div>';
+  }
+
+  function scrollToFocus() {
+    const el = document.getElementById('ctx-p-' + ctx.focus);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'auto' });
+  }
+
+  function applySlice(data, mode) {
+    ctx.title = (data.book || {}).title || '';
+    ctx.total = (data.book || {}).total || 0;
+    ctx.focus = data.focus;
+    if (mode === 'before') {
+      const seen = new Set(ctx.paragraphs.map((p) => p.idx));
+      ctx.paragraphs = data.paragraphs.filter((p) => !seen.has(p.idx)).concat(ctx.paragraphs);
+      ctx.start = data.start;
+      ctx.at_start = data.at_start;
+    } else if (mode === 'after') {
+      const seen = new Set(ctx.paragraphs.map((p) => p.idx));
+      ctx.paragraphs = ctx.paragraphs.concat(data.paragraphs.filter((p) => !seen.has(p.idx)));
+      ctx.last = data.last;
+      ctx.at_end = data.at_end;
+    } else {
+      ctx.paragraphs = data.paragraphs;
+      ctx.start = data.start;
+      ctx.last = data.last;
+      ctx.at_start = data.at_start;
+      ctx.at_end = data.at_end;
+    }
+  }
+
+  async function loadContext(focus) {
+    ctx.loading = true;
+    ctx.focus = focus;
+    renderContext();
+    try {
+      const data = await api(`/api/study/books/${state.bookId}/context?focus=${focus}`);
+      applySlice(data, 'reset');
+      renderContext();
+      scrollToFocus();
+    } finally {
+      ctx.loading = false;
+      renderContext();
+    }
+  }
+
+  async function extendContext(direction) {
+    if (ctx.loading) return;
+    if (direction === 'before' && ctx.at_start) return;
+    if (direction === 'after' && ctx.at_end) return;
+    const start = direction === 'before' ? Math.max(0, ctx.start - STEP) : ctx.last + 1;
+    const count = direction === 'before' ? ctx.start - start : STEP;
+    if (count <= 0) return;
+    ctx.loading = true;
+    renderContext();
+    const anchor = direction === 'before' ? $('ctxParas').firstElementChild : null;
+    const top = anchor ? anchor.getBoundingClientRect().top : 0;
+    try {
+      const data = await api(`/api/study/books/${state.bookId}/context?focus=${ctx.focus}&start=${start}&count=${count}`);
+      if (!data.paragraphs || !data.paragraphs.length) {
+        if (direction === 'before') ctx.at_start = true;
+        else ctx.at_end = true;
+      } else {
+        applySlice(data, direction);
+      }
+      renderContext();
+      if (anchor && direction === 'before') {
+        window.scrollBy(0, anchor.getBoundingClientRect().top - top);
+      }
+    } catch (e) {
+      status(e.message);
+    } finally {
+      ctx.loading = false;
+      renderContext();
+    }
+  }
+
+  function goToThread(key) {
+    state.returnTo = { thread: key };
+    state.tab = 'discuss';
+    state.flash = key;
+    state.contextFocus = null;
+    ctx.paragraphs = [];
+    writeListHash();
+    showBrowse();
+    render();
+    restorePlace();
+  }
+
   /* ── data ───────────────────────────────────── */
   async function loadShelf() {
     const data = await api('/api/study/shelf');
@@ -205,7 +424,7 @@
     renderShelf();
   }
   async function loadBook(force) {
-    if (!state.bookId) { state.view = null; render(); return; }
+    if (!state.bookId) { state.view = null; if (!inContext()) render(); return; }
     const data = await api(`/api/study/books/${state.bookId}`);
     const book = state.books.find((b) => b.id === state.bookId);
     if (book && data.shelf) { book.owner = data.shelf.owner; book.members = data.shelf.members; }
@@ -213,7 +432,7 @@
     state.version = data.version;
     state.view = data;
     renderShelf();
-    render();
+    if (!inContext()) render();
   }
 
   async function send(key, targetId) {
@@ -250,10 +469,17 @@
   document.addEventListener('focusin', (e) => { if (e.target.dataset && e.target.dataset.draft) state.focusKey = e.target.dataset.draft; });
   document.addEventListener('focusout', (e) => { if (e.target.dataset && e.target.dataset.draft) setTimeout(() => { if (!document.activeElement || !document.activeElement.dataset.draft) state.focusKey = null; }, 0); });
   document.addEventListener('click', async (e) => {
-    const t = e.target.closest('button, [data-open]');
+    const t = e.target.closest('button, [data-open], [data-goto-thread]');
     if (!t) return;
-    if (t.dataset.tab) { state.tab = t.dataset.tab; state.openComposer = null; renderShelf(); writeHash(); await loadBook(true).catch((x) => status(x.message)); return; }
-    if (t.dataset.thread) { state.tab = 'discuss'; state.flash = t.dataset.thread; writeHash(); renderShelf(); render(); return; }
+    if (t.id === 'ctxBack') { closeContext(); return; }
+    if (t.id === 'ctxBefore') { extendContext('before'); return; }
+    if (t.id === 'ctxAfter') { extendContext('after'); return; }
+    if (t.dataset.gotoThread) { goToThread(t.dataset.gotoThread); return; }
+    if (t.dataset.tab) {
+      state.tab = t.dataset.tab; state.openComposer = null; state.returnTo = {};
+      renderShelf(); writeListHash(); await loadBook(true).catch((x) => status(x.message)); return;
+    }
+    if (t.dataset.thread) { state.tab = 'discuss'; state.flash = t.dataset.thread; state.returnTo = { thread: t.dataset.thread }; writeListHash(); renderShelf(); render(); restorePlace(); return; }
     if (t.dataset.compose) { state.openComposer = state.openComposer === t.dataset.compose ? null : t.dataset.compose; state.focusKey = t.dataset.compose; render(); return; }
     if (t.dataset.pick) { state.targets[t.dataset.pick] = Number(t.dataset.target); state.focusKey = t.dataset.pick; render(); return; }
     if (t.dataset.send) { send(t.dataset.send, t.dataset.target); return; }
@@ -264,14 +490,20 @@
       catch (x) { status(x.message); }
       return;
     }
-    if (t.dataset.open && state.coreadUrl) window.open(state.coreadUrl, '_blank', 'noopener');
+    if (t.dataset.open != null && t.dataset.open !== '') {
+      const from = {};
+      if (t.dataset.fromThread) from.thread = t.dataset.fromThread;
+      if (t.dataset.fromCard) from.card = t.dataset.fromCard;
+      openContext(Number(t.dataset.open), from);
+    }
   });
   $('bookSelect').addEventListener('change', async (e) => {
-    state.bookId = Number(e.target.value) || null; state.version = ''; writeHash(); renderShelf();
+    state.bookId = Number(e.target.value) || null; state.version = ''; state.returnTo = {};
+    writeListHash(); renderShelf();
     await loadBook(true).catch((x) => status(x.message));
   });
   $('inviteBtn').addEventListener('click', () => { const p = $('invitePanel'); renderInvite(); p.hidden = !p.hidden; });
-  window.addEventListener('hashchange', () => { readHash(); renderShelf(); render(); });
+  window.addEventListener('popstate', () => { syncFromLocation().catch((e) => status(e.message)); });
 
   fetch('/api/coread-door', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((d) => {
     if (!d || !d.url) return;
@@ -287,7 +519,13 @@
       if (!state.bookId && state.books.length) state.bookId = (shelfBooks()[0] || {}).id || null;
       renderShelf();
       await loadBook(true);
-      writeHash();
+      if (state.contextFocus != null && state.bookId) {
+        showContextShell();
+        await loadContext(state.contextFocus);
+      } else {
+        writeListHash();
+        restorePlace();
+      }
     } catch (e) { status(e.message || '书房暂时连不上共读室'); render(); }
     setInterval(() => { if (!document.hidden) loadBook(false).catch(() => {}); }, POLL_MS);
   })();

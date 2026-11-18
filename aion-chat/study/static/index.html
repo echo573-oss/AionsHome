@@ -14,22 +14,34 @@
     <a class="read-btn" id="goRead" href="#" target="_blank" rel="noopener" aria-disabled="true">去读书 ↗</a>
   </nav>
   <main class="room">
-    <header class="room-head">
-      <h1>书房</h1>
-      <p class="lead">书在共读室里读，批注和对话在这里慢慢翻。</p>
-    </header>
-    <section class="shelf-bar">
-      <label class="book-pick">
-        <span class="sr">选择书</span>
-        <select id="bookSelect"></select>
-      </label>
-      <button class="ghost" id="inviteBtn" type="button">邀请共读</button>
+    <div id="browse">
+      <header class="room-head">
+        <h1>书房</h1>
+        <p class="lead">书在共读室里读，批注和对话在这里慢慢翻。</p>
+      </header>
+      <section class="shelf-bar">
+        <label class="book-pick">
+          <span class="sr">选择书</span>
+          <select id="bookSelect"></select>
+        </label>
+        <button class="ghost" id="inviteBtn" type="button">邀请共读</button>
+      </section>
+      <p class="shelf-note" id="shelfNote"></p>
+      <div class="invite" id="invitePanel" hidden></div>
+      <nav class="tabs" id="tabs" role="tablist"></nav>
+      <section id="list" class="list" aria-live="polite"></section>
+      <p class="status" id="status" hidden></p>
+    </div>
+    <section id="context" class="context" hidden>
+      <header class="ctx-head">
+        <button class="quiet" type="button" id="ctxBack">‹ 返回</button>
+        <span class="ctx-label">看上下文</span>
+        <span class="ctx-title" id="ctxTitle"></span>
+      </header>
+      <button class="ghost ctx-more" type="button" id="ctxBefore">再往前</button>
+      <div id="ctxParas" class="ctx-paras"></div>
+      <button class="ghost ctx-more" type="button" id="ctxAfter">再往后</button>
     </section>
-    <p class="shelf-note" id="shelfNote"></p>
-    <div class="invite" id="invitePanel" hidden></div>
-    <nav class="tabs" id="tabs" role="tablist"></nav>
-    <section id="list" class="list" aria-live="polite"></section>
-    <p class="status" id="status" hidden></p>
   </main>
   <script src="/study-assets/study.js"></script>
 </body>
