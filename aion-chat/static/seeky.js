@@ -4,6 +4,7 @@
    - 带走与否由本人决定：一律另存成新的一篇，不覆盖原来的笔记。 */
 
 const $ = (id) => document.getElementById(id);
+const HEART_TREE_FONT_KEY = 'aion_hearttree_font_size';
 
 let config = null;
 let threads = [];
@@ -67,6 +68,27 @@ function autoSizeInput() {
   const input = $('messageInput');
   input.style.height = 'auto';
   input.style.height = `${Math.min(input.scrollHeight, window.innerHeight * 0.4)}px`;
+}
+
+function setHeartTreeFontSize(raw, remember = false) {
+  const n = Number(raw);
+  const size = raw == null || raw === '' || !Number.isFinite(n) ? 15 : Math.min(24, Math.max(12, Math.round(n)));
+  const scroll = $('chatScroll');
+  const atBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 40;
+  document.documentElement.style.setProperty('--hearttree-font-size', `${size}px`);
+  $('heartTreeFontSize').value = String(size);
+  $('heartTreeFontSizeValue').textContent = `${size} px`;
+  autoSizeInput();
+  if (atBottom) scrollToBottom();
+  if (remember) {
+    try { localStorage.setItem(HEART_TREE_FONT_KEY, String(size)); } catch (_) {}
+  }
+}
+
+function initHeartTreeFontSize() {
+  let saved = null;
+  try { saved = localStorage.getItem(HEART_TREE_FONT_KEY); } catch (_) {}
+  setHeartTreeFontSize(saved);
 }
 
 // ── 载入 ────────────────────────────────────────────────
@@ -339,7 +361,7 @@ async function loadThreadMessages() {
 }
 
 function messageName(role) {
-  if (role === 'user') return '你';
+  if (role === 'user') return '知';
   if (role === 'source') return '带进来的';
   return (config && config.name) || '心树';
 }
@@ -674,6 +696,7 @@ function bindEvents() {
   $('drawerBackdrop').addEventListener('click', closeDrawers);
   $('homeBtn').addEventListener('click', returnToHome);
   $('saveConfigBtn').addEventListener('click', () => saveConfig());
+  $('heartTreeFontSize').addEventListener('input', (event) => setHeartTreeFontSize(event.target.value, true));
   $('composer').addEventListener('submit', sendMessage);
   $('messageInput').addEventListener('input', autoSizeInput);
   $('messageInput').addEventListener('keydown', (event) => {
@@ -722,7 +745,7 @@ function bindEvents() {
 }
 
 bindEvents();
-autoSizeInput();
+initHeartTreeFontSize();
 loadBootstrap()
   .then(() => {
     pollTimer = setInterval(pollMessages, 12000);

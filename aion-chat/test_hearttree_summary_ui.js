@@ -10,7 +10,10 @@ const readPage = (file) => fs.readFileSync(path.join(__dirname, file), 'utf8');
 function setup() {
   const elements = new Map();
   const requests = [];
+  const preferences = new Map();
+  const styles = new Map();
   const document = {
+    documentElement: { style: { setProperty: (key, value) => styles.set(key, value) } },
     getElementById(id) {
       if (!elements.has(id)) {
         elements.set(id, {
@@ -24,6 +27,7 @@ function setup() {
   };
   const ctx = vm.createContext({
     document, window: { innerHeight: 800 }, TextDecoder,
+    localStorage: { getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value) },
     setTimeout() {}, clearTimeout() {},
     fetch: async (_url, opts) => {
       requests.push(JSON.parse(opts.body));
@@ -42,7 +46,7 @@ function setup() {
     previous = { id: 'old-tree', title: '旧话题' };
     renderThread();
   `);
-  return { run, requests, element: document.getElementById };
+  return { run, requests, preferences, styles, element: document.getElementById };
 }
 
 test('摘要可以收起和重开，刷新不抢回聊天空间', async () => {
@@ -109,4 +113,19 @@ test('嵌在小家里时通过外层导航返回主页', () => {
     returnToHome({ button: 0, currentTarget: { getAttribute: () => '/' }, preventDefault() {} });
     target;
   `), '/');
+});
+
+test('知的气泡显示名字，心树字号即时应用并能从本机设置恢复', () => {
+  const { run, requests, preferences, styles, element } = setup();
+  assert.equal(run("messageName('user')"), '知');
+  run('initHeartTreeFontSize()');
+  assert.equal(styles.get('--hearttree-font-size'), '15px');
+  run("setHeartTreeFontSize('22', true)");
+  assert.equal(element('heartTreeFontSizeValue').textContent, '22 px');
+  assert.equal(preferences.get('aion_hearttree_font_size'), '22');
+  run('setHeartTreeFontSize(null); initHeartTreeFontSize()');
+  assert.equal(styles.get('--hearttree-font-size'), '22px');
+  run("setHeartTreeFontSize('99')");
+  assert.equal(styles.get('--hearttree-font-size'), '24px');
+  assert.deepEqual(requests, []);
 });

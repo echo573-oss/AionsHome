@@ -11,6 +11,7 @@
   --chip-hover: #e7d1c8;
   --user-paper: #d6aba7;
   --icon-size: 42px;
+  --hearttree-font-size: 15px;
   --message-gutter: clamp(14px, 2.4vw, 28px);
   --scroll-thumb: rgb(68 43 39 / 21%);
   --scroll-hover: rgb(68 43 39 / 38%);
@@ -259,7 +260,7 @@ body[data-theme="dark"] .icon-btn {
 
 .summary-text {
   margin: 6px 0 8px;
-  font-size: 14px;
+  font-size: calc(var(--hearttree-font-size) - 1px);
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
@@ -315,7 +316,7 @@ body[data-theme="dark"] .icon-btn {
   background: var(--panel-strong);
   border: 1px solid var(--line);
   line-height: 1.65;
-  font-size: 15px;
+  font-size: var(--hearttree-font-size);
   white-space: pre-wrap;
   word-break: break-word;
   cursor: pointer;
@@ -325,13 +326,13 @@ body[data-theme="dark"] .icon-btn {
   align-self: flex-end;
   max-width: 85%;
   background: var(--user-paper);
-  background: color-mix(in srgb, var(--user-paper) 50%, transparent);
+  background: color-mix(in srgb, var(--user-paper) 55%, transparent);
   border-end-end-radius: 5px;
 }
 
 .chat-row.tree {
   align-self: flex-start;
-  background: color-mix(in srgb, var(--panel-strong) 50%, transparent);
+  background: color-mix(in srgb, var(--panel-strong) 55%, transparent);
   border-end-start-radius: 5px;
 }
 
@@ -417,7 +418,7 @@ body[data-theme="dark"] .icon-btn {
   resize: none;
   background: var(--control-field);
   color: var(--ink);
-  font-size: 15px;
+  font-size: var(--hearttree-font-size);
   line-height: 1.4;
   max-height: 120px;
   padding: 10px 16px;
@@ -606,6 +607,21 @@ body[data-theme="dark"] .field textarea {
 
 .compact-field input {
   max-width: 120px;
+}
+
+.font-size-field > span {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.font-size-field output { color: var(--accent); font-variant-numeric: tabular-nums; }
+
+.font-size-field input[type="range"] {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--primary);
 }
 
 .save-btn {

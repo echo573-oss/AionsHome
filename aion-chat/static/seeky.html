@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#f4e9df">
-<link rel="stylesheet" href="/static/seeky.css?v=20261118-group-layout">
+<link rel="stylesheet" href="/static/seeky.css?v=20261118-font">
 </head>
 <body data-theme="light">
   <div class="seeky-app">
@@ -101,6 +101,12 @@
         <button class="icon-btn small" id="closeSettingsBtn" title="关闭">×</button>
       </div>
 
+      <label class="field font-size-field">
+        <span>聊天字号 <output id="heartTreeFontSizeValue" for="heartTreeFontSize">15 px</output></span>
+        <input id="heartTreeFontSize" type="range" min="12" max="24" step="1" value="15">
+        <small class="field-hint">即时生效，只调整这台设备上的心树。</small>
+      </label>
+
       <label class="field">
         <span>名字</span>
         <input id="nameInput" type="text" maxlength="24" autocomplete="off">
@@ -176,6 +182,6 @@
 
   <div class="toast" id="toast"></div>
   <script src="/static/theme.js?v=theme-20260606"></script>
-  <script src="/static/seeky.js?v=20261118-compact"></script>
+  <script src="/static/seeky.js?v=20261118-font"></script>
 </body>
 </html>
