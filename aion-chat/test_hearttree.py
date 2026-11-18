@@ -4,6 +4,7 @@
 AI 自己挑房间素材并自己写"要注入的内容"。
 """
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ import autonomy
 import post_sentinel
 import rooms
 import system_logs
+from fastapi import HTTPException
 from database import get_db, init_db
 from recent_thoughts import ensure_recent_thoughts_table
 from routes import hearttree as ht
@@ -32,6 +34,40 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
 
     async def _new_tree(self, owner: str, title: str = "测试") -> dict:
         return await ht.ensure_thread(owner, title)
+
+    async def test_send_retry_joins_running_reply_and_replays_saved_result(self):
+        tree = await ht.create_thread("user", "重试测试")
+        request = ht.HeartTreeSendRequest(
+            thread_id=tree["id"], content="只存一次", request_id=uuid.uuid4(),
+            include_history=False, include_summary=False,
+        )
+        started, finish = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def fake_stream(prompt, model, usage):
+            calls.append(prompt)
+            started.set()
+            await finish.wait()
+            yield "同一个回复"
+        with patch.object(ht, "stream_ai", fake_stream):
+            first = await ht.send_endpoint(request)
+            await asyncio.wait_for(started.wait(), 5)
+            second = await ht.send_endpoint(request)
+            finish.set()
+            # 首次连接不消费响应，模拟客户端没收到确认。
+            self.assertIsNotNone(first.body_iterator)
+            joined = [piece async for piece in second.body_iterator]
+            replay = [piece async for piece in (await ht.send_endpoint(request)).body_iterator]
+            with self.assertRaises(HTTPException) as err:
+                await ht.send_endpoint(request.model_copy(update={"content": "内容不一致"}))
+            self.assertEqual(err.exception.status_code, 409)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            [json.loads(piece.removeprefix("data: ")) for piece in joined],
+            [json.loads(piece.removeprefix("data: ")) for piece in replay],
+        )
+        self.assertIn("同一个回复", replay[0])
+        rows = await ht.thread_messages("user", tree["id"])
+        self.assertEqual([(r["role"], r["content"]) for r in rows], [("user", "只存一次"), ("assistant", "同一个回复")])
 
     async def test_private_visit_stays_out_of_api_events_logs_and_memories(self):
         secret = "PRIVATE_HEARTTREE_TEST_" + uuid.uuid4().hex

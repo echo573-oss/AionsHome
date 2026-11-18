@@ -29,6 +29,7 @@ from database import get_db
 from system_logs import private_model_call
 
 router = APIRouter(prefix="/api/hearttree", tags=["hearttree"])
+_send_tasks: dict[str, asyncio.Task] = {}
 
 OWNERS = ("user", "aion", "connor")
 OWNER_LABELS = {"user": "知", "aion": "岚", "connor": "Lumi"}
@@ -122,6 +123,7 @@ class HeartTreeSendRequest(BaseModel):
     content: str
     include_summary: bool = True
     include_history: bool = True
+    request_id: uuid.UUID | None = None
 
 
 class HeartTreeExtractRequest(BaseModel):
@@ -568,15 +570,15 @@ async def save_message(
     }
 
 
-async def thread_messages(owner_id: str, thread_id: str, limit: int = 300) -> list[dict]:
+async def thread_messages(owner_id: str, thread_id: str, limit: int = 300, *, through: float | None = None) -> list[dict]:
     await _ensure_schema()
     owner = _owner(owner_id)
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         rows = await (await db.execute(
             "SELECT id, owner_id, thread_id, role, content, meta, created_at FROM hearttree_messages "
-            "WHERE owner_id=? AND thread_id=? ORDER BY created_at ASC",
-            (owner, thread_id),
+            "WHERE owner_id=? AND thread_id=? AND (? IS NULL OR created_at<=?) ORDER BY created_at ASC",
+            (owner, thread_id, through, through),
         )).fetchall()
     items = []
     for row in rows[-max(1, limit):]:
@@ -596,6 +598,7 @@ async def build_prompt(
     include_summary: bool = True,
     include_history: bool = True,
     limit: int | None = None,
+    current_message: dict | None = None,
 ) -> list[dict]:
     """只拼这一位、这一棵树的上下文，绝不串到别人。
 
@@ -606,7 +609,10 @@ async def build_prompt(
     owner = _owner(owner_id)
     config = await get_config(owner)
     thread = await get_thread(owner, thread_id)
-    messages = await thread_messages(owner, thread_id, limit or config["context_limit"]) if include_history else []
+    messages = await thread_messages(
+        owner, thread_id, limit or config["context_limit"],
+        through=current_message["created_at"] if current_message else None,
+    ) if include_history else []
     prompt: list[dict] = [{
         "role": "user",
         "content": (
@@ -625,6 +631,8 @@ async def build_prompt(
             ),
         })
     for item in messages:
+        if current_message and item["id"] == current_message["id"]:
+            continue
         role = item["role"]
         content = item["content"]
         meta = item.get("meta") or {}
@@ -644,6 +652,8 @@ async def build_prompt(
             prompt.append({"role": "user", "content": f"[{OWNER_LABELS[role]}] {content}"})
         else:
             prompt.append({"role": "user", "content": content})
+    if current_message:
+        prompt.append({"role": "user", "content": current_message["content"]})
     return prompt
 
 
@@ -1070,6 +1080,43 @@ async def list_messages_endpoint(thread_id: str = "", limit: int = Query(300, ge
     return {"messages": await thread_messages(owner, thread_id, limit)}
 
 
+async def _save_user_send_once(owner: str, thread_id: str, body: HeartTreeSendRequest, content: str) -> dict:
+    if not body.request_id:
+        return await save_message(owner, thread_id, "user", content)
+    mid = f"htree_send_{owner}_{body.request_id.hex}"
+    flags = json.dumps({"include_summary": body.include_summary, "include_history": body.include_history})
+    now = time.time()
+    async with get_db() as db:
+        insert = await db.execute(
+            "INSERT INTO hearttree_messages (id, owner_id, thread_id, role, content, meta, created_at) "
+            "VALUES (?, ?, ?, 'user', ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            (mid, owner, thread_id, content, flags, now),
+        )
+        row = await (await db.execute(
+            "SELECT thread_id, content, meta, created_at FROM hearttree_messages WHERE id=? AND owner_id=? AND role='user'",
+            (mid, owner),
+        )).fetchone()
+        if not row or row[:3] != (thread_id, content, flags):
+            raise HTTPException(409, "这次重试与原消息不一致")
+        if insert.rowcount == 1:
+            await db.execute(
+                "UPDATE hearttree_threads SET updated_at=? WHERE id=? AND owner_id=?", (now, thread_id, owner)
+            )
+        await db.commit()
+    return {"id": mid, "content": content, "created_at": row[3]}
+
+
+async def _read_saved_reply(owner: str, thread_id: str, message_id: str) -> dict | None:
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        row = await (await db.execute(
+            "SELECT id, owner_id, thread_id, role, content, created_at FROM hearttree_messages "
+            "WHERE id=? AND owner_id=? AND thread_id=? AND role='assistant'",
+            (message_id, owner, thread_id),
+        )).fetchone()
+    return {**dict(row), "meta": {}} if row else None
+
+
 @router.post("/send")
 async def send_endpoint(body: HeartTreeSendRequest):
     """在知的心树里说一句话，心树回应。"""
@@ -1079,26 +1126,30 @@ async def send_endpoint(body: HeartTreeSendRequest):
         raise HTTPException(400, "消息不能为空")
     await _ensure_schema()
     thread = await get_thread(owner, body.thread_id) if body.thread_id else None
+    if body.request_id and not thread:
+        raise HTTPException(422, "话题已不可用，请重新打开心树")
     if not thread:
         thread = await ensure_thread(owner)
-    await save_message(owner, thread["id"], "user", content)
-    prompt = await build_prompt(
-        owner,
-        thread["id"],
-        include_summary=body.include_summary,
-        include_history=body.include_history,
-    )
-    if not body.include_history:
-        # 只丢掉之前的对话，不能丢掉刚发的这一句。
-        prompt.append({"role": "user", "content": content})
-    config = await get_config(owner)
+    thread_id = thread["id"]
+    user_message = await _save_user_send_once(owner, thread_id, body, content)
+    assistant_id = f"{user_message['id']}_reply" if body.request_id else _msg_id(owner, "assistant")
     queue: asyncio.Queue = asyncio.Queue()
 
     async def _bg_generate():
-        assistant_id = _msg_id(owner, "assistant")
-        full_text = ""
-        usage_meta: dict = {"reasoning_effort": config.get("effort") or DEFAULT_EFFORT}
         try:
+            if body.request_id:
+                saved = await _read_saved_reply(owner, thread_id, assistant_id)
+                if saved:
+                    event = {"type": "assistant_done", "message": saved}
+                    await queue.put(event)
+                    return event
+            prompt = await build_prompt(
+                owner, thread_id, include_summary=body.include_summary, include_history=body.include_history,
+                current_message=user_message,
+            )
+            config = await get_config(owner)
+            full_text = ""
+            usage_meta: dict = {"reasoning_effort": config.get("effort") or DEFAULT_EFFORT}
             await queue.put({"type": "assistant_start", "id": assistant_id})
             with private_model_call():
                 async for chunk in stream_ai(prompt, config["model"], usage_meta):
@@ -1113,14 +1164,30 @@ async def send_endpoint(body: HeartTreeSendRequest):
             if not clean_text:
                 clean_text = "心树静了一会儿，没有说话。"
                 await queue.put({"type": "chunk", "content": clean_text})
-            message = await save_message(owner, thread["id"], "assistant", clean_text, message_id=assistant_id)
-            await queue.put({"type": "assistant_done", "message": message})
+            message = await save_message(owner, thread_id, "assistant", clean_text, message_id=assistant_id)
+            event = {"type": "assistant_done", "message": message}
+            await queue.put(event)
+            return event
         except Exception:
-            await queue.put({"type": "error", "content": "消息已保存，但暂时没有收到心树的回复"})
+            event = {"type": "error", "content": "消息已保存，但暂时没有收到心树的回复，可以重试同一条"}
+            await queue.put(event)
+            return event
         finally:
             await queue.put({"type": "done"})
 
-    asyncio.create_task(_bg_generate())
+    existing_task = _send_tasks.get(assistant_id)
+    if existing_task:
+        async def joined():
+            event = await asyncio.shield(existing_task)
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        return StreamingResponse(joined(), media_type="text/event-stream")
+
+    task = asyncio.create_task(_bg_generate())
+    _send_tasks[assistant_id] = task
+    def release_task(done):
+        if _send_tasks.get(assistant_id) is done:
+            _send_tasks.pop(assistant_id, None)
+    task.add_done_callback(release_task)
 
     async def generate():
         while True:

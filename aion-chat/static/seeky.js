@@ -15,6 +15,7 @@ let selected = new Set();
 let sending = false;
 let switchingThread = false;
 let messageViewVersion = 0;
+const retryableSends = new Map();
 let pollTimer = null;
 let toastTimer = null;
 let pendingMode = 'normal'; // normal | park
@@ -460,6 +461,21 @@ async function sendMessage(event) {
   const input = $('messageInput');
   const text = input.value.trim();
   if (!text) return;
+  if (!current) {
+    showToast('心树还没载入，请稍后再发送');
+    return;
+  }
+  const threadId = current.id;
+  const pending = retryableSends.get(threadId);
+  const request = pending && pending.content === text ? pending : {
+    thread_id: threadId,
+    content: text,
+    include_summary: pendingMode !== 'park',
+    include_history: pendingMode !== 'park',
+    // getRandomValues 在家庭局域网的 HTTP 页面也可用。
+    request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join(''),
+  };
+  retryableSends.set(threadId, request);
 
   input.value = '';
   autoSizeInput();
@@ -467,13 +483,12 @@ async function sendMessage(event) {
   messageViewVersion++;
   $('sendBtn').disabled = true;
 
-  const includeSummary = pendingMode !== 'park';
-  const includeHistory = pendingMode !== 'park';
   pendingMode = 'normal';
   setSummaryExpanded(false);
 
-  const userId = `local_${Date.now()}_u`;
-  messages.push({
+  const userId = `htree_send_user_${request.request_id}`;
+  const addedUserBubble = !messages.some((item) => item.id === userId);
+  if (addedUserBubble) messages.push({
     id: userId,
     role: 'user',
     content: text,
@@ -496,12 +511,7 @@ async function sendMessage(event) {
     const res = await fetch('/api/hearttree/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        thread_id: current ? current.id : '',
-        content: text,
-        include_summary: includeSummary,
-        include_history: includeHistory,
-      }),
+      body: JSON.stringify(request),
     });
     if (!res.ok || !res.body) {
       rejected = res.status >= 400 && res.status < 500;
@@ -510,6 +520,7 @@ async function sendMessage(event) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let completed = false;
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -531,24 +542,30 @@ async function sendMessage(event) {
           if (row) row.content = assistantText;
           renderChat();
         } else if (payload.type === 'assistant_done' && payload.message) {
+          completed = true;
+          retryableSends.delete(threadId);
           const row = messages.find((m) => m.id === assistantId);
-          if (row) Object.assign(row, payload.message);
+          if (messages.some((m) => m.id === payload.message.id && m !== row)) {
+            messages = messages.filter((m) => m !== row);
+          } else if (row) {
+            Object.assign(row, payload.message);
+          }
           renderChat();
         } else if (payload.type === 'error') {
-          showToast(payload.content || '心树没有回话');
+          throw new Error(payload.content || '心树没有回话');
         }
       }
     }
+    if (!completed) throw new Error('连接结束前未收到完成确认');
   } catch (err) {
-    if (rejected) {
-      if (!input.value) input.value = text;
-      if (!includeHistory) pendingMode = 'park';
-      setSummaryExpanded(false);
-      autoSizeInput();
-    }
-    messages = messages.filter((m) => m.id !== assistantId && (!rejected || m.id !== userId));
+    if (rejected) retryableSends.delete(threadId);
+    if (!input.value) input.value = text;
+    if (!request.include_history) pendingMode = 'park';
+    setSummaryExpanded(false);
+    autoSizeInput();
+    messages = messages.filter((m) => m.id !== assistantId && (!addedUserBubble || m.id !== userId));
     renderChat();
-    showToast(rejected ? `发送未被接受：${err.message}` : '暂时无法确认消息是否已送达，请先查看话题记录，不要直接重发');
+    showToast(rejected ? `发送未被接受：${err.message}` : '没有收到完整回复；原句不改，重新发送不会重复保存');
   } finally {
     try {
       await loadThreadMessages();

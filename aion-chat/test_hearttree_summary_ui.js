@@ -33,12 +33,18 @@ function setup() {
     },
   };
   const ctx = vm.createContext({
-    document, window: { innerHeight: 800 }, TextDecoder,
+    document, window: { innerHeight: 800 }, TextDecoder, TextEncoder,
+    crypto: require('node:crypto').webcrypto,
     localStorage: { getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value) },
     setTimeout() {}, clearTimeout() {},
     fetch: async (_url, opts) => {
       requests.push(JSON.parse(opts.body));
-      return { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }) }) } };
+      let delivered = false;
+      return { ok: true, body: { getReader: () => ({ read: async () => {
+        if (delivered) return { done: true };
+        delivered = true;
+        return { done: false, value: new TextEncoder().encode('data: {"type":"assistant_done","message":{"id":"reply"}}\n\n') };
+      } }) } };
     },
   });
   const startup = source.lastIndexOf('\nbindEvents();');
@@ -82,10 +88,11 @@ test('不带上次会收起摘要，而且只生效一条消息', async () => {
     element('messageInput').value = content;
     await run('sendMessage({ preventDefault() {} })');
   }
-  assert.deepEqual(requests, [
+  assert.deepEqual(requests.map(({ request_id, ...rest }) => rest), [
     { thread_id: 'test-tree', content: '第一条', include_summary: false, include_history: false },
     { thread_id: 'test-tree', content: '第二条', include_summary: true, include_history: true },
   ]);
+  assert.notEqual(requests[0].request_id, requests[1].request_id);
   assert.equal(element('summaryCard').hidden, true);
   assert.equal(element('summaryToggleBtn').textContent, '摘要');
   assert.equal(element('messageInput').placeholder, '在心树里说点什么…');
@@ -136,6 +143,26 @@ test('明确拒绝发送时恢复草稿和不带上次的选择', async () => {
   assert.equal(element('messageInput').value, '我的草稿');
   assert.equal(run('pendingMode'), 'park');
   assert.equal(run('messages.length'), 0);
+});
+
+test('断流恢复原文，重发沿用同一请求和上下文设置', async () => {
+  const { run, requests, element } = setup();
+  run(`
+    parkThread();
+    const normalFetch = fetch;
+    fetch = async (url, opts) => {
+      await normalFetch(url, opts);
+      return { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }) }) } };
+    };
+  `);
+  element('messageInput').value = '断线前那句';
+  await run('sendMessage({ preventDefault() {} })');
+  assert.equal(element('messageInput').value, '断线前那句');
+  run('fetch = normalFetch');
+  await run('sendMessage({ preventDefault() {} })');
+  assert.deepEqual(requests[1], requests[0]);
+  assert.equal(requests[1].include_history, false);
+  assert.equal(run('retryableSends.size'), 0);
 });
 
 test('主页独立入口和心树返回入口相互对应', () => {
