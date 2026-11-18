@@ -1,0 +1,403 @@
+{
+  "schema": 1,
+  "scope": "只读 Code Review：140e98a..02237fc，记忆压缩、主动搜索、信箱及转发草稿",
+  "base_commit": "02237fc",
+  "review_source": "140e98a..02237fc；使用提交快照及 %TEMP% 隔离复现",
+  "fix_source": "",
+  "recheck_source": "",
+  "updated": "2026-11-18",
+  "scope_files": [
+    "aion-chat/active_memory_search.py",
+    "aion-chat/asset_manifest.py",
+    "aion-chat/capabilities.py",
+    "aion-chat/chatroom.py",
+    "aion-chat/database.py",
+    "aion-chat/main.py",
+    "aion-chat/memory.py",
+    "aion-chat/memory_compression.py",
+    "aion-chat/memory_compression_scheduler.py",
+    "aion-chat/routes/chatroom.py",
+    "aion-chat/routes/memories.py",
+    "aion-chat/routes/memory_library.py",
+    "aion-chat/static/chat.html",
+    "aion-chat/static/chat.js",
+    "aion-chat/static/chatroom.html",
+    "aion-chat/static/chatroom.js",
+    "aion-chat/static/home.html",
+    "aion-chat/static/memory-compression.html",
+    "aion-chat/static/memory-mailbox.html",
+    "aion-chat/static/memory-mailbox.js",
+    "aion-chat/static/memory.html",
+    "aion-chat/test_active_memory_search.py",
+    "aion-chat/test_calendar_memory_compression.py",
+    "aion-chat/test_memory_compression_scheduler.py",
+    "aion-chat/test_memory_library.py",
+    "aion-chat/test_memory_search_evidence.py",
+    "public/home-icons-v4/memory-mailbox.svg"
+  ],
+  "reviewer_note": "业务代码只读。证据均来自固定提交快照、合成数据或浏览器函数模拟；未接触真实数据。原有五组 68 项相关测试通过；实机 App/WebView 尚未验收。没有 status=needs-human 的问题。",
+  "issues": [
+    {
+      "id": "AH-20261118-01",
+      "title": "月整理可把旧群聊作用域的内容写进 Lumi 记忆库",
+      "severity": "high",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 1053,
+      "trigger": "chatroom 月批次同时有 scope=connor 和不同 scope 的旧周卡，第一条输入属于 connor；模型返回 keep_ids。",
+      "impact": "所有产物沿用批次首条的 scope 和 room_id；原本不属于 Lumi 的内容成为她可查询、可召回的活跃月卡，反向顺序也可能把本应可见的卡移出她的作用域。自动月任务扩大了影响。",
+      "fix_hint": "查询、阻塞、分组、模型输入与写回都按授权作用域隔离；keep_ids 至少保留原行 scope/room_id，禁止继承批次首条。给大小顺序相反的混合作用域用例补回归。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_compression_cross.py\"",
+        "result": "MIXED_MONTHLY_SCOPE_REASSIGN：合成 group 源卡在整理前不能由 connor 打开；整理后复制成 scope=connor、room_id=room-connor 的活跃月卡，connor 可打开；没有读取真实库。"
+      },
+      "locked_digest": "144d723ee1c6ac3d"
+    },
+    {
+      "id": "AH-20261118-02",
+      "title": "压缩运行期间冷藏，旧快照仍可重新生成活跃记忆",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 1056,
+      "trigger": "模型整理周卡期间，在信箱对同一输入点冷藏；模型随后返回 keep_ids。",
+      "impact": "冷藏请求成功，但旧快照照样产出内容相同的活跃月卡，让用户明确排除的内容重新进入召回范围。编辑等变更也可能被旧快照覆盖语义。",
+      "fix_hint": "写入事务中先逐条比对源行版本、内容、归属与活跃状态；变化时取消或重算受影响的批次。不能只在最后 UPDATE 加 active 条件。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_apply.py\"",
+        "result": "STALE_COMPRESSION_RESTORES_COLD：冷藏接口已返回 archive_state=cold，压缩仍成功并新增相同正文的 active 月卡。"
+      },
+      "locked_digest": "927df4112701ea7b"
+    },
+    {
+      "id": "AH-20261118-03",
+      "title": "日整理没有校验覆盖全部输入，遗漏条目仍被冷藏",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 991,
+      "trigger": "同一天两条独立输入；模型返回该日，但只把 M1 放入 keep_ids，没引用 M2。",
+      "impact": "任务显示成功并冷藏 M2，却没有 M2 对应的活跃记录。原文仍在冷档，不是删除，但与日整理禁止静默丢弃独立记录的约定不符。",
+      "fix_hint": "验证并归一化全部短编号后，对每个日分组检查 summaries 来源与 keep_ids 的并集是否覆盖所有输入；缺项时整批不落库或按明确规则保留原项。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
+        "result": "DAILY_OMISSION：两条独立输入、只返回 keep_ids=[M1]；任务 ok=True，M2 进入 cold，仅一条活跃产物。"
+      },
+      "locked_digest": "f0aaba197c3317ec"
+    },
+    {
+      "id": "AH-20261118-04",
+      "title": "keep_ids 原样保留正文，却抹掉未解决状态和原证据备注",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 1024,
+      "trigger": "模型将一条 unresolved=1 且带 evidence_summary 的日常记忆标为原样保留。",
+      "impact": "活跃副本变成 unresolved=0，证据备注被通用压缩提示替换；原记录转冷，活跃未解决列表不再显示它。",
+      "fix_hint": "原样保留路径应复制原语义元数据（至少 unresolved、evidence_summary、evidence_detail_level），仅更新周期、批次和必要血缘；两库分别验收。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
+        "result": "KEEP_METADATA：活跃副本正文未变，但 unresolved 从 1 变为 0，合成标记 TODO_EVIDENCE 被通用说明替换。"
+      },
+      "locked_digest": "e564ba1c8f9b58bf"
+    },
+    {
+      "id": "AH-20261118-05",
+      "title": "月卡降为日常会从第三级退回第一级，重新进入周整理",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/routes/memory_library.py",
+      "line": 294,
+      "trigger": "对已经完成月整理的旧月卡使用信箱「降为日常」。",
+      "impact": "月卡从信箱暂时移出，但被改为第一级 day；只要到期，自动周整理又会拾取它，之后仍可能生成待确认周卡或月卡。",
+      "fix_hint": "把信箱降级与压缩进度解耦，至少不把已完成的周卡/月卡阶段回退；若产品意图是完全退出后续汇总，用明确的排除标记。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
+        "result": "DOWNGRADE_REQUEUED：调用真实 FastAPI 信箱路由，3 级 month 变成 1 级 day，其 ID 出现在 weekly 预览中。"
+      },
+      "locked_digest": "1bb7a7b3ec554acc"
+    },
+    {
+      "id": "AH-20261118-06",
+      "title": "月前置阻塞按日所在月判断，漏掉归属上月的跨月周",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 328,
+      "trigger": "二月底还有可压缩周卡，同时 3 月 1 日有待做周整理的日卡，该日实际归属于 2 月开始的周。",
+      "impact": "2 月月整理提前运行；迟到周卡仍可能归入 2 月，下一轮产生拆分或第二批 2 月月卡。",
+      "fix_hint": "月阻塞从日输入推算未来周卡的真实归月规则，再与已存在周卡的归月保持一致；加月底、凌晨边界回归。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_compression_cross.py\"",
+        "result": "MONTHLY_PREDECESSOR_CROSS_MONTH：3 月 1 日的日卡进入 2026-02-23 至 03-01 周，同时 2026-02 月预览仍 can_run=True。"
+      },
+      "locked_digest": "ce7be5969dda8e40"
+    },
+    {
+      "id": "AH-20261118-07",
+      "title": "被动回溯把旧批次的近似来源当成精确原文",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory.py",
+      "line": 692,
+      "trigger": "没有逐条血缘的旧卡通过旧批次输入回溯，同批仅部分原文命中当前关键词。",
+      "impact": "展平为消息 ID 后丢掉 lineage_exact；不超过 8 条时连不相关原文也标在「来源原文」下，可能让模型把不同事件当成同一条记忆的可靠证据。",
+      "fix_hint": "在主聊与聊天室被动回溯保留逐条 lineage_exact，近似来源先按主题过滤并显式标注。不可把无关近似来源作为精确引用回退。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
+        "result": "LEGACY_APPROX_UNFILTERED：两个根均 lineage_exact=false；只有一条命中关键词，另一条合成正文仍被注入，且没有非精确标签。"
+      },
+      "locked_digest": "44d7dcc9f026fd34"
+    },
+    {
+      "id": "AH-20261118-08",
+      "title": "只有来源结束时间的旧记录可压出起点晚于终点的时间段",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 761,
+      "trigger": "旧周卡只有 source_end_ts（实际时间），source_start_ts 或 period_start_ts 缺失，created_at 晚于来源终点。",
+      "impact": "新月卡把入库时间当起点、旧来源结束当终点，出现倒置时间范围，影响显示与按时间检索。",
+      "fix_hint": "优先从已知的真实一端回填另一端，只有两端都缺失才用周期或入库回退；落库前验证 start <= end。对主库及聊天室的历史数据形态补测试。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_apply.py\"",
+        "result": "REVERSED_SOURCE_TIME：新产物 source_start_ts=1770948000，source_end_ts=1770602400，起点比终点晚。"
+      },
+      "locked_digest": "80a3f24945369a69"
+    },
+    {
+      "id": "AH-20261118-09",
+      "title": "快速换库后迟到的旧列表覆盖当前库，操作可能发往错误库",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/static/memory-mailbox.js",
+      "line": 214,
+      "trigger": "先请求岚库列表，马上切到 Lumi 库；Lumi 请求先返回，岚库请求后返回。",
+      "impact": "Lumi 页签显示岚库卡片；点击确认却向 Lumi 库提交岚库 ID，通常失败，如两库 ID 重合风险更高。类似竞态也影响翻页与筛选。",
+      "fix_hint": "派发列表请求时固定视图快照，按请求代数丢弃旧响应；卡片操作绑定其加载时所属库，而非读可变的当前页签。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_mailbox.cjs\"",
+        "result": "STALE_TAB_AND_WRONG_ACTION：控制两次列表响应顺序，Lumi 页签渲染了另一库夹具；点击确认请求发向 chatroom/wrong/mailbox-action。"
+      },
+      "locked_digest": "28a60f3d19a7f734"
+    },
+    {
+      "id": "AH-20261118-10",
+      "title": "自然时间段解析遇到无效年份时会抛错",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/active_memory_search.py",
+      "line": 173,
+      "trigger": "模型生成 date=0000、9999年或9999-12 之类的日期窗口。",
+      "impact": "新年份或跨月计算超出 datetime 范围，单条异常使这一轮检索失败，而不是安全拒绝该过滤或提示时间无效。",
+      "fix_hint": "校验年、月及右开区间的下一周期是否可表示，并捕获无效日期；不要静默退成全历史搜索。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
+        "result": "BAD_CALENDAR：上述 3 个输入在 02237fc 的日期解析器均抛 ValueError。"
+      },
+      "locked_digest": "24271c5dce7c38c1"
+    },
+    {
+      "id": "AH-20261118-11",
+      "title": "浏览器不能写本地存储时仍跳聊天并静默丢转发草稿",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/static/memory-mailbox.js",
+      "line": 348,
+      "trigger": "模拟浏览器或 WebView 拒绝 localStorage.setItem。",
+      "impact": "信箱吞掉失败、关对话框并跳到目的页，聊天框没有草稿；用户看不到失败原因。",
+      "fix_hint": "写入失败保留编辑框和正文，提示可重试或复制；也可为同源 iframe 提供明确的直接草稿交接，但不得触发发送。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_mailbox.cjs\"",
+        "result": "FORWARD_STORAGE_FAIL_SILENT_NAVIGATION：模拟 setItem 报错后弹窗已关闭、已跳到 /chat，存储没有草稿。正常主私聊与聊天室消费测试均无发送请求。"
+      },
+      "locked_digest": "2faa6fe03b760b36"
+    },
+    {
+      "id": "AH-20261118-12",
+      "title": "首页重绘图标后未读红点无故消失",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/static/home.html",
+      "line": 938,
+      "trigger": "先获取 count=1，再触发首页布局同步或换肤重绘。",
+      "impact": "红点节点被替换后恢复默认隐藏，未读实际未变化，得等下一次轮询或焦点刷新才重新显示。",
+      "fix_hint": "保存最近一次未读计数，由 appHTML 渲染时直接应用；或重绘完立即重放红点状态。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_home_badge.cjs\"",
+        "result": "BADGE_LOST_ON_LAYOUT_REDRAW：固定 count=1，检查后红点亮，执行提交版本 renderApps 后变隐藏。"
+      },
+      "locked_digest": "7f158781160a755c"
+    }
+  ],
+  "_locked_snapshot": {
+    "AH-20261118-01": {
+      "title": "月整理可把旧群聊作用域的内容写进 Lumi 记忆库",
+      "severity": "high",
+      "file": "aion-chat/memory_compression.py",
+      "line": 1053,
+      "trigger": "chatroom 月批次同时有 scope=connor 和不同 scope 的旧周卡，第一条输入属于 connor；模型返回 keep_ids。",
+      "impact": "所有产物沿用批次首条的 scope 和 room_id；原本不属于 Lumi 的内容成为她可查询、可召回的活跃月卡，反向顺序也可能把本应可见的卡移出她的作用域。自动月任务扩大了影响。",
+      "found_by": "Codex",
+      "fix_hint": "查询、阻塞、分组、模型输入与写回都按授权作用域隔离；keep_ids 至少保留原行 scope/room_id，禁止继承批次首条。给大小顺序相反的混合作用域用例补回归。"
+    },
+    "AH-20261118-02": {
+      "title": "压缩运行期间冷藏，旧快照仍可重新生成活跃记忆",
+      "severity": "medium",
+      "file": "aion-chat/memory_compression.py",
+      "line": 1056,
+      "trigger": "模型整理周卡期间，在信箱对同一输入点冷藏；模型随后返回 keep_ids。",
+      "impact": "冷藏请求成功，但旧快照照样产出内容相同的活跃月卡，让用户明确排除的内容重新进入召回范围。编辑等变更也可能被旧快照覆盖语义。",
+      "found_by": "Codex",
+      "fix_hint": "写入事务中先逐条比对源行版本、内容、归属与活跃状态；变化时取消或重算受影响的批次。不能只在最后 UPDATE 加 active 条件。"
+    },
+    "AH-20261118-03": {
+      "title": "日整理没有校验覆盖全部输入，遗漏条目仍被冷藏",
+      "severity": "medium",
+      "file": "aion-chat/memory_compression.py",
+      "line": 991,
+      "trigger": "同一天两条独立输入；模型返回该日，但只把 M1 放入 keep_ids，没引用 M2。",
+      "impact": "任务显示成功并冷藏 M2，却没有 M2 对应的活跃记录。原文仍在冷档，不是删除，但与日整理禁止静默丢弃独立记录的约定不符。",
+      "found_by": "Codex",
+      "fix_hint": "验证并归一化全部短编号后，对每个日分组检查 summaries 来源与 keep_ids 的并集是否覆盖所有输入；缺项时整批不落库或按明确规则保留原项。"
+    },
+    "AH-20261118-04": {
+      "title": "keep_ids 原样保留正文，却抹掉未解决状态和原证据备注",
+      "severity": "medium",
+      "file": "aion-chat/memory_compression.py",
+      "line": 1024,
+      "trigger": "模型将一条 unresolved=1 且带 evidence_summary 的日常记忆标为原样保留。",
+      "impact": "活跃副本变成 unresolved=0，证据备注被通用压缩提示替换；原记录转冷，活跃未解决列表不再显示它。",
+      "found_by": "Codex",
+      "fix_hint": "原样保留路径应复制原语义元数据（至少 unresolved、evidence_summary、evidence_detail_level），仅更新周期、批次和必要血缘；两库分别验收。"
+    },
+    "AH-20261118-05": {
+      "title": "月卡降为日常会从第三级退回第一级，重新进入周整理",
+      "severity": "medium",
+      "file": "aion-chat/routes/memory_library.py",
+      "line": 294,
+      "trigger": "对已经完成月整理的旧月卡使用信箱「降为日常」。",
+      "impact": "月卡从信箱暂时移出，但被改为第一级 day；只要到期，自动周整理又会拾取它，之后仍可能生成待确认周卡或月卡。",
+      "found_by": "Codex",
+      "fix_hint": "把信箱降级与压缩进度解耦，至少不把已完成的周卡/月卡阶段回退；若产品意图是完全退出后续汇总，用明确的排除标记。"
+    },
+    "AH-20261118-06": {
+      "title": "月前置阻塞按日所在月判断，漏掉归属上月的跨月周",
+      "severity": "medium",
+      "file": "aion-chat/memory_compression.py",
+      "line": 328,
+      "trigger": "二月底还有可压缩周卡，同时 3 月 1 日有待做周整理的日卡，该日实际归属于 2 月开始的周。",
+      "impact": "2 月月整理提前运行；迟到周卡仍可能归入 2 月，下一轮产生拆分或第二批 2 月月卡。",
+      "found_by": "Codex",
+      "fix_hint": "月阻塞从日输入推算未来周卡的真实归月规则，再与已存在周卡的归月保持一致；加月底、凌晨边界回归。"
+    },
+    "AH-20261118-07": {
+      "title": "被动回溯把旧批次的近似来源当成精确原文",
+      "severity": "medium",
+      "file": "aion-chat/memory.py",
+      "line": 692,
+      "trigger": "没有逐条血缘的旧卡通过旧批次输入回溯，同批仅部分原文命中当前关键词。",
+      "impact": "展平为消息 ID 后丢掉 lineage_exact；不超过 8 条时连不相关原文也标在「来源原文」下，可能让模型把不同事件当成同一条记忆的可靠证据。",
+      "found_by": "Codex",
+      "fix_hint": "在主聊与聊天室被动回溯保留逐条 lineage_exact，近似来源先按主题过滤并显式标注。不可把无关近似来源作为精确引用回退。"
+    },
+    "AH-20261118-08": {
+      "title": "只有来源结束时间的旧记录可压出起点晚于终点的时间段",
+      "severity": "medium",
+      "file": "aion-chat/memory_compression.py",
+      "line": 761,
+      "trigger": "旧周卡只有 source_end_ts（实际时间），source_start_ts 或 period_start_ts 缺失，created_at 晚于来源终点。",
+      "impact": "新月卡把入库时间当起点、旧来源结束当终点，出现倒置时间范围，影响显示与按时间检索。",
+      "found_by": "Codex",
+      "fix_hint": "优先从已知的真实一端回填另一端，只有两端都缺失才用周期或入库回退；落库前验证 start <= end。对主库及聊天室的历史数据形态补测试。"
+    },
+    "AH-20261118-09": {
+      "title": "快速换库后迟到的旧列表覆盖当前库，操作可能发往错误库",
+      "severity": "medium",
+      "file": "aion-chat/static/memory-mailbox.js",
+      "line": 214,
+      "trigger": "先请求岚库列表，马上切到 Lumi 库；Lumi 请求先返回，岚库请求后返回。",
+      "impact": "Lumi 页签显示岚库卡片；点击确认却向 Lumi 库提交岚库 ID，通常失败，如两库 ID 重合风险更高。类似竞态也影响翻页与筛选。",
+      "found_by": "Codex",
+      "fix_hint": "派发列表请求时固定视图快照，按请求代数丢弃旧响应；卡片操作绑定其加载时所属库，而非读可变的当前页签。"
+    },
+    "AH-20261118-10": {
+      "title": "自然时间段解析遇到无效年份时会抛错",
+      "severity": "low",
+      "file": "aion-chat/active_memory_search.py",
+      "line": 173,
+      "trigger": "模型生成 date=0000、9999年或9999-12 之类的日期窗口。",
+      "impact": "新年份或跨月计算超出 datetime 范围，单条异常使这一轮检索失败，而不是安全拒绝该过滤或提示时间无效。",
+      "found_by": "Codex",
+      "fix_hint": "校验年、月及右开区间的下一周期是否可表示，并捕获无效日期；不要静默退成全历史搜索。"
+    },
+    "AH-20261118-11": {
+      "title": "浏览器不能写本地存储时仍跳聊天并静默丢转发草稿",
+      "severity": "low",
+      "file": "aion-chat/static/memory-mailbox.js",
+      "line": 348,
+      "trigger": "模拟浏览器或 WebView 拒绝 localStorage.setItem。",
+      "impact": "信箱吞掉失败、关对话框并跳到目的页，聊天框没有草稿；用户看不到失败原因。",
+      "found_by": "Codex",
+      "fix_hint": "写入失败保留编辑框和正文，提示可重试或复制；也可为同源 iframe 提供明确的直接草稿交接，但不得触发发送。"
+    },
+    "AH-20261118-12": {
+      "title": "首页重绘图标后未读红点无故消失",
+      "severity": "low",
+      "file": "aion-chat/static/home.html",
+      "line": 938,
+      "trigger": "先获取 count=1，再触发首页布局同步或换肤重绘。",
+      "impact": "红点节点被替换后恢复默认隐藏，未读实际未变化，得等下一次轮询或焦点刷新才重新显示。",
+      "found_by": "Codex",
+      "fix_hint": "保存最近一次未读计数，由 appHTML 渲染时直接应用；或重绘完立即重放红点状态。"
+    }
+  }
+}
