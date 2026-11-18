@@ -6490,7 +6490,7 @@ function syncSubPageMode(url) {
   ov.classList.remove('album-viewing');
   ov.classList.toggle('home-subpage', isHome);
   ov.classList.toggle('immersive-subpage', isImmersive);
-  ov.classList.toggle('hearttree-subpage', /^\/(hearttree|seeky)\/?$/.test(path));
+  ov.classList.toggle('desktop-flush-subpage', /^\/(chatroom|hearttree|seeky)\/?$/.test(path));
   if (isHome) resetSubPageChrome();
   else applySubPageThemeChrome();
   $('subPageTitle').textContent = _subPageNames[path] || '';
@@ -6729,7 +6729,7 @@ function closeSubPage(skipReload = false) {
   ov.classList.remove('show');
   ov.classList.remove('home-subpage');
   ov.classList.remove('immersive-subpage');
-  ov.classList.remove('hearttree-subpage');
+  ov.classList.remove('desktop-flush-subpage');
   window.AionSubPageNavigation.hide();
   notifySubPageLifecycle(activeSubPageFrame, false);
   if (activeSubPageFrame === transientSubPageFrame) {

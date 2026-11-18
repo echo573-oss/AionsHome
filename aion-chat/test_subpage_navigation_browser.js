@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
-test('Hearttree removes the desktop shell inset without changing touch layouts or other pages', async () => {
+test('Hearttree and Chatroom remove the desktop shell inset without changing touch layouts or other pages', async () => {
   const browser = await chromium.launch({ headless: true, channel: 'chrome' });
   try {
     const read = name => fs.readFileSync(path.join(__dirname, 'static', name), 'utf8');
@@ -33,6 +33,10 @@ test('Hearttree removes the desktop shell inset without changing touch layouts o
       assert.equal(await inset(), expected, 'first paint');
       await page.evaluate(() => syncSubPageMode('/seeky?from=home'));
       assert.equal(await inset(), expected, 'navigation to the older route alias');
+      await page.evaluate(() => syncSubPageMode('/chatroom?room=example'));
+      assert.equal(await inset(), expected, 'group chat reached from the desktop');
+      await page.goto('http://inset.test/chat?page=%2Fchatroom');
+      assert.equal(await inset(), expected, 'group chat on first paint');
       await page.evaluate(() => syncSubPageMode('/settings'));
       assert.equal(await inset(), '34px', 'other pages keep their existing inset');
       await page.close();

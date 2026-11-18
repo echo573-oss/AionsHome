@@ -1245,10 +1245,10 @@ body[data-theme="light"] .link-preview-card:hover {
 }
 #subPageOverlay.home-subpage::before { display:none; }
 #subPageOverlay.immersive-subpage::before { display:none; }
-/* 心树有自己的顶栏；桌面不再为手机状态栏额外留出一条。 */
+/* 心树和群聊有自己的顶栏；桌面不再为手机状态栏额外留出一条。 */
 @media (hover: hover) and (pointer: fine) {
-  #subPageOverlay.hearttree-subpage { --subpage-safe-top: 0px; padding-top: 0; }
-  #subPageOverlay.hearttree-subpage::before { display: none; }
+  #subPageOverlay.desktop-flush-subpage { --subpage-safe-top: 0px; padding-top: 0; }
+  #subPageOverlay.desktop-flush-subpage::before { display: none; }
 }
 #subPageOverlay.album-viewing { padding-top:0; background:#000; }
 #subPageOverlay.album-viewing::before { display:none; }
