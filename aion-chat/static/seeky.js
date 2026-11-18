@@ -13,6 +13,8 @@ let previous = null;
 let messages = [];
 let selected = new Set();
 let sending = false;
+let switchingThread = false;
+let messageViewVersion = 0;
 let pollTimer = null;
 let toastTimer = null;
 let pendingMode = 'normal'; // normal | park
@@ -287,19 +289,36 @@ async function saveSummary() {
   }
 }
 
+function beginThreadChange() {
+  if (sending || switchingThread) {
+    showToast(sending ? '等这条回复结束再切换话题' : '正在切换话题，请稍等');
+    return false;
+  }
+  switchingThread = true;
+  messageViewVersion++;
+  return true;
+}
+
 async function resumeThread(threadId) {
+  if (!beginThreadChange()) return;
   try {
     current = await api('POST', `/api/hearttree/threads/${encodeURIComponent(threadId)}/resume`);
     closeDrawers();
     pendingMode = 'normal';
     setSummaryExpanded(false);
     threads = threads.map((t) => (t.id === threadId ? current : t));
-    await loadThreadMessages();
+    messages = [];
+    selected.clear();
+    updateExtractBar();
     renderThread();
+    renderChat();
+    await loadThreadMessages();
     await refreshPending();
     showToast('接着上次聊');
   } catch (err) {
     showToast(`打不开：${err.message}`);
+  } finally {
+    switchingThread = false;
   }
 }
 
@@ -312,21 +331,29 @@ async function continuePrevious() {
 }
 
 async function closeThread(threadId) {
+  if (!beginThreadChange()) return;
   try {
     await api('POST', `/api/hearttree/threads/${encodeURIComponent(threadId)}/close`);
     showToast('这件事已经收起来了');
     if (current && current.id === threadId) {
       current = null;
+      messages = [];
+      selected.clear();
+      updateExtractBar();
+      renderChat();
       pendingMode = 'normal';
       setSummaryExpanded(false);
     }
     await loadBootstrap();
   } catch (err) {
     showToast(`操作失败：${err.message}`);
+  } finally {
+    switchingThread = false;
   }
 }
 
 async function newThread() {
+  if (!beginThreadChange()) return;
   try {
     current = await api('POST', '/api/hearttree/threads', { title: '新话题' });
     pendingMode = 'normal';
@@ -340,6 +367,8 @@ async function newThread() {
     showToast('开了新的一棵，旧的已经封存');
   } catch (err) {
     showToast(`开新话题失败：${err.message}`);
+  } finally {
+    switchingThread = false;
   }
 }
 
@@ -355,7 +384,10 @@ function parkThread() {
 
 async function loadThreadMessages() {
   if (!current) return;
-  const data = await api('GET', `/api/hearttree/messages?thread_id=${encodeURIComponent(current.id)}&limit=300`);
+  const { id } = current;
+  const version = messageViewVersion;
+  const data = await api('GET', `/api/hearttree/messages?thread_id=${encodeURIComponent(id)}&limit=300`);
+  if (current?.id !== id || messageViewVersion !== version) return;
   messages = data.messages || [];
   renderChat();
 }
@@ -424,7 +456,7 @@ function updateExtractBar() {
 
 async function sendMessage(event) {
   event.preventDefault();
-  if (sending) return;
+  if (sending || switchingThread) return;
   const input = $('messageInput');
   const text = input.value.trim();
   if (!text) return;
@@ -432,6 +464,7 @@ async function sendMessage(event) {
   input.value = '';
   autoSizeInput();
   sending = true;
+  messageViewVersion++;
   $('sendBtn').disabled = true;
 
   const includeSummary = pendingMode !== 'park';
@@ -439,8 +472,9 @@ async function sendMessage(event) {
   pendingMode = 'normal';
   setSummaryExpanded(false);
 
+  const userId = `local_${Date.now()}_u`;
   messages.push({
-    id: `local_${Date.now()}_u`,
+    id: userId,
     role: 'user',
     content: text,
     created_at: Date.now() / 1000,
@@ -457,6 +491,7 @@ async function sendMessage(event) {
   });
   renderChat();
 
+  let rejected = false;
   try {
     const res = await fetch('/api/hearttree/send', {
       method: 'POST',
@@ -469,6 +504,7 @@ async function sendMessage(event) {
       }),
     });
     if (!res.ok || !res.body) {
+      rejected = res.status >= 400 && res.status < 500;
       throw new Error(`${res.status} ${res.statusText}`);
     }
     const reader = res.body.getReader();
@@ -504,14 +540,25 @@ async function sendMessage(event) {
       }
     }
   } catch (err) {
-    showToast(`没发出去：${err.message}`);
-    messages = messages.filter((m) => m.id !== assistantId);
+    if (rejected) {
+      if (!input.value) input.value = text;
+      if (!includeHistory) pendingMode = 'park';
+      setSummaryExpanded(false);
+      autoSizeInput();
+    }
+    messages = messages.filter((m) => m.id !== assistantId && (!rejected || m.id !== userId));
     renderChat();
+    showToast(rejected ? `发送未被接受：${err.message}` : '暂时无法确认消息是否已送达，请先查看话题记录，不要直接重发');
   } finally {
-    sending = false;
-    $('sendBtn').disabled = false;
-    await loadThreadMessages();
-    await refreshPending();
+    try {
+      await loadThreadMessages();
+      await refreshPending();
+    } catch {
+      // 网络未恢复时，保留当前画面和发送结果提示。
+    } finally {
+      sending = false;
+      $('sendBtn').disabled = false;
+    }
   }
 }
 
@@ -684,11 +731,14 @@ function returnToHome(event) {
 // ── 轮询：闲时可能有人往这棵树里说话 ───────────────────
 
 async function pollMessages() {
-  if (sending || !current) return;
+  if (sending || switchingThread || !current) return;
+  const { id } = current;
+  const version = messageViewVersion;
   try {
-    const data = await api('GET', `/api/hearttree/messages?thread_id=${encodeURIComponent(current.id)}&limit=300`);
+    const data = await api('GET', `/api/hearttree/messages?thread_id=${encodeURIComponent(id)}&limit=300`);
+    if (sending || switchingThread || current?.id !== id || messageViewVersion !== version) return;
     const fresh = data.messages || [];
-    if (fresh.length !== messages.length) {
+    if (fresh.length !== messages.length || fresh.some((item, i) => item.id !== messages[i].id || item.content !== messages[i].content)) {
       messages = fresh;
       renderChat();
     }

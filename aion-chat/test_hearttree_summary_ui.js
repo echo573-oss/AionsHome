@@ -47,6 +47,7 @@ function setup() {
   run(source.slice(0, startup));
   run(`
     const realRenderChat = renderChat;
+    const realLoadThreadMessages = loadThreadMessages;
     renderChat = () => {};
     loadThreadMessages = async () => {};
     refreshPending = async () => renderThread();
@@ -101,6 +102,40 @@ test('切到上次话题后摘要收起，旧话题的一次性选择不串过�
   assert.equal(element('summaryText').textContent, '切换后的摘要');
   assert.equal(element('summaryCard').hidden, true);
   assert.equal(element('summaryToggleBtn').textContent, '摘要');
+});
+
+test('换话题后，旧轮询结果不能覆盖新话题的消息', async () => {
+  const { run } = setup();
+  await run(`
+    (async () => {
+      let finishPoll;
+      api = async (method, url) => {
+        if (url.includes('thread_id=test-tree')) return new Promise(resolve => { finishPoll = resolve; });
+        if (method === 'POST') return { id: 'old-tree', summary: '旧话题摘要' };
+        return { messages: [{ id: 'right', content: '旧话题的消息' }] };
+      };
+      loadThreadMessages = realLoadThreadMessages;
+      const poll = pollMessages();
+      await resumeThread('old-tree');
+      finishPoll({ messages: [{id: 'wrong'}, {id: 'also-wrong'}] });
+      await poll;
+    })()
+  `);
+  assert.equal(run('current.id'), 'old-tree');
+  assert.equal(run('messages.map(item => item.id).join()'), 'right');
+});
+
+test('明确拒绝发送时恢复草稿和不带上次的选择', async () => {
+  const { run, element } = setup();
+  run(`
+    parkThread();
+    fetch = async () => ({ ok: false, status: 422, statusText: 'Rejected' });
+  `);
+  element('messageInput').value = '我的草稿';
+  await run('sendMessage({ preventDefault() {} })');
+  assert.equal(element('messageInput').value, '我的草稿');
+  assert.equal(run('pendingMode'), 'park');
+  assert.equal(run('messages.length'), 0);
 });
 
 test('主页独立入口和心树返回入口相互对应', () => {
