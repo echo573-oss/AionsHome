@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from ai_providers import CLI_STATUS_PREFIX, stream_ai
 from config import DEFAULT_MODEL, MODELS
 from database import get_db
+from system_logs import private_model_call
 
 router = APIRouter(prefix="/api/hearttree", tags=["hearttree"])
 
@@ -847,10 +848,10 @@ async def reply_once(owner_id: str, thread_id: str, prompt: list[dict]) -> str:
     config = await get_config(owner_id)
     full = ""
     usage: dict = {"reasoning_effort": config.get("effort") or DEFAULT_EFFORT}
-    async for chunk in stream_ai(prompt, config["model"], usage):
-        if chunk.startswith(CLI_STATUS_PREFIX):
-            continue
-        full += chunk
+    with private_model_call():
+        async for chunk in stream_ai(prompt, config["model"], usage):
+            if isinstance(chunk, str) and not chunk.startswith(CLI_STATUS_PREFIX):
+                full += chunk
     return full.strip()
 
 
@@ -1099,20 +1100,23 @@ async def send_endpoint(body: HeartTreeSendRequest):
         usage_meta: dict = {"reasoning_effort": config.get("effort") or DEFAULT_EFFORT}
         try:
             await queue.put({"type": "assistant_start", "id": assistant_id})
-            async for chunk in stream_ai(prompt, config["model"], usage_meta):
-                if chunk.startswith(CLI_STATUS_PREFIX):
-                    await queue.put({"type": "status", "text": chunk[len(CLI_STATUS_PREFIX):]})
-                    continue
-                full_text += chunk
-                await queue.put({"type": "chunk", "content": chunk})
+            with private_model_call():
+                async for chunk in stream_ai(prompt, config["model"], usage_meta):
+                    if not isinstance(chunk, str):
+                        continue
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        await queue.put({"type": "status", "text": chunk[len(CLI_STATUS_PREFIX):]})
+                        continue
+                    full_text += chunk
+                    await queue.put({"type": "chunk", "content": chunk})
             clean_text = full_text.strip()
             if not clean_text:
                 clean_text = "心树静了一会儿，没有说话。"
                 await queue.put({"type": "chunk", "content": clean_text})
             message = await save_message(owner, thread["id"], "assistant", clean_text, message_id=assistant_id)
-            await queue.put({"type": "assistant_done", "message": message, "usage": usage_meta})
-        except Exception as exc:
-            await queue.put({"type": "error", "content": str(exc)})
+            await queue.put({"type": "assistant_done", "message": message})
+        except Exception:
+            await queue.put({"type": "error", "content": "消息已保存，但暂时没有收到心树的回复"})
         finally:
             await queue.put({"type": "done"})
 
@@ -1202,10 +1206,10 @@ async def summary_draft_endpoint(body: HeartTreeSummaryDraftRequest):
     }]
     usage: dict = {"reasoning_effort": config.get("effort") or DEFAULT_EFFORT}
     draft = ""
-    async for chunk in stream_ai(prompt, config["model"], usage):
-        if chunk.startswith(CLI_STATUS_PREFIX):
-            continue
-        draft += chunk
+    with private_model_call():
+        async for chunk in stream_ai(prompt, config["model"], usage):
+            if isinstance(chunk, str) and not chunk.startswith(CLI_STATUS_PREFIX):
+                draft += chunk
     draft = draft.strip()
     if not draft:
         raise HTTPException(502, "心树这次没写出来，你也可以自己写")
@@ -1246,7 +1250,7 @@ async def extract_endpoint(body: HeartTreeExtractRequest):
 # ── 岚 / Lumi 的心树：只由服务端内部写入 ───────────────────────────────────
 
 
-_END_MARK = re.compile(r"\[?\s*心树结束\s*\]?", re.IGNORECASE)
+_END_MARK = re.compile(r"\[\s*心树结束\s*\]\s*$")
 
 
 async def hearttree_visit(actor: str, *, max_rounds: int = MAX_AI_ROUNDS) -> dict:
@@ -1255,6 +1259,11 @@ async def hearttree_visit(actor: str, *, max_rounds: int = MAX_AI_ROUNDS) -> dic
     岚 / Lumi 走这条路：提示它们自己写摘要、自己决定带不带走，
     剩下的默认留在树里。知看不到这些内容。
     """
+    with private_model_call():
+        return await _hearttree_visit(actor, max_rounds=max_rounds)
+
+
+async def _hearttree_visit(actor: str, *, max_rounds: int) -> dict:
     from autonomy import _actor_label, _call_actor  # 延迟导入，避免循环依赖
 
     owner = _owner(actor)
@@ -1269,7 +1278,7 @@ async def hearttree_visit(actor: str, *, max_rounds: int = MAX_AI_ROUNDS) -> dic
     try:
         sources = await collect_room_sources(owner)
     except Exception as exc:
-        print(f"[hearttree] {owner} 选房间素材失败: {type(exc).__name__}: {exc}")
+        print(f"[hearttree] {owner} 选房间素材失败: {type(exc).__name__}")
         sources = []
     for item in sources:
         await save_message(
@@ -1286,7 +1295,7 @@ async def hearttree_visit(actor: str, *, max_rounds: int = MAX_AI_ROUNDS) -> dic
     try:
         prompt_update = await _maybe_update_own_prompt(owner)
     except Exception as exc:
-        print(f"[hearttree] {owner} 改提示词失败: {type(exc).__name__}: {exc}")
+        print(f"[hearttree] {owner} 改提示词失败: {type(exc).__name__}")
         prompt_update = {"changed": False}
     if prompt_update.get("changed"):
         source_digest = (
@@ -1294,7 +1303,7 @@ async def hearttree_visit(actor: str, *, max_rounds: int = MAX_AI_ROUNDS) -> dic
             + (source_digest + "\n" if source_digest else "")
         )
 
-    for _ in range(max(1, max_rounds)):
+    for _ in range(max(1, min(max_rounds, MAX_AI_ROUNDS))):
         history = await thread_messages(owner, thread["id"], 40)
         context = "\n".join(
             f"[{time.strftime('%H:%M', time.localtime(item['created_at']))}] "
@@ -1381,7 +1390,7 @@ async def _finish_hearttree_visit(owner: str, thread_id: str, transcript: list[s
         try:
             await update_thread(owner, thread_id, HeartTreeThreadUpdate(summary=summary[:2000]))
         except Exception as exc:
-            print(f"[hearttree] 写摘要失败: {type(exc).__name__}: {exc}")
+            print(f"[hearttree] 写摘要失败: {type(exc).__name__}")
     takeaway = data.get("takeaway") or {}
     if isinstance(takeaway, dict):
         items = [takeaway]
@@ -1389,12 +1398,6 @@ async def _finish_hearttree_visit(owner: str, thread_id: str, transcript: list[s
         items = [item for item in takeaway if isinstance(item, dict)]
     else:
         items = []
-    summary = str(data.get("summary") or "").strip()
-    if summary:
-        try:
-            await update_thread(owner, thread_id, HeartTreeThreadUpdate(summary=summary[:2000]))
-        except Exception as exc:
-            print(f"[hearttree] 写摘要失败: {type(exc).__name__}: {exc}")
     results = []
     for item in items:
         target = str(item.get("target") or "stay").strip().lower()
@@ -1424,7 +1427,7 @@ async def _finish_hearttree_visit(owner: str, thread_id: str, transcript: list[s
                 await write_todo(owner, content)
             results.append({"target": target, "content": content})
         except Exception as exc:
-            print(f"[hearttree] {owner} 带走失败({target}): {type(exc).__name__}: {exc}")
+            print(f"[hearttree] {owner} 带走失败({target}): {type(exc).__name__}")
     if not results:
         return {"summary": summary, "target": "stay", "content": "", "taken": []}
     primary = results[0]
@@ -1456,5 +1459,5 @@ async def _send_hearttree_to_private(owner: str, content: str) -> dict:
             result_id=message.get("id", ""),
         )
     except Exception as exc:
-        print(f"[hearttree] 记录单聊事件失败: {type(exc).__name__}: {exc}")
+        print(f"[hearttree] 记录单聊事件失败: {type(exc).__name__}")
     return message

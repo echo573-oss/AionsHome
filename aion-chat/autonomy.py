@@ -1280,10 +1280,10 @@ async def _run_seeky_interaction(actor: str) -> dict:
     try:
         result = await hearttree_routes.hearttree_visit(actor)
     except Exception as exc:
-        print(f"[hearttree] {actor} 进心树失败: {type(exc).__name__}: {exc}")
+        print(f"[hearttree] {actor} 进心树失败: {type(exc).__name__}")
         return {"ok": False, "message": f"进心树失败：{type(exc).__name__}"}
     if not result.get("ok"):
-        return {"ok": False, "message": result.get("message") or "进心树失败"}
+        return {"ok": False, "outcome": "failed", "message": "这次进心树没有完成"}
 
     rounds = int(result.get("rounds") or 0)
     outcome = result.get("outcome") or {}
@@ -1302,10 +1302,10 @@ async def _run_seeky_interaction(actor: str) -> dict:
         actor, "seeky_interaction", f"{actor_name}在自己的心树里待了一会儿",
         "".join(detail_bits),
         target_type="hearttree", result_type="hearttree_visit",
-        result_id=result.get("thread_id") or "",
         metadata={"hearttree_rounds": rounds, "hearttree_takeaway": target},
     )
-    return {"event": event, "hearttree": result}
+    # 手动唤醒的结果也会发回页面，不能把树里的原文和摘要放在这里。
+    return {"ok": True, "event": event}
 
 
 async def _run_role_chat(actor: str, selected: dict | None = None) -> dict:
@@ -1891,7 +1891,7 @@ async def _maybe_save_autonomous_thought(
     *, proposed: str = "",
 ) -> dict | None:
     """Persist a thought already chosen during the activity, without another model call."""
-    if action in {"rest", "private_chat", "role_chat"}:
+    if action in {"rest", "private_chat", "role_chat", "seeky_interaction"}:
         return None
     if action == "room_visit" and not (isinstance(result, dict) and result.get("allow_recent_thought")):
         return None

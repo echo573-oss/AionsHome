@@ -12,6 +12,7 @@ from generation_control import own_stream, own_process
 from system_logs import (
     build_tool_execution,
     get_cli_version,
+    is_private_model_call,
     logged_ai_call,
     record_cli_prompt,
     record_generation_params,
@@ -2076,6 +2077,9 @@ def _build_cli_session_resolver(
     allow_delta_images: bool = True,
 ):
     """为符合条件的聊天对话构建增量续写解析器；不满足时返回 None 走一次性会话。"""
+    if is_private_model_call():
+        # 自主心树的摘要可能也带普通聊天时间线；不能复用普通聊天的模型会话。
+        return None
     try:
         from capabilities import is_capability_enabled
 

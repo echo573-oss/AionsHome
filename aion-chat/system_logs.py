@@ -58,6 +58,7 @@ STANDARD_GENERATION_PARAMS = ("temperature", "top_p", "max_tokens", "reasoning_e
 
 log = logging.getLogger(__name__)
 _active_call = ContextVar("system_log_call", default=None)
+_private_model_call = ContextVar("private_model_call", default=False)
 _tool_collector: ContextVar[list | None] = ContextVar("system_log_tool_collector", default=None)
 _redaction_sink: ContextVar[list | None] = ContextVar("system_log_redaction_sink", default=None)
 _REDACTION_HINT_LOCK = threading.Lock()
@@ -204,9 +205,32 @@ async def get_cli_version(cache_key: str, cmd: list[str] | tuple[str, ...]) -> s
     return version
 
 
+def is_private_model_call() -> bool:
+    return _private_model_call.get()
+
+
 def current_log_id() -> str | None:
+    if is_private_model_call():
+        return None
     entry = _active_call.get()
     return entry.get("log_id") if isinstance(entry, dict) else None
+
+
+@contextmanager
+def private_model_call():
+    """心树等私密调用不进入共享系统日志、归档或实时调试流。"""
+    tokens = [
+        (var, var.set(value))
+        for var, value in (
+            (_private_model_call, True), (_active_call, None),
+            (_tool_collector, None), (_redaction_sink, None),
+        )
+    ]
+    try:
+        yield
+    finally:
+        for var, token in reversed(tokens):
+            var.reset(token)
 
 
 @contextmanager
@@ -1040,6 +1064,9 @@ def enrich_debug(data):
 
 
 async def emit_chat_debug(queue, payload, manager):
+    if _private_model_call.get():
+        await queue.put(payload)
+        return
     try:
         payload = enrich_debug(payload)
     except Exception:
@@ -1290,6 +1317,14 @@ def logged_ai_call(provider, *, model=None):
         if inspect.isasyncgenfunction(func):
             @wraps(func)
             async def stream(*args, **kwargs):
+                if _private_model_call.get():
+                    generator = func(*args, **kwargs)
+                    try:
+                        async for chunk in generator:
+                            yield chunk
+                    finally:
+                        await generator.aclose()
+                    return
                 bound, entry, meta = prepare(args, kwargs)
                 status, error = "success", ""
                 output_parts: list[str] = []
@@ -1326,6 +1361,8 @@ def logged_ai_call(provider, *, model=None):
 
         @wraps(func)
         async def call(*args, **kwargs):
+            if _private_model_call.get():
+                return await func(*args, **kwargs)
             bound, entry, meta = prepare(args, kwargs)
             # The Codex sentinel logs at its own boundary, also used directly.
             if (bound.arguments.get("scfg") or {}).get("provider") == "codex":

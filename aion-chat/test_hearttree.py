@@ -4,16 +4,21 @@
 AI 自己挑房间素材并自己写"要注入的内容"。
 """
 
+import json
 import tempfile
 import unittest
+import uuid
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 
+import ai_providers
 import autonomy
 import post_sentinel
 import rooms
+import system_logs
 from database import get_db, init_db
+from recent_thoughts import ensure_recent_thoughts_table
 from routes import hearttree as ht
 
 
@@ -27,6 +32,74 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
 
     async def _new_tree(self, owner: str, title: str = "测试") -> dict:
         return await ht.ensure_thread(owner, title)
+
+    async def test_private_visit_stays_out_of_api_events_logs_and_memories(self):
+        secret = "PRIVATE_HEARTTREE_TEST_" + uuid.uuid4().hex
+        @system_logs.logged_ai_call("test-private-hearttree")
+        async def mock_provider(messages, meta=None):
+            await system_logs.record_sent_messages(messages)
+            yield secret + " [心树结束]"
+
+        async def actor(_owner, messages):
+            return "".join([part async for part in mock_provider(messages)])
+
+        async def summarize(*_args):
+            autonomy._capture_activity_thought({"recent_thought": secret})
+            return {"summary": secret, "takeaway": {"target": "stay"}}
+
+        with patch.object(autonomy, "_select_action", AsyncMock(return_value={"action": "seeky_interaction"})), \
+             patch.object(autonomy, "_call_actor", actor), \
+             patch.object(autonomy, "_ask_actor_json", summarize), \
+             patch.object(autonomy, "_maybe_fallback_review_thoughts", AsyncMock()), \
+             patch.object(ht, "stream_ai", lambda prompt, *_args: mock_provider(prompt)), \
+             patch.object(ht, "collect_room_sources", AsyncMock(return_value=[])), \
+             patch.object(ht, "_maybe_update_own_prompt", AsyncMock(return_value={"changed": False})), \
+             patch.object(system_logs, "_publish", AsyncMock()) as publish, \
+             patch.object(autonomy.manager, "broadcast", AsyncMock()) as broadcast:
+            payload = await autonomy._run_actor_once("connor", manual=True)
+            publish.assert_not_awaited()
+            self.assertNotIn(secret, repr(broadcast.await_args_list))
+            # 私密调用结束后，普通调用的日志不受影响。
+            _ = [part async for part in mock_provider([{"role": "user", "content": "普通测试"}])]
+            self.assertGreater(publish.await_count, 0)
+        self.assertTrue(payload["ok"])
+        self.assertNotIn(secret, json.dumps(payload, ensure_ascii=False))
+        tree = await ht.ensure_thread("connor")
+        self.assertIn(secret, tree["summary"])
+        self.assertIn(secret, repr(await ht.thread_messages("connor", tree["id"])))
+        visible = await ht.list_messages_endpoint(thread_id=tree["id"], limit=100)
+        self.assertEqual(visible, {"messages": []})
+        async with get_db() as db:
+            await ensure_recent_thoughts_table(db)
+            for table in ("idle_events", "memories", "chatroom_memories", "recent_thoughts"):
+                rows = await (await db.execute(f"SELECT * FROM {table}")).fetchall()
+                self.assertNotIn(secret, repr(rows), table)
+
+    async def test_private_model_call_cannot_reuse_cli_session(self):
+        with system_logs.private_model_call(), patch("capabilities.is_capability_enabled", return_value=True) as check:
+            self.assertIsNone(ai_providers._build_cli_session_resolver(
+                [{"role": "user", "content": "私密测试", "_timeline_sender": "user"}],
+                capability_name="agy_session_cache", max_incremental_turns=4,
+                full_prompt="私密测试", full_image_paths=(), sig_extra={},
+            ))
+            check.assert_not_called()
+
+    async def test_visit_honors_round_cap_and_only_writes_summary_once(self):
+        owner = "aion"
+        say = AsyncMock(side_effect=["提到心树结束这四个字", "继续说一句", "不该执行第三轮"])
+        with patch.object(ht, "MAX_AI_ROUNDS", 2), \
+             patch.object(ht, "collect_room_sources", AsyncMock(return_value=[])), \
+             patch.object(ht, "_maybe_update_own_prompt", AsyncMock(return_value={"changed": False})), \
+             patch.object(ht, "reply_once", AsyncMock(return_value="测试回复")), \
+             patch.object(autonomy, "_call_actor", say), \
+             patch.object(autonomy, "_ask_actor_json", AsyncMock(return_value={"summary": "一次就够"})), \
+             patch.object(ht, "update_thread", wraps=ht.update_thread) as write_summary:
+            result = await ht.hearttree_visit(owner, max_rounds=8)
+            self.assertEqual(result["rounds"], 2)
+            say.assert_awaited()
+            self.assertEqual(say.await_count, 2)
+            self.assertEqual(result["lines"][0], "提到心树结束这四个字")
+            write_summary.assert_awaited_once()
 
     async def test_owner_context_never_leaks_to_others(self):
         """岚在树里说的话，不许出现在知的上下文里。"""
