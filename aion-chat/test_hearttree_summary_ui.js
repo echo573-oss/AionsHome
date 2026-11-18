@@ -5,6 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, 'static/seeky.js'), 'utf8');
+const readPage = (file) => fs.readFileSync(path.join(__dirname, file), 'utf8');
 
 function setup() {
   const elements = new Map();
@@ -62,7 +63,8 @@ test('不带上次会收起摘要，而且只生效一条消息', async () => {
   const { run, requests, element } = setup();
   run('setSummaryExpanded(true); parkThread()');
   assert.equal(element('summaryCard').hidden, true);
-  assert.equal(element('summaryToggleBtn').textContent, '摘要 · 不带上次');
+  assert.equal(element('summaryToggleBtn').textContent, '摘要');
+  assert.equal(element('messageInput').placeholder, '下一条不带旧对话和摘要…');
   for (const content of ['第一条', '第二条']) {
     element('messageInput').value = content;
     await run('sendMessage({ preventDefault() {} })');
@@ -73,6 +75,7 @@ test('不带上次会收起摘要，而且只生效一条消息', async () => {
   ]);
   assert.equal(element('summaryCard').hidden, true);
   assert.equal(element('summaryToggleBtn').textContent, '摘要');
+  assert.equal(element('messageInput').placeholder, '在心树里说点什么…');
 });
 
 test('切到上次话题后摘要收起，旧话题的一次性选择不串过去', async () => {
@@ -86,4 +89,24 @@ test('切到上次话题后摘要收起，旧话题的一次性选择不串过�
   assert.equal(element('summaryText').textContent, '切换后的摘要');
   assert.equal(element('summaryCard').hidden, true);
   assert.equal(element('summaryToggleBtn').textContent, '摘要');
+});
+
+test('主页独立入口和心树返回入口相互对应', () => {
+  assert.match(readPage('static/home.html'), /id: 'hearttree', name: '心树', icon: '[^']+', url: '\/hearttree'/);
+  assert.doesNotMatch(readPage('entertainment/lobby.html'), /href="\/(hearttree|seeky)"/);
+  const markup = readPage('static/seeky.html');
+  assert.match(markup, /id="homeBtn" href="\/" aria-label="返回主页"/);
+  const header = markup.match(/<header class="top-bar">([\s\S]+?)<\/header>/)[1];
+  assert.equal((header.match(/<button\b/g) || []).length, 1);
+  assert.match(markup, /<aside[^>]*id="sideDrawer">[\s\S]*?id="summaryToggleBtn"[\s\S]*?<\/aside>/);
+});
+
+test('嵌在小家里时通过外层导航返回主页', () => {
+  const { run } = setup();
+  assert.equal(run(`
+    let target = null;
+    window.parent = { openSubPage(url) { target = url } };
+    returnToHome({ button: 0, currentTarget: { getAttribute: () => '/' }, preventDefault() {} });
+    target;
+  `), '/');
 });

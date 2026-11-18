@@ -116,11 +116,13 @@ button {
   font-size: 12px;
   color: var(--muted);
   margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.top-actions {
-  display: flex;
-  gap: 6px;
+.brand > div {
+  min-width: 0;
 }
 
 .icon-btn {
@@ -152,6 +154,17 @@ body[data-theme="dark"] .icon-btn {
   background: rgba(255, 255, 255, 0.68);
   transform: translateY(-1px);
 }
+
+.back-link {
+  width: auto;
+  padding: 0 10px;
+  gap: 5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.back-link > [aria-hidden] { font-size: 27px; line-height: 1; }
+.back-label { font-size: 12px; }
 
 /* ── 主区 ─────────────────────────────────────────────── */
 .heart-room {
@@ -226,39 +239,19 @@ body[data-theme="dark"] .icon-btn {
   color: var(--muted);
 }
 
-.thread-panel {
-  flex: 0 0 auto;
-  background: var(--panel);
-  border-radius: 14px;
-  padding: 10px 12px;
-  box-shadow: var(--shadow);
-}
-
-.thread-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.thread-actions {
-  display: flex;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.thread-title {
-  font-size: 14px;
-  font-weight: 600;
-}
-
 .summary-card {
-  margin-top: 8px;
+  flex: 0 0 auto;
   background: var(--panel-strong);
   border-radius: 12px;
   padding: 10px 12px;
   border: 1px solid var(--line);
+}
+
+.summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .summary-label {
@@ -444,20 +437,22 @@ body[data-theme="dark"] .icon-btn {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  transform: translateX(-120%);
+  transform: translateX(120%);
+  visibility: hidden;
   transition: transform 0.24s ease;
   z-index: 20;
   overflow: auto;
 }
 
-.side-drawer { left: 8px; }
+.side-drawer,
 .history-panel,
-.config-panel { right: 8px; transform: translateX(120%); }
+.config-panel { right: 8px; }
 
 .side-drawer.open,
 .history-panel.open,
 .config-panel.open {
   transform: translateX(0);
+  visibility: visible;
 }
 
 .drawer-head,
@@ -717,6 +712,7 @@ body[data-theme="dark"] .modal textarea {
   }
 }
 
+a:focus-visible,
 button:focus-visible,
 textarea:focus-visible,
 input:focus-visible,
@@ -734,7 +730,6 @@ select:focus-visible {
   .top-bar { height: 52px; }
   body { background-position: center, 50% center; }
   .heart-room { padding: 8px; border-radius: 14px; gap: 7px; }
-  .thread-panel { padding: 8px; }
 }
 
 @media (max-height: 570px) {

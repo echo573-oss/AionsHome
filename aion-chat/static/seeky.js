@@ -71,12 +71,11 @@ function autoSizeInput() {
 
 // ── 载入 ────────────────────────────────────────────────
 
-async function loadBootstrap({ showSummary = false } = {}) {
+async function loadBootstrap() {
   const data = await api('GET', '/api/hearttree/bootstrap');
   config = data.config;
   threads = data.threads || [];
   current = data.current;
-  if (showSummary) summaryExpanded = Boolean((current?.summary || '').trim());
   previous = data.previous || null;
   messages = data.messages || [];
   $('brandName').textContent = config.name || '心树';
@@ -186,10 +185,11 @@ function setSummaryExpanded(expanded) {
   const restoreFocus = !expanded && card.contains(document.activeElement);
   card.hidden = !expanded;
   toggle.setAttribute('aria-expanded', String(expanded));
-  toggle.textContent = expanded ? '收起' : pendingMode === 'park' ? '摘要 · 不带上次' : '摘要';
+  toggle.textContent = expanded ? '收起摘要' : '摘要';
+  $('messageInput').placeholder = pendingMode === 'park' ? '下一条不带旧对话和摘要…' : '在心树里说点什么…';
   park.textContent = pendingMode === 'park' ? '改为带上' : '不带上次';
   park.title = pendingMode === 'park' ? '撤销：下一条会带上旧对话和摘要' : '仅下一条消息不带旧对话和摘要';
-  if (restoreFocus) toggle.focus();
+  if (restoreFocus) $('menuBtn').focus();
 }
 
 function renderThread() {
@@ -197,7 +197,7 @@ function renderThread() {
   $('threadTitle').textContent = thread.title || '这棵树';
   const summary = (thread.summary || '').trim();
   const box = $('summaryText');
-  box.textContent = summary || '还没有摘要。聊完可以自己写一段，下次回来会给你看。';
+  box.textContent = summary || '还没有摘要。聊完可以自己写一段，下次回来还能找到。';
   box.classList.toggle('empty', !summary);
   $('editSummaryBtn').textContent = summary ? '改摘要' : '写摘要';
   setSummaryExpanded(summaryExpanded);
@@ -269,6 +269,7 @@ async function saveSummary() {
 async function resumeThread(threadId) {
   try {
     current = await api('POST', `/api/hearttree/threads/${encodeURIComponent(threadId)}/resume`);
+    closeDrawers();
     pendingMode = 'normal';
     setSummaryExpanded(false);
     threads = threads.map((t) => (t.id === threadId ? current : t));
@@ -631,6 +632,7 @@ function closeDrawers() {
   $('historyPanel').classList.remove('open');
   $('configPanel').classList.remove('open');
   $('drawerBackdrop').classList.remove('show');
+  $('menuBtn').setAttribute('aria-expanded', 'false');
 }
 
 function openDrawer(id) {
@@ -638,6 +640,16 @@ function openDrawer(id) {
   $(id).classList.add('open');
   $('drawerBackdrop').classList.add('show');
   if (id === 'historyPanel') renderHistory();
+  $('menuBtn').setAttribute('aria-expanded', String(id === 'sideDrawer'));
+}
+
+function returnToHome(event) {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const destination = event.currentTarget.getAttribute('href');
+  if (window.parent !== window && typeof window.parent.openSubPage === 'function') {
+    event.preventDefault();
+    window.parent.openSubPage(destination);
+  }
 }
 
 // ── 轮询：闲时可能有人往这棵树里说话 ───────────────────
@@ -657,22 +669,28 @@ async function pollMessages() {
 function bindEvents() {
   $('menuBtn').addEventListener('click', () => openDrawer('sideDrawer'));
   $('closeMenuBtn').addEventListener('click', closeDrawers);
-  $('historyBtn').addEventListener('click', () => openDrawer('historyPanel'));
   $('drawerHistoryBtn').addEventListener('click', () => openDrawer('historyPanel'));
   $('closeHistoryBtn').addEventListener('click', closeDrawers);
-  $('settingsBtn').addEventListener('click', () => openDrawer('configPanel'));
   $('drawerSettingsBtn').addEventListener('click', () => openDrawer('configPanel'));
   $('closeSettingsBtn').addEventListener('click', closeDrawers);
   $('drawerBackdrop').addEventListener('click', closeDrawers);
-  $('homeBtn').addEventListener('click', () => { location.href = '/entertainment'; });
+  $('homeBtn').addEventListener('click', returnToHome);
   $('saveConfigBtn').addEventListener('click', () => saveConfig());
   $('composer').addEventListener('submit', sendMessage);
   $('messageInput').addEventListener('input', autoSizeInput);
   $('messageInput').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) sendMessage(event);
   });
-  $('newThreadBtn').addEventListener('click', newThread);
-  $('summaryToggleBtn').addEventListener('click', () => setSummaryExpanded(!summaryExpanded));
+  $('newThreadBtn').addEventListener('click', () => {
+    closeDrawers();
+    newThread();
+  });
+  $('summaryToggleBtn').addEventListener('click', () => {
+    closeDrawers();
+    setSummaryExpanded(!summaryExpanded);
+    $(summaryExpanded ? 'summaryCloseBtn' : 'menuBtn').focus();
+  });
+  $('summaryCloseBtn').addEventListener('click', () => setSummaryExpanded(false));
   $('editSummaryBtn').addEventListener('click', () => openSummaryEditor());
   $('continuePrevBtn').addEventListener('click', continuePrevious);
   $('summaryDraftBtn').addEventListener('click', draftSummary);
@@ -707,7 +725,7 @@ function bindEvents() {
 
 bindEvents();
 autoSizeInput();
-loadBootstrap({ showSummary: true })
+loadBootstrap()
   .then(() => {
     pollTimer = setInterval(pollMessages, 12000);
   })

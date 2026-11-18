@@ -9,65 +9,57 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#f4e9df">
-<link rel="stylesheet" href="/static/seeky.css?v=20261118-whale-bg">
+<link rel="stylesheet" href="/static/seeky.css?v=20261118-nav">
 </head>
 <body data-theme="light">
   <div class="seeky-app">
     <header class="top-bar">
-      <button class="icon-btn" id="menuBtn" title="菜单">☰</button>
+      <a class="icon-btn back-link" id="homeBtn" href="/" aria-label="返回主页" title="返回主页">
+        <span aria-hidden="true">‹</span><span class="back-label">主页</span>
+      </a>
       <div class="brand">
         <div>
           <div class="brand-name" id="brandName">心树</div>
-          <div class="brand-subtitle">只有你看得见</div>
+          <div class="brand-subtitle" id="threadTitle">这棵树</div>
         </div>
       </div>
-      <div class="top-actions">
-        <button class="icon-btn" id="historyBtn" title="话题记录">☷</button>
-        <button class="icon-btn" id="settingsBtn" title="设置">⚙</button>
-      </div>
+      <button class="icon-btn" id="menuBtn" aria-label="心树菜单" aria-controls="sideDrawer" aria-expanded="false" title="心树菜单">⋯</button>
     </header>
 
     <aside class="side-drawer" id="sideDrawer">
       <div class="drawer-head">
         <div>
-          <div class="drawer-title">心树</div>
-          <div class="drawer-subtitle">接住和梳理；带走与否由你决定</div>
+          <div class="drawer-title">心树菜单</div>
         </div>
         <button class="icon-btn small" id="closeMenuBtn" title="关闭">×</button>
       </div>
-      <button class="drawer-item" id="drawerSettingsBtn">心树设置</button>
+      <button class="drawer-item" id="summaryToggleBtn" type="button" aria-controls="summaryCard" aria-expanded="false">摘要</button>
+      <button class="drawer-item" id="newThreadBtn">新话题</button>
       <button class="drawer-item" id="drawerHistoryBtn">话题记录</button>
+      <button class="drawer-item" id="drawerSettingsBtn">设置</button>
       <div class="drawer-divider"></div>
       <div class="drawer-note">
         这里只有你和心树。岚、Lumi 各有自己的一棵，彼此看不见。
       </div>
-      <button class="drawer-item" id="homeBtn">返回娱乐室</button>
-    </aside>
-
-    <main class="heart-room">
       <section class="pending-panel" id="pendingPanel" hidden>
         <div class="section-title">你留下的、还没结束的事</div>
         <div class="pending-list" id="pendingList"></div>
         <div class="pending-more" id="pendingMore" hidden></div>
       </section>
+    </aside>
 
-      <section class="thread-panel">
-        <div class="thread-head">
-          <div class="thread-title" id="threadTitle">这棵树</div>
-          <div class="thread-actions">
-            <button class="ghost-btn small" id="summaryToggleBtn" type="button" aria-controls="summaryCard" aria-expanded="false">摘要</button>
-            <button class="ghost-btn small" id="newThreadBtn" type="button">新话题</button>
-          </div>
+    <main class="heart-room">
+      <section class="summary-card" id="summaryCard" hidden aria-labelledby="summaryLabel">
+        <div class="summary-head">
+          <div class="summary-label" id="summaryLabel">上次摘要 · 你自己写的路标</div>
+          <button class="ghost-btn small" id="summaryCloseBtn" type="button" aria-label="收起摘要">收起</button>
         </div>
-        <div class="summary-card" id="summaryCard" hidden>
-          <div class="summary-label">上次摘要 · 你自己写的路标</div>
-          <div class="summary-text" id="summaryText">还没有摘要。聊完可以自己写一段，下次回来会给你看。</div>
-          <div class="summary-actions">
-            <button class="ghost-btn small" id="editSummaryBtn" type="button">写摘要</button>
-            <button class="ghost-btn small" id="continuePrevBtn" type="button" hidden>接上次</button>
-            <button class="ghost-btn small" id="parkBtn" type="button" title="仅下一条消息不带旧对话和摘要">不带上次</button>
-            <button class="ghost-btn small" id="finishBtn" type="button" title="结束当前话题，留在话题记录里">结束</button>
-          </div>
+        <div class="summary-text" id="summaryText">还没有摘要。聊完可以自己写一段，下次回来还能找到。</div>
+        <div class="summary-actions">
+          <button class="ghost-btn small" id="editSummaryBtn" type="button">写摘要</button>
+          <button class="ghost-btn small" id="continuePrevBtn" type="button" hidden>接上次</button>
+          <button class="ghost-btn small" id="parkBtn" type="button" title="仅下一条消息不带旧对话和摘要">不带上次</button>
+          <button class="ghost-btn small" id="finishBtn" type="button" title="结束当前话题，留在话题记录里">结束</button>
         </div>
       </section>
 
@@ -187,6 +179,6 @@
 
   <div class="toast" id="toast"></div>
   <script src="/static/theme.js?v=theme-20260606"></script>
-  <script src="/static/seeky.js?v=20261118-summary"></script>
+  <script src="/static/seeky.js?v=20261118-nav"></script>
 </body>
 </html>
