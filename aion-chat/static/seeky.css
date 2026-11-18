@@ -10,7 +10,7 @@
   --paper: #f9f0e7;
   --chip: #efdfd6;
   --chip-hover: #e7d1c8;
-  --user-paper: #eedbd5;
+  --user-paper: #d6aba7;
   --control-width: 760px;
   --control-glass: rgb(255 249 245 / 72%);
   --control-field: rgb(255 248 242 / 78%);
@@ -51,7 +51,7 @@ body[data-theme="dark"] {
   --paper: #2b2323;
   --chip: #473232;
   --chip-hover: #59403f;
-  --user-paper: #4b3435;
+  --user-paper: #634044;
   --control-glass: rgb(52 39 41 / 76%);
   --control-field: rgb(47 36 38 / 80%);
   --panel: #352b29;
@@ -89,15 +89,15 @@ button {
 
 /* ── 顶栏 ─────────────────────────────────────────────── */
 .top-bar {
-  width: min(84%, 440px);
-  min-height: 44px;
+  width: min(100%, var(--control-width));
+  min-height: 38px;
   align-self: center;
   flex: 0 0 auto;
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr) 34px;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
+  padding: 1px 8px;
   background: var(--control-glass);
   border: 1px solid var(--line);
   border-radius: 15px;
@@ -309,13 +309,13 @@ body[data-theme="dark"] .icon-btn {
 .chat-row.user {
   align-self: flex-end;
   background: var(--user-paper);
-  background: color-mix(in srgb, var(--user-paper) 45%, transparent);
+  background: color-mix(in srgb, var(--user-paper) 50%, transparent);
   border-end-end-radius: 5px;
 }
 
 .chat-row.tree {
   align-self: flex-start;
-  background: color-mix(in srgb, var(--panel-strong) 45%, transparent);
+  background: color-mix(in srgb, var(--panel-strong) 50%, transparent);
   border-end-start-radius: 5px;
 }
 
@@ -737,6 +737,7 @@ select:focus-visible {
 
 @media (max-width: 760px) {
   .seeky-app { gap: 8px; }
+  .top-bar { width: calc(100% - 8px); }
   .composer { padding: 5px 6px; gap: 6px; }
   .composer textarea { min-height: 34px; padding: 6px 10px; }
   .send-btn { width: 34px; height: 34px; }
