@@ -215,7 +215,13 @@ body[data-theme="dark"] .icon-btn {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 8px;
+}
+
+.thread-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .thread-title {
@@ -224,6 +230,7 @@ body[data-theme="dark"] .icon-btn {
 }
 
 .summary-card {
+  margin-top: 8px;
   background: var(--panel-strong);
   border-radius: 12px;
   padding: 10px 12px;

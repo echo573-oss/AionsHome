@@ -15,6 +15,7 @@ let sending = false;
 let pollTimer = null;
 let toastTimer = null;
 let pendingMode = 'normal'; // normal | park
+let summaryExpanded = false;
 let pendingExtract = null;
 
 // ── 基础工具 ────────────────────────────────────────────
@@ -70,11 +71,12 @@ function autoSizeInput() {
 
 // ── 载入 ────────────────────────────────────────────────
 
-async function loadBootstrap() {
+async function loadBootstrap({ showSummary = false } = {}) {
   const data = await api('GET', '/api/hearttree/bootstrap');
   config = data.config;
   threads = data.threads || [];
   current = data.current;
+  if (showSummary) summaryExpanded = Boolean((current?.summary || '').trim());
   previous = data.previous || null;
   messages = data.messages || [];
   $('brandName').textContent = config.name || '心树';
@@ -176,6 +178,20 @@ async function refreshPending() {
 
 // ── 当前话题与摘要 ──────────────────────────────────────
 
+function setSummaryExpanded(expanded) {
+  summaryExpanded = expanded;
+  const card = $('summaryCard');
+  const toggle = $('summaryToggleBtn');
+  const park = $('parkBtn');
+  const restoreFocus = !expanded && card.contains(document.activeElement);
+  card.hidden = !expanded;
+  toggle.setAttribute('aria-expanded', String(expanded));
+  toggle.textContent = expanded ? '收起' : pendingMode === 'park' ? '摘要 · 不带上次' : '摘要';
+  park.textContent = pendingMode === 'park' ? '改为带上' : '不带上次';
+  park.title = pendingMode === 'park' ? '撤销：下一条会带上旧对话和摘要' : '仅下一条消息不带旧对话和摘要';
+  if (restoreFocus) toggle.focus();
+}
+
 function renderThread() {
   const thread = current || {};
   $('threadTitle').textContent = thread.title || '这棵树';
@@ -183,12 +199,15 @@ function renderThread() {
   const box = $('summaryText');
   box.textContent = summary || '还没有摘要。聊完可以自己写一段，下次回来会给你看。';
   box.classList.toggle('empty', !summary);
+  $('editSummaryBtn').textContent = summary ? '改摘要' : '写摘要';
+  setSummaryExpanded(summaryExpanded);
   // 「继续上次话题」是常驻入口：不依赖清单里有没有未完结的事
   const prevBtn = $('continuePrevBtn');
   if (prevBtn) {
     prevBtn.hidden = !previous || !previous.id || previous.id === (current || {}).id;
     if (!prevBtn.hidden) {
-      prevBtn.textContent = `继续上次话题（${previous.title || '上一棵树'}）`;
+      prevBtn.title = `接上次：${previous.title || '上一棵树'}`;
+      prevBtn.setAttribute('aria-label', prevBtn.title);
     }
   }
 }
@@ -238,6 +257,7 @@ async function saveSummary() {
       summary: text,
     });
     current = updated;
+    setSummaryExpanded(false);
     renderThread();
     await refreshPending();
     showToast(text ? '摘要已保存' : '摘要已清空');
@@ -249,6 +269,8 @@ async function saveSummary() {
 async function resumeThread(threadId) {
   try {
     current = await api('POST', `/api/hearttree/threads/${encodeURIComponent(threadId)}/resume`);
+    pendingMode = 'normal';
+    setSummaryExpanded(false);
     threads = threads.map((t) => (t.id === threadId ? current : t));
     await loadThreadMessages();
     renderThread();
@@ -271,7 +293,11 @@ async function closeThread(threadId) {
   try {
     await api('POST', `/api/hearttree/threads/${encodeURIComponent(threadId)}/close`);
     showToast('这件事已经收起来了');
-    if (current && current.id === threadId) current = null;
+    if (current && current.id === threadId) {
+      current = null;
+      pendingMode = 'normal';
+      setSummaryExpanded(false);
+    }
     await loadBootstrap();
   } catch (err) {
     showToast(`操作失败：${err.message}`);
@@ -281,6 +307,8 @@ async function closeThread(threadId) {
 async function newThread() {
   try {
     current = await api('POST', '/api/hearttree/threads', { title: '新话题' });
+    pendingMode = 'normal';
+    setSummaryExpanded(false);
     messages = [];
     selected.clear();
     renderThread();
@@ -294,9 +322,11 @@ async function newThread() {
 }
 
 function parkThread() {
-  // 先搁着：当前这棵树保持开着，但这次不带它的摘要和对话。
-  pendingMode = 'park';
-  showToast('先搁着，这次不带上次的');
+  // 当前这棵树保持开着，只影响下一次发送。
+  pendingMode = pendingMode === 'park' ? 'normal' : 'park';
+  setSummaryExpanded(false);
+  showToast(pendingMode === 'park' ? '下一条不带旧对话和摘要' : '下一条会带上旧对话和摘要');
+  $('messageInput').focus();
 }
 
 // ── 对话 ────────────────────────────────────────────────
@@ -376,6 +406,7 @@ async function sendMessage(event) {
   const includeSummary = pendingMode !== 'park';
   const includeHistory = pendingMode !== 'park';
   pendingMode = 'normal';
+  setSummaryExpanded(false);
 
   messages.push({
     id: `local_${Date.now()}_u`,
@@ -641,6 +672,7 @@ function bindEvents() {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) sendMessage(event);
   });
   $('newThreadBtn').addEventListener('click', newThread);
+  $('summaryToggleBtn').addEventListener('click', () => setSummaryExpanded(!summaryExpanded));
   $('editSummaryBtn').addEventListener('click', () => openSummaryEditor());
   $('continuePrevBtn').addEventListener('click', continuePrevious);
   $('summaryDraftBtn').addEventListener('click', draftSummary);
@@ -675,7 +707,7 @@ function bindEvents() {
 
 bindEvents();
 autoSizeInput();
-loadBootstrap()
+loadBootstrap({ showSummary: true })
   .then(() => {
     pollTimer = setInterval(pollMessages, 12000);
   })

@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#8bdfff">
-<link rel="stylesheet" href="/static/seeky.css?v=20261117-5">
+<link rel="stylesheet" href="/static/seeky.css?v=20261118-summary">
 </head>
 <body data-theme="light">
   <div class="seeky-app">
@@ -54,16 +54,19 @@
       <section class="thread-panel">
         <div class="thread-head">
           <div class="thread-title" id="threadTitle">这棵树</div>
-          <button class="ghost-btn small" id="newThreadBtn" type="button">开新话题</button>
+          <div class="thread-actions">
+            <button class="ghost-btn small" id="summaryToggleBtn" type="button" aria-controls="summaryCard" aria-expanded="false">摘要</button>
+            <button class="ghost-btn small" id="newThreadBtn" type="button">新话题</button>
+          </div>
         </div>
-        <div class="summary-card">
+        <div class="summary-card" id="summaryCard" hidden>
           <div class="summary-label">上次摘要 · 你自己写的路标</div>
           <div class="summary-text" id="summaryText">还没有摘要。聊完可以自己写一段，下次回来会给你看。</div>
           <div class="summary-actions">
-            <button class="ghost-btn small" id="editSummaryBtn" type="button">写 / 改摘要</button>
-            <button class="ghost-btn small" id="continuePrevBtn" type="button" hidden>继续上次话题</button>
-            <button class="ghost-btn small" id="parkBtn" type="button">先搁着</button>
-            <button class="ghost-btn small" id="finishBtn" type="button">这件事结束了</button>
+            <button class="ghost-btn small" id="editSummaryBtn" type="button">写摘要</button>
+            <button class="ghost-btn small" id="continuePrevBtn" type="button" hidden>接上次</button>
+            <button class="ghost-btn small" id="parkBtn" type="button" title="仅下一条消息不带旧对话和摘要">不带上次</button>
+            <button class="ghost-btn small" id="finishBtn" type="button" title="结束当前话题，留在话题记录里">结束</button>
           </div>
         </div>
       </section>
@@ -184,6 +187,6 @@
 
   <div class="toast" id="toast"></div>
   <script src="/static/theme.js?v=theme-20260606"></script>
-  <script src="/static/seeky.js?v=20261117-8"></script>
+  <script src="/static/seeky.js?v=20261118-summary"></script>
 </body>
 </html>
