@@ -25,7 +25,7 @@
       "id": "AH-20261117-01",
       "title": "切换心树后，迟到的旧轮询会覆盖当前消息",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/static/seeky.js",
       "line": 686,
       "trigger": "切换话题前发出的旧轮询在新话题加载后返回",
@@ -37,15 +37,15 @@
         "result": "基准 7c75a92：旧版实际显示 wrong,also-wrong，预期 right"
       },
       "found_by": "Codex",
-      "commit": "",
-      "fix_note": "",
+      "commit": "5149d28",
+      "fix_note": "切树、发送时作废旧请求；清空旧选中内容。复现用例在旧版失败，修复版前端测试 9 项通过，未独立复核。",
       "locked_digest": "fec15c2873d5efca"
     },
     {
       "id": "AH-20261117-02",
       "title": "发送被明确拒绝时，输入和不带上次状态丢失",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/static/seeky.js",
       "line": 425,
       "trigger": "清空输入后发送接口返回 422",
@@ -57,8 +57,8 @@
         "result": "基准 7c75a92：旧版输入为空，预期恢复我的草稿"
       },
       "found_by": "Codex",
-      "commit": "",
-      "fix_note": "",
+      "commit": "5149d28",
+      "fix_note": "请求明确被拒绝时撤回临时气泡并恢复未被新草稿占用的输入及不带上次选项；连接中断时提示先核对，不自动重发。前端测试 9 项通过，未独立复核。",
       "locked_digest": "152550e066384047"
     }
   ],
