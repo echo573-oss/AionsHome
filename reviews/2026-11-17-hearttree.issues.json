@@ -20,5 +20,68 @@
     "aion-chat/entertainment/lobby.html"
   ],
   "reviewer_note": "本台账由 Review 方（Codex）登记 issue 并 seal；修复方不预填 issue，避免自封。修复方自陈的风险点写在 reviews/HEART-TREE-BRIEF.md 的「复核重点」里，请独立判断后再决定是否登记为 issue。",
-  "issues": []
+  "issues": [
+    {
+      "id": "AH-20261117-01",
+      "title": "切换心树后，迟到的旧轮询会覆盖当前消息",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/static/seeky.js",
+      "line": 686,
+      "trigger": "切换话题前发出的旧轮询在新话题加载后返回",
+      "impact": "摘要属于新话题，但消息列表显示旧话题",
+      "fix_hint": "作废过期的异步读取，并避免发送与切树相互覆盖",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node --test aion-chat/test_hearttree_summary_ui.js",
+        "result": "基准 7c75a92：旧版实际显示 wrong,also-wrong，预期 right"
+      },
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "fec15c2873d5efca"
+    },
+    {
+      "id": "AH-20261117-02",
+      "title": "发送被明确拒绝时，输入和不带上次状态丢失",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/static/seeky.js",
+      "line": 425,
+      "trigger": "清空输入后发送接口返回 422",
+      "impact": "用户要重打，重试还可能带进本来不要的旧内容",
+      "fix_hint": "明确拒绝时撤回临时气泡，保留草稿和一次性设置；未知结果不自动重发",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node --test aion-chat/test_hearttree_summary_ui.js",
+        "result": "基准 7c75a92：旧版输入为空，预期恢复我的草稿"
+      },
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "locked_digest": "152550e066384047"
+    }
+  ],
+  "_locked_snapshot": {
+    "AH-20261117-01": {
+      "title": "切换心树后，迟到的旧轮询会覆盖当前消息",
+      "severity": "medium",
+      "file": "aion-chat/static/seeky.js",
+      "line": 686,
+      "trigger": "切换话题前发出的旧轮询在新话题加载后返回",
+      "impact": "摘要属于新话题，但消息列表显示旧话题",
+      "found_by": "Codex",
+      "fix_hint": "作废过期的异步读取，并避免发送与切树相互覆盖"
+    },
+    "AH-20261117-02": {
+      "title": "发送被明确拒绝时，输入和不带上次状态丢失",
+      "severity": "medium",
+      "file": "aion-chat/static/seeky.js",
+      "line": 425,
+      "trigger": "清空输入后发送接口返回 422",
+      "impact": "用户要重打，重试还可能带进本来不要的旧内容",
+      "found_by": "Codex",
+      "fix_hint": "明确拒绝时撤回临时气泡，保留草稿和一次性设置；未知结果不自动重发"
+    }
+  }
 }
