@@ -631,7 +631,7 @@ class CalendarCompressionRunTests(unittest.IsolatedAsyncioTestCase):
         await self._insert("reflect-input-2", local_ts("2026-07-08 11:00"))
         reflection = "那天的努力，我记住了。"
         model = AsyncMock(return_value={
-            "periods": [{"period": "2026-07-08", "memories": [{"content": "完成一个项目", "source_memory_ids": ["M1"]}]}],
+            "periods": [{"period": "2026-07-08", "memories": [{"content": "完成一个项目", "source_memory_ids": ["M1", "M2"]}]}],
             "durable_facts": [{"content": "喜欢一起做项目", "source_memory_ids": ["M2"]}],
             "reflection": reflection,
         })
@@ -669,7 +669,7 @@ class CalendarCompressionRunTests(unittest.IsolatedAsyncioTestCase):
             )).fetchall()
         self.assertNotIn(reflection, [row[0] for row in rows])
         self.assertEqual({content: json.loads(parents) for content, parents in outputs}, {
-            '完成一个项目': ['reflect-input'], '喜欢一起做项目': ['reflect-input-2'],
+            '完成一个项目': ['reflect-input', 'reflect-input-2'], '喜欢一起做项目': ['reflect-input-2'],
         })
 
     async def test_expanded_output_keeps_inputs_active_without_extra_calls_or_events(self):

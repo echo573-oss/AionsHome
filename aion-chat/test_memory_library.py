@@ -351,6 +351,7 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
         import chatroom as cr_mem
 
         async with self.connect() as db:
+            await db.execute("ALTER TABLE chatroom_rooms ADD COLUMN updated_at REAL DEFAULT 0")
             await db.executemany(
                 "INSERT INTO messages (id,conv_id,role,content,created_at) VALUES (?,?,?,?,?)",
                 [
