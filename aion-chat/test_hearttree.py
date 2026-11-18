@@ -84,6 +84,31 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("上次说的事", bare_text)
         self.assertNotIn("上次摘要", bare_text)
 
+    async def test_send_without_history_still_sends_current_message(self):
+        tree = await self._new_tree("user")
+        await ht.save_message("user", tree["id"], "user", "旧消息（回归测试）")
+        await ht.update_thread("user", tree["id"], ht.HeartTreeThreadUpdate(summary="旧摘要（回归测试）"))
+        received = []
+
+        async def fake_stream(prompt, model, usage):
+            received.append(prompt)
+            yield "测试回复"
+
+        for include_history in (False, True):
+            current = f"本轮消息（保留历史={include_history}）"
+            with patch.object(ht, "stream_ai", fake_stream):
+                response = await ht.send_endpoint(ht.HeartTreeSendRequest(
+                    thread_id=tree["id"], content=current,
+                    include_summary=include_history, include_history=include_history,
+                ))
+                chunks = [chunk async for chunk in response.body_iterator]
+
+            self.assertTrue(any("assistant_done" in chunk for chunk in chunks))
+            self.assertEqual(received[-1].count({"role": "user", "content": current}), 1)
+            combined = str(received[-1])
+            self.assertEqual("旧消息（回归测试）" in combined, include_history)
+            self.assertEqual("旧摘要（回归测试）" in combined, include_history)
+
     async def test_extract_saves_a_new_note_without_touching_the_original(self):
         """带走的内容一律另存成新的一篇，原来的日记/私人页一个字都不动。"""
         original = await rooms.create_room_note(

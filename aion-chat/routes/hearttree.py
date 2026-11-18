@@ -605,9 +605,7 @@ async def build_prompt(
     owner = _owner(owner_id)
     config = await get_config(owner)
     thread = await get_thread(owner, thread_id)
-    messages = await thread_messages(owner, thread_id, limit or config["context_limit"])
-    if not include_history:
-        messages = []
+    messages = await thread_messages(owner, thread_id, limit or config["context_limit"]) if include_history else []
     prompt: list[dict] = [{
         "role": "user",
         "content": (
@@ -1089,6 +1087,9 @@ async def send_endpoint(body: HeartTreeSendRequest):
         include_summary=body.include_summary,
         include_history=body.include_history,
     )
+    if not body.include_history:
+        # 只丢掉之前的对话，不能丢掉刚发的这一句。
+        prompt.append({"role": "user", "content": content})
     config = await get_config(owner)
     queue: asyncio.Queue = asyncio.Queue()
 
