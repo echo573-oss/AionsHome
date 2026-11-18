@@ -309,8 +309,16 @@ body[data-theme="dark"] .icon-btn {
 .chat-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  align-items: flex-start;
+  gap: 6px;
   max-width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.chat-bubble {
+  max-width: 100%;
+  min-width: 0;
   padding: 10px 12px;
   border-radius: 14px;
   background: var(--panel-strong);
@@ -319,41 +327,51 @@ body[data-theme="dark"] .icon-btn {
   font-size: var(--hearttree-font-size);
   white-space: pre-wrap;
   word-break: break-word;
-  cursor: pointer;
 }
 
 .chat-row.user {
   align-self: flex-end;
+  align-items: flex-end;
   max-width: 85%;
+}
+
+.chat-row.user .chat-bubble {
   background: var(--user-paper);
-  background: color-mix(in srgb, var(--user-paper) 55%, transparent);
+  background: color-mix(in srgb, var(--user-paper) 60%, transparent);
   border-end-end-radius: 5px;
 }
 
 .chat-row.tree {
   align-self: flex-start;
+}
+
+.chat-row.tree .chat-bubble {
   background: color-mix(in srgb, var(--panel-strong) 55%, transparent);
   border-end-start-radius: 5px;
 }
 
-.chat-row.user,
-.chat-row.tree {
+.chat-row.user .chat-bubble,
+.chat-row.tree .chat-bubble {
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
 }
 
 .chat-row.source {
   align-self: flex-start;
+}
+
+.chat-row.source .chat-bubble {
   background: var(--panel);
   border: 1px dashed var(--line);
 }
 
 .chat-row .row-meta {
+  padding-inline: 4px;
+  color: var(--ink);
   font-size: 11px;
-  opacity: 0.72;
 }
 
-.chat-row.selected {
+.chat-row.selected .chat-bubble {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
 }

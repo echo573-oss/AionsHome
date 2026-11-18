@@ -366,6 +366,11 @@ function messageName(role) {
   return (config && config.name) || '心树';
 }
 
+function splitMessageParagraphs(content) {
+  const text = (content || '').replace(/\r\n?/g, '\n').trim();
+  return text ? text.split(/\n(?:[^\S\n]*\n)+/) : [''];
+}
+
 function renderChat() {
   const list = $('chatList');
   list.innerHTML = '';
@@ -383,10 +388,14 @@ function renderChat() {
     const meta = document.createElement('div');
     meta.className = 'row-meta';
     meta.textContent = `${messageName(item.role)} · ${fmtTime(item.created_at)}`;
-    const body = document.createElement('div');
-    body.textContent = item.content || '';
     row.appendChild(meta);
-    row.appendChild(body);
+    // 分段只改变显示；选中和另存仍按原消息 ID。
+    for (const paragraph of splitMessageParagraphs(item.content)) {
+      const bubble = document.createElement('div');
+      bubble.className = 'chat-bubble';
+      bubble.textContent = paragraph;
+      row.appendChild(bubble);
+    }
     row.addEventListener('click', () => toggleSelect(item.id));
     list.appendChild(row);
   });
@@ -408,7 +417,7 @@ function toggleSelect(id) {
 function updateExtractBar() {
   const bar = $('extractBar');
   bar.hidden = selected.size === 0;
-  $('extractCount').textContent = `已选 ${selected.size} 段`;
+  $('extractCount').textContent = `已选 ${selected.size} 条消息`;
 }
 
 // ── 发送 ────────────────────────────────────────────────

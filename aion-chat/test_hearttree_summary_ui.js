@@ -12,15 +12,22 @@ function setup() {
   const requests = [];
   const preferences = new Map();
   const styles = new Map();
+  function makeNode() {
+    return {
+      value: '', style: {}, attrs: {}, children: [], events: {}, contains: () => false, focus() {},
+      set innerHTML(_value) { this.children = []; },
+      appendChild(child) { this.children.push(child); },
+      addEventListener(type, listener) { this.events[type] = listener; },
+      setAttribute(key, value) { this.attrs[key] = value; },
+      classList: { toggle() {}, add() {}, remove() {} },
+    };
+  }
   const document = {
+    createElement: makeNode,
     documentElement: { style: { setProperty: (key, value) => styles.set(key, value) } },
     getElementById(id) {
       if (!elements.has(id)) {
-        elements.set(id, {
-          value: '', style: {}, attrs: {}, contains: () => false, focus() {},
-          setAttribute(key, value) { this.attrs[key] = value; },
-          classList: { toggle() {}, add() {}, remove() {} },
-        });
+        elements.set(id, makeNode());
       }
       return elements.get(id);
     },
@@ -39,6 +46,7 @@ function setup() {
   const run = (script) => vm.runInContext(script, ctx);
   run(source.slice(0, startup));
   run(`
+    const realRenderChat = renderChat;
     renderChat = () => {};
     loadThreadMessages = async () => {};
     refreshPending = async () => renderThread();
@@ -128,4 +136,20 @@ test('知的气泡显示名字，心树字号即时应用并能从本机设置�
   run("setHeartTreeFontSize('99')");
   assert.equal(styles.get('--hearttree-font-size'), '24px');
   assert.deepEqual(requests, []);
+});
+
+test('分段气泡只改变显示，点击任一段仍选中同一条完整消息', () => {
+  const { run, element } = setup();
+  const content = '第一行\r\n同一段\r\n \r\n第二段\n\n第三段';
+  run(`
+    renderChat = realRenderChat;
+    messages = [{ id: 'whole-message', role: 'user', content: ${JSON.stringify(content)} }];
+    renderChat();
+  `);
+  const [row] = element('chatList').children;
+  assert.equal(row.children.filter(child => child.className === 'row-meta').length, 1);
+  assert.deepEqual(row.children.slice(1).map(child => child.textContent), ['第一行\n同一段', '第二段', '第三段']);
+  row.events.click();
+  assert.equal(element('extractCount').textContent, '已选 1 条消息');
+  assert.equal(run("messages.find(m => selected.has(m.id)).content"), content);
 });
