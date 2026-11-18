@@ -60,8 +60,10 @@
 ## 心树 hearttree 专项（台账与 brief 已备好，Codex 直接开工）
 
 > 背景：小鲸鱼宠物页整体改写成「心树」（每人独立上下文 + 摘要路标 + 四个出口 + AI 自主行动接入）。
-> 台账 `reviews/2026-11-17-hearttree.issues.json` **已建好、issues 为空**（修复方不预填，避免自封）；
-> 派活内容全在 `reviews/HEART-TREE-BRIEF.md`（含复核重点、设计决策、取码与隔离纪律）。
+> 台账 `reviews/2026-11-17-hearttree.issues.json` **已建好、issues 为空 —— 这是故意的，不是坏了**
+> （登记 issue 的人是 Review 方，也就是 Codex；预填等于自己给自己打分）。
+> 所以 `todo` 在空台账上不输出任何东西，属正常现象。
+> 派活内容全在 `reviews/HEART-TREE-BRIEF.md`（含复核重点、设计决策、取码与隔离纪律、小问题分诊规则）。
 
 复制这段发给 **Codex**：
 
@@ -69,12 +71,17 @@
 请复核 D:\AionsHome 的「心树 hearttree」功能。
 
 必读：
-1. D:\AionsHome\reviews\HEART-TREE-BRIEF.md —— 范围、取码方式、隔离防线、复核重点、设计决策（哪些不是 bug）。
+1. D:\AionsHome\reviews\HEART-TREE-BRIEF.md —— 范围、取码方式、隔离防线、复核重点、设计决策（哪些不是 bug）、小问题怎么分诊。
 2. D:\AionsHome\AGENTS.md 的「Review 协作协议」章节。
 3. 台账 D:\AionsHome\reviews\2026-11-17-hearttree.issues.json（issues 目前为空，由你登记）。
 
+**先搞清楚一件事**：台账是空的，这是**预期的**，不是台账坏了，也不是"没活可干"。
+issue 由你这个 Review 方自己发现并登记，编号 AH-20261117-01、-02… 往下续。
+正确顺序是：读代码找问题 → 逐条登记（写清 trigger / impact / fix_hint / evidence）→ 全部 seal → 然后才允许开始改代码。
+不要跳过登记直接改代码；review_ledger.py todo 在空台账上不输出内容，属正常。
+
 要求：
-1. 你是 Review 方：把发现的问题登记进上面那个台账（编号 AH-20261117-NN），写好 trigger / impact / fix_hint / evidence，
+1. 你是 Review 方：把发现的问题登记进上面那个台账，
    自己写脚本复现（脚本放 %TEMP%，开头必须先设 AIONSHOME_DATA_DIR 并做 config.DATA_DIR / config.DB_PATH / database.DB_PATH 三重断言），
    禁止碰 aion-chat/data/，禁止修改任何业务代码与测试文件。
 2. 取码用 git show 2597cfd:<path>（本轮全部已提交；主工作区有并行会话在写，别拿工作区文件当提交内容）。
@@ -97,7 +104,8 @@
 请按台账 reviews\2026-11-17-hearttree.issues.json 把已登记的 issue 全部修掉。
 
 要求：
-1. 先跑 python scripts\review_ledger.py --ledger reviews\2026-11-17-hearttree.issues.json todo 看待修项。
+1. 先跑 python scripts\review_ledger.py --ledger reviews\2026-11-17-hearttree.issues.json list 看待修项
+   （用 list 不用 todo：todo 在空台账上不输出内容，容易误判成"没有待修项"）。
 2. 逐条修，每条都要补/跑过对应的增量单测（scripts\run-tests.ps1 -Name test_hearttree -Quiet 之类，不要跑全量）。
 3. 只允许改台账条目的 status='fixed'、commit、fix_note。
    **严禁**修改 title / severity / file / line / trigger / impact / found_by / fix_hint，

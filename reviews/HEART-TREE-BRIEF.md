@@ -17,7 +17,22 @@
   岚 / Lumi 侧另有「存近期想法」和「开个小窗跟知说」
 - 岚 / Lumi 的心树由**自主行动**触发（最多 20 轮，自己觉得够了就停），**知看不到她们树里的内容**
 
-**台账初始为空** —— 请你自己发现并登记 issue（不要等我给编号）。
+## ⚠️ 先看这条：台账是空的，这是**预期的**，不是坏了
+
+`reviews\2026-11-17-hearttree.issues.json` 的 `issues` 数组**故意留空**，因为：
+
+- 登记 issue 的人是**你**（Review 方）。修复方预先把 issue 填好，等于自己给自己打分。
+- 所以「台账空」不代表「没人发现问题」，只代表「**还没人登记**」。
+- `review_ledger.py todo` 在空台账上**不输出任何内容**，`list` 显示「（无匹配）」——这是工具的正常行为，**不是工具坏了**。
+
+**你的第一个动作**：自己读代码找问题，找到一条就登记一条（编号 AH-20261117-01、-02…），
+写清 trigger / impact / fix_hint / evidence，**全部登记完再 seal**，然后才允许开始改代码。
+
+**不要跳过登记直接改代码。** 历史上就发生过：修完代码台账还是空的，结果没人说得清这条改动到底是
+「登记过的 issue」还是「顺手改的」，复核方无从下手。
+
+如果你已经先改了代码（比如手滑、或者以为台账里已有条目），那就把改动对应的 issue **补登记**，
+再 seal，并注明 commit 号 —— 补登记比不登记好，但顺序别再错。
 
 ---
 
@@ -49,13 +64,26 @@
 
 ## 怎么取 issue
 
-1. `python scripts\review_ledger.py --ledger reviews\2026-11-17-hearttree.issues.json todo`
+1. `python scripts\review_ledger.py --ledger reviews\2026-11-17-hearttree.issues.json list` 看当前台账
+   （**空台账上 `todo` 不输出任何东西，这是正常的**，别当成"没找到待修项"就以为活干完了）
 2. 逐条读代码 → **自己写脚本复现**（放 `%TEMP%`，不要写进仓库），确认现象消失
 3. 复核确认后，把该条 `status` 推到 `verified`、填 `evidence.verification` 与非空的 `evidence.cmd` / `evidence.result`
 4. **不要改** `title` / `severity` / `file` / `line` / `trigger` / `impact` / `found_by` / `fix_hint`
    以及 `_locked_snapshot` / `locked_digest`
 5. **交付前 `seal` 全部 issue**（包括你新登记的）：
    `python scripts\review_ledger.py --ledger reviews\2026-11-17-hearttree.issues.json seal`
+
+## 发现问题怎么分诊（默认按这个走，不用每次问我）
+
+| 发现的东西 | 怎么办 |
+| --- | --- |
+| **心树范围内**的 bug（`scope_files` 里的文件、心树自己的逻辑） | 登记进本台账，编号续 AH-20261117-NN，走 seal → 修 → `status=fixed` |
+| **心树范围外**的 bug（比如聊天文件、记忆库、别的功能） | **不要**塞进本台账。单独写进 `reviews/<YYYY-MM-DD>-<scope>.issues.json` 或直接单独 commit，收尾时用大白话单列一条告诉我 |
+| 只是**风格 / 可读性 / 重构建议**，不影响正确性 | 不登记 issue，收尾时一句话列出来，让我自己决定要不要做 |
+| 需要**我拍板**才能定的（产品取舍、要不要改行为） | 登记为 issue，`severity` 写 `needs-human`，`fix_hint` 里写清「我建议 X，因为 Y，但需要你定」 |
+| 涉及**真实数据**（`aion-chat/data/`）或需要改数据库结构的 | 停下来问我，别自己动。先在副本上验证 |
+
+小问题不用攒着 —— 发现一条修一条、登记一条，别为了「等凑齐一批」压着不修。
 
 ## 数据隔离（必须照做）
 
