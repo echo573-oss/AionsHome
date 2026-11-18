@@ -4,8 +4,8 @@
   "base_commit": "2597cfd",
   "review_source": "reviews/HEART-TREE-BRIEF.md",
   "fix_source": "",
-  "recheck_source": "",
-  "updated": "2026-11-17",
+  "recheck_source": "reviews/HEART-TREE-BRIEF.md（2026-11-18 MiniMax 独立复核）",
+  "updated": "2026-11-18",
   "scope_files": [
     "aion-chat/routes/hearttree.py",
     "aion-chat/static/seeky.html",
@@ -25,49 +25,49 @@
       "id": "AH-20261117-01",
       "title": "切换心树后，迟到的旧轮询会覆盖当前消息",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/seeky.js",
       "line": 686,
       "trigger": "切换话题前发出的旧轮询在新话题加载后返回",
       "impact": "摘要属于新话题，但消息列表显示旧话题",
       "fix_hint": "作废过期的异步读取，并避免发送与切树相互覆盖",
       "evidence": {
-        "verification": "reproduced",
+        "verification": "mutation-tested",
         "cmd": "node --test aion-chat/test_hearttree_summary_ui.js",
-        "result": "基准 7c75a92：旧版实际显示 wrong,also-wrong，预期 right"
+        "result": "新代码 HEAD(a6f2271) 10/10 通过；变异基线 worktree abf1fa5（旧 seeky.js + 新测试）该用例失败，实际渲染 wrong,also-wrong 而预期 right。修复用 messageViewVersion 版本号 + 线程 id 双重校验，在 loadThreadMessages 与 pollMessages 两处都作废了过期响应。"
       },
       "found_by": "Codex",
       "commit": "5149d28",
-      "fix_note": "切树、发送时作废旧请求；清空旧选中内容。复现用例在旧版失败，修复版前端测试 9 项通过，未独立复核。",
+      "fix_note": "切树、发送时作废旧请求；清空旧选中内容。复现用例在旧版失败，修复版前端测试 9 项通过，未独立复核。 ｜ 2026-11-18 独立复核：已独立复现并通过。",
       "locked_digest": "fec15c2873d5efca"
     },
     {
       "id": "AH-20261117-02",
       "title": "发送被明确拒绝时，输入和不带上次状态丢失",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/seeky.js",
       "line": 425,
       "trigger": "清空输入后发送接口返回 422",
       "impact": "用户要重打，重试还可能带进本来不要的旧内容",
       "fix_hint": "明确拒绝时撤回临时气泡，保留草稿和一次性设置；未知结果不自动重发",
       "evidence": {
-        "verification": "reproduced",
+        "verification": "mutation-tested",
         "cmd": "node --test aion-chat/test_hearttree_summary_ui.js",
-        "result": "基准 7c75a92：旧版输入为空，预期恢复我的草稿"
+        "result": "新代码 HEAD 10/10 通过；变异基线 abf1fa5 该用例失败（输入被清空，预期恢复草稿）。修复后：4xx 明确拒绝时撤回临时气泡并恢复草稿与「不带上次」选项；非 4xx 断线不自动重发，只提示「重新发送不会重复保存」。"
       },
       "found_by": "Codex",
       "commit": "5149d28",
-      "fix_note": "请求明确被拒绝时撤回临时气泡并恢复未被新草稿占用的输入及不带上次选项；连接中断时提示先核对，不自动重发。前端测试 9 项通过，未独立复核。",
+      "fix_note": "请求明确被拒绝时撤回临时气泡并恢复未被新草稿占用的输入及不带上次选项；连接中断时提示先核对，不自动重发。前端测试 9 项通过，未独立复核。 ｜ 2026-11-18 独立复核：已独立复现并通过。",
       "locked_digest": "152550e066384047"
     },
     {
       "id": "AH-20261117-03",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/routes/hearttree.py",
       "found_by": "Codex",
       "commit": "503841c",
-      "fix_note": "用模拟私密正文验证手动唤醒结果、事件广播、共享日志和记忆表均未收到正文；普通日志正常。没有读取或清理历史日志。",
+      "fix_note": "用模拟私密正文验证手动唤醒结果、事件广播、共享日志和记忆表均未收到正文；普通日志正常。没有读取或清理历史日志。 ｜ 2026-11-18 独立复核：已独立复现并通过。",
       "title": "自主心树原文可能进入唤醒接口和共享模型日志",
       "severity": "high",
       "line": 1252,
@@ -75,19 +75,19 @@
       "impact": "本应留在树里的正文和摘要可能出现在浏览器响应或共享诊断记录",
       "fix_hint": "限制公共唤醒结果只含活动摘要，隔离共享日志与 CLI 会话，防止通用想法保存绕过显式出口",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "test_hearttree.HeartTreeTests.test_private_visit_stays_out_of_api_events_logs_and_memories",
-        "result": "在基准 02237fc 的隔离环境用模拟文本复测，共享日志发布函数旧版被调用 6 次；结果透传另经代码核对。"
+        "verification": "mutation-tested",
+        "cmd": "python -m unittest test_hearttree（27 例全绿）；变异基线 abf1fa5 + 新测试；独立脚本 %TEMP%\\verify_hearttree_independent.py（AIONSHOME_DATA_DIR 沙箱，三重断言）",
+        "result": "独立脚本实测：私密正文确实生成并只落在 hearttree_threads / hearttree_messages；手动唤醒 payload（idle_autonomy_mgr.run_actor_once manual=True）、idle_events、memories、chatroom_memories、recent_thoughts、system_logs.db、WS 广播、标准输出，全部不含该正文；模型抛异常的错误路径同样不外泄（只留异常类型名）。变异基线同用例失败：共享日志发布函数被 await 6 次。"
       },
       "locked_digest": "a1c156692aaa23fb"
     },
     {
       "id": "AH-20261117-04",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/routes/hearttree.py",
       "found_by": "Codex",
       "commit": "a814db5",
-      "fix_note": "同请求合并在途回复，已完成则重放已存回复，前端恢复原文和上下文选择；客户端重试记录仅保留在当前页面。",
+      "fix_note": "同请求合并在途回复，已完成则重放已存回复，前端恢复原文和上下文选择；客户端重试记录仅保留在当前页面。 ｜ 2026-11-18 独立复核：已独立复现并通过。",
       "title": "断线后重发同一条消息可能重复保存和生成",
       "severity": "medium",
       "line": 1073,
@@ -95,19 +95,19 @@
       "impact": "同一原文可能在同一话题存多次，也会重复启动模型",
       "fix_hint": "持久化请求标识，合并在途请求、重放已存回复；同一页面恢复原文与原上下文选项",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "test_hearttree.HeartTreeTests.test_send_retry_joins_running_reply_and_replays_saved_result",
-        "result": "以 02237fc 的隔离环境运行同一标识重试测试，旧版不识别请求标识，可再次发起生成。"
+        "verification": "mutation-tested",
+        "cmd": "python -m unittest test_hearttree（27 例全绿）；变异基线 abf1fa5 + 新测试；独立脚本 %TEMP%\\verify_hearttree_independent.py",
+        "result": "独立脚本实测：同一 request_id 连续发 3 次（断线后重发 + 已完成后重发）→ 模型只启动 1 次、用户消息 1 条、回复 1 条；join 与 replay 都返回同一条回复；正文不一致返回 409。变异基线同用例失败（HTTPException not raised，旧代码会重复生成）。残留边界：待重发请求只记最后一条，见新登记 AH-20261117-06。"
       },
       "locked_digest": "ccfa2ef4ba8d6563"
     },
     {
       "id": "AH-20261117-05",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/routes/hearttree.py",
       "found_by": "Codex",
       "commit": "503841c",
-      "fix_note": "增加轮次上限，只认约定的句末标记；回归用例确认只写一次摘要。",
+      "fix_note": "增加轮次上限，只认约定的句末标记；回归用例确认只写一次摘要。 ｜ 2026-11-18 独立复核：已独立复现并通过。",
       "title": "自主心树轮次硬上限、结束标记和摘要写入不符合约定",
       "severity": "low",
       "line": 1297,
@@ -115,11 +115,31 @@
       "impact": "轮数可能超上限或提前结束，摘要在一次访问中重复写入",
       "fix_hint": "硬限制轮数，只认句末指定标记，收尾摘要只写一次",
       "evidence": {
-        "verification": "static-only",
-        "cmd": "",
-        "result": "基准 02237fc 未限 max_rounds 上限，正则匹配无方括号正文，摘要更新块重复。"
+        "verification": "mutation-tested",
+        "cmd": "python -m unittest test_hearttree.HeartTreeTests.test_visit_honors_round_cap_and_only_writes_summary_once",
+        "result": "HEAD 通过；变异基线 abf1fa5 同用例失败（旧代码不封顶轮数、摘要重复写）。复核确认：max_rounds 被硬限 min(max_rounds, MAX_AI_ROUNDS)；结束标记只认句末 [心树结束]（正则带 $ 锚）；收尾摘要只写一次（重复的 update_thread 块已删）。原 evidence.verification=static-only，本轮升级为 mutation-tested。"
       },
       "locked_digest": "342047dec6987546"
+    },
+    {
+      "id": "AH-20261117-06",
+      "status": "open",
+      "file": "aion-chat/static/seeky.js",
+      "found_by": "MiniMax（复核方）",
+      "commit": "",
+      "fix_note": "",
+      "title": "断线后若先发了别的消息，原句重发会被当成新消息再存一次",
+      "severity": "low",
+      "line": 469,
+      "trigger": "A 发送时断线（服务端已存下、客户端没收到确认），随后在同一棵树发了 B，再把 A 原样重发",
+      "impact": "A 的第二次发送会拿到新的 request_id，服务端当成新消息再存一次：同一句话在树里出现两条，并再启动一次模型，与 AH-20261117-04 想避免的重复保存同类",
+      "fix_hint": "把待重发请求按正文记住（不只保留最后一条），或服务端按「同一棵树 + 相同正文 + 短时间窗」去重；前端提示语「重新发送不会重复保存」也应相应收窄",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node %TEMP%\\verify_retry_slot.js（用 HEAD 的 static/seeky.js 驱动真实 sendMessage 流程）",
+        "result": "A 首次请求 request_id=7f53bfce…，中间成功发出 B（B 成功后清空待重发槽位），再发 A 得到 request_id=cd9e7496…，same_request_id_reused=false → 服务端会再存一条 A"
+      },
+      "locked_digest": "26eb1f36a7fb0329"
     }
   ],
   "_locked_snapshot": {
@@ -172,6 +192,16 @@
       "impact": "轮数可能超上限或提前结束，摘要在一次访问中重复写入",
       "found_by": "Codex",
       "fix_hint": "硬限制轮数，只认句末指定标记，收尾摘要只写一次"
+    },
+    "AH-20261117-06": {
+      "title": "断线后若先发了别的消息，原句重发会被当成新消息再存一次",
+      "severity": "low",
+      "file": "aion-chat/static/seeky.js",
+      "line": 469,
+      "trigger": "A 发送时断线（服务端已存下、客户端没收到确认），随后在同一棵树发了 B，再把 A 原样重发",
+      "impact": "A 的第二次发送会拿到新的 request_id，服务端当成新消息再存一次：同一句话在树里出现两条，并再启动一次模型，与 AH-20261117-04 想避免的重复保存同类",
+      "found_by": "MiniMax（复核方）",
+      "fix_hint": "把待重发请求按正文记住（不只保留最后一条），或服务端按「同一棵树 + 相同正文 + 短时间窗」去重；前端提示语「重新发送不会重复保存」也应相应收窄"
     }
   }
 }
