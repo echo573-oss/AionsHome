@@ -11,7 +11,9 @@
   --chip: #efdfd6;
   --chip-hover: #e7d1c8;
   --user-paper: #eedbd5;
-  --serif: "Noto Serif CJK SC", "Songti SC", SimSun, serif;
+  --control-width: 760px;
+  --control-glass: rgb(255 249 245 / 72%);
+  --control-field: rgb(255 248 242 / 78%);
   --panel: #f8eee5;
   --panel-strong: #fffaf4;
   --line: #dfc9bd;
@@ -50,6 +52,8 @@ body[data-theme="dark"] {
   --chip: #473232;
   --chip-hover: #59403f;
   --user-paper: #4b3435;
+  --control-glass: rgb(52 39 41 / 76%);
+  --control-field: rgb(47 36 38 / 80%);
   --panel: #352b29;
   --panel-strong: #3b2f2d;
   --line: #604948;
@@ -85,45 +89,40 @@ button {
 
 /* ── 顶栏 ─────────────────────────────────────────────── */
 .top-bar {
-  height: 62px;
+  width: min(100%, var(--control-width));
+  min-height: 52px;
+  align-self: center;
   flex: 0 0 auto;
-  display: flex;
+  display: grid;
+  grid-template-columns: 75px minmax(0, 1fr) 75px;
   align-items: center;
-  gap: 12px;
-  padding: 6px 8px;
-  background: var(--paper);
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--control-glass);
   border: 1px solid var(--line);
   border-radius: 15px;
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  box-shadow: var(--shadow);
   z-index: 8;
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.brand-name {
-  font-family: var(--serif);
-  font-size: 23px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.brand-subtitle {
-  font-size: 12px;
-  color: var(--muted);
-  margin-top: 2px;
+.thread-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  text-align: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.brand > div {
-  min-width: 0;
+.top-bar .icon-btn {
+  width: 34px;
+  height: 34px;
 }
+
+#menuBtn { justify-self: end; }
 
 .icon-btn {
   width: 42px;
@@ -155,7 +154,8 @@ body[data-theme="dark"] .icon-btn {
   transform: translateY(-1px);
 }
 
-.back-link {
+.top-bar .back-link {
+  justify-self: start;
   width: auto;
   padding: 0 10px;
   gap: 5px;
@@ -315,12 +315,20 @@ body[data-theme="dark"] .icon-btn {
 .chat-row.user {
   align-self: flex-end;
   background: var(--user-paper);
+  background: color-mix(in srgb, var(--user-paper) 45%, transparent);
   border-end-end-radius: 5px;
 }
 
 .chat-row.tree {
   align-self: flex-start;
+  background: color-mix(in srgb, var(--panel-strong) 45%, transparent);
   border-end-start-radius: 5px;
+}
+
+.chat-row.user,
+.chat-row.tree {
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 
 .chat-row.source {
@@ -376,28 +384,35 @@ body[data-theme="dark"] .icon-btn {
 
 /* ── 输入 ─────────────────────────────────────────────── */
 .composer {
+  width: min(100%, var(--control-width));
+  align-self: center;
   flex: 0 0 auto;
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: 16px;
-  background: var(--panel-strong);
+  padding: 6px;
+  border-radius: 15px;
+  background: var(--control-glass);
   border: 1px solid var(--line);
   box-shadow: var(--shadow);
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
 }
 
 .composer textarea {
   flex: 1 1 auto;
-  border: 0;
+  min-width: 0;
+  min-height: 38px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
   outline: none;
   resize: none;
-  background: transparent;
+  background: var(--control-field);
   color: var(--ink);
   font-size: 15px;
-  line-height: 1.6;
-  max-height: 40dvh;
-  padding: 6px 4px;
+  line-height: 1.4;
+  max-height: 94px;
+  padding: 7px 10px;
 }
 
 .composer textarea::placeholder {
@@ -405,13 +420,14 @@ body[data-theme="dark"] .icon-btn {
 }
 
 .send-btn {
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   flex: 0 0 auto;
-  border-radius: 12px;
-  background: var(--primary);
-  color: #fff;
-  font-size: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--control-field);
+  color: var(--accent);
+  font-size: 19px;
   cursor: pointer;
 }
 
@@ -727,7 +743,10 @@ select:focus-visible {
 
 @media (max-width: 760px) {
   .seeky-app { gap: 8px; }
-  .top-bar { height: 52px; }
+  .top-bar { width: calc(100% - 8px); }
+  .composer { padding: 5px 6px; gap: 6px; }
+  .composer textarea { min-height: 34px; padding: 6px 10px; }
+  .send-btn { width: 34px; height: 34px; }
   body { background-position: center, 50% center; }
   .heart-room { padding: 8px; border-radius: 14px; gap: 7px; }
 }

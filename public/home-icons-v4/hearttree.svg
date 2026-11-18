@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x2=".82" y2="1">
+      <stop stop-color="#f8e9dd"/>
+      <stop offset="1" stop-color="#ebc9c2"/>
+    </linearGradient>
+    <linearGradient id="crown" x2=".65" y2="1">
+      <stop stop-color="#cf7f7a"/>
+      <stop offset="1" stop-color="#8d3849"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="32" fill="url(#tile)"/>
+  <ellipse cx="64" cy="102" rx="30" ry="6" fill="#7b454a" opacity=".13"/>
+  <path d="M64 89C50 78 29 63 25 46c-4-15 6-24 19-24 9 0 16 5 20 13 4-8 11-13 20-13 13 0 23 9 19 24-4 17-25 32-39 43Z" fill="url(#crown)"/>
+  <path d="M64 53c-8-11-22-7-22 3 0 9 11 17 22 25 11-8 22-16 22-25 0-10-14-14-22-3Z" fill="#fff2dc"/>
+  <path d="M64 72v22m0-6c-4 6-11 9-17 10m17-10c4 6 11 9 17 10" fill="none" stroke="#a46258" stroke-width="6" stroke-linecap="round"/>
+  <path d="M62 74c-4-5-6-8-6-11a8 8 0 0 1 16 0c0 3-2 6-6 11Z" fill="#f5bd73" opacity=".9"/>
+</svg>

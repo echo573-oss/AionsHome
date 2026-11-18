@@ -78,7 +78,6 @@ async function loadBootstrap() {
   current = data.current;
   previous = data.previous || null;
   messages = data.messages || [];
-  $('brandName').textContent = config.name || '心树';
   renderPending(data.unfinished || [], data.unfinished_total || 0);
   renderThread();
   renderChat();
@@ -618,7 +617,6 @@ async function saveConfig() {
       effort: $('effortSelect').value,
       context_limit: Number($('contextInput').value) || 40,
     });
-    $('brandName').textContent = config.name || '心树';
     showToast('设置已保存');
   } catch (err) {
     showToast(`保存失败：${err.message}`);
