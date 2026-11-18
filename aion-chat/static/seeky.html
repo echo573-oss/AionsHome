@@ -8,8 +8,8 @@
 <link rel="apple-touch-icon" href="/public/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#8bdfff">
-<link rel="stylesheet" href="/static/seeky.css?v=20261118-summary">
+<meta name="theme-color" content="#f4e9df">
+<link rel="stylesheet" href="/static/seeky.css?v=20261118-whale">
 </head>
 <body data-theme="light">
   <div class="seeky-app">
@@ -18,7 +18,7 @@
       <div class="brand">
         <div>
           <div class="brand-name" id="brandName">心树</div>
-          <div class="brand-subtitle">hearttree · 只有你看得见</div>
+          <div class="brand-subtitle">只有你看得见</div>
         </div>
       </div>
       <div class="top-actions">
@@ -43,6 +43,17 @@
       </div>
       <button class="drawer-item" id="homeBtn">返回娱乐室</button>
     </aside>
+
+    <div class="heart-layout">
+      <figure class="heart-illustration">
+        <img src="/public/hearttree-whale.png" width="1536" height="1024"
+             alt="红叶树长在云中的鲸背上，心形树洞里亮着一盏灯">
+        <figcaption>
+          <span class="illustration-kicker" lang="en">HEARTTREE</span>
+          <span class="illustration-title">鲸背上的树洞</span>
+          <span class="illustration-note">有些话，留在这里就好。</span>
+        </figcaption>
+      </figure>
 
     <main class="heart-room">
       <section class="pending-panel" id="pendingPanel" hidden>
@@ -87,10 +98,11 @@
       </div>
 
       <form class="composer" id="composer">
-        <textarea id="messageInput" rows="1" maxlength="4000" placeholder="在心树里说点什么..."></textarea>
-        <button class="send-btn" id="sendBtn" type="submit" title="发送">➤</button>
+        <textarea id="messageInput" rows="1" maxlength="4000" aria-label="给心树的消息" placeholder="在心树里说点什么…"></textarea>
+        <button class="send-btn" id="sendBtn" type="submit" title="发送" aria-label="发送">➤</button>
       </form>
     </main>
+    </div>
 
     <aside class="history-panel" id="historyPanel">
       <div class="panel-head">
