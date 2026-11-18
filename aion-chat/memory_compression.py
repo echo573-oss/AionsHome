@@ -288,7 +288,7 @@ async def _candidate_rows(target: str, level: str) -> list[dict]:
 
 
 async def normalize_downgraded_fact(db, table: str, mem_id: str) -> None:
-    """将从提炼事实或周/月卡改回日常的压缩产物锁到至少已过日整理，避免再次回流压缩。"""
+    """将从长期事实改回日常的压缩产物锁到至少已过日整理，避免回流单日压缩且不影响周/月卡普通编辑。"""
     if table not in {"memories", "chatroom_memories"}:
         return
     try:
@@ -301,7 +301,7 @@ async def normalize_downgraded_fact(db, table: str, mem_id: str) -> None:
         f"UPDATE {table} "
         "SET compression_stage = CASE WHEN COALESCE(compression_stage,0)<1 THEN 1 ELSE compression_stage END, "
         "period_kind = 'day' "
-        "WHERE id=? AND COALESCE(period_kind,'') IN ('fact','week','month')",
+        "WHERE id=? AND COALESCE(period_kind,'')='fact'",
         (mem_id,),
     )
 
@@ -922,10 +922,16 @@ async def run_calendar_compression(
         )
 
 
+def _ts_eq(left, right) -> bool:
+    l_val = None if left in (None, "") else round(float(left), 6)
+    r_val = None if right in (None, "") else round(float(right), 6)
+    return l_val == r_val
+
+
 async def _verify_inputs_unchanged(
     db, target: str, input_ids: list[str], by_id: dict[str, dict]
 ) -> bool:
-    """在写入事务内逐条复核源记录仍活跃且语义字段未在模型运行期间被修改。"""
+    """在写入事务内逐条复核源记录仍活跃且语义与时间字段未在模型运行期间被修改。"""
     if not input_ids:
         return True
     table = "memories" if target == "main" else "chatroom_memories"
@@ -954,6 +960,14 @@ async def _verify_inputs_unchanged(
         snap_imp = round(float(snap["importance"]) if snap.get("importance") is not None else 0.5, 6)
         if cur_imp != snap_imp:
             return False
+        for ts_col in ("source_start_ts", "source_end_ts", "period_start_ts", "period_end_ts", "created_at"):
+            if ts_col in current and not _ts_eq(current.get(ts_col), snap.get(ts_col)):
+                return False
+        for opt_col in ("source_msg_id", "source_memory_ids"):
+            if opt_col in current and str(current.get(opt_col) or "") != str(snap.get(opt_col) or ""):
+                return False
+        if "evidence_detail_level" in current and str(current.get("evidence_detail_level") or "summary") != str(snap.get("evidence_detail_level") or "summary"):
+            return False
         if "unresolved" in current and int(current.get("unresolved") or 0) != int(snap.get("unresolved") or 0):
             return False
         if "evidence_summary" in current and str(current.get("evidence_summary") or "") != str(snap.get("evidence_summary") or ""):
@@ -961,10 +975,14 @@ async def _verify_inputs_unchanged(
         if target == "main":
             if str(current.get("type") or "").lower() != str(snap.get("type") or "").lower():
                 return False
+            if "source_conv" in current and str(current.get("source_conv") or "") != str(snap.get("source_conv") or ""):
+                return False
         else:
             if str(current.get("memory_kind") or "") != str(snap.get("memory_kind") or ""):
                 return False
             if str(current.get("scope") or "") != "connor":
+                return False
+            if "room_id" in current and str(current.get("room_id") or "") != str(snap.get("room_id") or ""):
                 return False
     return True
 
@@ -1100,8 +1118,6 @@ async def _run_calendar_compression(
                 covered_ids = set(keep_ids_by_period.get(period["label"], []))
                 for item in period_outputs.get(period["label"], []):
                     covered_ids.update(item.get("source_memory_ids") or [])
-                for item in durable_facts:
-                    covered_ids.update(mid for mid in (item.get("source_memory_ids") or []) if mid in expected_ids)
                 if not expected_ids.issubset(covered_ids):
                     return {
                         "ok": False,

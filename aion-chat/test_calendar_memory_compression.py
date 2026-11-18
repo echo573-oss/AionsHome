@@ -1214,6 +1214,42 @@ class LedgerRegressionTests(unittest.IsolatedAsyncioTestCase):
             batch_cnt = (await (await db.execute("SELECT COUNT(*) FROM memory_compression_batches")).fetchone())[0]
         self.assertEqual((active_cnt, batch_cnt), (0, 0))
 
+        # Concurrent date edit (changing source_start_ts/source_end_ts from Feb to Mar) must also abort writeback.
+        mar_ts = local_ts("2026-03-10 10:00")
+        async with self.connect() as db:
+            await db.execute("DELETE FROM memories")
+            await db.execute(
+                "INSERT INTO memories (id,content,type,created_at,source_start_ts,source_end_ts,"
+                "compression_stage,archive_state,period_kind,period_start_ts,period_end_ts) "
+                "VALUES ('day-date','改日期原卡', 'daily',?,?,?, 1,'active','day',?,?)",
+                (when, when, when, w_start, w_end),
+            )
+            await db.commit()
+
+        async def date_edit_while_running(model_key, prompt):
+            async with self.connect() as db:
+                await db.execute(
+                    "UPDATE memories SET source_start_ts=?, source_end_ts=? WHERE id='day-date'",
+                    (mar_ts, mar_ts),
+                )
+                await db.commit()
+            return {"periods": [{"period": "2026-02-09 ~ 2026-02-15", "keep_ids": ["M1"], "memories": []}]}
+
+        with patch.object(memory_compression, "get_db", self.connect), patch.object(
+            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+        ), patch.object(memory_compression, "_call_compression_model", date_edit_while_running), patch.object(
+            memory_compression, "load_worldbook", return_value={"user_name": "小雨", "ai_name": "岚"}
+        ), patch.object(manager, "broadcast", AsyncMock()):
+            res_date = await memory_compression.run_calendar_compression(
+                "main", "weekly", "cheap", now_ts=local_ts("2026-08-01 05:00")
+            )
+        self.assertFalse(res_date["ok"])
+        self.assertEqual(res_date["reason"], "inputs_changed")
+        async with self.connect() as db:
+            kept_row = await (await db.execute("SELECT archive_state, source_start_ts FROM memories WHERE id='day-date'")).fetchone()
+            batch_cnt = (await (await db.execute("SELECT COUNT(*) FROM memory_compression_batches")).fetchone())[0]
+        self.assertEqual((tuple(kept_row), batch_cnt), (("active", mar_ts), 0))
+
     async def test_daily_incomplete_coverage_rejects_without_cold_archiving(self):
         import memory_compression
         from ws import manager
@@ -1230,19 +1266,29 @@ class LedgerRegressionTests(unittest.IsolatedAsyncioTestCase):
             )
             await db.commit()
 
-        with patch.object(memory_compression, "get_db", self.connect), patch.object(
-            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
-        ), patch.object(
-            memory_compression,
-            "_call_compression_model",
-            AsyncMock(return_value={"periods": [{"period": "2026-07-08", "keep_ids": ["M1"], "memories": []}]}),
-        ), patch.object(
-            memory_compression, "load_worldbook", return_value={"user_name": "小雨", "ai_name": "岚"}
-        ), patch.object(manager, "broadcast", AsyncMock()):
-            res = await memory_compression.run_calendar_compression(
-                "main", "daily", "cheap", now_ts=local_ts("2026-07-16 05:00")
-            )
-        self.assertFalse(res["ok"])
+        for payload in (
+            {"periods": [{"period": "2026-07-08", "keep_ids": ["M1"], "memories": []}]},
+            # Only citing M2 inside durable_facts cannot excuse omitting M2's daily event.
+            {
+                "periods": [{"period": "2026-07-08", "keep_ids": ["M1"], "memories": []}],
+                "durable_facts": [{"content": "爱喝乌龙茶", "keywords": ["茶"], "importance": 0.85, "source_memory_ids": ["M2"]}],
+            },
+        ):
+            with patch.object(memory_compression, "get_db", self.connect), patch.object(
+                memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+            ), patch.object(
+                memory_compression, "_call_compression_model", AsyncMock(return_value=payload)
+            ), patch.object(
+                memory_compression, "load_worldbook", return_value={"user_name": "小雨", "ai_name": "岚"}
+            ), patch.object(manager, "broadcast", AsyncMock()):
+                res = await memory_compression.run_calendar_compression(
+                    "main", "daily", "cheap", now_ts=local_ts("2026-07-16 05:00")
+                )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "incomplete_daily_coverage")
+            async with self.connect() as db:
+                rows = await (await db.execute("SELECT id, archive_state FROM memories ORDER BY id")).fetchall()
+            self.assertEqual([tuple(r) for r in rows], [("d1", "active"), ("d2", "active")])
         self.assertEqual(res["reason"], "incomplete_daily_coverage")
         async with self.connect() as db:
             rows = await (await db.execute("SELECT id, archive_state FROM memories ORDER BY id")).fetchall()

@@ -306,6 +306,31 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
             )
             await db.commit()
 
+        # Ordinary PUT edits keeping memory_kind='daily' must preserve week/month period_kind & confirmed mailbox membership.
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id,content,type,created_at,source_start_ts,source_end_ts,period_start_ts,period_end_ts,"
+                "period_kind,compression_stage,archive_state) VALUES ('edit-wk','周卡原正文','daily',?,?,?,?,?,'week',2,'active')",
+                (old_when, old_when, old_when, old_when, old_when + 86400),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,content,scope,created_at,source_start_ts,source_end_ts,period_start_ts,period_end_ts,"
+                "memory_kind,period_kind,compression_stage,archive_state) VALUES ('cr-edit-wk','Lumi周卡原正文','connor',?,?,?,?,?,'daily','week',2,'active')",
+                (old_when, old_when, old_when, old_when, old_when + 86400),
+            )
+            await db.commit()
+        for store, mid in (('main', 'edit-wk'), ('chatroom', 'cr-edit-wk')):
+            put_res = self.client.put(
+                f'/api/memory-library/{store}/{mid}',
+                json={'content': '编辑后的周卡', 'keywords': '新词', 'memory_kind': 'daily'},
+            )
+            self.assertEqual(put_res.status_code, 200)
+            edited = self.client.get(f'/api/memory-library/{store}/{mid}').json()['item']
+            self.assertEqual((edited['period_kind'], edited['compression_stage'], edited['review_state']), ('week', 2, 'confirmed'))
+            confirmed_wk = self.client.get(f'/api/memory-library/{store}/mailbox?status=confirmed&category=week').json()
+            self.assertIn(mid, [it['id'] for it in confirmed_wk['items']])
+            self.assertGreaterEqual(confirmed_wk['counts']['week'], 1)
+
         wk_down = self.client.post('/api/memory-library/main/old-wk/mailbox-action', json={'action': 'downgrade_daily'}).json()['item']
         mo_down = self.client.post('/api/memory-library/main/old-mo/mailbox-action', json={'action': 'downgrade_daily'}).json()['item']
         cr_down = self.client.post('/api/memory-library/chatroom/cr-mo/mailbox-action', json={'action': 'downgrade_daily'}).json()['item']
@@ -331,6 +356,7 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
                 [
                     ('p-hit', 'c1', 'user', '一起喝了桂花乌龙茶', 100),
                     ('p-noise', 'c1', 'user', '今天路过菜市场买了个西瓜', 101),
+                    ('p-unlinked', 'c1', 'user', '未关联窗口路人话题', 105),
                 ],
             )
             await db.executemany(
@@ -338,6 +364,7 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
                 [
                     ('cm-hit', 'private', 'user', 'Lumi聊到桂花香很舒服', 100),
                     ('cm-noise', 'private', 'user', 'Lumi帮我看了天气预报', 101),
+                    ('cm-unlinked', 'private', 'user', 'Lumi未关联窗口话题', 105),
                 ],
             )
             await db.execute(
@@ -378,6 +405,24 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
         ):
             main_detail = await main_mem.fetch_source_details([{'id': 'legacy-main', 'content': '喝了桂花茶', 'created_at': 100}], ['桂花'])
             cr_detail = await cr_mem.fetch_chatroom_source_details([{'id': 'legacy-cr', 'content': '聊到桂花香', 'created_at': 100}], ['桂花'])
+            # When batch inputs do not match query keywords, do NOT fall through to unlinked time-window messages.
+            main_miss = await main_mem.fetch_source_details(
+                [{'id': 'legacy-main', 'content': '喝了桂花茶', 'created_at': 100, 'source_start_ts': 90, 'source_end_ts': 110}],
+                ['未关联窗口'],
+            )
+            cr_miss = await cr_mem.fetch_chatroom_source_details(
+                [{'id': 'legacy-cr', 'content': '聊到桂花香', 'created_at': 100, 'source_start_ts': 90, 'source_end_ts': 110}],
+                ['Lumi未关联窗口'],
+            )
+            # Pure time-window fallback (no source_msg_id and no batch lineage) must be labeled non-exact.
+            main_win = await main_mem.fetch_source_details(
+                [{'id': 'no-lineage-main', 'content': '老记忆', 'created_at': 100, 'source_start_ts': 90, 'source_end_ts': 110}],
+                ['西瓜'],
+            )
+            cr_win = await cr_mem.fetch_chatroom_source_details(
+                [{'id': 'no-lineage-cr', 'content': 'Lumi老记忆', 'created_at': 100, 'source_start_ts': 90, 'source_end_ts': 110}],
+                ['天气预报'],
+            )
 
         self.assertIn('非精确关联', main_detail)
         self.assertIn('桂花乌龙茶', main_detail)
@@ -385,3 +430,9 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('非精确关联', cr_detail)
         self.assertIn('桂花香很舒服', cr_detail)
         self.assertNotIn('天气预报', cr_detail)
+        self.assertEqual(main_miss, '')
+        self.assertEqual(cr_miss, '')
+        self.assertIn('非精确关联', main_win)
+        self.assertIn('西瓜', main_win)
+        self.assertIn('非精确关联', cr_win)
+        self.assertIn('天气预报', cr_win)

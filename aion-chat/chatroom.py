@@ -766,13 +766,11 @@ async def fetch_chatroom_source_details(memories: list[dict], keywords: list[str
         exact_ids, approx_ids = await _resolve_lineage_source_groups("chatroom", mem, get_db)
         if exact_ids or approx_ids:
             filter_kws = _evidence_filter_keywords(mem, keywords)
-            appended = False
             if exact_ids:
                 exact_rows = await _fetch_chatroom_source_rows(exact_ids, name_map)
                 exact_rows = _select_lineage_source_rows(exact_rows, filter_kws, allow_unmatched=True)
                 if exact_rows:
                     evidence_blocks.append(_format_raw_evidence_block(mem, exact_rows))
-                    appended = True
             if approx_ids:
                 approx_rows = await _fetch_chatroom_source_rows(approx_ids, name_map)
                 approx_rows = _select_lineage_source_rows(approx_rows, filter_kws, allow_unmatched=False)
@@ -782,9 +780,7 @@ async def fetch_chatroom_source_details(memories: list[dict], keywords: list[str
                             mem, approx_rows, label="旧批次中按主题找到的原文（非精确关联）："
                         )
                     )
-                    appended = True
-            if appended or exact_ids:
-                continue
+            continue
         fallback_memories.append(mem)
     if not fallback_memories or not keywords:
         return "\n\n".join(evidence_blocks)
@@ -822,7 +818,11 @@ async def fetch_chatroom_source_details(memories: list[dict], keywords: list[str
                     })
         if matched_rows:
             matched_rows.sort(key=lambda r: r["created_at"])
-            evidence_blocks.append(_format_raw_evidence_block(mem, matched_rows[:8]))
+            evidence_blocks.append(
+                _format_raw_evidence_block(
+                    mem, matched_rows[:8], label="时间范围内按关键词找到的原文（非精确关联）："
+                )
+            )
 
     return "\n\n".join(evidence_blocks)
 
