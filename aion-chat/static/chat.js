@@ -6009,7 +6009,13 @@ function fmBack() {
 
 async function fmSave() {
   if (!fmCurrentConvId) return;
-  const res = await api("PUT", `/api/files/${fmCurrentConvId}`, { content: $("fmContent").value });
+  let res;
+  try {
+    res = await api("PUT", `/api/files/${fmCurrentConvId}`, { content: $("fmContent").value });
+  } catch (error) {
+    alert(error.message || "保存失败，请稍后重试");
+    return;
+  }
   if (res.ok) {
     alert("保存成功，已同步到对话！");
     if (fmCurrentConvId === currentConvId) {

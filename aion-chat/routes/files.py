@@ -2,9 +2,12 @@
 文件管理路由：上传、聊天记录文件 CRUD、导出
 """
 
-import json, time, re, mimetypes
+import time, re, mimetypes
+from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
-from fastapi import APIRouter, UploadFile, File
+from fastapi import APIRouter, UploadFile, File, HTTPException
 from pydantic import BaseModel
 
 from config import (
@@ -15,6 +18,31 @@ from database import get_db
 from ws import manager
 
 router = APIRouter()
+
+
+def _chat_file_path(filename):
+    # 索引也可能保留旧版本留下的不安全路径。
+    if not isinstance(filename, str) or not re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]+\.md', filename, re.I):
+        return None
+    if PureWindowsPath(filename).is_reserved():
+        return None
+    path = CHATS_DIR / filename
+    if path.is_symlink() or path.resolve().parent != CHATS_DIR.resolve():
+        return None
+    return path
+
+
+def _replace_chat_file(path, content):
+    # 先写同目录临时文件；失败时原文件不动。
+    tmp = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            tmp = Path(handle.name)
+            handle.write(content)
+        tmp.replace(path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 # ── 导出对话到 .md 文件 ───────────────────────────
@@ -45,39 +73,44 @@ async def export_conversation(conv_id: str):
 
     idx = load_file_index()
     old_filename = idx.get(conv_id)
-    if old_filename:
-        old_path = CHATS_DIR / old_filename
-        if old_path.exists():
-            old_path.unlink()
-
-    safe_title = sanitize_filename(conv['title']) or conv_id
+    old_path = _chat_file_path(old_filename)
+    safe_title = sanitize_filename(conv['title'])[:180] or f"chat-{uuid4().hex}"
     filename = f"{safe_title}.md"
-    filepath = CHATS_DIR / filename
+    filepath = _chat_file_path(filename)
+    if filepath is None:
+        safe_title = f"chat-{uuid4().hex}"
+        filename = f"{safe_title}.md"
+        filepath = CHATS_DIR / filename
 
-    if filepath.exists() and idx.get(conv_id) != filename:
+    occupied = {name.casefold() for cid, name in idx.items() if cid != conv_id and isinstance(name, str)}
+    if filename.casefold() in occupied or (filepath.exists() and filepath != old_path):
         counter = 2
-        while filepath.exists():
+        while True:
             filename = f"{safe_title} ({counter}).md"
-            filepath = CHATS_DIR / filename
+            filepath = _chat_file_path(filename)
+            if filepath is not None and filename.casefold() not in occupied and not filepath.exists():
+                break
             counter += 1
 
-    filepath.write_text("\n".join(lines), encoding='utf-8')
+    _replace_chat_file(filepath, "\n".join(lines))
     idx[conv_id] = filename
     save_file_index(idx)
+    if old_path is not None and old_path != filepath and old_path.name.casefold() not in occupied:
+        old_path.unlink(missing_ok=True)
 
 
 def delete_exported_file(conv_id: str):
     idx = load_file_index()
     filename = idx.pop(conv_id, None)
     if filename:
-        filepath = CHATS_DIR / filename
-        if filepath.exists():
-            filepath.unlink()
+        filepath = _chat_file_path(filename)
+        if filepath is not None and not any(isinstance(name, str) and name.casefold() == filename.casefold() for name in idx.values()):
+            filepath.unlink(missing_ok=True)
         save_file_index(idx)
 
 
 def parse_chat_file(content: str):
-    lines = content.split('\n')
+    lines = content.replace('\r\n', '\n').split('\n')
     title = model = conv_id = ""
     messages = []
     i = 0
@@ -95,6 +128,7 @@ def parse_chat_file(content: str):
 
     wb = load_worldbook()
     a_name = wb.get("ai_name", "AI")
+    speaker_prefixes = tuple(f"### {name} ·" for name in (wb.get("user_name", "你"), a_name))
     msg_re = re.compile(r'^### (.+?) · (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})$')
     cur_role = cur_time = None
     cur_lines = []
@@ -106,6 +140,8 @@ def parse_chat_file(content: str):
                                  "content": '\n'.join(cur_lines).strip(),
                                  "created_at": time.mktime(time.strptime(cur_time, "%Y-%m-%d %H:%M:%S"))})
             cur_role, cur_time, cur_lines = m.group(1), m.group(2), []
+        elif lines[i].startswith(speaker_prefixes):
+            raise ValueError("消息标题的日期格式不正确")
         else:
             cur_lines.append(lines[i])
         i += 1
@@ -144,8 +180,8 @@ async def list_files():
     idx = load_file_index()
     result = []
     for cid, fname in idx.items():
-        fp = CHATS_DIR / fname
-        if fp.exists():
+        fp = _chat_file_path(fname)
+        if fp is not None and fp.is_file():
             result.append({"conv_id": cid, "filename": fname, "size": fp.stat().st_size})
     return result
 
@@ -155,43 +191,50 @@ async def read_chat_file(conv_id: str):
     fname = idx.get(conv_id)
     if not fname:
         return {"error": "文件不存在"}
-    fp = CHATS_DIR / fname
-    if not fp.exists():
+    fp = _chat_file_path(fname)
+    if fp is None or not fp.is_file():
         return {"error": "文件不存在"}
     return {"content": fp.read_text(encoding='utf-8'), "filename": fname}
 
 @router.put("/api/files/{conv_id}")
 async def save_chat_file(conv_id: str, body: FileContent):
-    parsed = parse_chat_file(body.content)
     async with get_db() as db:
-        if parsed["title"]:
-            await db.execute("UPDATE conversations SET title=?, updated_at=? WHERE id=?",
-                             (parsed["title"], time.time(), conv_id))
-        if parsed["model"]:
-            await db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?",
-                             (parsed["model"], time.time(), conv_id))
-        await db.execute("DELETE FROM messages WHERE conv_id=?", (conv_id,))
-        for i, m in enumerate(parsed["messages"]):
-            msg_id = f"msg_{int(m['created_at']*1000)}_{i}"
+        cursor = await db.execute("SELECT title, model FROM conversations WHERE id=?", (conv_id,))
+        conversation = await cursor.fetchone()
+        if conversation is None:
+            raise HTTPException(404, "对话不存在")
+        try:
+            parsed = parse_chat_file(body.content)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise HTTPException(422, "消息时间格式有误，原对话未更改") from exc
+        if not parsed["messages"]:
+            raise HTTPException(422, "未找到有效消息，原对话未更改")
+        if parsed["conv_id"] and parsed["conv_id"] != conv_id:
+            raise HTTPException(422, "文件与当前对话不匹配，原对话未更改")
+
+        title = parsed["title"] or conversation[0]
+        model = parsed["model"] or conversation[1]
+        await db.execute("UPDATE conversations SET title=?, model=?, updated_at=? WHERE id=?",
+                         (title, model, time.time(), conv_id))
+        await db.execute("DELETE FROM messages WHERE conv_id=? AND role NOT IN ('cam_user', 'cam_log', 'cam_trigger')",
+                         (conv_id,))
+        for m in parsed["messages"]:
+            msg_id = f"msg_{uuid4().hex}"
             await db.execute(
                 "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?,?,?,?,?)",
                 (msg_id, conv_id, m["role"], m["content"], m["created_at"])
             )
+        idx = load_file_index()
+        fp = _chat_file_path(idx.get(conv_id))
+        occupied = {name.casefold() for cid, name in idx.items() if cid != conv_id and isinstance(name, str)}
+        if fp is None or fp.name.casefold() in occupied:
+            fp = CHATS_DIR / f"chat-{uuid4().hex}.md"
+        _replace_chat_file(fp, body.content)
+        if idx.get(conv_id) != fp.name:
+            idx[conv_id] = fp.name
+            save_file_index(idx)
         await db.commit()
 
-    idx = load_file_index()
-    old_fname = idx.get(conv_id)
-    if old_fname:
-        old_path = CHATS_DIR / old_fname
-        if old_path.exists():
-            old_path.unlink()
-    safe_title = sanitize_filename(parsed["title"]) if parsed["title"] else conv_id
-    fname = f"{safe_title}.md"
-    fp = CHATS_DIR / fname
-    fp.write_text(body.content, encoding='utf-8')
-    idx[conv_id] = fname
-    save_file_index(idx)
-
-    await manager.broadcast({"type": "conv_updated", "data": {"id": conv_id, "title": parsed["title"], "model": parsed["model"]}})
+    await manager.broadcast({"type": "conv_updated", "data": {"id": conv_id, "title": title, "model": model}})
     await manager.broadcast({"type": "file_synced", "data": {"conv_id": conv_id}})
     return {"ok": True}
