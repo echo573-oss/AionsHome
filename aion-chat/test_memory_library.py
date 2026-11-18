@@ -207,3 +207,74 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([m['id'] for m in self.client.get(url + '?view=unresolved').json()['items']], ['summary'])
             item = self.client.get(url + '/one').json()['item']
             self.assertEqual((item['archive_state'], item['source_msg_id']), ('cold', '["private:m"]'))
+
+    async def test_downgrading_compressed_fact_to_daily_promotes_stage_and_avoids_recompression(self):
+        for store in ('main', 'chatroom'):
+            response = self.client.put(
+                f'/api/memory-library/{store}/fact',
+                json={'content': '没那么重要的提炼事实', 'memory_kind': 'daily'},
+            )
+            self.assertEqual(response.status_code, 200)
+            item = self.client.get(f'/api/memory-library/{store}/fact').json()['item']
+            self.assertEqual(item['memory_kind'], 'daily')
+            self.assertEqual(item['compression_stage'], 1)
+            self.assertEqual(item['period_kind'], 'day')
+
+    async def test_mailbox_unread_filters_actions_and_edit_confirms(self):
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id,content,type,period_kind,compression_stage,archive_state,embedding) "
+                "VALUES ('wk','一周回忆','daily','week',2,'active',X'0102')"
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,type,period_kind,compression_stage,archive_state) "
+                "VALUES ('mo','月度大事','daily','month',3,'active')"
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,type,period_kind,compression_stage,archive_state,embedding) "
+                "VALUES ('imp','喜欢喝桂花乌龙','important','',0,'active',X'0304')"
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id,content,scope,memory_kind,period_kind,compression_stage,archive_state) "
+                "VALUES ('cr-imp','周日逛美术馆','connor','long_term','',0,'active')"
+            )
+            await db.commit()
+
+        unread = self.client.get('/api/memory-library/mailbox/unread').json()
+        # main: fact + wk + mo + imp = 4; chatroom: fact + cr-imp = 2 (excludes daily 'two','summary' & cold 'one')
+        self.assertEqual(unread, {'count': 6, 'main': 4, 'chatroom': 2})
+
+        wk_only = self.client.get('/api/memory-library/main/mailbox?status=pending&category=week').json()
+        self.assertEqual([x['id'] for x in wk_only['items']], ['wk'])
+        self.assertEqual(wk_only['counts'], {'week': 1, 'month': 1, 'fact': 1, 'important': 1})
+
+        # Confirm month card
+        res = self.client.post('/api/memory-library/main/mo/mailbox-action', json={'action': 'confirm'})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()['item']['review_state'], 'confirmed')
+        self.assertEqual(self.client.get('/api/memory-library/mailbox/unread').json()['main'], 3)
+        confirmed = self.client.get('/api/memory-library/main/mailbox?status=confirmed').json()
+        self.assertEqual([x['id'] for x in confirmed['items']], ['mo'])
+
+        # Downgrade week card to daily (exits mailbox and will not re-enter daily compression)
+        res = self.client.post('/api/memory-library/main/wk/mailbox-action', json={'action': 'downgrade_daily'})
+        self.assertEqual(res.status_code, 200)
+        wk_item = res.json()['item']
+        self.assertEqual((wk_item['memory_kind'], wk_item['compression_stage'], wk_item['period_kind'], wk_item['review_state']),
+                         ('daily', 1, 'day', 'confirmed'))
+        self.assertEqual(self.client.get('/api/memory-library/main/mailbox?status=all&category=week').json()['total'], 0)
+
+        # Cold archive drops embedding and marks confirmed
+        res = self.client.post('/api/memory-library/main/imp/mailbox-action', json={'action': 'cold_archive'})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()['item']['archive_state'], 'cold')
+        async with self.connect() as db:
+            emb = (await (await db.execute("SELECT embedding FROM memories WHERE id='imp'")).fetchone())[0]
+        self.assertIsNone(emb)
+
+        # Editing via PUT auto-confirms pending item
+        res = self.client.put('/api/memory-library/chatroom/cr-imp', json={'content': '周日一起逛了美术馆', 'memory_kind': 'long_term'})
+        self.assertEqual(res.status_code, 200)
+        edited = self.client.get('/api/memory-library/chatroom/cr-imp').json()['item']
+        self.assertEqual(edited['review_state'], 'confirmed')
+        self.assertEqual(self.client.get('/api/memory-library/mailbox/unread').json()['chatroom'], 1)

@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>记忆信箱</title>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/memory-library.css?v=20261107-paper">
+<script src="/static/common.js"></script>
+<script src="/static/theme.js"></script>
+<style>
+.mailbox-list{flex:1;min-height:0;overflow:auto;padding:12px 18px 24px;scrollbar-width:thin}
+.mailbox-card{border:1px solid var(--border);border-radius:12px;background:var(--surface);padding:14px 16px;margin-bottom:12px;transition:border-color .15s ease}
+.mailbox-card:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
+.mailbox-head{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:11px;color:var(--text2)}
+.mailbox-head .end{margin-left:auto;display:flex;align-items:center;gap:8px}
+.mailbox-cat{font-size:11px;font-weight:650;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface2);color:var(--accent)}
+.mailbox-cat.week{color:#35684d;border-color:#35684d3a;background:#35684d12}
+.mailbox-cat.month{color:#8b572a;border-color:#8b572a3a;background:#8b572a12}
+.mailbox-cat.fact{color:#416278;border-color:#4162783a;background:#41627812}
+.mailbox-cat.important{color:#9a4850;border-color:#9a48503a;background:#9a485012}
+body[data-theme=dark] .mailbox-cat.week{color:#7bc49d;border-color:#7bc49d44;background:#7bc49d18}
+body[data-theme=dark] .mailbox-cat.month{color:#e0a96d;border-color:#e0a96d44;background:#e0a96d18}
+body[data-theme=dark] .mailbox-cat.fact{color:#8ab6d4;border-color:#8ab6d444;background:#8ab6d418}
+body[data-theme=dark] .mailbox-cat.important{color:#e38c94;border-color:#e38c9444;background:#e38c9418}
+.mailbox-status{font-size:10px;padding:1px 6px;border-radius:5px;border:1px solid var(--border);color:var(--text2)}
+.mailbox-status.confirmed{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--border))}
+.mailbox-content{margin:10px 0 8px;font-size:14px;line-height:1.78;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)}
+.mailbox-meta{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:11px;color:var(--text2);margin-bottom:2px}
+.mailbox-evidence{margin-top:6px;padding:6px 9px;border-left:2px solid var(--border);font-size:12px;color:var(--text2);white-space:pre-wrap;overflow-wrap:anywhere}
+.mailbox-actions{display:flex;flex-wrap:wrap;gap:7px;margin-top:11px;padding-top:10px;border-top:1px dashed var(--border)}
+.mb-btn{min-height:33px;padding:5px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);font-size:12px;color:var(--text);display:inline-flex;align-items:center;gap:4px}
+.mb-btn:hover{background:var(--surface2)}
+.mb-btn.confirm{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.mb-btn.confirm:hover{filter:brightness(1.06)}
+.mb-btn.sources{margin-left:auto;color:var(--accent)}
+.mailbox-sources{margin-top:11px;padding:11px 13px;border-radius:9px;background:var(--bg);border:1px solid var(--border);font-size:12px}
+.mailbox-sources-section{margin-bottom:10px}
+.mailbox-sources-section:last-child{margin-bottom:0}
+.mailbox-sources-title{font-size:11px;font-weight:650;color:var(--accent);margin-bottom:6px}
+.mailbox-source-item{padding:7px 0;border-bottom:1px solid var(--border)}
+.mailbox-source-item:last-child{border-bottom:0;padding-bottom:0}
+.mailbox-source-meta{font-size:11px;color:var(--text2);margin-bottom:3px}
+.mailbox-source-body{font-size:12px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
+.header-link{font-size:12px;text-decoration:none;display:inline-flex;align-items:center;padding:5px 10px;min-height:32px}
+.forward-targets{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+@media(max-width:749px){
+  .mailbox-list{padding:10px 12px 24px}
+  .mailbox-card{padding:12px}
+  .mb-btn.sources{margin-left:0}
+}
+</style>
+</head>
+<body data-theme="light">
+<div class="app">
+  <header>
+    <button class="icon" id="back" aria-label="返回" title="返回">
+      <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <h1>记忆信箱</h1>
+    <span class="tag">周 / 月 / 事实 / 重要</span>
+    <span class="spacer"></span>
+    <a class="secondary header-link" href="/memory">记忆库</a>
+  </header>
+
+  <div class="controls">
+    <div class="stores" role="group" aria-label="选择记忆库">
+      <button class="store" id="storeMain" data-store="main" aria-pressed="true">
+        <span class="avatar">主</span>
+        <span>主记忆库</span>
+        <small id="unreadMain">待确认 0</small>
+      </button>
+      <button class="store" id="storeChatroom" data-store="chatroom" aria-pressed="false">
+        <span class="avatar second">二</span>
+        <span>第二记忆库</span>
+        <small id="unreadChatroom">待确认 0</small>
+      </button>
+    </div>
+
+    <div class="tabs" role="tablist" aria-label="签收状态">
+      <button class="tab" id="tabPending" data-status="pending" role="tab" aria-selected="true">待确认 <small id="countPending"></small></button>
+      <button class="tab" id="tabConfirmed" data-status="confirmed" role="tab" aria-selected="false">已签收 <small id="countConfirmed"></small></button>
+      <span class="help">新提炼卡实时可用，点「确认」表示已复核</span>
+    </div>
+
+    <div class="searchrow">
+      <label class="search">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input id="searchInput" type="search" placeholder="搜内容或关键词…" autocomplete="off">
+      </label>
+      <button class="secondary" id="refreshBtn" type="button">刷新</button>
+    </div>
+
+    <div class="meta-bar">
+      <div class="chips" id="categoryChips" role="group" aria-label="记忆类别">
+        <button class="chip" data-cat="all" aria-pressed="true">全部</button>
+        <button class="chip" data-cat="week" aria-pressed="false">周卡</button>
+        <button class="chip" data-cat="month" aria-pressed="false">月卡</button>
+        <button class="chip" data-cat="fact" aria-pressed="false">提炼事实</button>
+        <button class="chip" data-cat="important" aria-pressed="false">长期重要</button>
+      </div>
+      <span class="count" id="listCount">0 条</span>
+    </div>
+  </div>
+
+  <div class="mailbox-list" id="mailboxList" aria-live="polite"></div>
+
+  <div class="paging">
+    <button type="button" id="prevPage">上一页</button>
+    <span id="pageInfo">第 1 / 1 页</span>
+    <button type="button" id="nextPage">下一页</button>
+  </div>
+</div>
+
+<dialog id="editDialog">
+  <form method="dialog" id="editForm">
+    <div class="dialog-head">
+      <strong>修改记忆并签收</strong>
+      <button class="icon" type="button" id="closeEditDialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-body">
+      <label class="field">内容
+        <textarea id="editContent" required></textarea>
+      </label>
+      <label class="field">关键词（逗号分隔）
+        <input id="editKeywords" type="text">
+      </label>
+      <div class="form-grid">
+        <label class="field">分类
+          <select id="editKind"></select>
+        </label>
+        <label class="field">重要度（0–1）
+          <input id="editImportance" type="number" min="0" max="1" step="0.05">
+        </label>
+      </div>
+      <label class="field">依据摘要（可选）
+        <textarea id="editEvidence" style="min-height:68px"></textarea>
+      </label>
+      <label class="field inline">
+        <input id="editUnresolved" type="checkbox"> 标记为待解线索
+      </label>
+      <div class="dialog-error" id="editError"></div>
+    </div>
+    <div class="dialog-actions">
+      <button class="secondary" type="button" id="cancelEditBtn">取消</button>
+      <button class="primary" type="submit" id="saveEditBtn">保存并签收</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="forwardDialog">
+  <div class="dialog-head">
+    <strong>转发到聊天草稿</strong>
+    <button class="icon" type="button" id="closeForwardDialog" aria-label="关闭">✕</button>
+  </div>
+  <div class="dialog-body">
+    <label class="field">发送给对方的消息草稿（进入聊天页后不会自动发出，可再编辑）
+      <textarea id="forwardText" style="min-height:130px"></textarea>
+    </label>
+    <div class="forward-targets">
+      <button class="primary" type="button" data-forward-target="chat">前往主私聊</button>
+      <button class="secondary" type="button" data-forward-target="chatroom">前往聊天室</button>
+    </div>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="/static/memory-mailbox.js?v=20261118-mailbox"></script>
+</body>
+</html>

@@ -169,6 +169,8 @@ async def init_db():
             ("period_end_ts", "REAL"),
             ("compression_batch_id", "TEXT DEFAULT ''"),
             ("source_memory_ids", "TEXT"),
+            ("review_state", "TEXT DEFAULT ''"),
+            ("reviewed_at", "REAL"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE memories ADD COLUMN {col} {defn}")
@@ -783,6 +785,8 @@ async def init_db():
             ("period_end_ts", "REAL"),
             ("compression_batch_id", "TEXT DEFAULT ''"),
             ("source_memory_ids", "TEXT"),
+            ("review_state", "TEXT DEFAULT ''"),
+            ("reviewed_at", "REAL"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE chatroom_memories ADD COLUMN {col} {defn}")

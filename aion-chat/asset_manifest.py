@@ -56,6 +56,7 @@ _DOCUMENT_ROUTES = {
     "/toys/ankni": "toy-ankni.html",
     "/worldbook": "worldbook.html",
     "/memory": "memory.html",
+    "/memory-mailbox": "memory-mailbox.html",
     "/user-profile": "user-profile.html",
     "/memory-compression": "memory-compression.html",
     "/schedule": "schedule.html",

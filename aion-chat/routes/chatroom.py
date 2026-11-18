@@ -5561,6 +5561,9 @@ async def update_memory(mem_id: str, body: MemoryUpdate):
         if sets:
             vals.append(mem_id)
             await db.execute(f"UPDATE chatroom_memories SET {', '.join(sets)} WHERE id=?", vals)
+            if body.memory_kind == "daily":
+                from memory_compression import normalize_downgraded_fact
+                await normalize_downgraded_fact(db, "chatroom_memories", mem_id)
             await db.commit()
 
             # 如果内容修改了，重新生成 embedding

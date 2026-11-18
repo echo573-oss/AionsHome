@@ -15,6 +15,7 @@ from model_json import extract_digest_json_object, extract_json_object
 from memory import (
     get_embedding, cosine_similarity, _pack_embedding, _unpack_embedding, _keyword_match_score,
     _memory_time_payload, _format_raw_evidence_block,
+    _select_lineage_source_rows, _resolve_lineage_source_ids,
     clean_timeline_query_text, dedupe_memories, any_memory_overlap,
     DEFAULT_RECALL_THRESHOLD, _MAIN_SELF_EN_TOKENS, _CHATROOM_SELF_EN_TOKENS,
     _build_keyword_df, _filter_salient_recall,
@@ -731,6 +732,10 @@ async def fetch_chatroom_source_details(memories: list[dict], keywords: list[str
             evidence_blocks.append('[外出回忆来源]\n' + str(mem.get('evidence_summary') or '来源原文未保留'))
             continue
         source_ids = _source_ids_for_chatroom_memory(mem)
+        traced_lineage = False
+        if not source_ids:
+            source_ids = await _resolve_lineage_source_ids("chatroom", mem, get_db)
+            traced_lineage = bool(source_ids)
         if source_ids:
             rows = []
             async with get_db() as db:
@@ -753,6 +758,8 @@ async def fetch_chatroom_source_details(memories: list[dict], keywords: list[str
                             "created_at": row["created_at"],
                         })
             if rows:
+                if traced_lineage:
+                    rows = _select_lineage_source_rows(rows, keywords)
                 evidence_blocks.append(_format_raw_evidence_block(mem, rows))
                 continue
         fallback_memories.append(mem)

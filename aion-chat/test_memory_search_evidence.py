@@ -72,18 +72,23 @@ class MemoryEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await search.search_actor_memories('aion', [search.MemorySearchRequest('面馆',source_id='chatroom:c')]), [])
 
     async def test_followup_search_is_bounded_and_preserves_evidence(self):
-        generate = AsyncMock(side_effect=['[MEMORY_SEARCH:面馆|history]', '[MEMORY_SEARCH:面馆|open=private:a]', '就在车站旁边。'])
+        generate = AsyncMock(side_effect=[
+            '[MEMORY_SEARCH:面馆|open=memory:month1]',
+            '[MEMORY_SEARCH:面馆|open=memory:week1]',
+            '[MEMORY_SEARCH:面馆|open=private:a]',
+            '就在车站旁边。',
+        ])
         messages = [{'role':'user','content':'原始问题和第一轮结果'}]
         with patch.object(search, 'search_actor_memories', AsyncMock(return_value=[])) as lookup:
             answer = await search.continue_memory_search('aion', messages, generate, '店在哪里？')
         self.assertEqual(answer, '就在车站旁边。')
-        self.assertEqual(lookup.await_count, 2)
-        self.assertEqual(generate.await_count, 3)
+        self.assertEqual(lookup.await_count, 3)
+        self.assertEqual(generate.await_count, 4)
         self.assertEqual(messages[0]['content'], '原始问题和第一轮结果')
         stubborn = AsyncMock(return_value='[MEMORY_SEARCH:面馆|history]')
         with patch.object(search, 'search_actor_memories', AsyncMock(return_value=[])) as lookup:
             answer = await search.continue_memory_search('aion', [], stubborn, '店在哪里？')
-        self.assertLessEqual(lookup.await_count, 2)
+        self.assertLessEqual(lookup.await_count, 3)
         self.assertNotIn('MEMORY_SEARCH', answer)
         self.assertTrue(answer.strip())
 
@@ -148,6 +153,39 @@ class MemoryEvidenceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(save.await_args.args[2], '找到了，是星河面馆。')
                 self.assertEqual(len(prompts), 2)
                 self.assertEqual(lookup.await_args.args[0], actor)
+
+    async def test_open_memory_expands_direct_children_and_cold_archive_fallback(self):
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id,content,keywords,created_at,source_msg_id,archive_state,source_memory_ids,compression_batch_id) "
+                "VALUES ('child-1','早上一起吃了桂花糕','桂花糕',100,'[\"private:a\"]','cold',NULL,'b1')"
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,keywords,created_at,source_msg_id,archive_state,source_memory_ids,compression_batch_id) "
+                "VALUES ('child-2','下午在公园画水彩','水彩',200,'[]','cold',NULL,'b1')"
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,keywords,created_at,source_msg_id,archive_state,source_memory_ids,compression_batch_id) "
+                "VALUES ('week-top','这周一起去了吃甜点和写生','周末',300,'[]','active','[\"child-2\",\"child-1\"]','b2')"
+            )
+            await db.execute(
+                "INSERT INTO memories (id,content,keywords,created_at,source_msg_id,archive_state) "
+                "VALUES ('cold-secret','曾经把银杏叶夹在《小王子》书里','银杏书签',150,'[]','cold')"
+            )
+            await db.commit()
+
+        opened = await search.search_actor_memories('aion', [search.MemorySearchRequest('写生', source_id='memory:week-top')])
+        self.assertEqual(len(opened), 1)
+        self.assertIn('下属子记忆 [memory:child-1', opened[0].sources[0])
+        self.assertIn('下属子记忆 [memory:child-2', opened[0].sources[1])
+        rendered = search.format_memory_search_context(opened, '展开这周记忆')
+        self.assertIn('早上一起吃了桂花糕', rendered)
+        self.assertIn('下午在公园画水彩', rendered)
+
+        with patch.object(search, 'get_embedding', AsyncMock(return_value=None)):
+            cold_hits = await search.search_actor_memories('aion', [search.MemorySearchRequest('银杏书签')])
+        self.assertEqual([r.memory_id for r in cold_hits], ['cold-secret'])
+        self.assertIn('冷档案命中', cold_hits[0].hit_reasons)
 
 
 if __name__ == '__main__':

@@ -124,6 +124,28 @@ class ActiveMemorySearchTest(unittest.TestCase):
         self.assertIn("候选记忆 9", block)
         self.assertLess(block.count("来源原文"), 10)
 
+    def test_natural_period_date_and_month_windows(self):
+        from datetime import datetime
+        from active_memory_search import resolve_memory_time_window
+
+        anchor = datetime(2026, 3, 15, 14, 0).astimezone()
+        tz = anchor.tzinfo
+
+        s, e = resolve_memory_time_window(MemorySearchRequest("最开心", date_text="去年"), now=anchor)
+        self.assertEqual((s, e), (datetime(2025, 1, 1, tzinfo=tz).timestamp(), datetime(2026, 1, 1, tzinfo=tz).timestamp()))
+
+        s, e = resolve_memory_time_window(MemorySearchRequest("最近", date_text="今年"), now=anchor)
+        self.assertEqual((s, e), (datetime(2026, 1, 1, tzinfo=tz).timestamp(), datetime(2027, 1, 1, tzinfo=tz).timestamp()))
+
+        s, e = resolve_memory_time_window(MemorySearchRequest("旅行", date_text="上个月"), now=datetime(2026, 1, 10, 12, 0).astimezone())
+        self.assertEqual((s, e), (datetime(2025, 12, 1, tzinfo=tz).timestamp(), datetime(2026, 1, 1, tzinfo=tz).timestamp()))
+
+        s, e = resolve_memory_time_window(MemorySearchRequest("樱花", date_text="2025-04"), now=anchor)
+        self.assertEqual((s, e), (datetime(2025, 4, 1, tzinfo=tz).timestamp(), datetime(2025, 5, 1, tzinfo=tz).timestamp()))
+
+        s, e = resolve_memory_time_window(MemorySearchRequest("春天", range_text="2025年3月..2025-05"), now=anchor)
+        self.assertEqual((s, e), (datetime(2025, 3, 1, tzinfo=tz).timestamp(), datetime(2025, 6, 1, tzinfo=tz).timestamp()))
+
 
 if __name__ == "__main__":
     unittest.main()

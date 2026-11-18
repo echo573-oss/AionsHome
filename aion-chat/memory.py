@@ -674,6 +674,36 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
     return matched, debug_top6
 
 
+def _select_lineage_source_rows(rows: list[dict], keywords: list[str] | None, limit: int = 8) -> list[dict]:
+    """压缩血缘跨越多条对话时，优先筛选命中关键词的原文并限制注入条数。"""
+    if len(rows) <= limit:
+        return rows
+    kw_lower = [str(k).strip().lower() for k in (keywords or []) if str(k).strip()]
+    if kw_lower:
+        matched = [
+            row for row in rows
+            if any(kw in str(row.get("content") or "").lower() for kw in kw_lower)
+        ]
+        if matched:
+            return matched[:limit]
+    return rows[:limit]
+
+
+async def _resolve_lineage_source_ids(target: str, mem: dict, local_get_db) -> list[str]:
+    """当压缩卡片自身未直挂 source_msg_id 时，沿冷档案血缘找回底层消息 ID。"""
+    mem_id = str(mem.get("id") or "").strip()
+    if not mem_id:
+        return []
+    try:
+        import database as _database_mod
+        from memory_compression import resolve_source_message_ids
+
+        db_override = local_get_db if local_get_db is not _database_mod.get_db else None
+        return await resolve_source_message_ids(target, mem_id, db_getter=db_override)
+    except Exception:
+        return []
+
+
 # ── 记忆证据：优先精确原文，旧数据回退范围筛选 ─────────────
 @timed("memory_sources")
 async def fetch_source_details(memories: list[dict], keywords: list[str]) -> str:
@@ -694,9 +724,15 @@ async def fetch_source_details(memories: list[dict], keywords: list[str]) -> str
             evidence_blocks.append('[外出回忆来源]\n' + str(mem.get('evidence_summary') or '来源原文未保留'))
             continue
         source_ids = _source_ids_for_memory(mem)
+        traced_lineage = False
+        if not source_ids:
+            source_ids = await _resolve_lineage_source_ids("main", mem, get_db)
+            traced_lineage = bool(source_ids)
         if source_ids:
             rows = await _fetch_source_rows_by_ids(source_ids, user_name, ai_name)
             if rows:
+                if traced_lineage:
+                    rows = _select_lineage_source_rows(rows, keywords)
                 evidence_blocks.append(_format_raw_evidence_block(mem, rows))
                 continue
         fallback_memories.append(mem)

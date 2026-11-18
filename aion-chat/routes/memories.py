@@ -23,6 +23,7 @@ from memory_compression import (
     get_calendar_compression_job,
     list_latest_calendar_compression_jobs,
     list_compression_history,
+    normalize_downgraded_fact,
     resolve_source_message_ids,
     run_calendar_compression,
 )
@@ -368,6 +369,8 @@ async def update_memory(mem_id: str, body: MemoryUpdate):
             params.append(str(body.evidence_summary or "").strip())
         params.append(mem_id)
         await db.execute(f"UPDATE memories SET {', '.join(fields)} WHERE id=?", params)
+        if body.type is not None and memory_kind_for_type(body.type) == "daily":
+            await normalize_downgraded_fact(db, "memories", mem_id)
         event_data = {"id": mem_id, **body.model_dump(exclude_none=True)}
         if body.type is not None:
             event_data["memory_kind"] = memory_kind_for_type(body.type)
@@ -392,6 +395,8 @@ async def update_memory_kind(mem_id: str, body: MemoryKindUpdate):
         if not row:
             raise HTTPException(status_code=404, detail="Memory not found")
         await db.execute("UPDATE memories SET type=? WHERE id=?", (new_type, mem_id))
+        if selected_kind == "daily":
+            await normalize_downgraded_fact(db, "memories", mem_id)
         event_data = {
             "id": mem_id,
             "type": new_type,

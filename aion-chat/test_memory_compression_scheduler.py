@@ -72,7 +72,7 @@ class AutoCompressionTests(unittest.IsolatedAsyncioTestCase):
             await self.scheduler.run_due_compression(local_ts("2026-09-08 05:00"))
             self.assertEqual(run.await_count, 5)  # a fresh daily attempt for each store
 
-    async def test_daily_then_weekly_only_and_latest_chatroom_model(self):
+    async def test_daily_weekly_monthly_and_latest_chatroom_model(self):
         created = []
         tasks = {}
 
@@ -83,13 +83,33 @@ class AutoCompressionTests(unittest.IsolatedAsyncioTestCase):
             return {"ok": True, "job": {"id": job_id}}
 
         with patch.object(self.scheduler, "compression_preview", AsyncMock(return_value={"can_run": True})), patch.object(
-            self.scheduler, "load_chatroom_config", side_effect=[{"connor_model": "first"}, {"connor_model": "latest"}]
+            self.scheduler, "load_chatroom_config", side_effect=[{"connor_model": "first"}, {"connor_model": "mid"}, {"connor_model": "latest"}]
         ), patch.object(self.scheduler, "create_calendar_compression_job", create), patch.object(
             self.scheduler, "_ACTIVE_JOB_TASKS", tasks
         ), patch.object(self.scheduler, "get_calendar_compression_job", AsyncMock(return_value={"status": "completed"})):
             result = await self.scheduler.compress_target("main")
         self.assertTrue(result["ok"])
-        self.assertEqual(created, [("main", "daily", "first"), ("main", "weekly", "latest")])
+        self.assertEqual(created, [("main", "daily", "first"), ("main", "weekly", "mid"), ("main", "monthly", "latest")])
+
+    async def test_startup_delay_is_ten_minutes_and_loop_sleeps_before_first_run(self):
+        self.assertEqual(self.scheduler.STARTUP_DELAY_SECONDS, 600)
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= 2:
+                raise asyncio.CancelledError()
+
+        run_due = AsyncMock()
+        with patch.object(self.scheduler.asyncio, "sleep", fake_sleep), patch.object(
+            self.scheduler, "recover_interrupted_jobs", AsyncMock()
+        ), patch.object(self.scheduler, "run_due_compression", run_due), patch.object(
+            self.scheduler, "next_check_delay", AsyncMock(return_value=120)
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.scheduler.auto_calendar_compression_loop()
+        self.assertEqual(sleeps[0], 600)
+        self.assertEqual(run_due.await_count, 1)
 
     async def test_no_candidates_never_start_job_and_daily_failure_stops_weekly(self):
         create = AsyncMock(return_value={"ok": False, "message": "invalid model"})

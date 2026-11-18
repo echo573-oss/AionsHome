@@ -22,6 +22,7 @@ from memory_compression import (
 logger = logging.getLogger(__name__)
 RETRY_SECONDS = 30 * 60
 MAX_ATTEMPTS = 2  # initial attempt + one retry per memory day
+STARTUP_DELAY_SECONDS = 10 * 60
 
 
 async def ensure_schedule_schema():
@@ -46,7 +47,7 @@ async def recover_interrupted_jobs():
 
 
 async def compress_target(target: str) -> dict:
-    for level in ("daily", "weekly"):
+    for level in ("daily", "weekly", "monthly"):
         preview = await compression_preview(target, level)
         if not preview["can_run"]:
             continue
@@ -144,6 +145,8 @@ async def auto_calendar_compression_loop():
                     await ensure_schedule_schema()
                     await recover_interrupted_jobs()
                     initialized = True
+                    if STARTUP_DELAY_SECONDS > 0:
+                        await asyncio.sleep(STARTUP_DELAY_SECONDS)
                 await run_due_compression()
                 delay = await next_check_delay()
             except asyncio.CancelledError:

@@ -638,6 +638,11 @@ async def form_vault_page(request: Request):
 async def memory_compression_page():
     return FileResponse(BASE_DIR / "static" / "memory-compression.html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
+
+@app.get("/memory-mailbox")
+async def memory_mailbox_page():
+    return FileResponse(BASE_DIR / "static" / "memory-mailbox.html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
 @app.get("/schedule")
 async def schedule_page():
     return FileResponse(BASE_DIR / "static" / "schedule.html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})

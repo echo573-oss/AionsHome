@@ -199,19 +199,19 @@ class CalendarCompressionCandidateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(preview["periods"][0]["label"], "2026-07-08")
         self.assertEqual(preview["periods"][0]["memory_count"], 2)
 
-    async def test_weekly_preview_waits_until_the_whole_week_is_ninety_days_old(self):
+    async def test_weekly_preview_waits_until_the_whole_week_is_thirty_days_old(self):
         import memory_compression
 
-        # July 6-12 ends July 13 at 05:00; it reaches 90 days on October 11.
+        # July 6-12 ends July 13 at 05:00; it reaches 30 days on August 12.
         await self._insert_main("eligible-week", local_ts("2026-07-08 10:00"), stage=1, period_kind="day")
         await self._insert_main("newer-week", local_ts("2026-07-14 10:00"), stage=1, period_kind="day")
 
         with patch.object(memory_compression, "get_db", self._connect):
             before = await memory_compression.compression_preview(
-                "main", "weekly", now_ts=local_ts("2026-10-11 04:59")
+                "main", "weekly", now_ts=local_ts("2026-08-12 04:59")
             )
             ready = await memory_compression.compression_preview(
-                "main", "weekly", now_ts=local_ts("2026-10-11 05:00")
+                "main", "weekly", now_ts=local_ts("2026-08-12 05:00")
             )
 
         self.assertEqual(before["memory_count"], 0)
@@ -244,19 +244,19 @@ class CalendarCompressionCandidateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(preview["period_count"], 1)
         self.assertEqual(preview["periods"][0]["label"], "2026-07-06 ~ 2026-07-12")
 
-    async def test_monthly_preview_waits_until_the_whole_month_is_365_days_old(self):
+    async def test_monthly_preview_waits_until_the_whole_month_is_120_days_old(self):
         import memory_compression
 
-        # June 2025 ends July 1 at 05:00; its age is measured from that boundary.
+        # June 2025 ends July 1 at 05:00; it reaches 120 days on October 29.
         await self._insert_main("june-week", local_ts("2025-06-18 10:00"), stage=2, period_kind="week")
-        await self._insert_main("july-week", local_ts("2026-07-09 10:00"), stage=2, period_kind="week")
+        await self._insert_main("july-week", local_ts("2025-07-10 10:00"), stage=2, period_kind="week")
 
         with patch.object(memory_compression, "get_db", self._connect):
             before = await memory_compression.compression_preview(
-                "main", "monthly", now_ts=local_ts("2026-07-01 04:59")
+                "main", "monthly", now_ts=local_ts("2025-10-29 04:59")
             )
             ready = await memory_compression.compression_preview(
-                "main", "monthly", now_ts=local_ts("2026-07-01 05:00")
+                "main", "monthly", now_ts=local_ts("2025-10-29 05:00")
             )
 
         self.assertEqual(before["memory_count"], 0)
@@ -269,6 +269,19 @@ class CalendarCompressionCandidateTests(unittest.IsolatedAsyncioTestCase):
         now = local_ts("2026-07-16 12:00")
         await self._insert_main("june-week", local_ts("2025-06-18 10:00"), stage=2, period_kind="week")
         await self._insert_main("june-day", local_ts("2025-06-20 10:00"), stage=1, period_kind="day")
+
+        with patch.object(memory_compression, "get_db", self._connect):
+            preview = await memory_compression.compression_preview("main", "monthly", now_ts=now)
+
+        self.assertEqual(preview["memory_count"], 0)
+        self.assertEqual(preview["period_count"], 0)
+
+    async def test_monthly_preview_waits_until_no_raw_daily_rows_remain(self):
+        import memory_compression
+
+        now = local_ts("2026-07-16 12:00")
+        await self._insert_main("june-week", local_ts("2025-06-18 10:00"), stage=2, period_kind="week")
+        await self._insert_main("june-raw", local_ts("2025-06-21 10:00"), stage=0, period_kind="")
 
         with patch.object(memory_compression, "get_db", self._connect):
             preview = await memory_compression.compression_preview("main", "monthly", now_ts=now)
@@ -721,6 +734,134 @@ class CalendarCompressionRunTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(memory_compression, "get_db", self._connect):
             self.assertEqual(await memory_compression.list_compression_events(since=0), [])
 
+    async def test_compressed_output_preserves_source_time_span_and_skips_downgraded_fact(self):
+        import memory_compression
+
+        t1 = local_ts("2026-07-08 16:40")
+        t2 = local_ts("2026-07-08 21:15")
+        await self._insert("early", t1)
+        await self._insert("late", t2)
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO memories (id, content, type, created_at, source_start_ts, source_end_ts, "
+                "source_msg_id, compression_stage, period_kind) VALUES (?,?,?,?,?,?,?,?,?)",
+                ("downgraded-fact", "一条由fact降级成daily的事实", "daily", t1, t1, t1, "[]", 0, "fact"),
+            )
+            await db.commit()
+
+        model = AsyncMock(return_value={
+            "periods": [{
+                "period": "2026-07-08",
+                "memories": [{"content": "当天下午到晚上的经历合并。", "source_memory_ids": ["M1", "M2"]}],
+            }]
+        })
+        with patch.object(memory_compression, "get_db", self._connect), patch.object(
+            memory_compression, "_call_compression_model", model
+        ), patch.object(memory_compression, "MODELS", {"cheap": {"provider": "test"}}), patch.object(
+            memory_compression, "_embedding_for_content", AsyncMock(return_value=None)
+        ):
+            result = await memory_compression.run_calendar_compression(
+                "main", "daily", "cheap", now_ts=local_ts("2026-07-16 05:00")
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["input_count"], 2)
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            out = await (await db.execute(
+                "SELECT source_start_ts, source_end_ts, period_start_ts, period_end_ts "
+                "FROM memories WHERE compression_stage=1"
+            )).fetchone()
+            fact_state = await (await db.execute(
+                "SELECT archive_state FROM memories WHERE id='downgraded-fact'"
+            )).fetchone()
+        self.assertEqual(out["source_start_ts"], t1)
+        self.assertEqual(out["source_end_ts"], t2)
+        self.assertEqual(out["period_start_ts"], local_ts("2026-07-08 05:00"))
+        self.assertEqual(out["period_end_ts"], local_ts("2026-07-09 05:00"))
+        self.assertEqual(fact_state["archive_state"], "active")
+
+    async def test_passive_source_details_trace_compressed_lineage(self):
+        import chatroom
+        import memory
+        import memory_compression
+
+        when = local_ts("2026-07-08 16:40")
+        async with self._connect() as db:
+            await db.execute(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, created_at REAL)"
+            )
+            await db.execute(
+                "CREATE TABLE chatroom_rooms (id TEXT PRIMARY KEY, type TEXT)"
+            )
+            await db.execute(
+                "CREATE TABLE chatroom_messages (id TEXT PRIMARY KEY, room_id TEXT, sender TEXT, content TEXT, created_at REAL)"
+            )
+            await db.execute(
+                "CREATE TABLE chatroom_memories ("
+                "id TEXT PRIMARY KEY, room_id TEXT, scope TEXT, content TEXT, keywords TEXT, "
+                "importance REAL, embedding BLOB, source_start_ts REAL, source_end_ts REAL, "
+                "created_at REAL, unresolved INTEGER DEFAULT 0, source_msg_id TEXT, "
+                "memory_kind TEXT, compression_stage INTEGER DEFAULT 0, evidence_summary TEXT DEFAULT '', "
+                "evidence_detail_level TEXT DEFAULT 'summary', archive_state TEXT DEFAULT 'active', "
+                "archived_at REAL, period_kind TEXT DEFAULT '', period_start_ts REAL, "
+                "period_end_ts REAL, compression_batch_id TEXT DEFAULT '', source_memory_ids TEXT)"
+            )
+            await db.execute("ALTER TABLE memories ADD COLUMN source_memory_ids TEXT")
+            # 构造主库：10 条冷父消息用于验证上限裁剪，以及 1 条压缩摘要
+            msg_ids = []
+            for idx in range(10):
+                mid = f"m-{idx}"
+                text = f"测试梅子酒记录第 {idx} 句" if idx in (2, 7) else f"普通流水账第 {idx} 句"
+                await db.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (mid, "conv-1", "user", text, when + idx))
+                msg_ids.append(f"private:{mid}")
+            await db.execute(
+                "INSERT INTO memories (id, content, type, created_at, source_start_ts, source_end_ts, "
+                "source_msg_id, archive_state, compression_stage) VALUES (?,?,?,?,?,?,?,?,?)",
+                ("cold-atom", "原始梅子酒记录", "daily", when, when, when + 9, json.dumps(msg_ids), "cold", 0),
+            )
+            await db.execute(
+                "INSERT INTO memories (id, content, type, created_at, source_start_ts, source_end_ts, "
+                "source_msg_id, archive_state, compression_stage, period_kind, compression_batch_id, source_memory_ids) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("comp-main", "压缩后的梅子酒摘要", "daily", when, when, when + 9, "[]", "active", 1, "day", "b1", json.dumps(["cold-atom"])),
+            )
+            # 构造聊天室：1 条冷父卡片 + 1 条压缩摘要
+            await db.execute("INSERT INTO chatroom_rooms VALUES ('r1', 'connor_1v1')")
+            await db.execute(
+                "INSERT INTO chatroom_messages VALUES (?,?,?,?,?)",
+                ("cm-1", "r1", "user", "群聊里的梅子酒原话", when),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id, room_id, scope, content, created_at, source_start_ts, source_end_ts, "
+                "source_msg_id, memory_kind, archive_state, compression_stage) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("cold-cr", "r1", "connor", "原始群聊记录", when, when, when, json.dumps(["chatroom:cm-1"]), "daily", "cold", 0),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id, room_id, scope, content, created_at, source_start_ts, source_end_ts, "
+                "source_msg_id, memory_kind, archive_state, compression_stage, compression_batch_id, source_memory_ids) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("comp-cr", "r1", "connor", "压缩后的群聊摘要", when, when, when, "[]", "daily", "active", 1, "b2", json.dumps(["cold-cr"])),
+            )
+            await db.commit()
+
+        with patch.object(memory, "get_db", self._connect), patch.object(
+            chatroom, "get_db", self._connect
+        ):
+            main_evidence = await memory.fetch_source_details(
+                [{"id": "comp-main", "content": "压缩后的梅子酒摘要", "source_start_ts": when, "source_end_ts": when + 9, "source_msg_id": "[]"}],
+                ["梅子酒"],
+            )
+            cr_evidence = await chatroom.fetch_chatroom_source_details(
+                [{"id": "comp-cr", "content": "压缩后的群聊摘要", "source_start_ts": when, "source_end_ts": when, "source_msg_id": "[]"}],
+                [],
+            )
+
+        self.assertIn("测试梅子酒记录第 2 句", main_evidence)
+        self.assertIn("测试梅子酒记录第 7 句", main_evidence)
+        self.assertNotIn("普通流水账", main_evidence)
+        self.assertIn("群聊里的梅子酒原话", cr_evidence)
+
 
 class CompressionPromptTests(unittest.TestCase):
     def test_levels_include_task_source_dates_budget_and_memory_ids(self):
@@ -784,6 +925,107 @@ class ColdArchiveRecallSafetyTests(unittest.TestCase):
             source.count("COALESCE(archive_state,'active')='active'"),
             4,
         )
+
+
+class KeepIdsAndCapRemovalTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import memory_compression
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "keep_ids.db"
+        self.connect = lambda: aiosqlite.connect(self.path)
+        async with self.connect() as db:
+            await db.execute(
+                "CREATE TABLE memories ("
+                "id TEXT PRIMARY KEY, content TEXT, type TEXT DEFAULT 'daily', "
+                "source_conv TEXT DEFAULT 'c1', keywords TEXT DEFAULT '', "
+                "importance REAL DEFAULT 0.5, embedding BLOB, created_at REAL, "
+                "source_start_ts REAL, source_end_ts REAL, source_msg_id TEXT DEFAULT '[\"m1\"]', "
+                "unresolved INTEGER DEFAULT 0, evidence_summary TEXT DEFAULT '', "
+                "evidence_detail_level TEXT DEFAULT 'summary', "
+                "compression_stage INTEGER DEFAULT 0, compression_batch_id TEXT DEFAULT '', "
+                "source_memory_ids TEXT)"
+            )
+            await db.execute(
+                "CREATE TABLE chatroom_memories ("
+                "id TEXT PRIMARY KEY, content TEXT, room_id TEXT DEFAULT 'r1', "
+                "scope TEXT DEFAULT 'connor', keywords TEXT DEFAULT '', "
+                "importance REAL DEFAULT 0.5, embedding BLOB, created_at REAL, "
+                "source_start_ts REAL, source_end_ts REAL, source_msg_id TEXT DEFAULT '[]', "
+                "memory_kind TEXT DEFAULT 'daily', unresolved INTEGER DEFAULT 0, "
+                "evidence_summary TEXT DEFAULT '', evidence_detail_level TEXT DEFAULT 'summary', "
+                "compression_stage INTEGER DEFAULT 0, compression_batch_id TEXT DEFAULT '', "
+                "source_memory_ids TEXT)"
+            )
+            await db.commit()
+        with patch.object(memory_compression, "get_db", self.connect):
+            await memory_compression.ensure_calendar_compression_schema()
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_keep_ids_passes_through_without_reembedding_and_no_five_cap(self):
+        import memory_compression
+        from ws import manager
+
+        when = local_ts("2026-07-08 11:00")
+        raw_blob = b"\x01\x02\x03\x04"
+        async with self.connect() as db:
+            for idx in range(1, 8):
+                text = "独立事件 1" if idx == 1 else f"今天一起聊了关于独立事件 {idx} 的完整过程和后续安排细节记录"
+                await db.execute(
+                    "INSERT INTO memories (id, content, type, keywords, importance, embedding, created_at, source_start_ts, source_end_ts, source_msg_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (f"orig-{idx}", text, "daily", f"词{idx}", 0.5, raw_blob if idx == 1 else None, when + idx, when + idx, when + idx, json.dumps([f"m-{idx}"])),
+                )
+            await db.commit()
+
+        # Keep orig-1 intact via M1, keep/output 6 more distinct entries (total 7 > 5)
+        model = AsyncMock(
+            return_value={
+                "periods": [
+                    {
+                        "period": "2026-07-08",
+                        "keep_ids": ["M1"],
+                        "memories": [
+                            {"content": f"事件 {i} 摘要", "keywords": [f"词{i}"], "importance": 0.5, "source_memory_ids": [f"M{i}"]}
+                            for i in range(2, 8)
+                        ],
+                    }
+                ]
+            }
+        )
+        embed_mock = AsyncMock(return_value=[0.1, 0.2])
+        with patch.object(memory_compression, "get_db", self.connect), patch.object(
+            memory_compression, "MODELS", {"cheap": {"provider": "test"}}
+        ), patch.object(memory_compression, "_call_compression_model", model), patch.object(
+            memory_compression, "load_worldbook", return_value={"user_name": "用户", "ai_name": "小艾"}
+        ), patch.object(memory_compression, "_embedding_for_content", embed_mock), patch.object(
+            manager, "broadcast", AsyncMock()
+        ):
+            result = await memory_compression.run_calendar_compression(
+                "main", "daily", "cheap", now_ts=local_ts("2026-07-16 05:00")
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output_count"], 7)
+        # Only the 6 newly written outputs should call _embedding_for_content; orig-1 keeps its BLOB!
+        self.assertEqual(embed_mock.await_count, 6)
+        async with self.connect() as db:
+            kept = await (
+                await db.execute(
+                    "SELECT content, compression_stage, period_kind, source_memory_ids, embedding, archive_state "
+                    "FROM memories WHERE content='独立事件 1' AND archive_state='active'"
+                )
+            ).fetchall()
+            cold_orig = await (
+                await db.execute("SELECT archive_state FROM memories WHERE id='orig-1'")
+            ).fetchone()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0][1], 1)
+        self.assertEqual(kept[0][2], "day")
+        self.assertEqual(json.loads(kept[0][3]), ["orig-1"])
+        self.assertEqual(kept[0][4], raw_blob)
+        self.assertEqual(cold_orig[0], "cold")
 
 
 if __name__ == "__main__":

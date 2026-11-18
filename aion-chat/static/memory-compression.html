@@ -239,7 +239,7 @@
     </header>
     <div class="page-content">
       <p class="intro">只整理已闭合周期；旧摘要进入冷档案并保留原文关系，不参与正常召回。</p>
-      <p class="intro">每天凌晨 05:00 自动检查两个记忆库，先日整理、后周整理；漏跑自动补做，月整理仍由你手动进行。自动任务使用聊天室当前配置的聊天模型，进度和结果可在下方查看。</p>
+      <p class="intro">每天凌晨 05:00 自动检查两个记忆库，按日、周、月顺序整理；若开机补做会延后 10 分钟执行。自动任务使用聊天室当前配置的聊天模型，生成的周卡、月卡和提炼事实会同步投递到「记忆信箱」供你复核。</p>
       <section class="controls">
         <label>记忆库
           <select id="compressionTarget">
@@ -258,7 +258,7 @@
         <div class="card-head">
           <div>
             <h2>7 天外每日记忆</h2>
-            <p>整理整天结束满 7 天的原始摘要，每天保留 1～5 条。</p>
+            <p>整理整天结束满 7 天的原始摘要；按内容合并同日同话题，独立条目原样保留。</p>
           </div>
           <div class="count"><strong data-count>—</strong>条参与</div>
         </div>
@@ -277,7 +277,7 @@
         <div class="card-head">
           <div>
             <h2>每周记忆</h2>
-            <p>整理整周结束满 90 天、日整理已完成的每日胶囊。</p>
+            <p>整理整周结束满 30 天、日整理已完成的每日记忆，收束同主题与过时流水。</p>
           </div>
           <div class="count"><strong data-count>—</strong>条参与</div>
         </div>
@@ -296,7 +296,7 @@
         <div class="card-head">
           <div>
             <h2>每月记忆</h2>
-            <p>手动整理整月结束满一年（365 天）的每周胶囊。</p>
+            <p>整理整月结束满 120 天、周整理已完成的每周记忆，提炼长线节点与里程碑。</p>
           </div>
           <div class="count"><strong data-count>—</strong>条参与</div>
         </div>

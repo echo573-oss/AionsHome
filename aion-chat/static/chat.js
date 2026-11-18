@@ -212,7 +212,32 @@ async function init() {
   if ('Notification' in window && Notification.permission === 'default') {
     Notification.requestPermission();
   }
+  window.consumeForwardedMemoryDraft?.();
 }
+
+window.consumeForwardedMemoryDraft = function() {
+  try {
+    const raw = localStorage.getItem('aion_memory_forward_draft');
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.target !== 'chat' || !parsed.text) return false;
+    if (parsed.created_at && Date.now() - Number(parsed.created_at) > 600000) {
+      localStorage.removeItem('aion_memory_forward_draft');
+      return false;
+    }
+    const inputEl = $('input');
+    if (!inputEl) return false;
+    localStorage.removeItem('aion_memory_forward_draft');
+    inputEl.value = inputEl.value.trim() ? `${inputEl.value.replace(/\s+$/, '')}\n\n${parsed.text}` : String(parsed.text);
+    if (typeof autoResize === 'function') autoResize(inputEl);
+    inputEl.focus();
+    inputEl.setSelectionRange?.(inputEl.value.length, inputEl.value.length);
+    return true;
+  } catch (e) {
+    return false;
+  }
+};
+window.addEventListener('focus', () => window.consumeForwardedMemoryDraft?.());
 
 function escHtml(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
 function renderInnerMonologues(html) {
@@ -6410,7 +6435,7 @@ function onWhisperModeChange() {
 // ── 子页面 iframe 浮层逻辑 ──
 let currentSubPage = null;
 window.getCurrentConversationId = function() { return currentConvId || ''; };
-const _subPageNames = {'/':'主页','/settings':'设置','/memory':'记忆库','/rooms':'私人空间','/diary':'私人空间','/river':'河','/worldbook':'世界书','/schedule':'日程','/camera':'摄像头','/monitor-logs':'监控日志','/location':'定位','/heart-whispers':'心语','/wishes':'许愿池','/playground':'娱乐室','/playground/explore':'去外面逛逛','/billiards':'台球室','/spicy-board':'棋盘室','/study':'书房','/reading':'共读室','/reading-classic':'陪伴阅读'};
+const _subPageNames = {'/':'主页','/settings':'设置','/memory':'记忆库','/memory-mailbox':'记忆信箱','/rooms':'私人空间','/diary':'私人空间','/river':'河','/worldbook':'世界书','/schedule':'日程','/camera':'摄像头','/monitor-logs':'监控日志','/location':'定位','/heart-whispers':'心语','/wishes':'许愿池','/playground':'娱乐室','/playground/explore':'去外面逛逛','/billiards':'台球室','/spicy-board':'棋盘室','/study':'书房','/reading':'共读室','/reading-classic':'陪伴阅读'};
 function parseSubPageColor(value) {
   if (!value || value === 'transparent') return null;
   const hexMatch = value.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
@@ -6746,6 +6771,7 @@ function closeSubPage(skipReload = false) {
   if (!skipReload && currentConvId) {
     refreshCurrentConversationFromServer();
   }
+  window.consumeForwardedMemoryDraft?.();
 }
 // 导航到 Home（从任何功能页返回 Home）
 function navigateToHome() {

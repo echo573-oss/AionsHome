@@ -11,14 +11,22 @@ from pydantic import BaseModel, Field, field_validator
 
 from database import get_db
 from memory import get_embedding, _pack_embedding, _memory_time_payload, memory_kind_for_type, _source_ids_for_memory
-from memory_compression import resolve_source_memories
+from memory_compression import normalize_downgraded_fact, resolve_source_memories
 
 router = APIRouter(prefix='/api/memory-library')
 Store = Literal['main', 'chatroom']
 OCCURRED = 'COALESCE(source_end_ts,source_start_ts,created_at)'
 FIELDS = ('id,content,keywords,importance,created_at,source_start_ts,source_end_ts,'
           'source_msg_id,unresolved,evidence_summary,evidence_detail_level,archive_state,'
-          'compression_stage,compression_batch_id,source_memory_ids,period_kind')
+          'compression_stage,compression_batch_id,source_memory_ids,period_kind,'
+          'review_state,reviewed_at')
+
+_MAILBOX_CATEGORY_LABELS = {
+    'week': '周卡',
+    'month': '月卡',
+    'fact': '提炼事实',
+    'important': '长期重要',
+}
 
 
 def _table(store):
@@ -31,6 +39,61 @@ def _scope(store, alias=''):
 
 def _fields(store):
     return FIELDS + (',type,source_conv' if store == 'main' else ',memory_kind,room_id,scope')
+
+
+async def _ensure_review_columns(db, table: str | None = None):
+    tables = (table,) if table else ('memories', 'chatroom_memories')
+    for name in tables:
+        cols = {row[1] for row in await (await db.execute(f'PRAGMA table_info({name})')).fetchall()}
+        if not cols:
+            continue
+        for col, spec in (('review_state', "TEXT DEFAULT ''"), ('reviewed_at', 'REAL')):
+            if col not in cols:
+                await db.execute(f'ALTER TABLE {name} ADD COLUMN {col} {spec}')
+
+
+def _mailbox_category(row_dict: dict, store: str) -> str:
+    period_kind = str(row_dict.get('period_kind') or '').strip()
+    if period_kind in {'week', 'month', 'fact'}:
+        return period_kind
+    if store == 'main':
+        if str(row_dict.get('type') or '').strip().lower() == 'important':
+            return 'important'
+    else:
+        kind = str(row_dict.get('memory_kind') or 'long_term').strip().lower()
+        if kind in {'long_term', 'important'}:
+            return 'important'
+    return ''
+
+
+def _mailbox_category_sql(store: str, category: str) -> str:
+    important_cond = (
+        "LOWER(COALESCE(type,''))='important'"
+        if store == 'main'
+        else "LOWER(COALESCE(NULLIF(memory_kind,''),'long_term')) IN ('long_term','important')"
+    )
+    if category in {'week', 'month', 'fact'}:
+        return "COALESCE(period_kind,'')=?"
+    if category == 'important':
+        return f"COALESCE(period_kind,'') NOT IN ('week','month','fact') AND {important_cond}"
+    return f"(COALESCE(period_kind,'') IN ('week','month','fact') OR {important_cond})"
+
+
+def _mailbox_where(store: str, status: str = 'pending', category: str = 'all', q: str = '') -> tuple[str, list]:
+    where = [_scope(store), "COALESCE(archive_state,'active')='active'"]
+    args: list = []
+    where.append(_mailbox_category_sql(store, category))
+    if category in {'week', 'month', 'fact'}:
+        args.append(category)
+    if status == 'pending':
+        where.append("COALESCE(review_state,'')!='confirmed'")
+    elif status == 'confirmed':
+        where.append("COALESCE(review_state,'')='confirmed'")
+    if q.strip():
+        needle = '%' + q.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+        where.append("(LOWER(content) LIKE ? ESCAPE '!' OR LOWER(COALESCE(keywords,'')) LIKE ? ESCAPE '!')")
+        args.extend([needle, needle])
+    return ' AND '.join(where), args
 
 
 def _list(value):
@@ -50,11 +113,16 @@ def _item(row, store):
     item = {key: value for key, value in dict(row).items() if key in _fields(store).split(',')}
     item['memory_kind'] = memory_kind_for_type(item.get('type')) if store == 'main' else item.get('memory_kind') or 'long_term'
     item['is_atom'] = not item.get('compression_batch_id') and not item.get('compression_stage') and not _list(item.get('source_memory_ids'))
+    item['review_state'] = str(item.get('review_state') or '')
+    cat = _mailbox_category(item, store)
+    item['mailbox_category'] = cat
+    item['mailbox_category_label'] = _MAILBOX_CATEGORY_LABELS.get(cat, '')
     item.update(_memory_time_payload(item))
     return item
 
 
 async def _get(db, store, mem_id):
+    await _ensure_review_columns(db, _table(store))
     row = await (await db.execute(f'SELECT {_fields(store)} FROM {_table(store)} WHERE id=? AND {_scope(store)}', (mem_id,))).fetchone()
     if not row:
         raise HTTPException(404, '这条记忆不存在或已被删除')
@@ -99,6 +167,22 @@ class MemoryWrite(BaseModel):
         if not value:
             raise ValueError('记忆内容不能为空')
         return value
+
+
+class MailboxAction(BaseModel):
+    action: Literal['confirm', 'downgrade_daily', 'cold_archive']
+
+
+@router.get('/mailbox/unread')
+async def mailbox_unread():
+    async with get_db() as db:
+        await _ensure_review_columns(db)
+        counts = {}
+        for store in ('main', 'chatroom'):
+            clause, args = _mailbox_where(store, status='pending', category='all')
+            row = await (await db.execute(f'SELECT COUNT(*) FROM {_table(store)} WHERE {clause}', args)).fetchone()
+            counts[store] = int(row[0] or 0) if row else 0
+    return {'count': counts['main'] + counts['chatroom'], **counts}
 
 
 @router.get('/{store}')
@@ -149,11 +233,78 @@ async def list_library(store: Store, view: Literal['memories', 'atoms', 'unresol
     clause = ' AND '.join(where)
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
         total = (await (await db.execute(f'SELECT COUNT(*) FROM {_table(store)} WHERE {clause}', args)).fetchone())[0]
         page = min(page, max(1, (total + limit - 1) // limit))
         rows = await (await db.execute(f'SELECT {_fields(store)} FROM {_table(store)} WHERE {clause} '
                                      f'ORDER BY {OCCURRED} DESC,id DESC LIMIT ? OFFSET ?', (*args, limit, (page-1)*limit))).fetchall()
     return {'items': [_item(row, store) for row in rows], 'total': total, 'page': page, 'limit': limit}
+
+
+@router.get('/{store}/mailbox')
+async def list_mailbox(store: Store, status: Literal['pending', 'confirmed', 'all'] = 'pending',
+                       category: Literal['all', 'week', 'month', 'fact', 'important'] = 'all',
+                       q: str = Query('', max_length=200), page: int = Query(1, ge=1),
+                       limit: int = Query(20, ge=1, le=100)):
+    clause, args = _mailbox_where(store, status=status, category=category, q=q)
+    order_by = f'COALESCE(reviewed_at,created_at) DESC,{OCCURRED} DESC,id DESC' if status == 'confirmed' else f'{OCCURRED} DESC,id DESC'
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
+        total = (await (await db.execute(f'SELECT COUNT(*) FROM {_table(store)} WHERE {clause}', args)).fetchone())[0]
+        page = min(page, max(1, (total + limit - 1) // limit))
+        rows = await (await db.execute(
+            f'SELECT {_fields(store)} FROM {_table(store)} WHERE {clause} ORDER BY {order_by} LIMIT ? OFFSET ?',
+            (*args, limit, (page - 1) * limit),
+        )).fetchall()
+        pending_clause, pending_args = _mailbox_where(store, status='pending', category='all')
+        pending_total = (await (await db.execute(f'SELECT COUNT(*) FROM {_table(store)} WHERE {pending_clause}', pending_args)).fetchone())[0]
+        confirmed_clause, confirmed_args = _mailbox_where(store, status='confirmed', category='all')
+        confirmed_total = (await (await db.execute(f'SELECT COUNT(*) FROM {_table(store)} WHERE {confirmed_clause}', confirmed_args)).fetchone())[0]
+        counts = {}
+        for cat in ('week', 'month', 'fact', 'important'):
+            c_clause, c_args = _mailbox_where(store, status=status, category=cat, q=q)
+            counts[cat] = int((await (await db.execute(f'SELECT COUNT(*) FROM {_table(store)} WHERE {c_clause}', c_args)).fetchone())[0] or 0)
+    return {
+        'items': [_item(row, store) for row in rows],
+        'total': total,
+        'page': page,
+        'limit': limit,
+        'pending_total': int(pending_total or 0),
+        'confirmed_total': int(confirmed_total or 0),
+        'counts': counts,
+    }
+
+
+@router.post('/{store}/{mem_id}/mailbox-action')
+async def mailbox_action(store: Store, mem_id: str, body: MailboxAction):
+    now = time.time()
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
+        await _get(db, store, mem_id)
+        if body.action == 'confirm':
+            await db.execute(
+                f"UPDATE {_table(store)} SET review_state='confirmed', reviewed_at=? WHERE id=? AND {_scope(store)}",
+                (now, mem_id),
+            )
+        elif body.action == 'downgrade_daily':
+            kind_col = "type='daily'" if store == 'main' else "memory_kind='daily'"
+            await db.execute(
+                f"UPDATE {_table(store)} SET {kind_col}, compression_stage=1, period_kind='day', "
+                f"review_state='confirmed', reviewed_at=? WHERE id=? AND {_scope(store)}",
+                (now, mem_id),
+            )
+        elif body.action == 'cold_archive':
+            await db.execute(
+                f"UPDATE {_table(store)} SET archive_state='cold', embedding=NULL, "
+                f"review_state='confirmed', reviewed_at=? WHERE id=? AND {_scope(store)}",
+                (now, mem_id),
+            )
+        await db.commit()
+        item = await _get(db, store, mem_id)
+    await _broadcast(store, 'memory_updated', item)
+    return {'ok': True, 'item': item}
 
 
 @router.get('/{store}/{mem_id}')
@@ -202,7 +353,8 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
         db.row_factory = aiosqlite.Row
         old = await _get(db, store, mem_id)
     values = dict(content=body.content, keywords=body.keywords, importance=body.importance,
-                  unresolved=int(body.unresolved), evidence_summary=body.evidence_summary)
+                  unresolved=int(body.unresolved), evidence_summary=body.evidence_summary,
+                  review_state='confirmed', reviewed_at=time.time())
     embedding_ready = True
     if old['content'] != body.content:
         vec = await get_embedding(body.content)
@@ -219,6 +371,8 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
         db.row_factory = aiosqlite.Row
         await _get(db, store, mem_id)
         await db.execute(f'UPDATE {_table(store)} SET {",".join(k+"=?" for k in values)} WHERE id=? AND {_scope(store)}', (*values.values(), mem_id))
+        if body.memory_kind == 'daily':
+            await normalize_downgraded_fact(db, _table(store), mem_id)
         await db.commit()
         item = await _get(db, store, mem_id)
     await _broadcast(store, 'memory_updated', item)

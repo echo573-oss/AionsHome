@@ -602,6 +602,7 @@ const APPS = [
   { id: 'chatroom', name: '聊天室', icon: '/public/home-icons-v4/chatroom.svg', url: '/chatroom' ,  dock: true  },
   { id: 'memory',   name: '记忆库',   icon: '/public/home-icons-v4/memory.svg',  url: '/memory' ,  dock: true },
   { id: 'moments',  name: '朋友圈',   icon: '/public/home-icons-v4/moments.svg',  url: '/moments' ,  dock: true },
+  { id: 'memory-mailbox', name: '记忆信箱', icon: '/public/home-icons-v4/memory-mailbox.svg', url: '/memory-mailbox' },
   { id: 'diary',    name: '私人空间',   icon: '/public/funIcon_0006_日记本.png?v=20261112-handdrawn', url: '/rooms' },
   { id: 'music-box', name: '小音乐盒', icon: '/public/home-icons-v4/music-box.svg', url: '/music-box' },
   { id: 'music-station', name: '点歌台', icon: '/public/home-icons-v4/music-station.svg', url: '/music-station' },
@@ -957,7 +958,7 @@ function appCellHTML(cell, cellIndex) {
 
 function appHTML(app, options = {}) {
   const disabled = !app.url;
-  const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : app.id === 'diary' ? 'id="roomsBadge"' : '';
+  const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : app.id === 'diary' ? 'id="roomsBadge"' : app.id === 'memory-mailbox' ? 'id="memoryMailboxBadge"' : '';
   const skinKey = app.url === '/lounge-board' ? 'lounge-board' : app.id;
   const iconSrc = window.AionSkin ? window.AionSkin.getHomeIcon(skinKey, app.icon) : app.icon;
   const isSvg = String(iconSrc || '').split('?')[0].toLowerCase().endsWith('.svg');
@@ -1453,11 +1454,23 @@ async function checkRoomsUnread() {
     if (badge) badge.classList.toggle('show', Boolean(data.has_unread));
   } catch(e) {}
 }
+async function checkMemoryMailboxUnread() {
+  try {
+    const res = await fetch('/api/memory-library/mailbox/unread');
+    const data = await res.json();
+    const badge = document.getElementById('memoryMailboxBadge');
+    if (badge) badge.classList.toggle('show', Number(data.count || 0) > 0);
+  } catch(e) {}
+}
 checkRoomsUnread();
-setInterval(checkRoomsUnread, 60000);
-window.addEventListener('focus', () => checkRoomsUnread());
+checkMemoryMailboxUnread();
+setInterval(() => { checkRoomsUnread(); checkMemoryMailboxUnread(); }, 60000);
+window.addEventListener('focus', () => { checkRoomsUnread(); checkMemoryMailboxUnread(); });
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) checkRoomsUnread();
+  if (!document.hidden) {
+    checkRoomsUnread();
+    checkMemoryMailboxUnread();
+  }
 });
 </script>
 <script>if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');</script>

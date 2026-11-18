@@ -8315,6 +8315,36 @@ function consumeLaunchQueryParams(keys) {
   crAmbientSyncRunning();
   connectWS();
   resizeInput();
+
+  window.consumeForwardedMemoryDraft = function() {
+    try {
+      const raw = localStorage.getItem('aion_memory_forward_draft');
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.target !== 'chatroom' || !parsed.text) return false;
+      if (parsed.created_at && Date.now() - Number(parsed.created_at) > 600000) {
+        localStorage.removeItem('aion_memory_forward_draft');
+        return false;
+      }
+      const inputEl = document.getElementById('input');
+      if (!inputEl) return false;
+      localStorage.removeItem('aion_memory_forward_draft');
+      inputEl.value = inputEl.value.trim() ? `${inputEl.value.replace(/\s+$/, '')}\n\n${parsed.text}` : String(parsed.text);
+      if (typeof resizeInput === 'function') resizeInput();
+      inputEl.focus();
+      inputEl.setSelectionRange?.(inputEl.value.length, inputEl.value.length);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  const _prevSubPageVis = window.onAionSubPageVisibilityChanged;
+  window.onAionSubPageVisibilityChanged = function(visible) {
+    if (typeof _prevSubPageVis === 'function') _prevSubPageVis(visible);
+    if (visible) window.consumeForwardedMemoryDraft?.();
+  };
+  window.addEventListener('focus', () => window.consumeForwardedMemoryDraft?.());
+  window.consumeForwardedMemoryDraft();
 })();
 
 let expressiveReplaySequence = 0;

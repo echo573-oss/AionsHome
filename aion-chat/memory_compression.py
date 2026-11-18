@@ -174,6 +174,8 @@ async def ensure_calendar_compression_schema() -> None:
                 ("period_end_ts", "REAL"),
                 ("compression_batch_id", "TEXT DEFAULT ''"),
                 ("source_memory_ids", "TEXT"),
+                ("review_state", "TEXT DEFAULT ''"),
+                ("reviewed_at", "REAL"),
             ):
                 try:
                     await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
@@ -239,59 +241,73 @@ def _period_for_row(level: str, row: dict) -> tuple[str, float, float]:
 
 
 def _eligible_period(level: str, period_end: float, now_ts: float) -> bool:
-    """Keep detail for 7/90/365 days after the source calendar period ends."""
+    """Keep detail for 7/30/120 days after the source calendar period ends."""
     if level == "daily":
         return period_end <= now_ts - (7 * 86400)
     if level == "weekly":
         return (
             period_end <= _current_week_start(now_ts)
-            and period_end <= now_ts - (90 * 86400)
+            and period_end <= now_ts - (30 * 86400)
         )
     return (
         period_end <= _current_month_start(now_ts)
-        and period_end <= now_ts - (365 * 86400)
+        and period_end <= now_ts - (120 * 86400)
     )
 
 
 async def _candidate_rows(target: str, level: str) -> list[dict]:
     cfg = LEVELS[level]
+    params: list = [cfg["source_stage"]]
+    filters = ["COALESCE(archive_state,'active')='active'", "COALESCE(compression_stage,0)=?"]
+    if cfg["source_period_kind"]:
+        filters.append("period_kind=?")
+        params.append(cfg["source_period_kind"])
+    elif level == "daily":
+        # 压缩提炼出的长期事实若被用户改回日常，不再重新掉回单日压缩。
+        filters.append("COALESCE(period_kind,'')!='fact'")
+    where_sql = " AND ".join(filters)
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         if target == "main":
-            params: list = [cfg["source_stage"]]
-            period_sql = ""
-            if cfg["source_period_kind"]:
-                period_sql = "AND period_kind=? "
-                params.append(cfg["source_period_kind"])
             cur = await db.execute(
-                "SELECT id, content, type, created_at, source_conv, keywords, importance, "
+                "SELECT id, content, type, created_at, source_conv, embedding, keywords, importance, "
                 "source_start_ts, source_end_ts, source_msg_id, compression_stage, "
                 "period_kind, period_start_ts, period_end_ts "
                 "FROM memories WHERE LOWER(type) IN ('daily','digest','seeky_digest','seeky_compressed') "
-                "AND COALESCE(archive_state,'active')='active' "
-                "AND COALESCE(compression_stage,0)=? "
-                f"{period_sql}"
+                f"AND {where_sql} "
                 "ORDER BY COALESCE(period_start_ts, source_start_ts, created_at) ASC",
                 tuple(params),
             )
         else:
-            params = [cfg["source_stage"]]
-            period_sql = ""
-            if cfg["source_period_kind"]:
-                period_sql = "AND period_kind=? "
-                params.append(cfg["source_period_kind"])
             cur = await db.execute(
-                "SELECT id, room_id, scope, content, keywords, importance, created_at, "
+                "SELECT id, room_id, scope, content, embedding, keywords, importance, created_at, "
                 "source_start_ts, source_end_ts, source_msg_id, memory_kind, compression_stage, "
                 "period_kind, period_start_ts, period_end_ts "
                 "FROM chatroom_memories WHERE memory_kind='daily' "
-                "AND COALESCE(archive_state,'active')='active' "
-                "AND COALESCE(compression_stage,0)=? "
-                f"{period_sql}"
+                f"AND {where_sql} "
                 "ORDER BY COALESCE(period_start_ts, source_start_ts, created_at) ASC",
                 tuple(params),
             )
         return [dict(row) for row in await cur.fetchall()]
+
+
+async def normalize_downgraded_fact(db, table: str, mem_id: str) -> None:
+    """将从长期事实改回日常的压缩产物标记为已过日整理，避免再次回流单日压缩。"""
+    if table not in {"memories", "chatroom_memories"}:
+        return
+    try:
+        cols = {row[1] for row in await (await db.execute(f"PRAGMA table_info({table})")).fetchall()}
+    except Exception:
+        return
+    if "period_kind" not in cols or "compression_stage" not in cols:
+        return
+    await db.execute(
+        f"UPDATE {table} "
+        "SET compression_stage = CASE WHEN COALESCE(compression_stage,0)=0 THEN 1 ELSE compression_stage END, "
+        "period_kind = 'day' "
+        "WHERE id=? AND COALESCE(period_kind,'')='fact'",
+        (mem_id,),
+    )
 
 
 async def compression_preview(
@@ -310,8 +326,9 @@ async def compression_preview(
         for row in await _candidate_rows(target, "daily"):
             blocked_periods.add(_period_for_row("weekly", row)[0])
     elif level == "monthly":
-        for row in await _candidate_rows(target, "weekly"):
-            blocked_periods.add(_period_for_row("monthly", row)[0])
+        for source_level in ("weekly", "daily"):
+            for row in await _candidate_rows(target, source_level):
+                blocked_periods.add(_period_for_row("monthly", row)[0])
     grouped: dict[str, dict] = {}
     for row in await _candidate_rows(target, level):
         label, start, end = _period_for_row(level, row)
@@ -391,7 +408,7 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
                 "period": period["label"],
                 "start": datetime.fromtimestamp(period["period_start_ts"]).isoformat(timespec="minutes"),
                 "end_exclusive": datetime.fromtimestamp(period["period_end_ts"]).isoformat(timespec="minutes"),
-                "max_memories": min(5, len(period["memory_ids"])),
+                "max_memories": len(period["memory_ids"]),
                 "memories": [
                     {
                         "memory_id": references[mem_id],
@@ -407,12 +424,17 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
         )
     level_instruction = {
         "daily": "当前任务：日记忆压缩。输入是按日归组的原始记忆条目。"
-                 "记住当天重要或有个人意义的经历，合并同一事件的经过，只留关键细节与感受。",
+                 "按内容决定是否合并：同日同一事件或紧密关联的话题合并写进 memories；"
+                 "彼此独立、原本就简洁的条目无需改写，直接把它们的短编号放进该周期的 keep_ids 原样保留。"
+                 "所有输入短编号都必须出现在 memories 的 source_memory_ids 或 keep_ids 中，严禁静默丢弃独立经历。",
         "weekly": "当前任务：周记忆压缩。输入是已经整理过的日记忆。"
-                  "概括这一周的主要经历、发展和变化，合并跨天的同一事件，不逐日复述；"
-                  "只为影响理解的重要节点保留具体日期和细节。",
+                  "合并跨天的同一事件与连续主题脉络，省略已解决的一次性报错或无后续的单纯作息打卡；"
+                  "严禁把互不相关的多个主题硬拼成报菜名式大杂烩，各自独立的精彩互动、读书或讨论可单留条目或放进 keep_ids；"
+                  "正文保留具体人名、书名、项目模块名、独特意象锚点与观点转折，也不用“等等”省略。",
         "monthly": "当前任务：月记忆压缩。输入是已经整理过的周记忆。"
-                   "留下这个月的重大经历、关系变化和阶段结果，进一步淡化过程细节，不逐周罗列；"
+                   "合并跨越数周的长线主题并进一步退冷过时的短期过程，留下这个月真正值得长久记住的节点、关系变化与结果；"
+                   "严禁把互不相关的事情硬拼成“本月读了书、装修了房子、聊了琐事”式的报菜名大杂烩，"
+                   "独立高光可各自单留条目或放进 keep_ids；正文保留具体名词、锚点词与关键日期。"
                    "跨月周可能归入本组，以原文的实际事件日期为准，不把邻月事件改写成本月发生。",
     }[level]
     return (
@@ -424,7 +446,7 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
         "右端不含，记忆日以凌晨 5 点分界。source_period 是输入条目的来源周期。"
         "逐组整理并原样返回 period，不跨组合并，不把未提供的经历补成完整日历。\n"
         "先取舍再概括：合并重复与同一事件，省略流水账、重复对话和不影响理解的过程。"
-        "重要事实的含义不能改变，但不必保留每个事实细节；关键承诺、健康安全信息和重大变化不能省掉。\n"
+        "重要事实的含义不能改变，保留人名、书名、项目名等关键名词与重要转折；关键承诺、健康安全信息和重大变化不能省掉。\n"
         "memories 与 durable_facts 的正文统一使用第三人称姓名叙述：记忆所属角色用配置中的 name，"
         "用户用 user_name，其他人物沿用原文中的姓名；不使用“我、我们、你、你们、他、她、他们、她们”等人称代词代替人物姓名。"
         "每条须独立写清人物，不能依赖其他条目补足指代；原文引语若含人称代词，改为姓名明确的转述，不冒充逐字引用。"
@@ -433,13 +455,13 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
         "人物、时间、关键经过和结果须准确，转述不改成亲历，正文不输出数据库 ID。\n"
         "每条 memories 和 durable_facts 必须用 source_memory_ids 列出实际支撑它的输入 memory_id；"
         "memory_id 是本次调用的临时短编号（M1、M2 等），原样引用，不自行编造、改写或返回数据库编号。"
-        "只引用提供的短编号，memories 不跨 period 引用，不把整个批次都当成每条记忆的来源。\n"
-        "每条围绕一个主题，尽量用简短的 1-3 句写清。每组通常 1-3 条，重要主题确实较多时最多 max_memories 条；"
-        "不凑条数，无保留价值可返回空数组。原文已简洁时不强删重要信息，其余应明显缩短。\n"
+        "只引用提供的短编号，memories 与 keep_ids 都不跨 period 引用，不把整个批次都当成每条记忆的来源。\n"
+        "每条围绕一个主题，尽量用简短的 1-3 句写清。最多保留 max_memories 条；"
+        "不凑条数，若所有条目都原样放进 keep_ids 或（仅周/月清理过时流水时）无保留价值，memories 可返回空数组。原文已简洁且独立时不强改写，优先放入 keep_ids。\n"
         "durable_facts 只提取今后仍需单独记住的稳定偏好、健康禁忌或长期承诺，保持简短准确，"
         "不要把普通经历升级为长期事实，不与 memories 重复保存同一事实，本批内去重，无则留空。\n"
         f"本批输出上限：{json.dumps(_compression_budget(periods, rows_by_id), ensure_ascii=False)}。"
-        "所有 memories 与 durable_facts 合计不得超过输入总条数和正文总字数（不计空白）；"
+        "所有 memories、keep_ids 对应原文与 durable_facts 合计不得超过输入总条数和正文总字数（不计空白）；"
         "上限不是目标，长期事实也占预算，不靠拆条或长段落绕过压缩。\n"
         "reflection 可选：回想其中一件旧事，依你的性格随口对用户说一句，最多 120 字，"
         "吐槽、笑意、心疼或无语都可以，不必正面或煽情。新生的感想放在这里，不扩写进旧记忆；"
@@ -447,8 +469,8 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
         "没话说可省略或留空；感想不计入记忆预算，先完成记忆整理。\n"
         "严格输出 JSON："
         '{"periods":[{"period":"输入中的周期标签","memories":['
-        '{"content":"简洁且带有个人视角的记忆","keywords":["关键词"],"importance":0.5,"source_memory_ids":["M1"]}]}],'
-        '"durable_facts":[{"content":"长期事实","keywords":["关键词"],"importance":0.85,"source_memory_ids":["M2"]}],'
+        '{"content":"简洁且带有个人视角的记忆","keywords":["关键词"],"importance":0.5,"source_memory_ids":["M1"]}],"keep_ids":["M2"]}],'
+        '"durable_facts":[{"content":"长期事实","keywords":["关键词"],"importance":0.85,"source_memory_ids":["M3"]}],'
         '"reflection":"可选，想起这件事时顺口想说的话"}\n'
         f"输入：{json.dumps(period_payload, ensure_ascii=False)}"
     )
@@ -485,6 +507,9 @@ async def _embedding_for_content(content: str):
 
 
 def _clean_keywords(value) -> list[str]:
+    if isinstance(value, str) and value.strip() and not value.lstrip().startswith("["):
+        items = re.split(r"[,，、;；\n]+", value)
+        return [str(item).strip() for item in items if str(item).strip()][:8]
     return [str(item).strip() for item in _json_list(value) if str(item).strip()][:8]
 
 
@@ -582,8 +607,11 @@ async def _notify_compression_completed(batch_id: str):
         logger.warning("Compression event saved; live refresh unavailable", exc_info=True)
 
 
-def _normalize_outputs(parsed: dict, expected_periods: set[str]) -> tuple[dict[str, list[dict]], list[dict]] | None:
+def _normalize_outputs(
+    parsed: dict, expected_periods: set[str]
+) -> tuple[dict[str, list[dict]], dict[str, list[str]], list[dict]] | None:
     normalized: dict[str, list[dict]] = {label: [] for label in expected_periods}
+    keep_by_period: dict[str, list[str]] = {label: [] for label in expected_periods}
     seen_periods = set()
     for period in parsed.get("periods") or []:
         if not isinstance(period, dict):
@@ -592,7 +620,7 @@ def _normalize_outputs(parsed: dict, expected_periods: set[str]) -> tuple[dict[s
         if label not in expected_periods or label in seen_periods:
             continue
         seen_periods.add(label)
-        for item in (period.get("memories") or [])[:5]:
+        for item in (period.get("memories") or []):
             if not isinstance(item, dict):
                 continue
             content = str(item.get("content") or "").strip()
@@ -610,6 +638,13 @@ def _normalize_outputs(parsed: dict, expected_periods: set[str]) -> tuple[dict[s
                     "source_memory_ids": item.get("source_memory_ids"),
                 }
             )
+        raw_keep = period.get("keep_ids")
+        if raw_keep is not None:
+            if not isinstance(raw_keep, list):
+                return None
+            keep_by_period[label] = list(dict.fromkeys(
+                str(ref).strip() for ref in raw_keep if isinstance(ref, str) and str(ref).strip()
+            ))
     if seen_periods != expected_periods:
         return None
     durable = []
@@ -631,7 +666,7 @@ def _normalize_outputs(parsed: dict, expected_periods: set[str]) -> tuple[dict[s
                 "source_memory_ids": item.get("source_memory_ids"),
             }
         )
-    return normalized, durable
+    return normalized, keep_by_period, durable
 
 
 def _chunks(items: list[dict], size: int) -> Iterable[list[dict]]:
@@ -639,7 +674,13 @@ def _chunks(items: list[dict], size: int) -> Iterable[list[dict]]:
         yield items[index : index + size]
 
 
-async def resolve_source_memories(target: str, memory_id: str, *, max_nodes: int = 500) -> list[dict]:
+async def resolve_source_memories(
+    target: str,
+    memory_id: str,
+    *,
+    max_nodes: int = 500,
+    db_getter=None,
+) -> list[dict]:
     """Return original records; legacy batch ancestry is explicitly approximate."""
     if target not in {"main", "chatroom"}:
         raise ValueError("Unsupported memory store")
@@ -647,7 +688,8 @@ async def resolve_source_memories(target: str, memory_id: str, *, max_nodes: int
     visited = set()
     originals = []
     table = "memories" if target == "main" else "chatroom_memories"
-    async with get_db() as db:
+    open_db = db_getter or get_db
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         while pending and len(visited) < max_nodes:
             current_id, exact = pending.pop(0)
@@ -682,8 +724,16 @@ async def resolve_source_memories(target: str, memory_id: str, *, max_nodes: int
     return originals
 
 
-async def resolve_source_message_ids(target: str, memory_id: str, *, max_nodes: int = 500) -> list[str]:
-    originals = await resolve_source_memories(target, memory_id, max_nodes=max_nodes)
+async def resolve_source_message_ids(
+    target: str,
+    memory_id: str,
+    *,
+    max_nodes: int = 500,
+    db_getter=None,
+) -> list[str]:
+    originals = await resolve_source_memories(
+        target, memory_id, max_nodes=max_nodes, db_getter=db_getter
+    )
     # Keep message namespaces when following old unprefixed private IDs.
     ids = []
     for mem in originals:
@@ -696,6 +746,30 @@ async def resolve_source_message_ids(target: str, memory_id: str, *, max_nodes: 
                 source_id = f"{prefix}:{source_id}"
             ids.append(source_id)
     return list(dict.fromkeys(ids))
+
+
+def _source_time_span(
+    source_ids: list[str] | None,
+    rows_by_id: dict[str, dict],
+    fallback_start: float,
+    fallback_end: float,
+) -> tuple[float, float]:
+    """根据引用的来源记忆计算真实发生起止时间，避免把实际时刻抹平成 05:00 周期边界。"""
+    starts: list[float] = []
+    ends: list[float] = []
+    for mem_id in source_ids or ():
+        row = rows_by_id.get(mem_id)
+        if not row:
+            continue
+        start = float(row.get("source_start_ts") or row.get("period_start_ts") or row.get("created_at") or 0)
+        end = float(row.get("source_end_ts") or start or row.get("period_end_ts") or 0)
+        if start > 0:
+            starts.append(start)
+        if end > 0:
+            ends.append(end)
+    if not starts:
+        return fallback_start, fallback_end
+    return min(starts), max(ends or starts)
 
 
 async def _insert_output(
@@ -713,10 +787,13 @@ async def _insert_output(
     durable: bool = False,
     template_row: dict | None = None,
     allowed_source_ids: list[str] | None = None,
+    source_start_ts: float | None = None,
+    source_end_ts: float | None = None,
+    raw_embedding: bytes | None = None,
 ) -> None:
     from memory import _pack_embedding
 
-    packed = _pack_embedding(embedding) if embedding else None
+    packed = raw_embedding if raw_embedding is not None else (_pack_embedding(embedding) if embedding else None)
     parents = item.get("source_memory_ids")
     if parents is not None:
         if not isinstance(parents, list) or not parents or any(
@@ -724,6 +801,8 @@ async def _insert_output(
         ):
             raise ValueError("Compression output has invalid source_memory_ids")
         parents = list(dict.fromkeys(parents))
+    actual_start = period_start_ts if source_start_ts is None else source_start_ts
+    actual_end = period_end_ts if source_end_ts is None else source_end_ts
     now = time.time()
     if target == "main":
         await db.execute(
@@ -742,8 +821,8 @@ async def _insert_output(
                 packed,
                 json.dumps(item["keywords"], ensure_ascii=False),
                 item["importance"],
-                period_start_ts,
-                period_end_ts,
+                actual_start,
+                actual_end,
                 0,
                 json.dumps([], ensure_ascii=False),
                 0 if durable else stage,
@@ -774,8 +853,8 @@ async def _insert_output(
                 ",".join(item["keywords"]),
                 item["importance"],
                 packed,
-                period_start_ts,
-                period_end_ts,
+                actual_start,
+                actual_end,
                 period_start_ts or now,
                 0,
                 json.dumps([], ensure_ascii=False),
@@ -861,14 +940,46 @@ async def _run_calendar_compression(
                 "input_count": total_inputs,
                 "output_count": total_outputs,
             }
-        period_outputs, durable_facts = normalized
+        period_outputs, keep_outputs, durable_facts = normalized
+        keep_ids_by_period: dict[str, list[str]] = {}
+        for period in period_chunk:
+            label = period["label"]
+            used_mem_ids = {
+                source_references[ref]
+                for item in period_outputs.get(label, [])
+                for ref in (item.get("source_memory_ids") or [])
+                if isinstance(ref, str) and source_references.get(ref) in period["memory_ids"]
+            }
+            kept: list[str] = []
+            for ref in keep_outputs.get(label, []):
+                mem_id = source_references.get(ref)
+                if mem_id not in period["memory_ids"]:
+                    return {
+                        "ok": False,
+                        "reason": "invalid_source_lineage",
+                        "message": "本批来源关联缺失或无效，未写入；原记忆保持活跃。",
+                        "input_count": total_inputs,
+                        "output_count": total_outputs,
+                    }
+                if mem_id not in used_mem_ids and mem_id not in kept:
+                    kept.append(mem_id)
+            keep_ids_by_period[label] = kept
+
         budget = _compression_budget(period_chunk, by_id)
         output_contents = [item["content"] for items in period_outputs.values() for item in items]
+        output_contents.extend(
+            by_id[mem_id]["content"]
+            for period in period_chunk
+            for mem_id in keep_ids_by_period[period["label"]]
+        )
         output_contents.extend(item["content"] for item in durable_facts)
         if (
             len(output_contents) > budget["max_output_count"]
             or _content_chars(output_contents) > budget["max_content_chars"]
-            or any(len(period_outputs[period["label"]]) > len(period["memory_ids"]) for period in period_chunk)
+            or any(
+                len(period_outputs[period["label"]]) + len(keep_ids_by_period[period["label"]]) > len(period["memory_ids"])
+                for period in period_chunk
+            )
         ):
             return {
                 "ok": False,
@@ -902,6 +1013,23 @@ async def _run_calendar_compression(
                         "period": period,
                         "durable": False,
                         "embedding": await _embedding_for_content(item["content"]),
+                        "raw_embedding": None,
+                    }
+                )
+            for mem_id in keep_ids_by_period.get(period["label"], []):
+                orig = by_id[mem_id]
+                prepared.append(
+                    {
+                        "item": {
+                            "content": orig["content"],
+                            "keywords": _clean_keywords(orig.get("keywords")),
+                            "importance": float(orig.get("importance") if orig.get("importance") is not None else 0.5),
+                            "source_memory_ids": [mem_id],
+                        },
+                        "period": period,
+                        "durable": False,
+                        "embedding": None,
+                        "raw_embedding": orig.get("embedding"),
                     }
                 )
         overall_start = min(period["period_start_ts"] for period in period_chunk)
@@ -916,6 +1044,7 @@ async def _run_calendar_compression(
                     },
                     "durable": True,
                     "embedding": await _embedding_for_content(item["content"]),
+                    "raw_embedding": None,
                 }
             )
 
@@ -955,6 +1084,12 @@ async def _run_calendar_compression(
                 output_ids = []
                 for index, output in enumerate(prepared):
                     mem_id = f"memc_{time.time_ns()}_{index}"
+                    src_start, src_end = _source_time_span(
+                        output["item"].get("source_memory_ids"),
+                        by_id,
+                        output["period"]["period_start_ts"],
+                        output["period"]["period_end_ts"],
+                    )
                     await _insert_output(
                         db,
                         target=target,
@@ -969,6 +1104,9 @@ async def _run_calendar_compression(
                         durable=output["durable"],
                         template_row=template_row,
                         allowed_source_ids=input_ids if output["durable"] else output["period"]["memory_ids"],
+                        source_start_ts=src_start,
+                        source_end_ts=src_end,
+                        raw_embedding=output.get("raw_embedding"),
                     )
                     await db.execute(
                         "INSERT INTO memory_compression_batch_outputs (batch_id, store, memory_id) "
