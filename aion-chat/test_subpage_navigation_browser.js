@@ -5,6 +5,43 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
+test('Hearttree removes the desktop shell inset without changing touch layouts or other pages', async () => {
+  const browser = await chromium.launch({ headless: true, channel: 'chrome' });
+  try {
+    const read = name => fs.readFileSync(path.join(__dirname, 'static', name), 'utf8');
+    const startup = read('chat.html').match(/<script id="initial-desktop">([\s\S]*?)<\/script>/)[1];
+    const mode = read('chat.js').split('function syncSubPageMode(')[1].split('const persistentSubPageFrames')[0];
+    const fixture = `<meta name="viewport" content="width=device-width">
+      <style>${read('chat.css')}</style><div id="subPageOverlay"><div id="subPageFrames"></div><span id="subPageTitle"></span></div>
+      <script>
+      const $ = id => document.getElementById(id);
+      const _subPageNames = {};
+      function resetSubPageChrome() {}
+      function applySubPageThemeChrome() {}
+      window.AionSubPageNavigation = { show() {}, hide() {} };
+      ${startup}
+      function syncSubPageMode(${mode}
+      </script>`;
+    for (const [touch, expected] of [[false, '0px'], [true, '34px']]) {
+      const page = await browser.newPage({ hasTouch: touch, isMobile: touch, viewport: { width: touch ? 390 : 1100, height: 780 } });
+      await page.route('http://inset.test/**', route => route.fulfill({
+        contentType: 'text/html',
+        body: new URL(route.request().url()).pathname === '/chat' ? fixture : '<main>sample</main>',
+      }));
+      await page.goto('http://inset.test/chat?page=%2Fhearttree');
+      const inset = () => page.locator('#subPageOverlay').evaluate(el => getComputedStyle(el).paddingTop);
+      assert.equal(await inset(), expected, 'first paint');
+      await page.evaluate(() => syncSubPageMode('/seeky?from=home'));
+      assert.equal(await inset(), expected, 'navigation to the older route alias');
+      await page.evaluate(() => syncSubPageMode('/settings'));
+      assert.equal(await inset(), '34px', 'other pages keep their existing inset');
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test('slow navigation never exposes the previous page; retained pages survive back and retry', async () => {
   const browser = await chromium.launch({ headless: true, channel: 'chrome' });
   try {
