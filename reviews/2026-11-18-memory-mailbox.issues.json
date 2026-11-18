@@ -4,7 +4,7 @@
   "base_commit": "02237fc",
   "review_source": "140e98a..02237fc；使用提交快照及 %TEMP% 隔离复现",
   "fix_source": "",
-  "recheck_source": "",
+  "recheck_source": "Codex 独立复核 ea5bfc7；以 02237fc 对照，封存基线 4fe8536658298a50bd054fea22bb32e4faf382d2。",
   "updated": "2026-11-18",
   "scope_files": [
     "aion-chat/active_memory_search.py",
@@ -41,7 +41,7 @@
       "id": "AH-20261118-01",
       "title": "月整理可把旧群聊作用域的内容写进 Lumi 记忆库",
       "severity": "high",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_compression.py",
       "line": 1053,
       "trigger": "chatroom 月批次同时有 scope=connor 和不同 scope 的旧周卡，第一条输入属于 connor；模型返回 keep_ids。",
@@ -51,9 +51,9 @@
       "commit": "ea5bfc7",
       "fix_note": "_candidate_rows / migrate_legacy_daily_capsules / 冷归档 UPDATE 均限定 chatroom_memories.scope='connor'；移除批次首条 template_row 继承，改为按各产物自身的 source_memory_ids（keep_ids 取原行）保留 room_id 与 scope='connor'，并在 test_calendar_memory_compression 补充正/逆序混合作用域回归。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_compression_cross.py\"",
-        "result": "MIXED_MONTHLY_SCOPE_REASSIGN：合成 group 源卡在整理前不能由 connor 打开；整理后复制成 scope=connor、room_id=room-connor 的活跃月卡，connor 可打开；没有读取真实库。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" new full",
+        "result": "两种混合作用域输入顺序：旧版将 group 标记送进模型，新版不送入模型也不写入 Lumi 产物。"
       },
       "locked_digest": "144d723ee1c6ac3d"
     },
@@ -61,7 +61,7 @@
       "id": "AH-20261118-02",
       "title": "压缩运行期间冷藏，旧快照仍可重新生成活跃记忆",
       "severity": "medium",
-      "status": "fixed",
+      "status": "fixing",
       "file": "aion-chat/memory_compression.py",
       "line": 1056,
       "trigger": "模型整理周卡期间，在信箱对同一输入点冷藏；模型随后返回 keep_ids。",
@@ -72,8 +72,8 @@
       "fix_note": "在 _run_calendar_compression 写事务 BEGIN IMMEDIATE 后先调 _verify_inputs_unchanged 逐条比对源行 archive_state / stage / period_kind / 正文 / 关键词 / 重要度 / 未解状态 / 证据 / 归属，任一改变即回滚并返回 inputs_changed。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_apply.py\"",
-        "result": "STALE_COMPRESSION_RESTORES_COLD：冷藏接口已返回 archive_state=cold，压缩仍成功并新增相同正文的 active 月卡。"
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
+        "result": "冷藏竞争已挡住，但日期编辑仍会被覆盖。对待整理日卡仅把发生日从 2 月 9 日改到 3 月 10 日，模型返回后 ea5bfc7 仍报成功、冷藏新日期原卡并产出旧日期活跃卡。写回比较需覆盖实际与周期时间字段。"
       },
       "locked_digest": "927df4112701ea7b"
     },
@@ -81,7 +81,7 @@
       "id": "AH-20261118-03",
       "title": "日整理没有校验覆盖全部输入，遗漏条目仍被冷藏",
       "severity": "medium",
-      "status": "fixed",
+      "status": "fixing",
       "file": "aion-chat/memory_compression.py",
       "line": 991,
       "trigger": "同一天两条独立输入；模型返回该日，但只把 M1 放入 keep_ids，没引用 M2。",
@@ -92,8 +92,8 @@
       "fix_note": "在 _run_calendar_compression 写回前对 level=='daily' 逐日检查 memories.source_memory_ids ∪ keep_ids ∪ durable_facts 是否覆盖当日全部输入，遗漏则以 incomplete_daily_coverage 拒绝落库保持活跃；同时将依赖旧静默丢弃行为的 test_valid_run_archives_inputs_and_records_precise_lineage 更新为 keep_ids 显式保留另一条。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
-        "result": "DAILY_OMISSION：两条独立输入、只返回 keep_ids=[M1]；任务 ok=True，M2 进入 cold，仅一条活跃产物。"
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
+        "result": "完全未引用的遗漏已被拒绝。但 M2 同时包含散步经历和喝茶偏好，只有 durable_facts 引用 M2 时任务仍成功，散步经历转冷。日整理提示要求 memories 或 keep_ids 覆盖来源，不能由长期事实替代。"
       },
       "locked_digest": "f0aaba197c3317ec"
     },
@@ -101,7 +101,7 @@
       "id": "AH-20261118-04",
       "title": "keep_ids 原样保留正文，却抹掉未解决状态和原证据备注",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_compression.py",
       "line": 1024,
       "trigger": "模型将一条 unresolved=1 且带 evidence_summary 的日常记忆标为原样保留。",
@@ -111,9 +111,9 @@
       "commit": "ea5bfc7",
       "fix_note": "keep_ids 准备产物时复制原行 unresolved / evidence_summary / evidence_detail_level 及 main 的 source_conv 并标记 kept_original=True，_insert_output 对原样保留记录直接写入上述元数据，两库均已覆盖测试。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
-        "result": "KEEP_METADATA：活跃副本正文未变，但 unresolved 从 1 变为 0，合成标记 TODO_EVIDENCE 被通用说明替换。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" new full",
+        "result": "keep_ids 两库元数据：旧版抹去 unresolved、原证据与粒度，新版保留。"
       },
       "locked_digest": "e564ba1c8f9b58bf"
     },
@@ -121,7 +121,7 @@
       "id": "AH-20261118-05",
       "title": "月卡降为日常会从第三级退回第一级，重新进入周整理",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/routes/memory_library.py",
       "line": 294,
       "trigger": "对已经完成月整理的旧月卡使用信箱「降为日常」。",
@@ -131,9 +131,9 @@
       "commit": "ea5bfc7",
       "fix_note": "mailbox_action('downgrade_daily') 与 normalize_downgraded_fact 改用 CASE WHEN COALESCE(compression_stage,0)<1 THEN 1 ELSE compression_stage END 保留周(2)/月(3)已完成阶段并将 period_kind 设为 day，降级后不再被日/周/月压缩或信箱重抓。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
-        "result": "DOWNGRADE_REQUEUED：调用真实 FastAPI 信箱路由，3 级 month 变成 1 级 day，其 ID 出现在 weekly 预览中。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" new full",
+        "result": "显式降级旧版周卡回到阶段 1，新版周卡和月卡保留阶段 2 和 3，不回周整理。普通编辑另见 13。"
       },
       "locked_digest": "1bb7a7b3ec554acc"
     },
@@ -141,7 +141,7 @@
       "id": "AH-20261118-06",
       "title": "月前置阻塞按日所在月判断，漏掉归属上月的跨月周",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_compression.py",
       "line": 328,
       "trigger": "二月底还有可压缩周卡，同时 3 月 1 日有待做周整理的日卡，该日实际归属于 2 月开始的周。",
@@ -151,9 +151,9 @@
       "commit": "ea5bfc7",
       "fix_note": "compression_preview(level='monthly') 阻塞改按 _month_bounds(_week_bounds(_row_event_ts(row))[1])[0] 计算未整理日/周原料未来生成周卡的真实归月，阻止跨月周所属月份提前月整理。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_compression_cross.py\"",
-        "result": "MONTHLY_PREDECESSOR_CROSS_MONTH：3 月 1 日的日卡进入 2026-02-23 至 03-01 周，同时 2026-02 月预览仍 can_run=True。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" new full",
+        "result": "旧版 3 月 1 日日卡的跨月周未阻塞 2 月，新版会正确阻塞。"
       },
       "locked_digest": "ce7be5969dda8e40"
     },
@@ -161,7 +161,7 @@
       "id": "AH-20261118-07",
       "title": "被动回溯把旧批次的近似来源当成精确原文",
       "severity": "medium",
-      "status": "fixed",
+      "status": "fixing",
       "file": "aion-chat/memory.py",
       "line": 692,
       "trigger": "没有逐条血缘的旧卡通过旧批次输入回溯，同批仅部分原文命中当前关键词。",
@@ -172,8 +172,8 @@
       "fix_note": "新增 _resolve_lineage_source_groups 与 _select_lineage_source_rows(..., allow_unmatched=False)，在 memory.fetch_source_details 与 chatroom.fetch_chatroom_source_details 中区分精确与旧批次近似来源，近似来源严格按关键词过滤且标注为「旧批次中按主题找到的原文（非精确关联）：」。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
-        "result": "LEGACY_APPROX_UNFILTERED：两个根均 lineage_exact=false；只有一条命中关键词，另一条合成正文仍被注入，且没有非精确标签。"
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
+        "result": "匹配的旧批次近似来源已标注。无匹配时退回按时间和关键词找原文，仍把无任何血缘的同窗消息标成「来源原文」，没有非精确提示。该兜底需独立标注或不作为关联证据。"
       },
       "locked_digest": "44d7dcc9f026fd34"
     },
@@ -181,7 +181,7 @@
       "id": "AH-20261118-08",
       "title": "只有来源结束时间的旧记录可压出起点晚于终点的时间段",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_compression.py",
       "line": 761,
       "trigger": "旧周卡只有 source_end_ts（实际时间），source_start_ts 或 period_start_ts 缺失，created_at 晚于来源终点。",
@@ -191,9 +191,9 @@
       "commit": "ea5bfc7",
       "fix_note": "_source_time_span 在 source_start_ts/source_end_ts 或 period_* 仅有一端时用已知真实端互相回填，不再混用较晚的 created_at；并在回填后与 _insert_output 写库前均校验确保 start <= end。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_apply.py\"",
-        "result": "REVERSED_SOURCE_TIME：新产物 source_start_ts=1770948000，source_end_ts=1770602400，起点比终点晚。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
+        "result": "结束单端探针：旧版起止倒置 (1770948000,1770602400)，新版用唯一已知时间填两端，写库回归也通过。"
       },
       "locked_digest": "80a3f24945369a69"
     },
@@ -201,7 +201,7 @@
       "id": "AH-20261118-09",
       "title": "快速换库后迟到的旧列表覆盖当前库，操作可能发往错误库",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/memory-mailbox.js",
       "line": 214,
       "trigger": "先请求岚库列表，马上切到 Lumi 库；Lumi 请求先返回，岚库请求后返回。",
@@ -211,9 +211,9 @@
       "commit": "ea5bfc7",
       "fix_note": "loadMailbox 增加请求代数 requestSeq 与视图快照(store/status/category/q/page)核对丢弃迟到回包，为列表条目记录 _store 并在卡片与按钮输出 data-store，handleAction / 编辑提交按卡片所属库派发请求。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "node \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_mailbox.cjs\"",
-        "result": "STALE_TAB_AND_WRONG_ACTION：控制两次列表响应顺序，Lumi 页签渲染了另一库夹具；点击确认请求发向 chatroom/wrong/mailbox-action。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; node --test \"$r/old/aion-chat/test_memory_mailbox_ui.js\"; node --test \"$r/new/aion-chat/test_memory_mailbox_ui.js\"",
+        "result": "旧版迟到的 main 响应覆盖 Lumi，新版丢弃且操作绑定卡片库。"
       },
       "locked_digest": "28a60f3d19a7f734"
     },
@@ -221,7 +221,7 @@
       "id": "AH-20261118-10",
       "title": "自然时间段解析遇到无效年份时会抛错",
       "severity": "low",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/active_memory_search.py",
       "line": 173,
       "trigger": "模型生成 date=0000、9999年或9999-12 之类的日期窗口。",
@@ -231,9 +231,9 @@
       "commit": "ea5bfc7",
       "fix_note": "在 _parse_date / _month_bounds / _year_bounds / resolve_memory_time_window 校验年份月份与右开边界、捕获 ValueError/OverflowError/OSError；并通过 _has_explicit_time_filter 在 rank_memory_rows 与 search_chat_history 中阻止无效日期退化成无过滤全历史搜索。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": ".\\.venv\\Scripts\\python.exe -B \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_memory.py\"",
-        "result": "BAD_CALENDAR：上述 3 个输入在 02237fc 的日期解析器均抛 ValueError。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run_checks.py\" new full",
+        "result": "旧版抛 year 0 is out of range，新版拒绝非法日期、不退成全历史查询。"
       },
       "locked_digest": "24271c5dce7c38c1"
     },
@@ -241,7 +241,7 @@
       "id": "AH-20261118-11",
       "title": "浏览器不能写本地存储时仍跳聊天并静默丢转发草稿",
       "severity": "low",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/memory-mailbox.js",
       "line": 348,
       "trigger": "模拟浏览器或 WebView 拒绝 localStorage.setItem。",
@@ -251,9 +251,9 @@
       "commit": "ea5bfc7",
       "fix_note": "dispatchForwardTarget 捕获 localStorage 写入异常并校验回读；失败时不关闭弹窗、不跳转，选中保留草稿并在 #forwardError 与 toast 提示手动复制；memory-mailbox.html 已更新脚本 ?v=。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "node \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_mailbox.cjs\"",
-        "result": "FORWARD_STORAGE_FAIL_SILENT_NAVIGATION：模拟 setItem 报错后弹窗已关闭、已跳到 /chat，存储没有草稿。正常主私聊与聊天室消费测试均无发送请求。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; node --test \"$r/old/aion-chat/test_memory_mailbox_ui.js\"; node --test \"$r/new/aion-chat/test_memory_mailbox_ui.js\"",
+        "result": "存储失败旧版关闭转发弹窗，新版保留原文与弹窗；正常转发未触发发送。未做真机验收。"
       },
       "locked_digest": "2faa6fe03b760b36"
     },
@@ -261,7 +261,7 @@
       "id": "AH-20261118-12",
       "title": "首页重绘图标后未读红点无故消失",
       "severity": "low",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/home.html",
       "line": 938,
       "trigger": "先获取 count=1，再触发首页布局同步或换肤重绘。",
@@ -271,11 +271,31 @@
       "commit": "ea5bfc7",
       "fix_note": "在 home.html 维护 _homeBadgeState，在 appHTML 渲染 .badge-dot 时按最近未读状态直接带上 .show，避免 renderApps 重绘清掉信箱/空间/朋友圈红点。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "node \"$env:TEMP/aions-mail-review-8ab4acd29c6c48519614383bccf1521c/probe_home_badge.cjs\"",
-        "result": "BADGE_LOST_ON_LAYOUT_REDRAW：固定 count=1，检查后红点亮，执行提交版本 renderApps 后变隐藏。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; node \"$r/badge_compare.cjs\" old; node \"$r/badge_compare.cjs\" new",
+        "result": "相同 count=1 下真实 renderApps 代码重绘，旧版红点消失，新版保持；不依赖新变量是否存在的断言。"
       },
       "locked_digest": "7f158781160a755c"
+    },
+    {
+      "id": "AH-20261118-13",
+      "title": "普通编辑会把周卡当作降级并从已确认信箱移走",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/routes/memory_library.py",
+      "line": 377,
+      "trigger": "编辑已有周卡，保持原日常类型，只修改关键词后保存。",
+      "impact": "接口成功签收却把 week 改成 day，已确认周卡列表查不到；周期与阶段不匹配还会影响后续整理。",
+      "fix_hint": "只有显式降级或从长期类型实际切换到日常时应用降级；普通编辑保留 period_kind 和 stage，并补两库周卡、月卡编辑回归。",
+      "found_by": "Codex",
+      "commit": "",
+      "fix_note": "",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
+        "result": "同输入，02237fc 为 ('week','confirmed')，已确认周卡数 1；ea5bfc7 为 ('day','confirmed')，计数 0。"
+      },
+      "locked_digest": "72f0e99659c1f729"
     }
   ],
   "_locked_snapshot": {
@@ -398,6 +418,16 @@
       "impact": "红点节点被替换后恢复默认隐藏，未读实际未变化，得等下一次轮询或焦点刷新才重新显示。",
       "found_by": "Codex",
       "fix_hint": "保存最近一次未读计数，由 appHTML 渲染时直接应用；或重绘完立即重放红点状态。"
+    },
+    "AH-20261118-13": {
+      "title": "普通编辑会把周卡当作降级并从已确认信箱移走",
+      "severity": "medium",
+      "file": "aion-chat/routes/memory_library.py",
+      "line": 377,
+      "trigger": "编辑已有周卡，保持原日常类型，只修改关键词后保存。",
+      "impact": "接口成功签收却把 week 改成 day，已确认周卡列表查不到；周期与阶段不匹配还会影响后续整理。",
+      "found_by": "Codex",
+      "fix_hint": "只有显式降级或从长期类型实际切换到日常时应用降级；普通编辑保留 period_kind 和 stage，并补两库周卡、月卡编辑回归。"
     }
   }
 }
