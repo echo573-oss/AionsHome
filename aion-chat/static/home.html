@@ -11,7 +11,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#ff8359">
 <link rel="stylesheet" href="/static/home-popups.css?v=20260923">
-<link rel="stylesheet" href="/static/home-desktop.css?v=20261119">
+<link rel="stylesheet" href="/static/home-desktop.css?v=20261119-sync1">
 <script src="/static/skin-loader.js?v=20261112"></script>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -584,7 +584,8 @@ body[data-theme="dark"] .gsi-title { color: rgba(244,246,255,0.70); }
         <h2 id="homeAppStorageTitle">图标收纳</h2>
         <form method="dialog"><button type="submit" autofocus>完成</button></form>
       </header>
-      <p>点应用名称可以直接打开。收纳只影响这个浏览器的电脑版首页。</p>
+      <p>点应用名称可以直接打开。收起或放回会同步到同一个小家的电脑和手机。</p>
+      <p id="homeAppStorageStatus" class="home-storage-status" role="status"></p>
       <div id="homeAppStorageList" class="home-app-storage-list"></div>
     </dialog>
 
@@ -676,9 +677,14 @@ window.addEventListener('storage', e => {
 const HOME_GRID_ORDER_KEY = 'aion_home_grid_order_v1';
 const HOME_LAYOUT_KEY = 'aion_home_layout_v2';
 const HOME_LAYOUT_SYNC_URL = '/api/home/layout';
-const HOME_HIDDEN_APPS_KEY = 'aion_home_desktop_hidden_apps_v1';
+const HOME_HIDDEN_APPS_LEGACY_KEY = 'aion_home_desktop_hidden_apps_v1';
+const HOME_HIDDEN_APPS_CACHE_KEY = 'aion_home_hidden_apps_cache_v1';
+const HOME_HIDDEN_APPS_URL = '/api/home/hidden-apps';
 const desktopHomeMedia = window.matchMedia('(min-width: 900px) and (pointer: fine)');
-const hiddenDesktopApps = loadHiddenDesktopApps();
+let legacyHomeHiddenApps = readHiddenApps(HOME_HIDDEN_APPS_LEGACY_KEY);
+let hiddenHomeApps = new Set([...readHiddenApps(HOME_HIDDEN_APPS_CACHE_KEY), ...legacyHomeHiddenApps]);
+let homeStorageQueue = Promise.resolve();
+let homeStorageRefreshQueued = false;
 let PAGE_COLUMNS = 4;
 const PAGE_ROW_HEIGHT = 82;
 const PAGE_ROW_GAP = 14;
@@ -741,13 +747,15 @@ function getAppById(id) {
   return APPS.find(app => app.id === id);
 }
 
-function loadHiddenDesktopApps() {
+function normalizeHiddenApps(ids) {
+  const allowed = new Set(getGridAppIds());
+  return new Set(ids.filter(id => allowed.has(id)));
+}
+
+function readHiddenApps(key) {
   try {
-    const saved = JSON.parse(localStorage.getItem(HOME_HIDDEN_APPS_KEY) || '[]');
-    if (Array.isArray(saved)) {
-      const allowed = new Set(getGridAppIds());
-      return new Set(saved.filter(id => allowed.has(id)));
-    }
+    const saved = JSON.parse(localStorage.getItem(key) || '[]');
+    if (Array.isArray(saved)) return normalizeHiddenApps(saved);
   } catch (_) {}
   return new Set();
 }
@@ -758,9 +766,63 @@ function isDesktopHome() {
 
 function getDesktopAppCells() {
   return Object.entries(appLayout)
-    .filter(([id]) => !hiddenDesktopApps.has(id))
+    .filter(([id]) => !hiddenHomeApps.has(id))
     .map(([, cell]) => cell)
     .sort((a, b) => a - b);
+}
+
+function enqueueHomeStorage(task) {
+  homeStorageQueue = homeStorageQueue.then(task).catch(() => {});
+  return homeStorageQueue;
+}
+
+async function loadHomeStorage(path = '', method = 'GET', body) {
+  const options = { method, cache: 'no-store' };
+  if (body) {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(HOME_HIDDEN_APPS_URL + path, options);
+  if (!response.ok) throw Object.assign(new Error('收纳请求失败'), { status: response.status });
+  const data = await response.json();
+  if (!Array.isArray(data.hidden)) throw new Error('无效的收纳名单');
+  const next = normalizeHiddenApps(data.hidden);
+  try { localStorage.setItem(HOME_HIDDEN_APPS_CACHE_KEY, JSON.stringify([...next])); } catch (_) {}
+  applyHomeHiddenApps(next);
+}
+
+function applyHomeHiddenApps(next) {
+  if (next.size !== hiddenHomeApps.size || [...next].some(id => !hiddenHomeApps.has(id))) {
+    // 正在拖动的图标如果刚在另一台设备上被收起，取消本次拖动。
+    hiddenHomeApps = next;
+    if (dragState.active && next.has(dragState.appId)) {
+      const pointerId = dragState.pointerId;
+      endIconDrag(false);
+      resetGesture(pointerId, document.getElementById('appPages'));
+    } else {
+      renderApps();
+    }
+  }
+}
+
+async function migrateHomeStorage() {
+  if (!legacyHomeHiddenApps.size) return false;
+  await loadHomeStorage('/migrate', 'POST', { hidden: [...legacyHomeHiddenApps] });
+  legacyHomeHiddenApps.clear();
+  try { localStorage.removeItem(HOME_HIDDEN_APPS_LEGACY_KEY); } catch (_) {}
+  return true;
+}
+
+function refreshHomeStorage() {
+  if (homeStorageRefreshQueued) return;
+  homeStorageRefreshQueued = true;
+  enqueueHomeStorage(async () => {
+    try {
+      if (!await migrateHomeStorage()) await loadHomeStorage();
+    } finally {
+      homeStorageRefreshQueued = false;
+    }
+  });
 }
 
 function renderAppStorage() {
@@ -768,11 +830,11 @@ function renderAppStorage() {
   const { toggleApp, openApp: openAppId } = document.activeElement?.dataset || {};
   const sortedApps = getGridApps().sort((a, b) => appLayout[a.id] - appLayout[b.id]);
   const section = (title, hidden) => {
-    const items = sortedApps.filter(app => hiddenDesktopApps.has(app.id) === hidden);
+    const items = sortedApps.filter(app => hiddenHomeApps.has(app.id) === hidden);
     const action = hidden ? '放回' : '收起';
     return `<section><h3>${title} · ${items.length}</h3>${items.length ? `<ul>${items.map(app => `
       <li><button type="button" class="home-storage-open" data-open-app="${escapeAttr(app.id)}">${escapeAttr(app.name)}</button>
-        <button type="button" data-toggle-app="${escapeAttr(app.id)}" aria-label="${action}${escapeAttr(app.name)}">${action}</button></li>`).join('')}</ul>`
+        <button type="button" data-toggle-app="${escapeAttr(app.id)}" data-hide-app="${!hidden}" aria-label="${action}${escapeAttr(app.name)}">${action}</button></li>`).join('')}</ul>`
       : `<p>${hidden ? '还没有收起的图标' : '首页图标已全部收起'}</p>`}</section>`;
   };
   list.innerHTML = section('已收起', true) + section('在首页', false);
@@ -933,8 +995,8 @@ function getHighestUsedCell(layout = appLayout) {
 // 平时只显示有图标的页；长按拖动时才在末尾临时多出一页空白，拖完自动消失。
 function getVisiblePages() {
   const used = new Set();
-  Object.values(appLayout).forEach(cell => {
-    if (Number.isInteger(cell) && cell >= 0) used.add(Math.floor(cell / pageCapacity));
+  Object.entries(appLayout).forEach(([id, cell]) => {
+    if (!hiddenHomeApps.has(id) && Number.isInteger(cell) && cell >= 0) used.add(Math.floor(cell / pageCapacity));
   });
   if (dragState.active && Number.isInteger(dragState.dropCell)) {
     used.add(Math.floor(dragState.dropCell / pageCapacity));
@@ -948,6 +1010,7 @@ function getVisiblePages() {
 function makeCellMap() {
   const map = new Map();
   getGridApps().forEach(app => {
+    if (hiddenHomeApps.has(app.id)) return;
     const cell = appLayout[app.id];
     if (Number.isInteger(cell) && cell >= 0) {
       map.set(cell, { type: 'app', app });
@@ -976,7 +1039,7 @@ function renderApps() {
   const desktop = isDesktopHome();
   document.getElementById('screen').classList.toggle('desktop-home', desktop);
   const storage = document.getElementById('homeAppStorage');
-  storage.textContent = hiddenDesktopApps.size ? `收纳图标 · ${hiddenDesktopApps.size}` : '收纳图标';
+  storage.textContent = hiddenHomeApps.size ? `收纳图标 · ${hiddenHomeApps.size}` : '收纳图标';
   const rows = getRowsPerPage();
   PAGE_COLUMNS = desktop ? 10 : window.innerWidth >= 900 ? 8 : 4;
   document.documentElement.style.setProperty('--home-page-columns', PAGE_COLUMNS);
@@ -1318,8 +1381,6 @@ function endIconDrag(save) {
 }
 
 function handleHomeResize() {
-  const dialog = document.getElementById('homeAppStorageDialog');
-  if (!isDesktopHome() && dialog.open) dialog.close();
   if (dragState.active && isDesktopHome() !== document.getElementById('screen').classList.contains('desktop-home')) {
     const pointerId = dragState.pointerId;
     endIconDrag(false);
@@ -1494,19 +1555,43 @@ document.getElementById('dock').addEventListener('keydown', handleAppKeydown);
 document.getElementById('homeAppStorage').addEventListener('click', () => {
   renderAppStorage();
   document.getElementById('homeAppStorageDialog').showModal();
+  refreshHomeStorage();
 });
 document.getElementById('homeAppStorageList').addEventListener('click', e => {
   const toggle = e.target.closest('[data-toggle-app]');
   const id = toggle?.dataset.toggleApp;
   if (id && getGridAppIds().includes(id)) {
-    if (hiddenDesktopApps.has(id)) hiddenDesktopApps.delete(id);
-    else hiddenDesktopApps.add(id);
-    try {
-      localStorage.setItem(HOME_HIDDEN_APPS_KEY, JSON.stringify([...hiddenDesktopApps]));
-    } catch (_) {
-      showToast('浏览器未能保存，刷新后可能恢复原样');
-    }
-    renderApps();
+    const status = document.getElementById('homeAppStorageStatus');
+    const hidden = toggle.dataset.hideApp === 'true';
+    status.textContent = '正在同步…';
+    enqueueHomeStorage(async () => {
+      try {
+        await migrateHomeStorage();
+        await loadHomeStorage('', 'PUT', { app_id: id, hidden });
+        status.textContent = '';
+      } catch (error) {
+        if (error.status !== 404) {
+          status.textContent = '暂时没能同步，请稍后再试。';
+          return;
+        }
+        if (!isDesktopHome()) {
+          status.textContent = '小家服务重启后才能同步收纳。';
+          return;
+        }
+        // 前端先更新、后端还没重启时，仍可使用原来的电脑版收纳。
+        const next = new Set(legacyHomeHiddenApps);
+        if (hidden) next.add(id);
+        else next.delete(id);
+        try {
+          localStorage.setItem(HOME_HIDDEN_APPS_LEGACY_KEY, JSON.stringify([...next]));
+          legacyHomeHiddenApps = next;
+          applyHomeHiddenApps(new Set([...readHiddenApps(HOME_HIDDEN_APPS_CACHE_KEY), ...next]));
+          status.textContent = '已保存到这个浏览器，小家服务重启后才会同步。';
+        } catch (_) {
+          status.textContent = '这个浏览器未能保存，请稍后再试。';
+        }
+      }
+    });
     return;
   }
   const app = getAppById(e.target.closest('[data-open-app]')?.dataset.openApp);
@@ -1522,9 +1607,12 @@ window.addEventListener('resize', handleHomeResize);
 desktopHomeMedia.addEventListener('change', handleHomeResize);
 window.addEventListener('aion-skin-changed', () => renderApps());
 window.addEventListener('focus', () => { requestLayoutSync(); window.AionSkin?.refresh(); });
+window.addEventListener('focus', refreshHomeStorage);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) requestLayoutSync();
+  if (!document.hidden) { requestLayoutSync(); refreshHomeStorage(); }
 });
+refreshHomeStorage();
+setInterval(() => { if (!document.hidden) refreshHomeStorage(); }, 15000);
 document.getElementById('globalSearchForm').addEventListener('submit', runGlobalSearch);
 document.getElementById('globalSearchOverlay').addEventListener('click', e => {
   if (e.target.id === 'globalSearchOverlay') closeGlobalSearch();

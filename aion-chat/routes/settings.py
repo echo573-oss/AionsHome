@@ -8,7 +8,7 @@ import re
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response, FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from typing import Any, Dict, Optional, Literal
 
 import httpx
@@ -162,6 +162,56 @@ async def update_home_layout(body: HomeLayoutUpdate):
     SETTINGS["home_layout"] = layout
     save_settings(SETTINGS)
     return {"ok": True, "layout": layout}
+
+
+_HOME_APP_ID = r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+_HOME_HIDDEN_KEY = "home_hidden_app_states"
+
+
+class HomeHiddenAppUpdate(BaseModel):
+    app_id: str = Field(pattern=_HOME_APP_ID)
+    hidden: StrictBool
+
+
+def _home_hidden_response(states: dict) -> dict:
+    return {"hidden": sorted(app_id for app_id, hidden in states.items() if hidden is True)}
+
+
+def _save_home_hidden_states(states: dict) -> dict:
+    if states != SETTINGS.get(_HOME_HIDDEN_KEY, {}):
+        if len(states) > 256:
+            raise HTTPException(status_code=400, detail="收纳记录过多")
+        save_settings({**SETTINGS, _HOME_HIDDEN_KEY: states})
+        SETTINGS[_HOME_HIDDEN_KEY] = states
+    return _home_hidden_response(states)
+
+
+@router.get("/api/home/hidden-apps")
+async def get_home_hidden_apps():
+    return _home_hidden_response(SETTINGS.get(_HOME_HIDDEN_KEY, {}))
+
+
+@router.put("/api/home/hidden-apps")
+async def update_home_hidden_app(body: HomeHiddenAppUpdate):
+    # 只改一项，手机和电脑同时整理不同图标时不会互相覆盖。
+    states = {**SETTINGS.get(_HOME_HIDDEN_KEY, {}), body.app_id: body.hidden}
+    return _save_home_hidden_states(states)
+
+
+class HomeHiddenAppsMigration(BaseModel):
+    hidden: list[str] = Field(max_length=128)
+
+
+@router.post("/api/home/hidden-apps/migrate")
+async def migrate_home_hidden_apps(body: HomeHiddenAppsMigration):
+    states = dict(SETTINGS.get(_HOME_HIDDEN_KEY, {}))
+    for app_id in body.hidden:
+        if not re.fullmatch(_HOME_APP_ID, app_id):
+            raise HTTPException(status_code=400, detail="无效的图标编号")
+        # 已手动放回的图标也有记录，旧浏览器不能再次把它收起来。
+        states.setdefault(app_id, True)
+    return _save_home_hidden_states(states)
+
 
 @router.get("/api/settings")
 async def get_settings():

@@ -1,5 +1,4 @@
-#homeAppStorage { display: none; }
-.desktop-home #homeAppStorage { display: inline-flex; margin-inline-start: auto; }
+#homeAppStorage { display: inline-flex; margin-inline-start: auto; }
 
 .desktop-home .app-pages {
   display: block;
@@ -59,6 +58,7 @@ body[data-theme="dark"] .home-app-storage {
 .home-app-storage header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .home-app-storage h2 { font-size: 22px; }
 .home-app-storage p { color: var(--storage-muted); font-size: 13px; line-height: 1.6; margin-top: 6px; }
+.home-app-storage .home-storage-status:empty { display: none; }
 .home-app-storage-list { min-height: 0; overflow: auto; padding: 4px 6px 4px 3px; margin-top: 8px; }
 .home-app-storage-list h3 { font-size: 14px; margin-block: 10px 8px; }
 .home-app-storage-list ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; list-style: none; }
@@ -77,3 +77,11 @@ body[data-theme="dark"] .home-app-storage {
 .home-app-storage .home-storage-open { background: transparent; font-weight: 600; min-width: 0; flex: 1; text-align: left; }
 .home-app-storage .home-storage-open:hover { text-decoration: underline; }
 .home-app-storage button:focus-visible { outline: 2px solid #c57847; outline-offset: 1px; }
+
+@media (max-width: 600px) {
+  .home-quick-row:has(#homeAppStorage) { flex-wrap: wrap; }
+  .home-quick-row #homeBoardNotice { order: 1; }
+  .home-app-storage { width: calc(100vw - 24px); padding: 16px; border-radius: 16px; }
+  .home-app-storage-list ul { grid-template-columns: minmax(0, 1fr); }
+  .home-app-storage button { min-height: 40px; }
+}
