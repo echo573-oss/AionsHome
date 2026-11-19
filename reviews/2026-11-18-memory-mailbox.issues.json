@@ -61,7 +61,7 @@
       "id": "AH-20261118-02",
       "title": "压缩运行期间冷藏，旧快照仍可重新生成活跃记忆",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_compression.py",
       "line": 1056,
       "trigger": "模型整理周卡期间，在信箱对同一输入点冷藏；模型随后返回 keep_ids。",
@@ -71,9 +71,9 @@
       "commit": "41ba854",
       "fix_note": "在 _verify_inputs_unchanged 补齐 source_start_ts / source_end_ts / period_start_ts / period_end_ts / created_at（允许浮点误差）与 source_msg_id / source_memory_ids / evidence_detail_level / source_conv / room_id 比对，发生日期或血缘变更时回滚并返回 inputs_changed；在 test_calendar_memory_compression 补充运行期修改发生日期回归。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
-        "result": "冷藏竞争已挡住，但日期编辑仍会被覆盖。对待整理日卡仅把发生日从 2 月 9 日改到 3 月 10 日，模型返回后 ea5bfc7 仍报成功、冷藏新日期原卡并产出旧日期活跃卡。写回比较需覆盖实际与周期时间字段。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-final-438d43c91e1d467abed99bae9d4838b0\"; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" new full; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" new",
+        "result": "旧版 ea5bfc7 在模型运行中仅修改发生日期仍提交，用旧日期生成活跃卡；41ba854 返回 inputs_changed，改好日期的源卡仍活跃，无新增产物。冷藏竞争回归亦通过。 同一套针对性用例旧版 4 条均失败，修复版三个指定模块共 53 条通过。"
       },
       "locked_digest": "927df4112701ea7b"
     },
@@ -81,7 +81,7 @@
       "id": "AH-20261118-03",
       "title": "日整理没有校验覆盖全部输入，遗漏条目仍被冷藏",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_compression.py",
       "line": 991,
       "trigger": "同一天两条独立输入；模型返回该日，但只把 M1 放入 keep_ids，没引用 M2。",
@@ -91,9 +91,9 @@
       "commit": "41ba854",
       "fix_note": "日整理覆盖校验从 covered_ids 移除了 durable_facts，要求 memories.source_memory_ids ∪ keep_ids 必须覆盖当日全部输入，仅被长期事实引用不再允许将日事件转冷；并在 test_calendar_memory_compression 补充仅 durable_facts 引用时返回 incomplete_daily_coverage 的回归（同提交 a994f92 对齐旧反思用例夹具）。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
-        "result": "完全未引用的遗漏已被拒绝。但 M2 同时包含散步经历和喝茶偏好，只有 durable_facts 引用 M2 时任务仍成功，散步经历转冷。日整理提示要求 memories 或 keep_ids 覆盖来源，不能由长期事实替代。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-final-438d43c91e1d467abed99bae9d4838b0\"; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" new full; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" new",
+        "result": "同一夹具把 M2 只列为 durable_facts 来源：旧版成功且冷藏日常经历；41ba854 返回 incomplete_daily_coverage、两条原记录保持活跃。用 a994f92 的合法反思用例确认完整覆盖仍能整理。 同一套针对性用例旧版 4 条均失败，修复版三个指定模块共 53 条通过。"
       },
       "locked_digest": "f0aaba197c3317ec"
     },
@@ -161,7 +161,7 @@
       "id": "AH-20261118-07",
       "title": "被动回溯把旧批次的近似来源当成精确原文",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory.py",
       "line": 692,
       "trigger": "没有逐条血缘的旧卡通过旧批次输入回溯，同批仅部分原文命中当前关键词。",
@@ -171,9 +171,9 @@
       "commit": "41ba854",
       "fix_note": "在 memory.fetch_source_details 与 chatroom.fetch_chatroom_source_details 中：已有精确或旧批次来源组但未命中关键词时直接 continue 不再回退到无血缘时间窗；仅无任何来源消息ID时才走时间窗兜底，并将其块标签改为「时间范围内按关键词找到的原文（非精确关联）：」（同提交 a994f92 补全测试库 chatroom_rooms.updated_at 列）。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
-        "result": "匹配的旧批次近似来源已标注。无匹配时退回按时间和关键词找原文，仍把无任何血缘的同窗消息标成「来源原文」，没有非精确提示。该兜底需独立标注或不作为关联证据。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-final-438d43c91e1d467abed99bae9d4838b0\"; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" new full; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" new",
+        "result": "旧版旧血缘无命中时把不相关的命中消息写入「来源原文」；41ba854 不再回退。无来源 ID 的时间窗仍正常回溯，改标「非精确关联」，主库与聊天室回归均通过，外出回忆也不退回家庭聊天。 同一套针对性用例旧版 4 条均失败，修复版三个指定模块共 53 条通过。"
       },
       "locked_digest": "44d7dcc9f026fd34"
     },
@@ -281,7 +281,7 @@
       "id": "AH-20261118-13",
       "title": "普通编辑会把周卡当作降级并从已确认信箱移走",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/routes/memory_library.py",
       "line": 377,
       "trigger": "编辑已有周卡，保持原日常类型，只修改关键词后保存。",
@@ -291,9 +291,9 @@
       "commit": "41ba854",
       "fix_note": "normalize_downgraded_fact 收紧为仅当原记录为长期事实（COALESCE(period_kind,'')='fact'）时才改写 period_kind='day' 与 stage；普通编辑已有周卡/月卡保持其 period_kind 与 compression_stage 并留在已确认信箱，并在 test_memory_library 补两库周卡、月卡普通编辑回归。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "$r=\"$env:TEMP/aions-mail-recheck-89edc01c343542b492536fedeb74b8a5\"; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/edge_probes.py\" new",
-        "result": "同输入，02237fc 为 ('week','confirmed')，已确认周卡数 1；ea5bfc7 为 ('day','confirmed')，计数 0。"
+        "verification": "mutation-tested",
+        "cmd": "$r=\"$env:TEMP/aions-mail-final-438d43c91e1d467abed99bae9d4838b0\"; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" old focused; .\\.venv\\Scripts\\python.exe -B \"$r/run.py\" new full; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" old; .\\.venv\\Scripts\\python.exe -B \"$r/independent.py\" new",
+        "result": "普通编辑周卡关键词：ea5bfc7 改成 day、已确认周卡数 0；41ba854 保留 week 并签收、计数 1。两库周/月卡普通编辑和显式降级回归通过。 同一套针对性用例旧版 4 条均失败，修复版三个指定模块共 53 条通过。"
       },
       "locked_digest": "72f0e99659c1f729"
     }
