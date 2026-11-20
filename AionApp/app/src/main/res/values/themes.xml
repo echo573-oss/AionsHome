@@ -9,6 +9,17 @@
         <!-- 启动页样式 -->
     </style>
 
+    <!-- 离线页始终是深色底，不能跟随系统日间模式使用黑字。 -->
+    <style name="Theme.AionChat.Offline" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#1A1A2E</item>
+        <item name="android:statusBarColor">#1A1A2E</item>
+        <item name="android:navigationBarColor">#1A1A2E</item>
+        <item name="android:textColorPrimary">#F5F4FC</item>
+        <item name="android:textColorSecondary">#D8D6E8</item>
+        <item name="colorButtonNormal">#39394F</item>
+        <item name="android:colorButtonNormal">#39394F</item>
+    </style>
+
     <style name="Theme.AionChat.Dialog" parent="Theme.AppCompat.DayNight.Dialog.Alert">
         <item name="android:background">#2a2a3e</item>
         <item name="android:textColor">#e0e0e0</item>

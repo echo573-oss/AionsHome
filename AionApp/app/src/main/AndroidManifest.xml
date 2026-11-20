@@ -92,8 +92,10 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
-        <activity android:name=".OfflineVoiceActivity" android:exported="false" />
-        <activity android:name=".OfflineChatActivity" android:exported="false" />
+        <activity android:name=".OfflineVoiceActivity" android:exported="false"
+            android:theme="@style/Theme.AionChat.Offline" />
+        <activity android:name=".OfflineChatActivity" android:exported="false"
+            android:theme="@style/Theme.AionChat.Offline" />
 
         <activity
             android:name=".homecoming.HomecomingActivity"
