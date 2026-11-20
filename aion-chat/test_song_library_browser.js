@@ -22,7 +22,7 @@ function testAudio() {
   return data;
 }
 
-const authors = { aion: '岚', connor: '另一位' };
+const authors = { aion: '岚', connor: 'Lumi' };
 const songs = ['雨停之前', '留一盏灯'].map((title, i) => ({
   id: 'song_gen_demo' + i + '.wav', title, author: i ? 'connor' : 'aion', source: i ? 'group' : 'private',
   created_at: Date.UTC(2026, 10, 20 - i, 12) / 1000,
@@ -59,7 +59,7 @@ test('拾音集播放、切歌、展开歌词和下载，在手机宽度不会�
   const browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
   try {
     const context = await browser.newContext({ viewport: { width: 1180, height: 740 }, acceptDownloads: true });
-    await mockSite(context);
+    await mockSite(context, () => ({ json: { songs: songs.map(song => ({ ...song, author: 'aion' })), authors } }));
     const page = await context.newPage();
     await page.goto('http://home.test/song-library');
     await page.getByText('2 首').waitFor();
@@ -75,12 +75,12 @@ test('拾音集播放、切歌、展开歌词和下载，在手机宽度不会�
     await page.getByRole('link', { name: '下载《雨停之前》' }).click();
     assert.equal((await download).suggestedFilename(), '雨停之前.wav');
 
-    const preview = process.env.SONG_LIBRARY_PREVIEW_DIR;
-    if (preview) await page.screenshot({ path: path.join(preview, 'song-library-desktop.png') });
     await page.setViewportSize({ width: 390, height: 820 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
     assert.equal(await page.getByRole('link', { name: '返回小家' }).getAttribute('href'), '/');
-    if (preview) await page.screenshot({ fullPage: true, path: path.join(preview, 'song-library-phone.png') });
+    await page.getByRole('tab', { name: 'Lumi' }).click();
+    await page.getByText('还没有收录「Lumi」的歌曲。').waitFor();
+    assert.equal(await page.locator('.song-card').count(), 0);
   } finally {
     await browser.close();
   }
@@ -103,6 +103,30 @@ test('读取失败可重试；空库提示与无歌词作品可区分', async ()
     await page.reload();
     await page.getByText('歌词', { exact: true }).click();
     await page.getByText('这首歌没有保存歌词。').waitFor();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('按创作者分开作品，键盘切换时不继续播放上一位的歌', async () => {
+  const browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
+  try {
+    const context = await browser.newContext({ viewport: { width: 390, height: 740 } });
+    await mockSite(context);
+    const page = await context.newPage();
+    await page.goto('http://home.test/song-library');
+    const lumi = page.getByRole('tab', { name: 'Lumi', selected: true });
+    await lumi.waitFor();
+    assert.deepEqual(await page.locator('.song-card h3').allTextContents(), ['留一盏灯']);
+    const oldAudio = await page.locator('audio').elementHandle();
+    await oldAudio.evaluate(audio => audio.play());
+    await lumi.press('ArrowRight');
+    await page.getByRole('tab', { name: '岚', selected: true }).waitFor();
+    assert.deepEqual(await page.locator('.song-card h3').allTextContents(), ['雨停之前']);
+    assert.equal(await oldAudio.evaluate(audio => audio.paused), true);
+    await page.getByText('歌词', { exact: true }).click();
+    const preview = process.env.SONG_LIBRARY_PREVIEW_DIR;
+    if (preview) await page.screenshot({ fullPage: true, path: path.join(preview, 'song-library-authors-phone.png') });
   } finally {
     await browser.close();
   }

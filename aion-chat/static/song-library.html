@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#f6eff0">
   <title>拾音集</title>
   <link rel="icon" href="/public/home-icons-v4/song-library.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/song-library.css?v=20261120-1">
+  <link rel="stylesheet" href="/static/song-library.css?v=20261120-authors">
   <script src="/static/theme.js" defer></script>
   <script src="/static/common.js" defer></script>
-  <script src="/static/song-library.js?v=20261120-1" defer></script>
+  <script src="/static/song-library.js?v=20261120-authors" defer></script>
 </head>
 <body>
   <main class="song-shell">
@@ -24,9 +24,13 @@
       </div>
       <img src="/public/home-icons-v4/song-library.svg" alt="" width="112" height="112">
     </header>
-    <section aria-labelledby="songCollectionTitle">
+    <div id="songAuthors" class="song-tabs" role="tablist" aria-label="按创作者查看歌曲" hidden>
+      <button id="songTabConnor" type="button" role="tab" data-author="connor" aria-controls="songPanel" aria-selected="true">另一位 AI</button>
+      <button id="songTabAion" type="button" role="tab" data-author="aion" aria-controls="songPanel" aria-selected="false" tabindex="-1">AI</button>
+    </div>
+    <section id="songPanel" aria-labelledby="songCollectionTitle">
       <div class="song-section-heading">
-        <h2 id="songCollectionTitle">全部歌曲</h2>
+        <h2 id="songCollectionTitle">歌曲作品</h2>
         <span id="songCount"></span>
       </div>
       <div id="songNotice" class="song-notice">
