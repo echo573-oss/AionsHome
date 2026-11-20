@@ -6688,8 +6688,8 @@ function replaceSubPageFrame(frame) {
 function getSubPageFrame(url) {
   const path = subPagePath(url);
   if (!isPersistentSubPage(path)) {
-    // 相册的原图下载需要单独允许；不改变其他子页面的沙箱权限。
-    if (path === '/album' || path === '/theater') transientSubPageFrame.sandbox.add('allow-downloads');
+    // 仅允许提供下载功能的子页面下载文件。
+    if (['/album', '/theater', '/song-library'].includes(path)) transientSubPageFrame.sandbox.add('allow-downloads');
     else transientSubPageFrame.sandbox.remove('allow-downloads');
     if (transientSubPageFrame.dataset.startupFrame === '1'
         && transientSubPageFrame.src === new URL(url, location.origin).href) {

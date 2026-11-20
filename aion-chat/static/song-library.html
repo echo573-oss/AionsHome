@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6eff0">
+  <title>拾音集</title>
+  <link rel="icon" href="/public/home-icons-v4/song-library.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/song-library.css?v=20261120-1">
+  <script src="/static/theme.js" defer></script>
+  <script src="/static/common.js" defer></script>
+  <script src="/static/song-library.js?v=20261120-1" defer></script>
+</head>
+<body>
+  <main class="song-shell">
+    <nav class="song-nav" aria-label="页面导航">
+      <a id="songBack" href="/">‹ <span>返回小家</span></a>
+    </nav>
+    <header class="song-hero">
+      <div>
+        <p class="song-kicker">小家的歌曲收藏</p>
+        <h1>拾音集</h1>
+        <p class="song-intro">写进聊天里的歌，留在这里慢慢听。</p>
+      </div>
+      <img src="/public/home-icons-v4/song-library.svg" alt="" width="112" height="112">
+    </header>
+    <section aria-labelledby="songCollectionTitle">
+      <div class="song-section-heading">
+        <h2 id="songCollectionTitle">全部歌曲</h2>
+        <span id="songCount"></span>
+      </div>
+      <div id="songNotice" class="song-notice">
+        <p id="songStatus" role="status">正在整理歌曲…</p>
+        <button id="songRetry" type="button" hidden>重新加载</button>
+      </div>
+      <div id="songList" class="song-list"></div>
+    </section>
+  </main>
+  <template id="songCard">
+    <article class="song-card">
+      <header>
+        <span class="song-mark" aria-hidden="true">♪</span>
+        <div class="song-card-heading">
+          <h3></h3>
+          <p class="song-meta"></p>
+        </div>
+      </header>
+      <audio controls preload="none" controlslist="nodownload"></audio>
+      <p class="song-card-error" role="status" hidden></p>
+      <div class="song-card-actions">
+        <a class="song-download" download>↓ 下载音频</a>
+        <details>
+          <summary>歌词</summary>
+          <p class="song-lyrics"></p>
+        </details>
+      </div>
+    </article>
+  </template>
+</body>
+</html>

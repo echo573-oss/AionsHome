@@ -9,7 +9,7 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.widget.Toast;
 
-/** Download authenticated attachments and novel exports without exposing cookies to JavaScript. */
+/** 保存小家文件，不把登录 Cookie 暴露给页面。 */
 public final class RepairFileBridge {
     private final Activity activity;
     private final String homeUrl;
@@ -23,6 +23,9 @@ public final class RepairFileBridge {
     public boolean supportsTheaterExport() { return true; }
 
     @JavascriptInterface
+    public boolean supportsSongDownload() { return true; }
+
+    @JavascriptInterface
     public void save(String url, String filename) {
         activity.runOnUiThread(() -> {
             try {
@@ -32,8 +35,9 @@ public final class RepairFileBridge {
                         || uri.getUserInfo() != null
                         || uri.getPath() == null
                         || !(uri.getPath().matches("/api/repair/files/[a-f0-9]{32}")
-                             || uri.getPath().matches("/api/theater/studio/books/[A-Za-z0-9_-]+/export"))) {
-                    throw new IllegalArgumentException("不是小家的附件或小说导出地址");
+                             || uri.getPath().matches("/api/theater/studio/books/[A-Za-z0-9_-]+/export")
+                             || uri.getPath().matches("/api/song-library/song_gen_[A-Za-z0-9_-]{1,80}\\.(mp3|wav|m4a)/download"))) {
+                    throw new IllegalArgumentException("不是小家支持的下载地址");
                 }
                 String name = filename == null ? "attachment" : filename.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
                 if (name.trim().isEmpty() || ".".equals(name) || "..".equals(name)) name = "attachment";
