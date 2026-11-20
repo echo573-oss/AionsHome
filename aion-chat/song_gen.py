@@ -1,10 +1,9 @@
 """
-Gemini Lyria song generation helper.
+ElevenLabs 歌曲生成。
 """
 
-import base64
 import re
-import time
+from uuid import uuid4
 
 import httpx
 
@@ -16,7 +15,8 @@ SONG_VISIBLE_SECTION_PATTERN = re.compile(
     r"(?im)^\s*\[(?:Intro|Verse|Pre[- ]?Chorus|Chorus|Hook|Post[- ]?Chorus|Bridge|Final Chorus|Outro|"
     r"主歌|副歌|预副歌|桥段|间奏|尾声|前奏)[^\]]*\]\s*$"
 )
-SONG_GEN_MODEL = "lyria-3-pro-preview"
+SONG_GEN_MODEL = "music_v2_5"
+SONG_GEN_URL = "https://api.elevenlabs.io/v1/music"
 SONG_GEN_TIMEOUT = 300
 
 
@@ -52,17 +52,6 @@ def clean_song_visible_reply(text: str) -> str:
     return intro or "歌已经写好，正在生成音频。"
 
 
-def _audio_ext(mime_type: str) -> str:
-    mt = (mime_type or "").lower()
-    if "wav" in mt:
-        return "wav"
-    if "mp4" in mt or "aac" in mt:
-        return "m4a"
-    if "mpeg" in mt or "mp3" in mt:
-        return "mp3"
-    return "mp3"
-
-
 def _extract_title(prompt: str) -> str:
     match = re.search(r"^\s*Title\s*:\s*(.+?)\s*$", prompt or "", re.IGNORECASE | re.MULTILINE)
     if not match:
@@ -79,84 +68,105 @@ def _extract_lyrics(prompt: str) -> str:
     return lyrics.strip()
 
 
-def _parse_generate_content(data: dict) -> tuple[str | None, str, str]:
-    audio_data = None
-    mime_type = "audio/mpeg"
-    text_parts: list[str] = []
-    candidates = data.get("candidates") or []
-    for candidate in candidates:
-        parts = candidate.get("content", {}).get("parts") or []
-        for part in parts:
-            if isinstance(part.get("text"), str):
-                text_parts.append(part["text"])
-            inline = part.get("inlineData") or part.get("inline_data")
-            if inline and str(inline.get("mimeType") or inline.get("mime_type") or "").startswith("audio/"):
-                audio_data = inline.get("data")
-                mime_type = inline.get("mimeType") or inline.get("mime_type") or mime_type
-    return audio_data, mime_type, "\n\n".join(t.strip() for t in text_parts if t.strip())
+def _duration_ms(prompt: str) -> int | None:
+    match = re.search(r"^\s*Duration\s*:\s*([^\r\n]+)", prompt, re.I | re.M)
+    if not match:
+        return None
+    duration = match.group(1)
+    clock = re.search(r"\b(\d{1,3}):([0-5]\d)\b", duration)
+    if clock:
+        seconds = int(clock[1]) * 60 + int(clock[2])
+    else:
+        amount = re.search(r"\b(\d{1,5}(?:\.\d{1,3})?)\s*(min(?:ute)?s?|sec(?:ond)?s?|m|s)\b", duration, re.I)
+        if not amount:
+            return None
+        seconds = float(amount[1]) * (60 if amount[2].lower().startswith("m") else 1)
+    return max(3000, min(round(seconds * 1000), 600000))
+
+
+class SongGenerationError(RuntimeError):
+    """仅包含可安全写入系统日志的错误信息。"""
 
 
 @logged_ai_call("song", model=lambda: SONG_GEN_MODEL)
-async def generate_song(prompt: str) -> dict | None:
-    api_key = get_key("gemini")
-    if not api_key:
-        print("[song_gen] Missing Gemini API key; cannot generate song")
-        return None
-    prompt = (prompt or "").strip()
-    if not prompt:
-        return None
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{SONG_GEN_MODEL}:generateContent"
-    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+async def _generate_song_file(song_request: str) -> str:
+    # 不把歌词或原始请求、响应写入这条 API 调用日志。
     record_runtime_info(
-        provider="gemini",
+        provider="elevenlabs",
         model_id=SONG_GEN_MODEL,
-        endpoint=url,
-        api_interface="gemini_generateContent",
+        endpoint=SONG_GEN_URL,
+        api_interface="elevenlabs_music_compose",
     )
+    api_key = get_key("elevenlabs").strip()
+    if not api_key:
+        raise SongGenerationError("未配置 ElevenLabs API Key")
+    if not song_request:
+        raise SongGenerationError("歌曲生成提示词为空")
+    if len(song_request) > 4100:
+        raise SongGenerationError("歌曲提示词超出 ElevenLabs 的 4100 字符限制")
+
+    directions, *lyrics = re.split(r"^\s*Lyrics\s*:", song_request, maxsplit=1, flags=re.I | re.M)
+    payload = {"model_id": SONG_GEN_MODEL, "prompt": song_request}
+    duration = _duration_ms(directions)
+    if duration is not None:
+        payload["music_length_ms"] = duration
+    if not any(part.strip() for part in lyrics) and re.search(r"\binstrumental only\b|\bno vocals\b", directions, re.I):
+        payload["force_instrumental"] = True
     record_generation_params(
-        actual_sent={},
+        actual_sent={key: value for key, value in payload.items() if key != "prompt"},
         unsupported=("reasoning_effort",),
     )
+    headers = {"xi-api-key": api_key, "Accept": "audio/mpeg"}
 
     try:
         async with httpx.AsyncClient(timeout=SONG_GEN_TIMEOUT) as client:
-            print(f"[song_gen] Generating song with {SONG_GEN_MODEL}: {prompt[:120]}")
-            resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            update_runtime_info({
-                "model_version": data.get("modelVersion"),
-                "response_id": data.get("responseId"),
-            })
+            response = await client.post(SONG_GEN_URL, headers=headers, json=payload)
+            response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        hint = {
+            401: "检查 API Key 是否有效、是否允许访问 Music",
+            403: "检查 API Key 或账号的 Music 权限",
+            422: "歌曲请求格式或参数不符合接口要求",
+            429: "检查 ElevenLabs 额度或调用频率",
+        }.get(status)
+        if hint is None and 500 <= status < 600:
+            hint = "ElevenLabs 服务端异常"
+        raise SongGenerationError(f"ElevenLabs 返回 HTTP {status}" + (f"：{hint}" if hint else "")) from None
+    except httpx.TimeoutException:
+        raise SongGenerationError("ElevenLabs 歌曲请求超时") from None
+    except httpx.RequestError:
+        raise SongGenerationError("连接 ElevenLabs 音乐接口失败") from None
 
-        audio_b64, mime_type, text = _parse_generate_content(data)
-        if not audio_b64:
-            error_msg = data.get("error", {}).get("message", "no audio part in response")
-            print(f"[song_gen] No audio returned: {error_msg}")
-            return None
+    audio = response.content
+    mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    has_mp3_header = audio.startswith(b"ID3") or (len(audio) >= 2 and audio[0] == 0xFF and audio[1] & 0xE0 == 0xE0)
+    if not has_mp3_header or mime not in ("audio/mpeg", "audio/mp3", "application/octet-stream"):
+        raise SongGenerationError("ElevenLabs 没有返回可用的 MP3 音频")
+    update_runtime_info({"response_id": response.headers.get("song-id") or response.headers.get("request-id")})
 
-        audio_bytes = base64.b64decode(audio_b64)
-        ext = _audio_ext(mime_type)
-        filename = f"song_gen_{int(time.time() * 1000)}.{ext}"
-        filepath = SONGS_DIR / filename
-        filepath.write_bytes(audio_bytes)
-        print(f"[song_gen] Song saved: {filepath}")
-        return {
-            "filename": filename,
-            "url": f"/songs/{filename}",
-            "mime_type": mime_type,
-            "model": SONG_GEN_MODEL,
-            "title": _extract_title(prompt),
-            "lyrics": _extract_lyrics(prompt),
-            "prompt": prompt,
-            "text": text,
-        }
-    except httpx.HTTPStatusError as e:
-        error_body = e.response.text[:800] if e.response else ""
-        print(f"[song_gen] API request failed ({e.response.status_code}): {error_body}")
+    filename = f"song_gen_{uuid4().hex}.mp3"
+    try:
+        (SONGS_DIR / filename).write_bytes(audio)
+    except OSError:
+        raise SongGenerationError("音频生成成功，但无法保存到小家") from None
+    return filename
+
+
+async def generate_song(prompt: str) -> dict | None:
+    prompt = (prompt or "").strip()
+    try:
+        filename = await _generate_song_file(prompt)
+    except SongGenerationError:
+        # 保留现有失败分支（包括自主写歌的愿望保留与通知）。
         return None
-    except Exception as e:
-        print(f"[song_gen] Song generation error: {e}")
-        return None
+    return {
+        "filename": filename,
+        "url": f"/songs/{filename}",
+        "mime_type": "audio/mpeg",
+        "model": SONG_GEN_MODEL,
+        "title": _extract_title(prompt),
+        "lyrics": _extract_lyrics(prompt),
+        "prompt": prompt,
+        "text": "",
+    }
