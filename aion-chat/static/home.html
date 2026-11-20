@@ -11,7 +11,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#ff8359">
 <link rel="stylesheet" href="/static/home-popups.css?v=20260923">
-<link rel="stylesheet" href="/static/home-desktop.css?v=20261119-sync1">
+<link rel="stylesheet" href="/static/home-desktop.css?v=20261120-pouch1">
 <script src="/static/skin-loader.js?v=20261112"></script>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -568,7 +568,6 @@ body[data-theme="dark"] .gsi-title { color: rgba(244,246,255,0.70); }
     <div class="home-quick-row">
       <button class="global-search-trigger" onclick="openGlobalSearch()">搜索聊天记录</button>
       <button id="homeBoardNotice" class="home-board-notice" type="button" hidden>留言板有新消息</button>
-      <button id="homeAppStorage" class="global-search-trigger" type="button" aria-haspopup="dialog">收纳图标</button>
     </div>
 
     <div class="app-pages" id="appPages" aria-label="应用分页">
@@ -648,6 +647,7 @@ const APPS = [
   { id: 'river',  name: '河',     icon: '/public/home-icons-v4/river.svg',  url: '/river' },
   { id: 'memory-nebula', name: '记忆星云', icon: '/public/home-icons-v4/memory-nebula.svg', url: '/memory-nebula' },
   { id: 'hearttree', name: '心树', icon: '/public/home-icons-v4/hearttree-maple.png', url: '/hearttree' },
+  { id: 'app-storage', name: '小荷包', icon: '/public/home-icons-v4/app-storage.svg', storage: true },
 ];
 
 function applyAionTheme(theme) {
@@ -743,12 +743,16 @@ function getGridAppIds() {
   return getGridApps().map(app => app.id);
 }
 
+function getStorableApps() {
+  return getGridApps().filter(app => !app.storage);
+}
+
 function getAppById(id) {
   return APPS.find(app => app.id === id);
 }
 
 function normalizeHiddenApps(ids) {
-  const allowed = new Set(getGridAppIds());
+  const allowed = new Set(getStorableApps().map(app => app.id));
   return new Set(ids.filter(id => allowed.has(id)));
 }
 
@@ -828,14 +832,14 @@ function refreshHomeStorage() {
 function renderAppStorage() {
   const list = document.getElementById('homeAppStorageList');
   const { toggleApp, openApp: openAppId } = document.activeElement?.dataset || {};
-  const sortedApps = getGridApps().sort((a, b) => appLayout[a.id] - appLayout[b.id]);
+  const sortedApps = getStorableApps().sort((a, b) => appLayout[a.id] - appLayout[b.id]);
   const section = (title, hidden) => {
     const items = sortedApps.filter(app => hiddenHomeApps.has(app.id) === hidden);
     const action = hidden ? '放回' : '收起';
     return `<section><h3>${title} · ${items.length}</h3>${items.length ? `<ul>${items.map(app => `
       <li><button type="button" class="home-storage-open" data-open-app="${escapeAttr(app.id)}">${escapeAttr(app.name)}</button>
         <button type="button" data-toggle-app="${escapeAttr(app.id)}" data-hide-app="${!hidden}" aria-label="${action}${escapeAttr(app.name)}">${action}</button></li>`).join('')}</ul>`
-      : `<p>${hidden ? '还没有收起的图标' : '首页图标已全部收起'}</p>`}</section>`;
+      : `<p>${hidden ? '还没有收起的图标' : '没有其他可收起的图标'}</p>`}</section>`;
   };
   list.innerHTML = section('已收起', true) + section('在首页', false);
   if (toggleApp) list.querySelector(`[data-toggle-app="${CSS.escape(toggleApp)}"]`)?.focus();
@@ -1038,8 +1042,6 @@ function renderApps() {
 
   const desktop = isDesktopHome();
   document.getElementById('screen').classList.toggle('desktop-home', desktop);
-  const storage = document.getElementById('homeAppStorage');
-  storage.textContent = hiddenHomeApps.size ? `收纳图标 · ${hiddenHomeApps.size}` : '收纳图标';
   const rows = getRowsPerPage();
   PAGE_COLUMNS = desktop ? 10 : window.innerWidth >= 900 ? 8 : 4;
   document.documentElement.style.setProperty('--home-page-columns', PAGE_COLUMNS);
@@ -1081,7 +1083,7 @@ function appCellHTML(cell, cellIndex) {
 }
 
 function appHTML(app, options = {}) {
-  const disabled = !app.url;
+  const disabled = !app.url && !app.storage;
   const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : app.id === 'diary' ? 'id="roomsBadge"' : app.id === 'memory-mailbox' ? 'id="memoryMailboxBadge"' : '';
   const badgeShow = Boolean(_homeBadgeState[app.id]);
   const skinKey = app.url === '/lounge-board' ? 'lounge-board' : app.id;
@@ -1094,6 +1096,7 @@ function appHTML(app, options = {}) {
        data-url="${escapeAttr(app.url || '')}"
        data-grid-app="${options.grid ? '1' : '0'}"
        ${options.grid ? `data-cell="${options.cell}"` : ''}
+       ${app.storage ? 'aria-haspopup="dialog" aria-controls="homeAppStorageDialog"' : ''}
        aria-label="${escapeAttr(app.name)}">
       <div class="icon-img"><img class="${isSvg ? 'is-svg-icon' : ''}" src="${escapeAttr(iconSrc)}" alt="${escapeAttr(app.name)}" draggable="false"><div class="badge-dot${badgeShow ? ' show' : ''}" ${badgeId}></div></div>
       <span class="icon-label">${app.name}</span>
@@ -1141,7 +1144,11 @@ function handleAppClick(e) {
   e.preventDefault();
   const app = getAppById(icon.dataset.appId);
   if (!app) return;
-  if (app.url) {
+  if (app.storage) {
+    renderAppStorage();
+    document.getElementById('homeAppStorageDialog').showModal();
+    refreshHomeStorage();
+  } else if (app.url) {
     openApp(app.url);
   } else {
     showToast(`${app.name} — 还在做哦！😏`);
@@ -1552,15 +1559,10 @@ document.getElementById('appPages').addEventListener('click', handleAppClick);
 document.getElementById('appPages').addEventListener('keydown', handleAppKeydown);
 document.getElementById('dock').addEventListener('click', handleAppClick);
 document.getElementById('dock').addEventListener('keydown', handleAppKeydown);
-document.getElementById('homeAppStorage').addEventListener('click', () => {
-  renderAppStorage();
-  document.getElementById('homeAppStorageDialog').showModal();
-  refreshHomeStorage();
-});
 document.getElementById('homeAppStorageList').addEventListener('click', e => {
   const toggle = e.target.closest('[data-toggle-app]');
   const id = toggle?.dataset.toggleApp;
-  if (id && getGridAppIds().includes(id)) {
+  if (id && getStorableApps().some(app => app.id === id)) {
     const status = document.getElementById('homeAppStorageStatus');
     const hidden = toggle.dataset.hideApp === 'true';
     status.textContent = '正在同步…';

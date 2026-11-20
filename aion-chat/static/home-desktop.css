@@ -1,5 +1,3 @@
-#homeAppStorage { display: inline-flex; margin-inline-start: auto; }
-
 .desktop-home .app-pages {
   display: block;
   overflow: hidden auto;
@@ -79,8 +77,6 @@ body[data-theme="dark"] .home-app-storage {
 .home-app-storage button:focus-visible { outline: 2px solid #c57847; outline-offset: 1px; }
 
 @media (max-width: 600px) {
-  .home-quick-row:has(#homeAppStorage) { flex-wrap: wrap; }
-  .home-quick-row #homeBoardNotice { order: 1; }
   .home-app-storage { width: calc(100vw - 24px); padding: 16px; border-radius: 16px; }
   .home-app-storage-list ul { grid-template-columns: minmax(0, 1fr); }
   .home-app-storage button { min-height: 40px; }

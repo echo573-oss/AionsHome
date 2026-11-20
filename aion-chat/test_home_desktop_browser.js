@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
 
-test('电脑版单页和手机版分页共用收纳名单，不改写图标布局', async () => {
+test('小荷包使用应用网格入口，电脑和手机继续同步收纳名单', async () => {
   const browser = await chromium.launch({ channel: 'chrome' });
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 760 }, serviceWorkers: 'block' });
@@ -12,7 +12,7 @@ test('电脑版单页和手机版分页共用收纳名单，不改写图标布�
     let positions = { camera: 120, repair: 300 };
     let syncOnline = false;
     const writes = [];
-    const hidden = new Map();
+    const hidden = new Map([['app-storage', true]]);
     const serveHome = async route => {
       const { pathname } = new URL(route.request().url());
       if (pathname === '/api/home/hidden-apps' || pathname === '/api/home/hidden-apps/migrate') {
@@ -53,10 +53,12 @@ test('电脑版单页和手机版分页共用收纳名单，不改写图标布�
     page.on('pageerror', error => errors.push(error.message));
     await page.goto('http://home.test/');
     const icon = id => page.locator(`#appPages [data-app-id="${id}"]`);
-    const trigger = page.getByRole('button', { name: /^收纳图标/ });
+    const trigger = page.locator('#appPages').getByRole('button', { name: '小荷包', exact: true });
     const dialog = page.getByRole('dialog', { name: '图标收纳' });
     await page.locator('#appPages [data-app-id="camera"][data-cell="120"]').waitFor();
-    await trigger.click();
+    assert.equal(await page.locator('.home-quick-row button').getByText('收纳图标').count(), 0);
+    await trigger.press('Enter');
+    assert.equal(await dialog.getByRole('button', { name: '收起小荷包' }).count(), 0);
     await dialog.getByRole('button', { name: '收起监控摄像头' }).click();
     await dialog.getByRole('button', { name: '放回监控摄像头' }).waitFor();
     assert.match(await dialog.getByRole('status').textContent(), /已保存到这个浏览器/);
@@ -85,14 +87,22 @@ test('电脑版单页和手机版分页共用收纳名单，不改写图标布�
     assert.equal(await dialog.getByRole('button', { name: '放回监控摄像头' }).count(), 1);
     await page.keyboard.press('Escape');
     assert.equal(await dialog.count(), 0);
-    assert.equal(await trigger.textContent(), '收纳图标 · 1');
+    assert.equal((await trigger.textContent()).trim(), '小荷包');
     await page.reload();
     await trigger.waitFor();
     assert.equal(await icon('camera').count(), 0);
 
     const mobile = await phone.newPage();
     await mobile.goto('http://home.test/');
-    await mobile.getByRole('button', { name: '收纳图标 · 1' }).click();
+    const mobileTrigger = mobile.getByRole('button', { name: '小荷包', exact: true });
+    const storagePage = await mobileTrigger.evaluate(button => Number(button.closest('.app-page').dataset.visualIndex));
+    assert.ok(storagePage > 0, '默认在网格末尾，不固定在手机第一页');
+    await mobile.getByRole('button', { name: `第 ${storagePage + 1} 页`, exact: true }).tap();
+    if (process.env.HOME_POUCH_PREVIEW) {
+      await mobile.locator('#appPagesTrack').evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+      await mobile.screenshot({ path: process.env.HOME_POUCH_PREVIEW });
+    }
+    await mobileTrigger.tap();
     const mobileDialog = mobile.getByRole('dialog', { name: '图标收纳' });
     assert.equal(await mobile.locator('#appPages [data-app-id="camera"]').count(), 0);
     assert.ok(await mobile.locator('.page-dot').count() > 1);
@@ -135,6 +145,7 @@ test('电脑版单页和手机版分页共用收纳名单，不改写图标布�
     if (process.env.HOME_PREVIEW_DIR) {
       await page.screenshot({ path: path.join(process.env.HOME_PREVIEW_DIR, '小家电脑版单页.png') });
     }
+    await page.waitForFunction(() => Date.now() >= suppressClicksUntil);
     await trigger.click();
     await dialog.getByRole('button', { name: '收起监控摄像头' }).click();
     await dialog.getByRole('button', { name: '放回监控摄像头' }).waitFor();
