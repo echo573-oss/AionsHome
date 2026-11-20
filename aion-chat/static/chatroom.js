@@ -3168,6 +3168,7 @@ function crFetchRoomMessages(options = {}) {
       // A live create/edit/delete crossed this request. Re-read instead of
       // guessing whether the HTTP snapshot or the event is newer.
       if (revision !== crMessageRevision) continue;
+      window.AionOfflineChat?.page('room:' + roomId, currentRoom.title, msgs, {limit: 100});
       if (!options.snapshot && (isSending || isAiChatting || isReplyOnce)) {
         msgs.forEach(crApplyReceivedMessage);
         return true;
@@ -3212,7 +3213,15 @@ async function loadOlderMessages() {
   loadingOlder = true;
   // 记住当前滚动高度以便加载后保持位置
   const prevHeight = messagesEl.scrollHeight;
-  const msgs = await api(`/rooms/${currentRoom.id}/messages?limit=50&before=${oldestMsgTs}`);
+  const room = currentRoom;
+  let msgs;
+  try {
+    msgs = await api(`/rooms/${room.id}/messages?limit=50&before=${oldestMsgTs}`);
+  } finally {
+    if (currentRoom?.id === room.id) loadingOlder = false;
+  }
+  if (currentRoom?.id !== room.id) return;
+  window.AionOfflineChat?.page('room:' + room.id, currentRoom.title, msgs, {older: true});
   if (!msgs || !msgs.length) {
     noMoreMessages = true;
     loadingOlder = false;
@@ -6474,7 +6483,8 @@ const crFinalMessageIds = new Set();
 const crSseMessageIds = {};
 
 function crApplyReceivedMessage(msg) {
-  if (!msg?.id || msg.room_id !== currentRoom?.id) return;
+  if (!currentRoom || !msg?.id || msg.room_id !== currentRoom.id) return;
+  window.AionOfflineChat?.live('room:' + msg.room_id, currentRoom.title, msg);
   crFinalMessageIds.add(msg.id);
   if (crFinalMessageIds.size > 500) crFinalMessageIds.delete(crFinalMessageIds.values().next().value);
   const old = crMessagesById[msg.id];
@@ -6502,6 +6512,7 @@ const crNativeMessages = window.NativeMessageSync?.create({
   apply(event) {
     const msg = event.data;
     if (event.type === 'chatroom_msg_deleted') {
+      if (msg.id) window.AionOfflineChat?.remove('room:' + msg.room_id, msg.id);
       delete crMessagesById[msg.id];
       crFinalMessageIds.add(msg.id);
       messagesEl.querySelector(`[data-msg-id="${msg.id}"]`)?.remove();
@@ -6662,9 +6673,10 @@ function connectWS() {
         crDismissSongGenIndicator(data.data || {});
       }
 
-      if (data.type === 'chatroom_msg_deleted' && currentRoom) {
+      if (data.type === 'chatroom_msg_deleted' && data.data) {
         const d = data.data;
-        if (d.room_id === currentRoom.id) {
+        if (d.id) window.AionOfflineChat?.remove('room:' + d.room_id, d.id);
+        if (d.room_id === currentRoom?.id) {
           delete crMessagesById[d.id];
           const row = document.querySelector(`[data-msg-id="${d.id}"]`);
           if (row) row.remove();
@@ -6697,6 +6709,7 @@ function connectWS() {
       }
 
       if (data.type === 'chatroom_room_created' || data.type === 'chatroom_room_deleted') {
+        if (data.type === 'chatroom_room_deleted' && data.data?.id) window.AionOfflineChat?.remove('room:' + data.data.id);
         loadRooms();
       } else if (data.type === 'chatroom_room_updated' && data.data) {
         rooms = rooms.map(room => room.id === data.data.id ? { ...room, ...data.data } : room);

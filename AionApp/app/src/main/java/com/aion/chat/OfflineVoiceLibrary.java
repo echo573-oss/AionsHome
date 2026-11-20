@@ -97,6 +97,15 @@ final class OfflineVoiceLibrary {
         return Collections.emptyList();
     }
 
+    synchronized java.util.Map<String, List<String>> playlists(List<String> ids) {
+        java.util.Set<String> wanted = new java.util.HashSet<>(ids);
+        java.util.Map<String, List<String>> found = new java.util.HashMap<>();
+        for (Entry entry : read()) {
+            if (wanted.contains(entry.id) && entry.paths.stream().allMatch(exists)) found.put(entry.id, entry.paths);
+        }
+        return found;
+    }
+
     synchronized List<Entry> available() {
         List<Entry> entries = read();
         if (entries.removeIf(entry -> !entry.paths.stream().allMatch(exists))) write(entries);

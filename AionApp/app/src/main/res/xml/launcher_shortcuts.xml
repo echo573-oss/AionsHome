@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="offline_chat"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/offline_chat_title">
+        <intent android:action="com.aion.chat.OPEN_OFFLINE_CHAT"
+            android:targetPackage="com.aion.chat"
+            android:targetClass="com.aion.chat.WebViewActivity" />
+    </shortcut>
     <shortcut android:shortcutId="offline_voice"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher"

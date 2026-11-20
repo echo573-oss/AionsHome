@@ -145,8 +145,7 @@ public class WebViewActivity extends AppCompatActivity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (OfflineVoiceLibrary.SHORTCUT_ACTION.equals(getIntent().getAction())) {
-            openOfflineVoice();
+        if (openOfflineShortcut(getIntent().getAction())) {
             finish();
             return;
         }
@@ -186,6 +185,7 @@ public class WebViewActivity extends AppCompatActivity
         sharedJsonStore = new SharedJsonStore(this);
         webView.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         setContentView(webView);
+        installOfflineChatBridge();
 
         AppSupervisionRuntime.start(this);
         webView.addJavascriptInterface(
@@ -418,7 +418,9 @@ public class WebViewActivity extends AppCompatActivity
                 // 错误页按钮：重试 / 切换地址
                 if ("aion".equals(scheme)) {
                     String host = request.getUrl().getHost();
-                    if ("offline-voice".equals(host) && request.isForMainFrame()) {
+                    if ("offline-chat".equals(host) && request.isForMainFrame()) {
+                        startActivity(new Intent(WebViewActivity.this, OfflineChatActivity.class));
+                    } else if ("offline-voice".equals(host) && request.isForMainFrame()) {
                         openOfflineVoice();
                     } else if ("retry".equals(host)) {
                         retryCount = 0;
@@ -677,7 +679,9 @@ public class WebViewActivity extends AppCompatActivity
      */
     private void showErrorPage(WebView view, String errorMsg) {
         String offlineButton = "<button onclick='window.location.href=\"aion://offline-voice\"'"
-                + " style='padding:10px 28px;margin:12px 0;border-radius:10px'>最近听过 · 离线语音</button>";
+                + " style='padding:10px 28px;margin:12px 0;border-radius:10px'>最近听过 · 离线语音</button>"
+                + "<button onclick='window.location.href=\"aion://offline-chat\"'"
+                + " style='padding:10px 28px;margin:4px 0;border-radius:10px'>离线聊天</button>";
         if (retryCount < MAX_RETRY) {
             retryCount++;
             int delay = Math.min(retryCount * 2000, 8000); // 2s, 4s, 6s, 8s, 8s
@@ -926,10 +930,7 @@ public class WebViewActivity extends AppCompatActivity
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (OfflineVoiceLibrary.SHORTCUT_ACTION.equals(intent.getAction())) {
-            openOfflineVoice();
-            return;
-        }
+        if (openOfflineShortcut(intent.getAction())) return;
         if (!intent.hasExtra(AttentionCall.EXTRA_MESSAGE)) return;
         setIntent(intent);
         String callUrl = intent.getStringExtra("url");
@@ -948,6 +949,40 @@ public class WebViewActivity extends AppCompatActivity
 
     private void openOfflineVoice() {
         startActivity(new Intent(this, OfflineVoiceActivity.class));
+    }
+
+    private boolean openOfflineShortcut(String action) {
+        if (OfflineVoiceLibrary.SHORTCUT_ACTION.equals(action)) openOfflineVoice();
+        else if (OfflineChatStore.ACTION.equals(action)) startActivity(new Intent(this, OfflineChatActivity.class));
+        else return false;
+        return true;
+    }
+
+    private void installOfflineChatBridge() {
+        if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+        // 同一小家地址下的聊天 iframe 也要能写入；外部网页和跨站 iframe 不接受。
+        androidx.webkit.WebViewCompat.addWebMessageListener(webView, "AionOfflineChatSink",
+                java.util.Collections.singleton("*"), (view, message, origin, mainFrame, reply) -> {
+                    if (view.getUrl() == null || origin.getHost() == null || !isAionContentHost(origin.getHost())) return;
+                    Uri top = Uri.parse(view.getUrl());
+                    if (!java.util.Objects.equals(top.getHost(), origin.getHost())
+                            || !java.util.Objects.equals(top.getScheme(), origin.getScheme())
+                            || offlineOriginPort(top) != offlineOriginPort(origin)) return;
+                    if (message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING) return;
+                    String payload = message.getData();
+                    if (payload == null || payload.length() > 1_600_000) return;
+                    OfflineChatStore.IO.execute(() -> {
+                        try { OfflineChatStore.shared(getApplicationContext()).apply(payload); }
+                        catch (Exception error) { android.util.Log.w("OfflineChat", "保存离线聊天副本失败", error); }
+                    });
+                });
+    }
+
+    private static int offlineOriginPort(Uri uri) {
+        if (uri.getPort() >= 0) return uri.getPort();
+        if ("https".equals(uri.getScheme())) return 443;
+        if ("http".equals(uri.getScheme())) return 80;
+        return -1;
     }
 
     private void showAttentionCall() {

@@ -93,6 +93,7 @@
             android:screenOrientation="portrait" />
 
         <activity android:name=".OfflineVoiceActivity" android:exported="false" />
+        <activity android:name=".OfflineChatActivity" android:exported="false" />
 
         <activity
             android:name=".homecoming.HomecomingActivity"

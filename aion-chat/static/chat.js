@@ -1881,10 +1881,14 @@ function handleSync(msg) {
       $("includeGroupToggle").checked = data.include_group_messages;
     }
   } else if (type === "conv_deleted") {
+    window.AionOfflineChat?.remove('private:' + data.id);
     conversations = conversations.filter(c => c.id !== data.id);
     renderConvList();
     if (data.id === currentConvId) { currentConvId = null; currentMessages = []; localStorage.removeItem('aion_last_conv'); renderMessages(); }
   } else if (type === "msg_created") {
+    if (data.conv_id && data.conv_id === currentConvId) {
+      window.AionOfflineChat?.live('private:' + currentConvId, conversations.find(c => c.id === currentConvId)?.title, data);
+    }
     window.AionRps?.onInvite(data);
     const wasServerCounted = serverMessageIds.has(data.id);
     serverMessageIds.add(data.id);
@@ -1925,6 +1929,9 @@ function handleSync(msg) {
       renderConvList();
     }
   } else if (type === "msg_updated") {
+    if (data.conv_id && data.conv_id === currentConvId) {
+      window.AionOfflineChat?.live('private:' + currentConvId, conversations.find(c => c.id === currentConvId)?.title, data);
+    }
     if (data.conv_id === currentConvId) {
       const mi = currentMessages.findIndex(m => m.id === data.id);
       if (mi >= 0) { currentMessages[mi] = data; renderMessages(); }
@@ -1936,6 +1943,7 @@ function handleSync(msg) {
       if (card.dataset.wishId === data.id) applyWishCardStatus(card, data.status || 'active');
     });
   } else if (type === "msg_deleted") {
+    if (data.id && data.conv_id) window.AionOfflineChat?.remove('private:' + data.conv_id, data.id);
     if (data.conv_id === currentConvId) {
       currentMessages = currentMessages.filter(m => m.id !== data.id);
       renderMessages();
@@ -3683,6 +3691,7 @@ async function selectConv(id) {
   const msgs = await api("GET", `/api/conversations/${id}/messages?limit=${MSG_PAGE_SIZE}`);
   if (loadId !== privateConversationLoadId || currentConvId !== id) return;
   if (revision !== privateMessageRevision) { refreshCurrentConversationFromServer(); return; }
+  window.AionOfflineChat?.page('private:' + id, conv?.title, msgs, {limit: MSG_PAGE_SIZE});
   setCurrentMessages(msgs);
   hasMoreMessages = currentMessages.length >= MSG_PAGE_SIZE;
   renderConvList();
@@ -3738,6 +3747,7 @@ async function refreshCurrentConversationFromServer(options = {}) {
       setTimeout(() => { if (currentConvId === convId) refreshCurrentConversationFromServer(); }, 500);
       return false;
     }
+    window.AionOfflineChat?.page('private:' + convId, conversations.find(c => c.id === convId)?.title, msgs, {limit: MSG_PAGE_SIZE});
     if (sending) {
       msgs.forEach(msg => { upsertCurrentMessage(msg, { replaceTempUser: true }); serverMessageIds.add(msg.id); });
       renderMessages();
@@ -3760,8 +3770,11 @@ const privateNativeMessages = window.NativeMessageSync?.create({
   apply(event) {
     privateMessageRevision++;
     const msg = event.data;
-    if (event.type === 'msg_deleted') currentMessages = currentMessages.filter(m => m.id !== msg.id);
-    else {
+    if (event.type === 'msg_deleted') {
+      if (msg.id) window.AionOfflineChat?.remove('private:' + msg.conv_id, msg.id);
+      currentMessages = currentMessages.filter(m => m.id !== msg.id);
+    } else {
+      window.AionOfflineChat?.live('private:' + msg.conv_id, conversations.find(c => c.id === msg.conv_id)?.title, msg);
       upsertCurrentMessage(msg, { replaceTempUser: true });
       serverMessageIds.add(msg.id);
       if (streamingAiId === msg.id) { streamingAiId = null; _stopTypingAnim(); }
@@ -3779,9 +3792,12 @@ async function loadOlderMessages() {
   if (!oldest) { loadingMore = false; return; }
   const el = $("messages");
   const prevHeight = el.scrollHeight;
+  const convId = currentConvId;
   try {
-    const older = await api("GET", `/api/conversations/${currentConvId}/messages?limit=${MSG_PAGE_SIZE}&before=${oldest.created_at}&before_id=${encodeURIComponent(oldest.id)}`);
+    const older = await api("GET", `/api/conversations/${convId}/messages?limit=${MSG_PAGE_SIZE}&before=${oldest.created_at}&before_id=${encodeURIComponent(oldest.id)}`);
+    if (convId !== currentConvId) return;
     if (older.length === 0) { hasMoreMessages = false; return; }
+    window.AionOfflineChat?.page('private:' + convId, conversations.find(c => c.id === convId)?.title, older, {older: true});
     hasMoreMessages = older.length >= MSG_PAGE_SIZE;
     setCurrentMessages([...older, ...currentMessages]);
     renderMessages();
@@ -3795,6 +3811,7 @@ async function loadOlderMessages() {
 async function delConv(id) {
   if (!confirm("确定删除此对话？")) return;
   await api("DELETE", `/api/conversations/${id}`);
+  window.AionOfflineChat?.remove('private:' + id);
 }
 
 async function changeModel() {
