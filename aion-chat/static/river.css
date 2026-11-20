@@ -51,15 +51,26 @@ body[data-theme="dark"] .river-solid-button { color:#15251a; }
 .river-sidebar-kicker { font:10px system-ui,sans-serif; color:var(--rv-faint); letter-spacing:.2em; }
 .river-sidebar h1 { font:500 38px/1.4 "Songti SC","Noto Serif CJK SC",Georgia,serif; color:var(--rv-accent); margin:8px 0 2px; letter-spacing:.2em; }
 .river-sidebar-desc { color:var(--rv-muted); font:11px/1.75 "Songti SC",serif; margin-bottom:25px; }
+.river-directory-modes { display:flex; gap:4px; margin-bottom:9px; }
+.river-directory-modes button { flex:1; color:var(--rv-muted); background:transparent; border:1px solid var(--rv-line); border-radius:7px; padding:8px 4px; font:12px system-ui,sans-serif; }
+.river-directory-modes button[aria-pressed="true"] { background:var(--rv-accent-soft); color:var(--rv-ink); border-color:var(--rv-accent); }
 .river-search-label input { width:100%; border:1px solid var(--rv-line); background:var(--rv-field); border-radius:8px; padding:10px 12px; font:12px system-ui,sans-serif; outline:none; color:var(--rv-ink); }
 .river-search-label input:focus,.river-editor input:focus,.river-editor textarea:focus,.river-editor select:focus { border-color:var(--rv-accent); }
 .river-archive-toggle { display:flex; gap:7px; align-items:center; padding:13px 4px 8px; color:var(--rv-muted); font:11px system-ui,sans-serif; }
 .river-archive-toggle input { accent-color:var(--rv-accent); }
 .river-chapter-list { display:flex; flex-direction:column; gap:4px; overflow-y:auto; min-height:60px; flex:1; margin:10px -8px 8px -6px; padding-right:3px; scrollbar-width:thin; }
-.river-chapter { width:100%; display:flex; align-items:flex-start; gap:12px; border:none; background:transparent; color:var(--rv-muted); padding:12px 11px; border-radius:7px; text-align:left; min-height:48px; }
+.river-directory-group { flex:none; border-bottom:1px solid var(--rv-line); }
+.river-directory-group summary { display:flex; align-items:baseline; gap:7px; padding:10px 5px; cursor:pointer; color:var(--rv-muted); font:13px/1.5 "Songti SC","Noto Serif CJK SC",serif; list-style:none; }
+.river-directory-group summary::-webkit-details-marker { display:none; }
+.river-directory-group summary::before { content:"▸"; flex:none; }
+.river-directory-group[open] summary::before { content:"▾"; }
+.river-directory-group summary small { margin-left:auto; color:var(--rv-faint); font:10px system-ui,sans-serif; }
+.river-directory-group summary.contains-current { color:var(--rv-accent); font-weight:650; }
+.river-directory-hint { padding:9px 11px; color:var(--rv-muted); font:12px/1.55 system-ui,sans-serif; }
+.river-unavailable { margin:0; }
+.river-chapter { width:100%; display:flex; align-items:flex-start; flex:none; border:none; background:transparent; color:var(--rv-muted); padding:9px 11px 9px 18px; border-radius:7px; text-align:left; overflow-wrap:anywhere; }
 .river-chapter:hover { background:var(--rv-accent-soft); }
 .river-chapter.active { background:var(--rv-accent-soft); color:var(--rv-ink); }
-.river-chapter-num { flex:none; font:11px Georgia,serif; color:var(--rv-faint); padding-top:2px; }
 .river-chapter-name { display:block; font:13px/1.45 "Songti SC","Noto Serif CJK SC",serif; }
 .river-chapter-period { display:block; margin-top:4px; color:var(--rv-faint); font:10px system-ui,sans-serif; }
 .river-sidebar-count { font:10px system-ui,sans-serif; color:var(--rv-faint); text-align:center; padding:6px; }
@@ -158,8 +169,8 @@ body[data-theme="dark"] .river-landscape { background:linear-gradient(180deg,#25
   .river-sidebar-kicker,.river-sidebar-desc,.river-sidebar-foot { display:none; }
   .river-search-label input { padding:8px 10px; }
   .river-archive-toggle { padding:8px 4px 0; }
-  .river-chapter-list { display:flex; flex-direction:row; flex:none; overflow-x:auto; margin:8px -2px; min-height:0; max-height:none; gap:6px; }
-  .river-chapter { flex:none; width:auto; max-width:190px; padding:9px 12px; min-height:0; }
+  .river-chapter-list { flex:none; margin:8px -2px; min-height:0; max-height:36dvh; gap:2px; }
+  .river-chapter { padding:9px 12px 9px 18px; }
   .river-chapter-period { display:none; }
   .river-sidebar-count { display:none; }
   .river-reader { overflow:visible; }

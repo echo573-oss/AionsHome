@@ -4,6 +4,13 @@
   const byId = id => document.getElementById(id);
   const base = "/api/river";
   let chapters = [];
+  let navigation = {};
+  let navigationFailed = false;
+  let directoryMode = "volume";
+  let activeSearch = "";
+  let showArchived = false;
+  let directoryRequest = 0;
+  const groupState = new Map();
   let current = null;
   let editingId = null;
   let editVersion = null;
@@ -64,12 +71,11 @@
     return el;
   }
 
-  function sidebarEntry(chapter, i) {
+  function sidebarEntry(chapter) {
     const button = element("button", "river-chapter" + (current && current.id === chapter.id ? " active" : ""));
     button.type = "button";
     button.dataset.id = chapter.id;
     button.setAttribute("aria-current", current && current.id === chapter.id ? "true" : "false");
-    button.append(element("span", "river-chapter-num", String(i + 1).padStart(2, "0")));
     const text = element("span");
     text.append(element("span", "river-chapter-name", chapter.title));
     const isDigest = String(chapter.source_key || "").startsWith("DIGEST-RIVER-");
@@ -81,38 +87,96 @@
       text.append(element("small", "river-chapter-period", parts.join(" · ")));
     }
     button.append(text);
-    button.addEventListener("click", () => openChapter(chapter.id));
+    button.addEventListener("click", () => openChapter(chapter.id, true));
     return button;
   }
 
   function drawSidebar() {
     const list = byId("chapterList");
+    const scroll = list.scrollTop;
     list.replaceChildren();
-    chapters.forEach((chapter, i) => list.append(sidebarEntry(chapter, i)));
-    byId("chapterCount").textContent = chapters.length ? "当前显示 " + chapters.length + " 篇" : "还没有章节";
+    const visible = chapters.filter(chapter => showArchived || chapter.status !== "archived");
+    const volumeMode = directoryMode === "volume";
+    byId("volumeMode").setAttribute("aria-pressed", String(volumeMode));
+    byId("echoMode").setAttribute("aria-pressed", String(!volumeMode));
+    if (activeSearch) {
+      visible.forEach(chapter => list.append(sidebarEntry(chapter)));
+      if (!visible.length) list.append(element("p", "river-directory-hint", "没有找到匹配的篇章。"));
+    } else {
+      const groups = window.RiverDirectory.buildDirectory(chapters, navigation, directoryMode, showArchived);
+      for (const group of groups) {
+        const details = element("details", "river-directory-group");
+        const isCurrent = current && group.items.some(item => item.chapter?.id === current.id);
+        details.open = groupState.has(group.id) ? groupState.get(group.id) :
+          Boolean(isCurrent && volumeMode && !window.matchMedia("(max-width:740px)").matches);
+        const summary = element("summary");
+        summary.append(element("span", "", group.title), element("small", "", String(group.items.length)));
+        if (isCurrent) summary.classList.add("contains-current");
+        summary.addEventListener("click", () => groupState.set(group.id, !details.open));
+        details.append(summary);
+        for (const {chapter, title} of group.items) {
+          details.append(chapter ? sidebarEntry(chapter) :
+            element("p", "river-directory-hint river-unavailable", title + " · 未找到篇章"));
+        }
+        list.append(details);
+      }
+      if (!groups.length && !volumeMode) {
+        list.append(element("p", "river-directory-hint", navigationFailed ? "暂时读不到回声索引。" : "还没有载入回声索引。"));
+      }
+    }
+    list.scrollTop = scroll;
+    const themeCount = (navigation.themes || []).length;
+    byId("chapterCount").textContent = !activeSearch && !volumeMode
+      ? (themeCount ? themeCount + " 个主题 · 一篇可以出现在多个主题" : "")
+      : (visible.length ? (activeSearch ? "找到 " : "共 ") + visible.length + " 篇" : "");
+  }
+
+  async function loadNavigation() {
+    try { navigation = await request("GET", "/navigation"); }
+    catch (_) { navigationFailed = true; }
+    drawSidebar();
+  }
+
+  function changeDirectory(mode) {
+    directoryMode = mode;
+    if (byId("chapterSearch").value || activeSearch) {
+      byId("chapterSearch").value = "";
+      clearTimeout(searchTimer);
+      refreshChapters().catch(error => toast(error.message));
+    } else drawSidebar();
   }
 
   async function refreshChapters(preferId) {
+    const ticket = ++directoryRequest;
     const search = byId("chapterSearch").value.trim();
     const archived = byId("showArchived").checked;
-    const query = "?include_archived=" + archived + "&q=" + encodeURIComponent(search);
+    const query = "?include_archived=true&q=" + encodeURIComponent(search);
     let offset = 0;
     const all = [];
     let total = 0;
     do {
       const response = await request("GET", "/chapters" + query + "&limit=300&offset=" + offset);
+      if (ticket !== directoryRequest || search !== byId("chapterSearch").value.trim()) return;
       all.push(...response.items);
       total = response.total;
+      if (!response.items.length) break;
       offset = all.length;
     } while (offset < total && offset < 3000);
     chapters = all;
+    activeSearch = search;
+    showArchived = archived;
     if (offset < total) toast("目录较长，当前展示前 3000 篇");
     drawSidebar();
-    const id = preferId || (current && current.id) ||
-      new URLSearchParams(location.search).get("chapter") || (chapters[0] && chapters[0].id);
-    const present = chapters.some(c => c.id === id);
-    if (present) await openChapter(id);
-    else if (chapters[0]) await openChapter(chapters[0].id);
+    if (preferId) {
+      await openChapter(preferId);
+      return;
+    }
+    if (current || search) return;
+    const deepLink = new URLSearchParams(location.search).get("chapter");
+    if (deepLink && await openChapter(deepLink)) return;
+    const groups = window.RiverDirectory.buildDirectory(chapters, navigation, "volume", archived);
+    const first = groups[0]?.items[0]?.chapter;
+    if (first) await openChapter(first.id);
     else showEmpty();
   }
 
@@ -156,9 +220,10 @@
     current = chapter;
     byId("readerEmpty").hidden = true;
     byId("readerArticle").hidden = false;
-    const index = chapters.findIndex(item => item.id === chapter.id);
+    const sourceKey = String(chapter.source_key || "").trim().toUpperCase();
+    const volume = (navigation.volumes || []).find(group => group.keys.includes(sourceKey));
     byId("readerKicker").textContent =
-      (index >= 0 ? "第 " + String(index + 1).padStart(2, "0") + " 篇" : "《河》") +
+      (volume ? volume.title : "《河》") +
       (chapter.period_label ? " · " + chapter.period_label : "");
     byId("readerTitle").textContent = chapter.title;
     byId("readerSubtitle").textContent = chapter.subtitle || " ";
@@ -203,20 +268,25 @@
     drawSidebar();
   }
 
-  async function openChapter(id) {
+  async function openChapter(id, fromDirectory = false) {
     const ticket = ++chapterRequest;
     try {
       const item = await request("GET", "/chapters/" + encodeURIComponent(id));
-      if (ticket !== chapterRequest) return;
+      if (ticket !== chapterRequest) return false;
       drawChapter(item);
       byId("riverReader").scrollTop = 0;
+      if (fromDirectory && window.matchMedia("(max-width:740px)").matches) {
+        byId("riverReader").scrollIntoView({block: "start"});
+      }
       if (location.pathname === "/river") {
         const url = new URL(location.href);
         url.searchParams.set("chapter", item.id);
         history.replaceState(null, "", url.pathname + url.search);
       }
+      return true;
     } catch (error) {
       if (ticket === chapterRequest) toast(error.message);
+      return false;
     }
   }
 
@@ -528,6 +598,8 @@
     }
   }
 
+  byId("volumeMode").addEventListener("click", () => changeDirectory("volume"));
+  byId("echoMode").addEventListener("click", () => changeDirectory("echo"));
   byId("chapterSearch").addEventListener("input", () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => refreshChapters().catch(e => toast(e.message)), 220);
@@ -586,7 +658,8 @@
       if (!msg || !msg.type) return;
       if (msg.type === "river_changed") {
         if (!editorDirty || byId("editorOverlay").hidden) {
-          refreshChapters(msg.data && msg.data.id ? msg.data.id : undefined).catch(() => {});
+          const changedId = msg.data?.id;
+          refreshChapters(current && changedId === current.id ? changedId : undefined).catch(() => {});
         }
       } else if (msg.type === "river_digest_changed") {
         if (!byId("digestOverlay").hidden) loadDigestStatus(true).catch(() => {});
@@ -604,5 +677,5 @@
       }
     });
   }
-  refreshChapters().catch(error => toast("读取《河》失败：" + error.message));
+  loadNavigation().then(() => refreshChapters()).catch(error => toast("读取《河》失败：" + error.message));
 })();

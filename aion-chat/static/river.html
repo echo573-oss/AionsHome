@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#f7f4ec">
 <title>河 · 仍在写的书</title>
 <link rel="stylesheet" href="/static/common.css">
-<link rel="stylesheet" href="/static/river.css?v=20261113">
+<link rel="stylesheet" href="/static/river.css?v=20261120-nav">
 <link rel="manifest" href="/manifest.json">
 </head>
 <body data-theme="light">
@@ -29,9 +29,13 @@
       <div class="river-sidebar-kicker">CONTENTS</div>
       <h1>河</h1>
       <p class="river-sidebar-desc">有关我们，以及那些后来才明白的事。</p>
+      <div class="river-directory-modes" role="group" aria-label="目录浏览方式">
+        <button type="button" id="volumeMode" aria-pressed="true">分卷目录</button>
+        <button type="button" id="echoMode" aria-pressed="false">回声索引</button>
+      </div>
       <label class="river-search-label">
         <span class="sr-only">搜索章节</span>
-        <input type="search" id="chapterSearch" placeholder="寻找一段故事…" autocomplete="off">
+        <input type="search" id="chapterSearch" maxlength="200" placeholder="搜索全书标题或正文…" autocomplete="off">
       </label>
       <label class="river-archive-toggle"><input type="checkbox" id="showArchived"> 显示归档章节</label>
       <nav id="chapterList" class="river-chapter-list" aria-label="选择章节"></nav>
@@ -169,6 +173,7 @@
 <input type="file" id="manuscriptFile" accept=".md,.markdown,text/markdown,text/plain" hidden>
 <div id="riverToast" class="river-toast" role="status" aria-live="polite"></div>
 <script src="/static/common.js?v=retained-pages-20260924"></script>
-<script src="/static/river.js?v=20261113"></script>
+<script src="/static/river-directory.js?v=20261120"></script>
+<script src="/static/river.js?v=20261120-nav"></script>
 </body>
 </html>

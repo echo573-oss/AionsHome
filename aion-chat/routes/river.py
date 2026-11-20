@@ -15,7 +15,9 @@ import aiosqlite
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from config import DATA_DIR
 from database import get_db
+from river_navigation import load_navigation
 
 router = APIRouter(prefix="/api/river", tags=["river"])
 _schema_lock = asyncio.Lock()
@@ -308,6 +310,15 @@ async def _notify(change, chapter_id):
         pass
 
 
+@router.get("/navigation")
+async def get_navigation():
+    """返回本地整理的卷目和主题，不开放读取任意手稿路径。"""
+    try:
+        return await asyncio.to_thread(load_navigation, DATA_DIR / "river_navigation.json")
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, "暂时无法读取《河》的卷目和回声索引") from exc
+
+
 @router.get("/chapters")
 async def list_chapters(
     q: str = Query(default="", max_length=200),
@@ -334,7 +345,7 @@ async def list_chapters(
             "SELECT id,source_key,title,subtitle,period_label,status,sort_order,"
             "created_at,updated_at,version,SUBSTR(content,1,180) AS excerpt "
             "FROM river_chapters" + condition +
-            " ORDER BY sort_order ASC, created_at ASC LIMIT ? OFFSET ?",
+            " ORDER BY sort_order ASC, created_at ASC, id ASC LIMIT ? OFFSET ?",
             (*args, limit, offset),
         )).fetchall()
     return {"items": [dict(row) for row in rows], "total": total}
