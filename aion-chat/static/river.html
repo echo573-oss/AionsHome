@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#f7f4ec">
 <title>河 · 仍在写的书</title>
 <link rel="stylesheet" href="/static/common.css">
-<link rel="stylesheet" href="/static/river.css?v=20261120-nav">
+<link rel="stylesheet" href="/static/river.css?v=20261120-margins">
 <link rel="manifest" href="/manifest.json">
 </head>
 <body data-theme="light">
@@ -63,11 +63,19 @@
         <h2 id="readerTitle" class="river-article-title"></h2>
         <div id="readerSubtitle" class="river-subtitle"></div>
         <div class="river-ornament" aria-hidden="true"></div>
-        <div id="readerBody" class="river-body"></div>
-        <section id="readerReflection" class="river-reflection" hidden>
-          <h3>后来 · 我现在怎样理解</h3>
-          <div id="reflectionText"></div>
-        </section>
+        <div class="river-reading-spread">
+          <div class="river-reading-text">
+            <div id="readerBody" class="river-body"></div>
+            <section id="readerReflection" class="river-reflection" hidden>
+              <h3>后来 · 我现在怎样理解</h3>
+              <div id="reflectionText"></div>
+            </section>
+          </div>
+          <aside id="readerMargins" class="river-margins" aria-labelledby="riverMarginsHeading" hidden>
+            <h3 id="riverMarginsHeading">页边札记</h3>
+            <div id="riverMarginItems"></div>
+          </aside>
+        </div>
         <div class="river-reader-actions">
           <button type="button" id="editButton" class="river-outline-button">编辑这一篇</button>
           <button type="button" id="historyButton" class="river-text-button">修改历史</button>
@@ -174,6 +182,6 @@
 <div id="riverToast" class="river-toast" role="status" aria-live="polite"></div>
 <script src="/static/common.js?v=retained-pages-20260924"></script>
 <script src="/static/river-directory.js?v=20261120"></script>
-<script src="/static/river.js?v=20261120-nav"></script>
+<script src="/static/river.js?v=20261120-margins"></script>
 </body>
 </html>

@@ -93,6 +93,21 @@ async def ensure_river_tables(db):
         CREATE INDEX IF NOT EXISTS idx_river_chapters_order
         ON river_chapters(sort_order, created_at)
     """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS river_margin_notes (
+            id INTEGER PRIMARY KEY,
+            chapter_id TEXT NOT NULL,
+            chapter_version INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            FOREIGN KEY (chapter_id) REFERENCES river_chapters(id) ON DELETE CASCADE
+        )
+    """)
+    await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_river_margin_notes_chapter
+        ON river_margin_notes(chapter_id, id DESC)
+    """)
 
 
 async def _ensure_schema():
@@ -310,6 +325,25 @@ async def _notify(change, chapter_id):
         pass
 
 
+async def add_autonomy_margin_note(actor: str, chapter_id: str, version: int, body: str) -> bool:
+    """只由闲时阅读调用；保留读到的版本，不覆盖章节内容。"""
+    body = body.strip()[:600]
+    if actor != "aion" or not body:
+        return False
+    await _ensure_schema()
+    async with get_db() as db:
+        cursor = await db.execute(
+            "INSERT INTO river_margin_notes(chapter_id,chapter_version,actor,body,created_at) "
+            "SELECT id,?,?,?,? FROM river_chapters WHERE id=? AND status <> 'archived'",
+            (version, actor, body, time.time(), chapter_id),
+        )
+        saved = cursor.rowcount == 1
+        await db.commit()
+    if saved:
+        await _notify("margin_note_added", chapter_id)
+    return saved
+
+
 @router.get("/navigation")
 async def get_navigation():
     """返回本地整理的卷目和主题，不开放读取任意手稿路径。"""
@@ -405,6 +439,10 @@ async def get_chapter(chapter_id: str):
         item = await _find(db, chapter_id)
         item["linked_memories"] = await _linked_memories(db, item["memory_ids"])
         item["source_links"] = await _resolve_source_links(db, item["source_refs"])
+        item["margin_notes"] = [dict(row) for row in await (await db.execute(
+            "SELECT id,chapter_version,actor,body,created_at FROM river_margin_notes "
+            "WHERE chapter_id=? ORDER BY id DESC", (chapter_id,),
+        )).fetchall()]
     return item
 
 

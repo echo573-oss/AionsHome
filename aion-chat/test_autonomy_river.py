@@ -109,6 +109,7 @@ class AutonomyRiverBrowseTests(unittest.IsolatedAsyncioTestCase):
             captured_prompts.append(instruction)
             return {
                 "reflection": "再读一遍还是觉得那天很安静。",
+                "margin_note": "今天再读，最想记住的是灯还亮着。",
                 "recent_thought": "以后想问问她，现在还记不记得那个雨夜。",
             }
 
@@ -130,10 +131,12 @@ class AutonomyRiverBrowseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("river_browse", payload["action"])
         self.assertEqual("river_1", payload["result"]["read_river_id"])
         self.assertEqual("雨夜与灯", payload["result"]["read_river_title"])
+        self.assertTrue(payload["result"]["margin_note_saved"])
         self.assertIn("雨夜与灯", captured_prompts[0])
         self.assertIn("旧窗口的延续", captured_prompts[0])
         self.assertIn("那天夜里窗外在下雨，我们把名字留了下来。", captured_prompts[0])
         self.assertIn("那其实是一次确认", captured_prompts[0])
+        self.assertIn('"margin_note":""', captured_prompts[0])
         save_thought.assert_awaited_once_with(
             "aion",
             "以后想问问她，现在还记不记得那个雨夜。",
@@ -151,6 +154,31 @@ class AutonomyRiverBrowseTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT content, reflection, version FROM river_chapters WHERE id='river_1'"
             )).fetchone()
         self.assertEqual(("那天夜里窗外在下雨，我们把名字留了下来。", "现在回头看，那其实是一次确认。", 1), row)
+        chapter = await river.get_chapter("river_1")
+        note, = chapter["margin_notes"]
+        self.assertEqual(("aion", 1, "今天再读，最想记住的是灯还亮着。"),
+                         (note["actor"], note["chapter_version"], note["body"]))
+
+    async def test_only_explicit_margin_note_saved_and_kept_with_its_chapter(self):
+        first = await river.create_chapter(river.ChapterWrite(title="第一篇", content="正文"))
+        second = await river.create_chapter(river.ChapterWrite(title="第二篇", content="正文", status="archived"))
+        with patch.object(autonomy, "_ask_actor_json", new=AsyncMock(return_value={
+            "reflection": "只留在家庭动态的感受",
+            "margin_note": " ",
+        })), patch.object(autonomy, "append_idle_event", new=AsyncMock()):
+            result = await autonomy._run_river_browse("aion")
+        self.assertFalse(result["margin_note_saved"])
+        self.assertEqual([], (await river.get_chapter(first["id"]))["margin_notes"])
+        self.assertFalse(await river.add_autonomy_margin_note("connor", first["id"], 1, "不接受"))
+        self.assertFalse(await river.add_autonomy_margin_note("aion", second["id"], 1, "不接受"))
+        updated = await river.update_chapter(first["id"], river.ChapterWrite(
+            title="第一篇修订", content="新正文", expected_version=1,
+        ))
+        self.assertEqual(2, updated["version"])
+        self.assertTrue(await river.add_autonomy_margin_note("aion", first["id"], 1, "旧版的札记"))
+        self.assertTrue(await river.add_autonomy_margin_note("aion", first["id"], 2, "新版的札记"))
+        self.assertEqual([2, 1], [n["chapter_version"] for n in (await river.get_chapter(first["id"]))["margin_notes"]])
+        self.assertEqual([], (await river.get_chapter(second["id"]))["margin_notes"])
 
 
 if __name__ == "__main__":

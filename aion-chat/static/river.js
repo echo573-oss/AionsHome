@@ -16,6 +16,7 @@
   let editVersion = null;
   let editorDirty = false;
   let chapterRequest = 0;
+  let notesRequest = 0;
   let toastTimer = 0;
   let searchTimer = 0;
   let finderTimer = 0;
@@ -107,8 +108,7 @@
       for (const group of groups) {
         const details = element("details", "river-directory-group");
         const isCurrent = current && group.items.some(item => item.chapter?.id === current.id);
-        details.open = groupState.has(group.id) ? groupState.get(group.id) :
-          Boolean(isCurrent && volumeMode && !window.matchMedia("(max-width:740px)").matches);
+        details.open = groupState.get(group.id) === true;
         const summary = element("summary");
         summary.append(element("span", "", group.title), element("small", "", String(group.items.length)));
         if (isCurrent) summary.classList.add("contains-current");
@@ -216,6 +216,31 @@
     });
   }
 
+  function drawMarginNotes(items, chapterVersion) {
+    const host = byId("riverMarginItems");
+    host.replaceChildren();
+    byId("readerMargins").hidden = !items.length;
+    byId("readerArticle").classList.toggle("has-margins", Boolean(items.length));
+    for (const note of items) {
+      const entry = element("div", "river-margin-note");
+      const meta = ["岚 · 重读", dateTimeText(note.created_at)];
+      if (note.chapter_version !== chapterVersion) meta.push("读的是第 " + note.chapter_version + " 版");
+      entry.append(element("small", "river-margin-meta", meta.filter(Boolean).join(" · ")));
+      entry.append(element("p", "river-margin-text", note.body));
+      host.append(entry);
+    }
+  }
+
+  async function refreshCurrentMarginNotes() {
+    const reading = current;
+    if (!reading) return;
+    const ticket = ++notesRequest;
+    const chapter = await request("GET", "/chapters/" + encodeURIComponent(reading.id));
+    if (current === reading && ticket === notesRequest) {
+      drawMarginNotes(chapter.margin_notes || [], reading.version);
+    }
+  }
+
   function drawChapter(chapter) {
     current = chapter;
     byId("readerEmpty").hidden = true;
@@ -231,6 +256,7 @@
     const hasReflection = Boolean(chapter.reflection.trim());
     byId("readerReflection").hidden = !hasReflection;
     byId("reflectionText").textContent = chapter.reflection;
+    drawMarginNotes(chapter.margin_notes || [], chapter.version);
     byId("archiveButton").textContent = chapter.status === "archived" ? "取消归档" : "归档";
     const isDigest = String(chapter.source_key || "").startsWith("DIGEST-RIVER-");
     byId("readerFooter").textContent = "版本 " + chapter.version +
@@ -361,19 +387,21 @@
 
   async function setArchive() {
     if (!current) return;
+    const chapterId = current.id;
     const next = current.status === "archived" ? "draft" : "archived";
     if (next === "archived" && !confirm("将这一篇归档？正文与历史版本都会保留。")) return;
     const values = {...current, status: next, expected_version: current.version};
     delete values.id;
     delete values.linked_memories;
     delete values.source_links;
+    delete values.margin_notes;
     delete values.created_at;
     delete values.updated_at;
     delete values.version;
     delete values.sort_order;
     try {
-      await request("PUT", "/chapters/" + encodeURIComponent(current.id), values);
-      await refreshChapters();
+      await request("PUT", "/chapters/" + encodeURIComponent(chapterId), values);
+      await refreshChapters(current?.id === chapterId ? chapterId : undefined);
       toast(next === "archived" ? "已经归档。可以勾选「显示归档章节」找回。" : "已恢复为草稿。");
     } catch (error) { toast(error.message); }
   }
@@ -657,6 +685,10 @@
     connectRetainedPageWS(msg => {
       if (!msg || !msg.type) return;
       if (msg.type === "river_changed") {
+        if (msg.data?.action === "margin_note_added") {
+          if (current?.id === msg.data.id) refreshCurrentMarginNotes().catch(() => {});
+          return;
+        }
         if (!editorDirty || byId("editorOverlay").hidden) {
           const changedId = msg.data?.id;
           refreshChapters(current && changedId === current.id ? changedId : undefined).catch(() => {});
@@ -673,6 +705,7 @@
     }, {
       reconcile: () => {
         if (!editorDirty || byId("editorOverlay").hidden) refreshChapters().catch(() => {});
+        refreshCurrentMarginNotes().catch(() => {});
         if (!byId("digestOverlay").hidden) loadDigestStatus(true).catch(() => {});
       }
     });

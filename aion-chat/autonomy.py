@@ -1825,7 +1825,7 @@ async def _run_river_browse(actor: str) -> dict:
         )
         if await table_cur.fetchone():
             cur = await db.execute(
-                "SELECT id,source_key,title,subtitle,period_label,content,reflection,status,created_at,updated_at "
+                "SELECT id,source_key,title,subtitle,period_label,content,reflection,status,version "
                 "FROM river_chapters WHERE status <> 'archived' ORDER BY RANDOM() LIMIT 1"
             )
             row = await cur.fetchone()
@@ -1860,13 +1860,20 @@ async def _run_river_browse(actor: str) -> dict:
         + "\n请安静地读一读这一章。这是有关你们的书，你可以只是重温当时的光景，也可以对过去生出一点新的理解。"
         "不必把读后感发给用户，更不必为了完成动作强行产生感想。"
         "reflection 是这次阅读后你自己的简短感受（可以为空，会留在家庭动态里）。"
+        "margin_note 是你明确想和知一起留在这一篇旁边的页边札记，最多 600 字。"
+        "它会出现在这篇正文旁边，不会改写正文或「后来怎样理解」；只想读一读时请留空。"
         "recent_thought 只有当你真有一条以后还想继续琢磨、或想在主聊天里自然提起的念头时才写，"
         "否则留空。不要改动《河》原文，也不要编造章节里没有的经历。只返回 JSON："
-        '{"reflection":"","recent_thought":""}'
+        '{"reflection":"","margin_note":"","recent_thought":""}'
     )
     decision = await _ask_actor_json(actor, prompt, limit=18)
     reflection = str(decision.get("reflection") or "").strip()[:500]
     thought = str(decision.get("recent_thought") or "").strip()[:380]
+    note = decision.get("margin_note")
+    note_saved = False
+    if isinstance(note, str) and note.strip():
+        from routes.river import add_autonomy_margin_note
+        note_saved = await add_autonomy_margin_note(actor, entry["id"], entry["version"], note)
     detail_bits = [bit for bit in (period_label, reflection) if bit]
     event = await append_idle_event(
         actor,
@@ -1880,6 +1887,7 @@ async def _run_river_browse(actor: str) -> dict:
         "event": event,
         "read_river_id": entry["id"],
         "read_river_title": title,
+        "margin_note_saved": note_saved,
         "period_label": period_label,
         "reflection": reflection,
         "recent_thought": thought,

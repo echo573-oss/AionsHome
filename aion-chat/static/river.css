@@ -92,6 +92,17 @@ body[data-theme="dark"] .river-landscape { background:linear-gradient(180deg,#25
 .river-reflection { margin-top:35px; background:var(--rv-accent-soft); border-left:2px solid var(--rv-accent); padding:21px 23px 17px; border-radius:0 7px 7px 0; }
 .river-reflection h3 { font:600 11px system-ui,sans-serif; letter-spacing:.12em; color:var(--rv-accent); margin:0 0 12px; }
 .river-reflection div { font:14px/2.1 "Songti SC",serif; white-space:pre-wrap; overflow-wrap:anywhere; }
+.river-reading-text { min-width:0; }
+.river-margins { margin-top:27px; padding:15px 17px; border:1px solid var(--rv-line); border-radius:8px; background:var(--rv-sidebar); min-width:0; }
+.river-margins h3 { margin:0 0 10px; color:var(--rv-accent); font:600 12px system-ui,sans-serif; letter-spacing:.1em; }
+.river-margin-note + .river-margin-note { margin-top:13px; padding-top:13px; border-top:1px solid var(--rv-line); }
+.river-margin-meta { color:var(--rv-muted); font:11px/1.55 system-ui,sans-serif; }
+.river-margin-text { margin:5px 0 0; color:var(--rv-ink); font:13px/1.8 "Songti SC","Noto Serif CJK SC",serif; white-space:pre-wrap; overflow-wrap:anywhere; }
+@media(min-width:1160px){
+  .river-article.has-margins { max-width:1090px; padding-inline:clamp(30px,4vw,65px); }
+  .river-article.has-margins .river-reading-spread { display:grid; grid-template-columns:minmax(0,1fr) minmax(188px,245px); gap:28px; align-items:start; }
+  .river-margins { margin-top:0; }
+}
 .river-reader-actions { display:flex; justify-content:flex-start; gap:10px; flex-wrap:wrap; margin-top:40px; padding:22px 0; border-top:1px solid var(--rv-line); }
 .river-sources { border-top:1px solid var(--rv-line); padding:18px 0; color:var(--rv-muted); font:12px system-ui,sans-serif; }
 .river-sources summary { cursor:pointer; color:var(--rv-accent); font-weight:600; }
