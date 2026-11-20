@@ -145,6 +145,11 @@ public class WebViewActivity extends AppCompatActivity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (OfflineVoiceLibrary.SHORTCUT_ACTION.equals(getIntent().getAction())) {
+            openOfflineVoice();
+            finish();
+            return;
+        }
 
         SharedPreferences launchPrefs =
                 getSharedPreferences("aion_prefs", MODE_PRIVATE);
@@ -353,6 +358,7 @@ public class WebViewActivity extends AppCompatActivity
             @JavascriptInterface
             public void clear() {
                 mediaCacheStore.clear();
+                OfflineVoiceLibrary.shared(WebViewActivity.this).clear();
             }
         }, "AppMediaCache");
 
@@ -412,7 +418,9 @@ public class WebViewActivity extends AppCompatActivity
                 // 错误页按钮：重试 / 切换地址
                 if ("aion".equals(scheme)) {
                     String host = request.getUrl().getHost();
-                    if ("retry".equals(host)) {
+                    if ("offline-voice".equals(host) && request.isForMainFrame()) {
+                        openOfflineVoice();
+                    } else if ("retry".equals(host)) {
                         retryCount = 0;
                         pageLoaded = false;
                         webView.loadUrl(targetUrl);
@@ -668,6 +676,8 @@ public class WebViewActivity extends AppCompatActivity
      * 加载失败时显示错误页：自动重试 + 手动按钮
      */
     private void showErrorPage(WebView view, String errorMsg) {
+        String offlineButton = "<button onclick='window.location.href=\"aion://offline-voice\"'"
+                + " style='padding:10px 28px;margin:12px 0;border-radius:10px'>最近听过 · 离线语音</button>";
         if (retryCount < MAX_RETRY) {
             retryCount++;
             int delay = Math.min(retryCount * 2000, 8000); // 2s, 4s, 6s, 8s, 8s
@@ -678,6 +688,7 @@ public class WebViewActivity extends AppCompatActivity
                     + "<div style='font-size:16px;margin-bottom:8px'>正在连接服务器...</div>"
                     + "<div style='font-size:13px;color:#888;margin-bottom:4px'>第 " + retryCount + " 次重试（最多 " + MAX_RETRY + " 次）</div>"
                     + "<div style='font-size:12px;color:#666'>" + errorMsg + "</div>"
+                    + offlineButton
                     + "</body></html>";
             view.loadDataWithBaseURL(null, retryHtml, "text/html", "utf-8", null);
             mainHandler.postDelayed(() -> {
@@ -697,6 +708,7 @@ public class WebViewActivity extends AppCompatActivity
                     + "border:none;border-radius:10px;background:#e07c5c;color:white;cursor:pointer;margin-bottom:10px'>🔄 重新连接</button>"
                     + "<button onclick='window.location.href=\"aion://switch\"' style='padding:10px 28px;font-size:14px;"
                     + "border:1px solid #555;border-radius:10px;background:transparent;color:#aaa;cursor:pointer'>切换地址</button>"
+                    + offlineButton
                     + "</body></html>";
             view.loadDataWithBaseURL(null, failHtml, "text/html", "utf-8", null);
         }
@@ -914,6 +926,10 @@ public class WebViewActivity extends AppCompatActivity
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (OfflineVoiceLibrary.SHORTCUT_ACTION.equals(intent.getAction())) {
+            openOfflineVoice();
+            return;
+        }
         if (!intent.hasExtra(AttentionCall.EXTRA_MESSAGE)) return;
         setIntent(intent);
         String callUrl = intent.getStringExtra("url");
@@ -928,6 +944,10 @@ public class WebViewActivity extends AppCompatActivity
             attentionCallDialog = null;
         }
         if (activityResumed) showAttentionCall();
+    }
+
+    private void openOfflineVoice() {
+        startActivity(new Intent(this, OfflineVoiceActivity.class));
     }
 
     private void showAttentionCall() {

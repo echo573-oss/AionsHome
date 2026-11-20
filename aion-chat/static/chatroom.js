@@ -400,7 +400,12 @@ const _ttsEngine = (function() {
 	        };
 	        eng.audio.beginSpeech?.();
 	        eng.audio.src = url;
-	        eng.audio.onended = advance;
+	        eng.audio.onended = () => {
+	          if (myId !== _cbId) return;
+	          (q.offlinePlayed ||= new Set()).add(seq);
+	          window.AionTtsReplayPlaylist?.rememberFinished?.(msgId, q);
+	          advance();
+	        };
 	        eng.audio.onerror = advance;
 	        eng.audio.onplaying = () => {
 	          clearResumeTimer();
@@ -436,6 +441,8 @@ const _ttsEngine = (function() {
       if (!q) return;
       window.AionTtsReplayPlaylist?.remember(msgId, Object.keys(q.chunks).map(Number).sort((a, b) => a - b)
         .map(seq => typeof q.chunks[seq] === 'object' ? q.chunks[seq].url : q.chunks[seq]));
+      q.offlineDone = true;
+      window.AionTtsReplayPlaylist?.rememberFinished?.(msgId, q);
       q.finished = true;
       while (eng.playOrder.length > 0) {
         const id = eng.playOrder[0];
@@ -847,6 +854,7 @@ let crReplayChunks = [];
 let crReplayIdx = 0;
 let crReplayToken = 0;
 let crReplayDiscoverPromise = null;
+let crReplayAudit = null;
 
 async function crReplayTTS(msgId, triggerBtn = null) {
   const btn = triggerBtn || document.querySelector(`[data-msg-id="${msgId}"] .tts-replay-btn`);
@@ -870,8 +878,21 @@ async function crReplayTTS(msgId, triggerBtn = null) {
   });
 
   const token = ++crReplayToken;
+  crReplayDiscoverPromise = null;
+  crReplayAudit = { msgId, complete: false, local: false, heard: new Set() };
+  const local = window.AionTtsReplayPlaylist?.offline?.(msgId);
+  if (local?.length && typeof crReplayAudio.playLocal === 'function') {
+    crReplayAudit.complete = crReplayAudit.local = true;
+    crReplayAudio.beginSpeech?.();
+    crReplayChunks = local;
+    crReplayIdx = 0;
+    if (btn) btn.classList.add('playing');
+    crAmbientPauseForTts();
+    _crPlayReplayChunk(btn, token);
+    return;
+  }
   // 点按瞬间解锁音频，避免 await 合成后丢失浏览器播放许可。
-  try {
+  if (!crReplayAudio.isNativeAudio) try {
     crReplayAudio.muted = true;
     crReplayAudio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
     await crReplayAudio.play().catch(() => {});
@@ -881,6 +902,7 @@ async function crReplayTTS(msgId, triggerBtn = null) {
     crReplayAudio.load();
   } catch (e) {}
 
+  if (token !== crReplayToken) return;
   let hasCache = false;
   try {
     const head = await fetch(`/api/tts/audio/${msgId}_s0`, { method: 'HEAD' });
@@ -930,11 +952,12 @@ async function crReplayTTS(msgId, triggerBtn = null) {
 
   crReplayDiscoverPromise = crDiscoverReplayChunks(msgId).then(chunks => {
     if (token === crReplayToken && chunks.length) {
+      crReplayAudit.complete = true;
       crReplayChunks = chunks;
       crReplayAudio.prefetch?.(chunks.slice(crReplayIdx, crReplayIdx + 3));
     }
     return chunks;
-  });
+  }).catch(() => []);
 }
 
 async function crDiscoverReplayChunks(msgId) {
@@ -946,13 +969,20 @@ async function crDiscoverLegacyReplayChunks(msgId) {
   const chunks = [];
   for (let i = 0; i < 120; i++) {
     const resp = await fetch(`/api/tts/audio/${msgId}_s${i}`, { method: 'HEAD' });
-    if (!resp.ok) break;
+    if (resp.status === 404) return chunks;
+    if (!resp.ok) throw new Error('语音分段加载失败');
     chunks.push(`/api/tts/audio/${msgId}_s${i}`);
   }
   return chunks;
 }
 
 function crFinishReplay(btn) {
+  crReplayAudio.endSpeech?.();
+  const audit = crReplayAudit;
+  if (audit?.complete && crReplayChunks.every(url => audit.heard.has(url))) {
+    window.AionTtsReplayPlaylist?.rememberHeard?.(audit.msgId, crReplayChunks);
+  }
+  crReplayAudit = null;
   if (btn) btn.classList.remove('playing');
   crReplayDiscoverPromise = null;
   crAmbientResumeAfterTts();
@@ -974,14 +1004,30 @@ function _crPlayReplayChunk(btn, token = crReplayToken) {
     crFinishReplay(btn);
     return;
   }
-  crReplayAudio.src = crReplayChunks[crReplayIdx];
-  crReplayAudio.prefetch?.(crReplayChunks.slice(crReplayIdx, crReplayIdx + 3));
-  crReplayAudio.onended = () => { crReplayIdx++; _crPlayReplayChunk(btn, token); };
-  crReplayAudio.onerror = () => { crReplayIdx++; _crPlayReplayChunk(btn, token); };
-  crReplayAudio.play().catch((err) => {
+  const url = crReplayChunks[crReplayIdx];
+  const localOnly = crReplayAudit?.local;
+  crReplayAudio.src = url;
+  if (!localOnly) crReplayAudio.prefetch?.(crReplayChunks.slice(crReplayIdx, crReplayIdx + 3));
+  crReplayAudio.onended = () => {
+    if (token !== crReplayToken) return;
+    crReplayAudit?.heard.add(url);
+    crReplayIdx++;
+    _crPlayReplayChunk(btn, token);
+  };
+  crReplayAudio.onerror = () => {
+    if (token !== crReplayToken) return;
+    if (localOnly) {
+      crFinishReplay(btn);
+      if (typeof toast === 'function') toast('这条本地语音已被清理或无法播放');
+      return;
+    }
+    crReplayIdx++;
+    _crPlayReplayChunk(btn, token);
+  };
+  (localOnly ? crReplayAudio.playLocal() : crReplayAudio.play()).catch((err) => {
+    if (token !== crReplayToken) return;
     crReportAudioPlayFailure('replay chunk', err, crReplayAudio);
-    if (btn) btn.classList.remove('playing');
-    crAmbientResumeAfterTts(500);
+    crFinishReplay(btn);
   });
 }
 
@@ -7644,10 +7690,19 @@ function crPlayVoice(el, url) {
     b.classList.remove('playing'); b.querySelector('.vb-play').textContent = '▶';
   });
   if (_crVoiceAudio) { _crVoiceAudio.pause(); _crVoiceAudio = null; }
-  _crVoiceAudio = new Audio(url);
-  el.classList.add('playing'); el.querySelector('.vb-play').textContent = '⏸';
-  _crVoiceAudio.play().catch(()=>{});
-  _crVoiceAudio.onended = () => { el.classList.remove('playing'); el.querySelector('.vb-play').textContent = '▶'; _crVoiceAudio = null; };
+  const audio = window.createAionVoiceMessageAudio?.(url) || new Audio(url);
+  _crVoiceAudio = audio;
+  el.classList.add('playing');
+  el.querySelector('.vb-play').textContent = '⏸';
+  const reset = () => {
+    if (_crVoiceAudio !== audio) return;
+    el.classList.remove('playing');
+    el.querySelector('.vb-play').textContent = '▶';
+    _crVoiceAudio = null;
+  };
+  audio.onended = reset;
+  audio.onerror = reset;
+  audio.play().catch(reset);
 }
 
 function crToggleVoiceMode() {

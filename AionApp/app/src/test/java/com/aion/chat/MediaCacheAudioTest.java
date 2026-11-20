@@ -44,6 +44,9 @@ public class MediaCacheAudioTest {
             release.countDown();
             assertTrue(loaded.await(4, TimeUnit.SECONDS));
             assertEquals(1, requests.get());
+            assertNotNull(cache.cachedAudio("/api/tts/audio/m_s0", true));
+            assertNull(cache.cachedAudio("/api/tts/audio/m_s1", true));
+            assertEquals("本机查询不能发网络请求", 1, requests.get());
             CountDownLatch replay = new CountDownLatch(1);
             cache.loadAudio(url, Collections.emptyMap(), false, file -> {
                 assertEquals(10, file.length()); replay.countDown();

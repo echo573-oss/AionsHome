@@ -19,7 +19,7 @@ final class BackgroundTtsPlayer {
     private final Context context;
     private final Handler handler;
     private final Runnable stateChanged;
-    private final BackgroundTtsQueue queue = new BackgroundTtsQueue();
+    private final BackgroundTtsQueue queue;
     private MediaPlayer player;
     private LoudnessEnhancer enhancer;
     private Runnable prepareTimeout;
@@ -30,6 +30,15 @@ final class BackgroundTtsPlayer {
         this.context = context;
         this.handler = handler;
         this.stateChanged = stateChanged;
+        queue = new BackgroundTtsQueue((id, urls) -> {
+            java.util.List<String> paths = new java.util.ArrayList<>();
+            for (String url : urls) {
+                java.net.URI uri = java.net.URI.create(url);
+                if (uri.getRawQuery() != null || uri.getRawFragment() != null) return;
+                paths.add(uri.getRawPath());
+            }
+            OfflineVoiceLibrary.shared(context).remember(id, paths);
+        });
     }
 
     boolean hasPending() { return queue.hasPending(); }
@@ -124,31 +133,31 @@ final class BackgroundTtsPlayer {
                     Log.i("AionBackgroundTts", "playing");
                 } catch (RuntimeException error) {
                     Log.w("AionBackgroundTts", "start failed", error);
-                    complete(prepared);
+                    complete(prepared, false);
                 }
             });
-            current.setOnCompletionListener(this::complete);
+            current.setOnCompletionListener(done -> complete(done, true));
             current.setOnErrorListener((failed, what, extra) -> {
                 Log.w("AionBackgroundTts", "playback failed " + what + "/" + extra);
-                complete(failed);
+                complete(failed, false);
                 return true;
             });
             prepareTimeout = () -> {
                 Log.w("AionBackgroundTts", "audio loading timed out");
-                complete(current);
+                complete(current, false);
             };
             handler.postDelayed(prepareTimeout, 30_000);
             current.prepareAsync();
         } catch (Exception error) {
             Log.w("AionBackgroundTts", "prepare failed", error);
-            complete(current);
+            complete(current, false);
         }
     }
 
-    private void complete(MediaPlayer expected) {
+    private void complete(MediaPlayer expected, boolean heard) {
         if (player != expected) return;
         release();
-        queue.advance();
+        queue.advance(heard);
         Log.i("AionBackgroundTts", "segment finished; pending=" + queue.hasPending());
         stateChanged.run();
         handler.post(this::playNext);

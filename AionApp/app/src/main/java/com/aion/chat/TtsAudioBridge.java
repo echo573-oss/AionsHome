@@ -11,6 +11,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -133,6 +134,36 @@ public final class TtsAudioBridge {
     }
 
     @JavascriptInterface
+    public String offlinePlaylist(String msgId) {
+        return new JSONArray(OfflineVoiceLibrary.shared(context).playlist(msgId)).toString();
+    }
+
+    @JavascriptInterface
+    public void rememberOfflineVoice(String msgId, String pathsJson) {
+        if (pathsJson == null || pathsJson.length() > 65536) return;
+        try {
+            OfflineVoiceLibrary.shared(context).remember(msgId,
+                    OfflineVoiceLibrary.parsePaths(new JSONArray(pathsJson)));
+        } catch (Exception ignored) {}
+    }
+
+    @JavascriptInterface
+    public boolean playLocal(String playerId, String path) {
+        if (!validPlayerId(playerId) || !OfflineVoiceLibrary.isLocalAudioPath(path)) return false;
+        webView.post(() -> {
+            releasePlayer(playerId);
+            MediaPlayer player = new MediaPlayer();
+            players.put(playerId, player);
+            TtsPlaybackCoordinator.shared.request(playbackOwner(playerId), () -> {
+                java.io.File file = MediaCacheStore.shared(context).cachedAudio(path, true);
+                if (file == null) finish(playerId, player, "error");
+                else prepareSource(playerId, player, null, true, java.util.Collections.emptyMap(), file);
+            });
+        });
+        return true;
+    }
+
+    @JavascriptInterface
     public boolean prepareAudio(String playerId, String playbackUrl) {
         if (!validPlayerId(playerId) || playbackUrl == null || playbackUrl.trim().isEmpty()) {
             return false;
@@ -226,7 +257,8 @@ public final class TtsAudioBridge {
 
     private void preparePlayer(String playerId, MediaPlayer player, String resolvedUrl, boolean autoPlay) {
         Map<String, String> headers = audioHeaders(resolvedUrl);
-        if (java.net.URI.create(resolvedUrl).getPath().startsWith("/api/tts/audio/")) {
+        String path = java.net.URI.create(resolvedUrl).getPath();
+        if (path.startsWith("/api/tts/audio/") || OfflineVoiceLibrary.isVoiceUpload(path)) {
             MediaCacheStore.shared(context).loadAudio(resolvedUrl, headers, false, file -> webView.post(() -> {
                 if (players.get(playerId) != player) return;
                 prepareSource(playerId, player, resolvedUrl, autoPlay, headers, file);
@@ -242,11 +274,16 @@ public final class TtsAudioBridge {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build());
 
-            if (cached != null && cached.isFile()) {
+            if (cached != null) {
                 try (java.io.FileInputStream input = new java.io.FileInputStream(cached)) {
                     player.setDataSource(input.getFD());
                 }
-            } else player.setDataSource(context, Uri.parse(resolvedUrl), headers);
+            } else if (resolvedUrl != null) {
+                player.setDataSource(context, Uri.parse(resolvedUrl), headers);
+            } else {
+                finish(playerId, player, "error");
+                return;
+            }
             player.setOnPreparedListener(prepared -> {
                 if (players.get(playerId) != prepared) {
                     prepared.release();

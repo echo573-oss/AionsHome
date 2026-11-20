@@ -1424,6 +1424,8 @@ async function playNextTTSChunk() {
 	      ttsAudio.src = url;
 	      _notifyVoiceCallPrivateTTSStart(msgId, q.nextPlay, chunk);
 	      ttsAudio.onended = () => {
+	        (q.offlinePlayed ||= new Set()).add(q.nextPlay);
+	        window.AionTtsReplayPlaylist?.rememberFinished?.(msgId, q);
 	        clearTTSResumeTimer();
 	        ttsPlaying = false;
 	        q.nextPlay++;
@@ -1478,6 +1480,8 @@ function finishTTSForMsg(msgId, createdAt, targetClientId) {
   if (!q) return;
   window.AionTtsReplayPlaylist?.remember(msgId, Object.keys(q.chunks).map(Number).sort((a, b) => a - b)
     .map(seq => typeof q.chunks[seq] === 'object' ? q.chunks[seq].url : q.chunks[seq]));
+  q.offlineDone = true;
+  window.AionTtsReplayPlaylist?.rememberFinished?.(msgId, q);
   q.finished = true;
   _cleanupFinishedTTS();
 }
@@ -1514,6 +1518,7 @@ let replayChunks = []; // 当前重听的分段URL列表
 let replayIdx = 0;
 let replayToken = 0;
 let replayDiscoverPromise = null;
+let replayAudit = null;
 async function replayTTS(msgId) {
   try {
     const btn = document.querySelector(`#m_${msgId} .tts-replay-btn`);
@@ -1540,7 +1545,19 @@ async function replayTTS(msgId) {
     });
 
     const token = ++replayToken;
-    try {
+    replayDiscoverPromise = null;
+    replayAudit = { msgId, complete: false, local: false, heard: new Set() };
+    const local = window.AionTtsReplayPlaylist?.offline?.(msgId);
+    if (local?.length && typeof replayAudio.playLocal === 'function') {
+      replayAudit.complete = replayAudit.local = true;
+      replayAudio.beginSpeech?.();
+      replayChunks = local;
+      replayIdx = 0;
+      if (btn) btn.classList.add('playing');
+      _playReplayChunk(btn, token);
+      return;
+    }
+    if (!replayAudio.isNativeAudio) try {
       replayAudio.muted = true;
       replayAudio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
       await replayAudio.play().catch(() => {});
@@ -1550,6 +1567,7 @@ async function replayTTS(msgId) {
       replayAudio.load();
     } catch (e) {}
 
+    if (token !== replayToken) return;
     let hasCache = false;
     try {
       const head = await fetch(`/api/tts/audio/${msgId}_s0`, { method: 'HEAD' });
@@ -1594,11 +1612,12 @@ async function replayTTS(msgId) {
 
     replayDiscoverPromise = discoverReplayChunks(msgId).then(chunks => {
       if (token === replayToken && chunks.length) {
+        replayAudit.complete = true;
         replayChunks = chunks;
         replayAudio.prefetch?.(chunks.slice(replayIdx, replayIdx + 3));
       }
       return chunks;
-    });
+    }).catch(() => []);
   } catch(e) {
     console.error('重听TTS失败:', e);
   }
@@ -1613,13 +1632,20 @@ async function discoverLegacyReplayChunks(msgId) {
   const chunks = [];
   for (let i = 0; i < 50; i++) {
     const resp = await fetch(`/api/tts/audio/${msgId}_s${i}`, { method: 'HEAD' });
-    if (!resp.ok) break;
+    if (resp.status === 404) return chunks;
+    if (!resp.ok) throw new Error('语音分段加载失败');
     chunks.push(`/api/tts/audio/${msgId}_s${i}`);
   }
   return chunks;
 }
 
 function finishReplay(btn) {
+  replayAudio.endSpeech?.();
+  const audit = replayAudit;
+  if (audit?.complete && replayChunks.every(url => audit.heard.has(url))) {
+    window.AionTtsReplayPlaylist?.rememberHeard?.(audit.msgId, replayChunks);
+  }
+  replayAudit = null;
   if (btn) btn.classList.remove('playing');
   replayDiscoverPromise = null;
 }
@@ -1640,11 +1666,28 @@ function _playReplayChunk(btn, token = replayToken) {
     finishReplay(btn);
     return;
   }
-  replayAudio.src = replayChunks[replayIdx];
-  replayAudio.prefetch?.(replayChunks.slice(replayIdx, replayIdx + 3));
-  replayAudio.onended = () => { replayIdx++; _playReplayChunk(btn, token); };
-  replayAudio.onerror = () => { replayIdx++; _playReplayChunk(btn, token); };
-  replayAudio.play().catch((err) => {
+  const url = replayChunks[replayIdx];
+  const localOnly = replayAudit?.local;
+  replayAudio.src = url;
+  if (!localOnly) replayAudio.prefetch?.(replayChunks.slice(replayIdx, replayIdx + 3));
+  replayAudio.onended = () => {
+    if (token !== replayToken) return;
+    replayAudit?.heard.add(url);
+    replayIdx++;
+    _playReplayChunk(btn, token);
+  };
+  replayAudio.onerror = () => {
+    if (token !== replayToken) return;
+    if (localOnly) {
+      finishReplay(btn);
+      if (typeof showToast === 'function') showToast('这条本地语音已被清理或无法播放');
+      return;
+    }
+    replayIdx++;
+    _playReplayChunk(btn, token);
+  };
+  (localOnly ? replayAudio.playLocal() : replayAudio.play()).catch((err) => {
+    if (token !== replayToken) return;
     console.warn('[chat TTS] replay chunk play failed', {
       name: err?.name || '',
       message: err?.message || '',
@@ -1654,7 +1697,7 @@ function _playReplayChunk(btn, token = replayToken) {
       readyState: replayAudio.readyState,
       src: replayAudio.currentSrc || replayAudio.src || '',
     });
-    if (btn) btn.classList.remove('playing');
+    finishReplay(btn);
   });
 }
 
@@ -5554,15 +5597,19 @@ function playVoiceMsg(el, url) {
     b.querySelector('.vb-play').textContent = '▶';
   });
   if (_voiceAudio) { _voiceAudio.pause(); _voiceAudio = null; }
-  _voiceAudio = new Audio(url);
+  const audio = window.createAionVoiceMessageAudio?.(url) || new Audio(url);
+  _voiceAudio = audio;
   el.classList.add('playing');
   el.querySelector('.vb-play').textContent = '⏸';
-  _voiceAudio.play().catch(() => {});
-  _voiceAudio.onended = () => {
+  const reset = () => {
+    if (_voiceAudio !== audio) return;
     el.classList.remove('playing');
     el.querySelector('.vb-play').textContent = '▶';
     _voiceAudio = null;
   };
+  audio.onended = reset;
+  audio.onerror = reset;
+  audio.play().catch(reset);
 }
 
 function playVideoClip(el, url) {

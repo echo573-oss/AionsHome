@@ -74,6 +74,17 @@ final class MediaCacheStore {
     }
 
     /** Native MediaPlayer bypasses WebView interception, so give it the same local files. */
+    File cachedAudio(String path, boolean touchFile) {
+        if (!isCacheablePath(path)) return null;
+        String key = sha256(path);
+        File data = new File(cacheDir, key + ".data");
+        File meta = new File(cacheDir, key + ".json");
+        String type = readContentType(meta);
+        if (!data.isFile() || data.length() == 0 || type == null || !type.startsWith("audio/")) return null;
+        if (touchFile) touch(data, meta);
+        return data;
+    }
+
     void loadAudio(String url, Map<String, String> headers, boolean prefetch,
                    java.util.function.Consumer<File> completion) {
         final String key;

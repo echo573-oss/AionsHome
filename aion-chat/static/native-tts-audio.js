@@ -30,8 +30,26 @@
         (root.AppSharedData || root.top?.AppSharedData)?.put?.(playlistKey, value);
       } catch (_) {}
     };
+    const offlineBridge = () => root.AionTtsAudio;
+    const rememberOffline = (msgId, urls) => {
+      try { offlineBridge()?.rememberOfflineVoice?.(msgId, JSON.stringify(urls)); } catch (_) {}
+    };
     root.AionTtsReplayPlaylist = {
       remember: rememberPlaylist,
+      offline(msgId) {
+        try {
+          const bridge = offlineBridge();
+          if (!bridge?.playLocal) return [];
+          return JSON.parse(bridge.offlinePlaylist?.(msgId) || '[]');
+        } catch (_) { return []; }
+      },
+      rememberHeard: rememberOffline,
+      rememberFinished(msgId, q) {
+        if (!q.offlineDone || !q.offlinePlayed?.size) return;
+        const seqs = Object.keys(q.chunks).map(Number).sort((a, b) => a - b);
+        if (!seqs.every((seq, i) => seq === i && q.offlinePlayed.has(seq))) return;
+        rememberOffline(msgId, seqs.map(seq => q.chunks[seq]?.url || q.chunks[seq]));
+      },
       async load(msgId, legacyDiscover) {
         const cached = readPlaylists()[msgId];
         const refresh = async () => {
@@ -47,7 +65,8 @@
             return urls;
           } finally { clearTimeout(timer); }
         };
-        if (cached?.urls?.length) {
+        // App 的离线清单只由这次实际听完的完整列表建立，不用旧网页清单猜尾段。
+        if (cached?.urls?.length && !offlineBridge()?.rememberOfflineVoice) {
           // Revalidate quietly, without delaying local playback after a network change.
           if (Date.now() - cached.savedAt > 60000) refresh().catch(() => {});
           return cached.urls;
@@ -74,17 +93,27 @@
       }
 
       play() {
+        return this._play(false);
+      }
+
+      playLocal() {
+        return this._play(true);
+      }
+
+      _play(localOnly) {
         if (!this.src) return Promise.reject(new Error('TTS audio source is empty'));
         this.currentSrc = this.src;
         this.paused = false;
         this.ended = false;
         this.error = null;
-        if (!this.bridge.play(this.playerId, this.src)) {
+        if (!(localOnly ? this.bridge.playLocal(this.playerId, this.src) : this.bridge.play(this.playerId, this.src))) {
           this.paused = true;
           return Promise.reject(new Error('Native TTS playback was rejected'));
         }
         return Promise.resolve();
       }
+
+      isNativeAudio = true;
 
       prefetch(urls) {
         for (const url of urls.slice(0, 3)) this.bridge.prefetch?.(url);
@@ -265,6 +294,29 @@
         return new NativeTtsAudio(bridge);
       }
       return new root.Audio();
+    };
+
+    root.createAionVoiceMessageAudio = url => {
+      const bridge = offlineBridge();
+      if (!bridge?.rememberOfflineVoice) return new root.Audio(url);
+      let path;
+      try {
+        const resolved = new URL(url, root.location.href);
+        if (resolved.origin !== root.location.origin || resolved.search || resolved.hash
+            || !/^\/(?:cr-)?uploads\//.test(resolved.pathname)) return new root.Audio(url);
+        path = resolved.pathname;
+      } catch (_) { return new root.Audio(url); }
+      const audio = new NativeTtsAudio(bridge);
+      audio.src = path;
+      const pause = audio.pause.bind(audio);
+      audio.pause = () => { pause(); players.delete(audio.playerId); };
+      const event = audio._onNativeEvent.bind(audio);
+      audio._onNativeEvent = type => {
+        if (type === 'ended') rememberOffline('', [path]);
+        if (type === 'ended' || type === 'error') players.delete(audio.playerId);
+        event(type);
+      };
+      return audio;
     };
 
     root.createTtsAudio = url => {

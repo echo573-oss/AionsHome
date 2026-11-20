@@ -4,6 +4,30 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class BackgroundTtsQueueTest {
+    @Test public void indexesOnlyCompleteSuccessfullyPlayedMessages() {
+        java.util.List<String> saved = new java.util.ArrayList<>();
+        BackgroundTtsQueue queue = new BackgroundTtsQueue((id, urls) -> saved.add(id + ":" + urls));
+        queue.offer("ok", 0, "/zero");
+        queue.offer("ok", 1, "/one");
+        queue.advance(true);
+        queue.advance(true);
+        assertTrue(saved.isEmpty());
+        queue.finish("ok");
+        assertNull(queue.next());
+        assertEquals(java.util.Collections.singletonList("ok:[/zero, /one]"), saved);
+
+        queue.offer("failed", 0, "/zero");
+        queue.finish("failed");
+        queue.advance(false);
+        queue.offer("hole", 1, "/one");
+        queue.finish("hole");
+        assertEquals("/one", queue.next());
+        queue.advance(true);
+        queue.offer("disconnected", 0, "/zero");
+        queue.advance(true);
+        queue.finishPending();
+        assertEquals(1, saved.size());
+    }
     @Test public void cancelOneReplyKeepsOtherSpeakerAndRejectsLateChunks() {
         BackgroundTtsQueue queue = new BackgroundTtsQueue();
         queue.offer("good", 0, "/good");

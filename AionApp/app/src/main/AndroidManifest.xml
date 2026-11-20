@@ -92,6 +92,8 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <activity android:name=".OfflineVoiceActivity" android:exported="false" />
+
         <activity
             android:name=".homecoming.HomecomingActivity"
             android:exported="false"
@@ -115,6 +117,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/launcher_shortcuts" />
         </activity>
 
         <!-- 后台推送服务（前台服务 + WebSocket 长连接） -->
