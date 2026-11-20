@@ -153,7 +153,10 @@ async function init() {
     if (selected) $("modelSelect").value = selected;
   }).catch(e => console.warn('加载模型列表失败:', e));
   const bootstrap = Promise.all([
-    api("GET", "/api/worldbook"),
+    api("GET", "/api/worldbook").catch(error => {
+      if (!window.AionOfflineChat?.supported?.() || (error.status && error.status < 500)) throw error;
+      return {};
+    }),
     api("GET", "/api/conversations"),
   ]);
   api("GET", "/api/chatroom/config")
@@ -172,6 +175,12 @@ async function init() {
     if (targetMsgId) setTimeout(() => jumpToChatMessage(targetConvId, targetMsgId), 100);
   } else if (lastId && conversations.find(c => c.id === lastId)) {
     await selectConv(lastId);
+  } else if (window.AionOfflineChat?.isOffline?.()) {
+    if (conversations.length) await selectConv(conversations[0].id);
+    else {
+      renderConvList();
+      $("messages").textContent = '这台手机还没有保存的私聊。联网打开会话后，下次可在这里查看。';
+    }
   } else if (conversations.length === 0) {
     await modelReady; // A brand-new conversation still needs its initial model.
     await newConversation();
@@ -1557,6 +1566,10 @@ async function replayTTS(msgId) {
       _playReplayChunk(btn, token);
       return;
     }
+    if (window.AionOfflineChat?.isOffline?.()) {
+      if (typeof showToast === 'function') showToast('这条朗读没有完整缓存在手机上');
+      return;
+    }
     if (!replayAudio.isNativeAudio) try {
       replayAudio.muted = true;
       replayAudio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -1709,6 +1722,18 @@ function showAlarmPopup(data) {
 }
 
 async function api(method, url, body, options = {}) {
+  const archive = window.AionOfflineChat;
+  if (method === 'GET' && archive?.handles?.(url)) {
+    return archive.read(url, () => fetchPrivateApi(method, url, body, {...options, timeoutMs: Math.min(options.timeoutMs || 4500, 4500)}));
+  }
+  if (archive?.isOffline?.()) {
+    if (method === 'GET' && url === '/api/worldbook') return {};
+    throw new Error('当前离线，此操作需要连到小家');
+  }
+  return fetchPrivateApi(method, url, body, options);
+}
+
+async function fetchPrivateApi(method, url, body, options) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Number(options.timeoutMs || 15000));
   const opts = { method, headers: {"Content-Type": "application/json"}, signal: controller.signal };
@@ -1721,7 +1746,9 @@ async function api(method, url, body, options = {}) {
       try { payload = JSON.parse(text); }
       catch(e) { payload = { detail: text }; }
     }
-    if (!res.ok) throw new Error(payload?.detail || payload?.error || `请求失败 (${res.status})`);
+    if (!res.ok) {
+      throw Object.assign(new Error(payload?.detail || payload?.error || `请求失败 (${res.status})`), {status: res.status});
+    }
     return payload;
   } catch(e) {
     if (e?.name === 'AbortError') throw new Error('网络响应超时，请稍后重试');
@@ -5625,8 +5652,12 @@ function playVoiceMsg(el, url) {
     _voiceAudio = null;
   };
   audio.onended = reset;
-  audio.onerror = reset;
-  audio.play().catch(reset);
+  const failed = () => {
+    reset();
+    if (window.AionOfflineChat?.isOffline?.() && typeof showToast === 'function') showToast('这条语音没有缓存在手机上');
+  };
+  audio.onerror = failed;
+  audio.play().catch(failed);
 }
 
 function playVideoClip(el, url) {

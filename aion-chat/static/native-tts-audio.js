@@ -308,6 +308,8 @@
       } catch (_) { return new root.Audio(url); }
       const audio = new NativeTtsAudio(bridge);
       audio.src = path;
+      const play = audio.play.bind(audio);
+      audio.play = () => root.AionOfflineChat?.isOffline?.() && bridge.playLocal ? audio.playLocal() : play();
       const pause = audio.pause.bind(audio);
       audio.pause = () => { pause(); players.delete(audio.playerId); };
       const event = audio._onNativeEvent.bind(audio);

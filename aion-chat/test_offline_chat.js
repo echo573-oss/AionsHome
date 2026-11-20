@@ -44,3 +44,50 @@ test('旧消息页不清除已有副本，错会话或临时消息不当成权�
   ]);
   assert.equal(saved[2].messages[0].text, '编辑后');
 });
+
+function setupRead({ online = true } = {}) {
+  const reads = [], saves = [];
+  const bridge = {
+    postMessage(data) {
+      const query = JSON.parse(data);
+      reads.push(query);
+      queueMicrotask(() => bridge.onmessage({data: JSON.stringify({requestId: query.requestId, rows: [{id: 'saved'}]})}));
+    },
+  };
+  const window = {
+    navigator: {onLine: online}, AionOfflineChatRead: bridge,
+    AionOfflineChatSink: {postMessage: data => saves.push(JSON.parse(data))},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'static/offline-chat.js'), 'utf8'),
+    {window, URL, setTimeout, clearTimeout});
+  return {archive: window.AionOfflineChat, reads, saves};
+}
+
+test('原聊天读不到网络才读本机，离线副本不会回写成权威快照', async () => {
+  const {archive, reads, saves} = setupRead();
+  assert.deepEqual(await archive.read('/api/conversations', async () => [{id: 'net'}]), [{id: 'net'}]);
+  assert.equal(reads.length, 0);
+  const local = await archive.read('/api/conversations', async () => { throw new TypeError('断网'); });
+  assert.equal(local.length, 1);
+  assert.equal(local[0].id, 'saved');
+  assert.ok(archive.isOffline());
+  await archive.read('/api/conversations/m/messages?limit=50&before=123&before_id=aa', () => assert.fail('不能联网'));
+  assert.deepEqual(reads.map(({requestId, ...query}) => query), [
+    {kind: 'private'}, {kind: 'private', scope: 'private:m', limit: 50, before: '123', beforeId: 'aa'},
+  ]);
+  archive.page('private:m', '标题', []);
+  assert.deepEqual(saves, []);
+});
+
+test('已断网时从原聊天室分页，鉴权失败时不暴露本机数据', async () => {
+  const cold = setupRead({online: false});
+  await cold.archive.read('/api/chatroom/rooms/room0/messages?limit=100', () => assert.fail('不能联网'));
+  assert.equal(cold.reads[0].scope, 'room:room0');
+  assert.equal(cold.reads[0].limit, 100);
+  const locked = setupRead();
+  await assert.rejects(locked.archive.read('/api/conversations', () => {
+    throw Object.assign(new Error('拒绝'), {status: 403});
+  }), /拒绝/);
+  await assert.rejects(locked.archive.read('/api/conversations', async () => ({detail: '<html>登录</html>'})), /非预期/);
+  assert.equal(locked.reads.length, 0);
+});

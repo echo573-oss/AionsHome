@@ -2,13 +2,83 @@
   'use strict';
   const scopePattern = /^(?:private|room):[A-Za-z0-9_-]{1,160}$/;
   const voicePattern = /^\/(?:uploads\/|cr-uploads\/(?:\d{4}-\d{2}-\d{2}\/)?)[A-Za-z0-9_-]{1,100}\.[A-Za-z0-9]{2,8}$/;
+  const requests = new Map();
+  let sequence = 0;
+  let offline = false;
+
+  function setOffline() {
+    if (offline) return;
+    offline = true;
+    const doc = root.document;
+    doc?.documentElement?.classList.add('aion-chat-offline');
+    const messages = doc?.getElementById('messages');
+    if (!messages) return;
+    const banner = doc.createElement('div');
+    banner.className = 'offline-chat-banner';
+    banner.setAttribute('role', 'status');
+    const label = doc.createElement('span');
+    label.textContent = '当前离线，显示这台手机已保存的消息';
+    const retry = doc.createElement('button');
+    retry.type = 'button';
+    retry.textContent = '重新连接';
+    retry.onclick = () => root.location.reload();
+    banner.append(label, retry);
+    messages.before(banner);
+  }
+
+  function parseRead(path) {
+    const parsed = new URL(path, 'https://local.invalid');
+    if (parsed.origin !== 'https://local.invalid') return null;
+    if (parsed.pathname === '/api/conversations') return { kind: 'private' };
+    if (parsed.pathname === '/api/chatroom/rooms') return { kind: 'room' };
+    const match = parsed.pathname.match(/^\/api\/(conversations|chatroom\/rooms)\/([A-Za-z0-9_-]{1,160})\/messages$/);
+    if (!match) return null;
+    const kind = match[1] === 'conversations' ? 'private' : 'room';
+    return {
+      kind, scope: kind + ':' + match[2], limit: Number(parsed.searchParams.get('limit') || 50),
+      before: parsed.searchParams.get('before'), beforeId: parsed.searchParams.get('before_id') || '',
+    };
+  }
+
+  function readLocal(query) {
+    const bridge = root.AionOfflineChatRead;
+    if (!bridge) return Promise.reject(new Error('本机聊天不可用'));
+    return new Promise((resolve, reject) => {
+      const id = String(++sequence);
+      const timer = setTimeout(() => { requests.delete(id); reject(new Error('读取本机聊天超时')); }, 3000);
+      requests.set(id, rows => {
+        clearTimeout(timer);
+        if (Array.isArray(rows)) resolve(rows);
+        else reject(new Error('这个连接地址没有本机聊天副本'));
+      });
+      try { bridge.postMessage(JSON.stringify({ requestId: id, ...query })); }
+      catch (error) { clearTimeout(timer); requests.delete(id); reject(error); }
+    });
+  }
+
+  if (root.AionOfflineChatRead) {
+    root.AionOfflineChatRead.onmessage = event => {
+      try {
+        const response = JSON.parse(event.data);
+        const callback = requests.get(response.requestId);
+        requests.delete(response.requestId);
+        callback?.(response.rows);
+      } catch (_) {}
+    };
+    root.addEventListener?.('offline', setOffline);
+    root.addEventListener?.('online', () => {
+      if (offline && !root.document?.getElementById('input')?.value) root.location.reload();
+    });
+    if (root.navigator?.onLine === false) setOffline();
+  }
   function clean(text) {
     return String(text || '').replace(/<(meta|autonomy_state)>[\s\S]*?(?:<\/\1>|$)/gi, '').trim();
   }
   function post(payload) {
+    if (offline) return;
     try { root.AionOfflineChatSink?.postMessage(JSON.stringify(payload)); } catch (_) {}
   }
-  function send(scope, title, rows, mode, all) {
+  function send(scope, title, rows, mode, all, roomType) {
     if (!root.AionOfflineChatSink || !scopePattern.test(scope) || !Array.isArray(rows) || rows.length > 100) return;
     const ownerField = scope.startsWith('room:') ? 'room_id' : 'conv_id';
     const owner = scope.slice(scope.indexOf(':') + 1);
@@ -32,11 +102,31 @@
     // 若来源包含不完整记录，不把部分结果当成完整会话来清理旧副本。
     if (messages.length !== rows.length && mode === 'head') return;
     if (mode !== 'head' && !messages.length) return;
-    post({scope, title: String(title || '聊天').slice(0, 120), mode, all: !!all, messages});
+    post({scope, title: String(title || '聊天').slice(0, 120), mode, all: !!all, messages, roomType});
   }
   const api = {
-    page(scope, title, rows, {older = false, limit = 50} = {}) {
-      send(scope, title, rows, older ? 'older' : 'head', !older && rows?.length < limit);
+    isOffline: () => offline,
+    supported: () => !!root.AionOfflineChatRead,
+    handles: path => !!root.AionOfflineChatRead && !!parseRead(path),
+    async read(path, request) {
+      const query = parseRead(path);
+      if (!root.AionOfflineChatRead || !query) return request();
+      if (!offline) {
+        try {
+          const result = await request();
+          if (!Array.isArray(result)) throw Object.assign(new Error('聊天返回了非预期内容'), { status: 401 });
+          return result;
+        } catch (error) {
+          // 权限拒绝、会话已不存在等明确响应，不用离线数据掩盖。
+          if (error?.status && error.status < 500) throw error;
+        }
+      }
+      const rows = await readLocal(query);
+      setOffline();
+      return rows;
+    },
+    page(scope, title, rows, {older = false, limit = 50, roomType} = {}) {
+      send(scope, title, rows, older ? 'older' : 'head', !older && rows?.length < limit, roomType);
     },
     live(scope, title, row) { send(scope, title, [row], 'live', false); },
     remove(scope, id) {

@@ -25,16 +25,19 @@ final class OfflineChatStore extends SQLiteOpenHelper {
     }
 
     private OfflineChatStore(Context context) {
-        super(context, new File(context.getNoBackupFilesDir(), "offline-chat.db").getPath(), null, 1);
+        super(context, new File(context.getNoBackupFilesDir(), "offline-chat.db").getPath(), null, 2);
     }
 
     @Override public void onCreate(SQLiteDatabase db) {
-        db.execSQL("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL, saved INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL, saved INTEGER NOT NULL,"
+                + " room_type TEXT NOT NULL DEFAULT '')");
         db.execSQL("CREATE TABLE messages (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL,"
                 + " body TEXT NOT NULL, voices TEXT NOT NULL, sent REAL NOT NULL, PRIMARY KEY(chat,id))");
         db.execSQL("CREATE INDEX messages_order ON messages(chat,sent,id)");
     }
-    @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {}
+    @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE threads ADD COLUMN room_type TEXT NOT NULL DEFAULT ''");
+    }
 
     static boolean validScope(String key) {
         return key.matches("(private|room):[A-Za-z0-9_-]{1,160}");
@@ -72,7 +75,9 @@ final class OfflineChatStore extends SQLiteOpenHelper {
                 thread.put("id", chat);
                 thread.put("title", trim(page.optString("title", "聊天"), 120));
                 thread.put("saved", System.currentTimeMillis());
-                db.insertWithOnConflict("threads", null, thread, SQLiteDatabase.CONFLICT_REPLACE);
+                String roomType = page.optString("roomType");
+                if ("group".equals(roomType) || "connor_1v1".equals(roomType)) thread.put("room_type", roomType);
+                if (db.update("threads", thread, "id=?", new String[]{chat}) == 0) db.insertOrThrow("threads", null, thread);
                 for (int i = 0; i < rows.length(); i++) {
                     JSONObject row = rows.optJSONObject(i);
                     if (row == null) continue;
@@ -119,12 +124,17 @@ final class OfflineChatStore extends SQLiteOpenHelper {
         return rows;
     }
     List<Message> page(String chat, Message before) {
+        return page(chat, before == null ? null : before.sent, before == null ? "" : before.id, 50);
+    }
+
+    private List<Message> page(String chat, Double before, String beforeId, int limit) {
         List<Message> rows = new ArrayList<>();
-        String where = before == null ? "" : " AND (sent < ? OR (sent = ? AND id < ?))";
-        String[] args = before == null ? new String[]{chat}
-                : new String[]{chat, String.valueOf(before.sent), String.valueOf(before.sent), before.id};
+        boolean hasId = before != null && !beforeId.isEmpty();
+        String where = before == null ? "" : hasId ? " AND (sent < ? OR (sent = ? AND id < ?))" : " AND sent < ?";
+        String[] args = before == null ? new String[]{chat} : hasId
+                ? new String[]{chat, before.toString(), before.toString(), beforeId} : new String[]{chat, before.toString()};
         try (Cursor c = getReadableDatabase().rawQuery("SELECT id,sender,body,sent,voices FROM messages WHERE chat=?"
-                + where + " ORDER BY sent DESC,id DESC LIMIT 50", args)) {
+                + where + " ORDER BY sent DESC,id DESC LIMIT " + limit, args)) {
             while (c.moveToNext()) {
                 List<String> voices;
                 try { voices = voicePaths(new JSONArray(c.getString(4))); }
@@ -133,6 +143,48 @@ final class OfflineChatStore extends SQLiteOpenHelper {
             }
         }
         return rows;
+    }
+
+    JSONArray read(JSONObject request) throws Exception {
+        JSONArray result = new JSONArray();
+        String kind = request.optString("kind");
+        if (!"private".equals(kind) && !"room".equals(kind)) return result;
+        String scope = request.optString("scope");
+        if (scope.isEmpty()) {
+            try (Cursor c = getReadableDatabase().rawQuery(
+                    "SELECT id,title,room_type,(SELECT COUNT(*) FROM messages WHERE chat=threads.id)"
+                            + " FROM threads WHERE id LIKE ? ORDER BY saved DESC,id", new String[]{kind + ":%"})) {
+                while (c.moveToNext()) {
+                    String id = c.getString(0).substring(kind.length() + 1);
+                    JSONObject thread = new JSONObject().put("id", id).put("title", c.getString(1))
+                            .put("message_count", c.getInt(3));
+                    if ("room".equals(kind)) {
+                        String type = c.getString(2);
+                        thread.put("type", type.isEmpty() ? ("connor_unified".equals(id) ? "connor_1v1" : "group") : type);
+                    }
+                    result.put(thread);
+                }
+            }
+            return result;
+        }
+        if (!validScope(scope) || !scope.startsWith(kind + ":")) return result;
+        String owner = scope.substring(kind.length() + 1);
+        double before = request.optDouble("before");
+        int limit = Math.max(1, Math.min(100, request.optInt("limit", 50)));
+        List<Message> messages = page(scope, Double.isFinite(before) ? before : null, request.optString("beforeId"), limit);
+        boolean room = "room".equals(kind);
+        for (int i = messages.size() - 1; i >= 0; --i) {
+            Message message = messages.get(i);
+            if (!message.id.matches("[A-Za-z0-9_-]{1,160}")) continue;
+            String sender = "我".equals(message.sender) ? "user" : "系统".equals(message.sender) ? "system"
+                    : "Connor".equals(message.sender) && room ? "connor" : room ? "aion" : "assistant";
+            JSONArray attachments = new JSONArray();
+            for (String path : message.voices) attachments.put(new JSONObject().put("type", "voice").put("url", path));
+            result.put(new JSONObject().put("id", message.id).put(room ? "room_id" : "conv_id", owner)
+                    .put(room ? "sender" : "role", sender).put("content", message.body)
+                    .put("created_at", message.sent).put("attachments", attachments));
+        }
+        return result;
     }
     private static List<String> voicePaths(JSONArray items) {
         List<String> paths = new ArrayList<>();

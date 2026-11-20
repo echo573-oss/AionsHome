@@ -1,0 +1,26 @@
+.offline-chat-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg2, #eee);
+  color: var(--text2, #444);
+  font-size: 13px;
+}
+
+.offline-chat-banner button {
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 3px 7px;
+  white-space: nowrap;
+}
+
+.aion-chat-offline .input-area,
+.aion-chat-offline #composer,
+.aion-chat-offline #convList .rename-btn,
+.aion-chat-offline #convList .del-btn,
+.aion-chat-offline #roomList .del-btn { display: none !important; }

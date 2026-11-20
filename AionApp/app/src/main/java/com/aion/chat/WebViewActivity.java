@@ -152,9 +152,12 @@ public class WebViewActivity extends AppCompatActivity
 
         SharedPreferences launchPrefs =
                 getSharedPreferences("aion_prefs", MODE_PRIVATE);
+        String savedUrl = launchPrefs.getString("saved_url", null);
+        android.net.ConnectivityManager connectivity = getSystemService(android.net.ConnectivityManager.class);
+        boolean reopenCached = savedUrl != null && connectivity != null && connectivity.getActiveNetwork() == null;
         String launchUrl = WebViewLaunchPolicy.resolveUrl(
                 getIntent().getStringExtra("url"),
-                launchPrefs.getBoolean("auto_connect", false),
+                launchPrefs.getBoolean("auto_connect", false) || reopenCached,
                 launchPrefs.getString(
                         "saved_url", "http://192.168.3.39:8080/chat"));
         if (launchUrl == null) {
@@ -960,22 +963,68 @@ public class WebViewActivity extends AppCompatActivity
 
     private void installOfflineChatBridge() {
         if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+        SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
+        String archiveOrigin = prefs.getString("offline_chat_archive_origin", "");
+        if (archiveOrigin.isEmpty()) {
+            String saved = prefs.getString("saved_url", "");
+            archiveOrigin = offlineArchiveKey(Uri.parse(saved));
+            if (!archiveOrigin.isEmpty()) prefs.edit().putString("offline_chat_archive_origin", archiveOrigin).apply();
+        }
         // 同一小家地址下的聊天 iframe 也要能写入；外部网页和跨站 iframe 不接受。
         androidx.webkit.WebViewCompat.addWebMessageListener(webView, "AionOfflineChatSink",
                 java.util.Collections.singleton("*"), (view, message, origin, mainFrame, reply) -> {
-                    if (view.getUrl() == null || origin.getHost() == null || !isAionContentHost(origin.getHost())) return;
-                    Uri top = Uri.parse(view.getUrl());
-                    if (!java.util.Objects.equals(top.getHost(), origin.getHost())
-                            || !java.util.Objects.equals(top.getScheme(), origin.getScheme())
-                            || offlineOriginPort(top) != offlineOriginPort(origin)) return;
+                    if (!isOfflineChatOrigin(view, origin)) return;
                     if (message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING) return;
                     String payload = message.getData();
                     if (payload == null || payload.length() > 1_600_000) return;
+                    String bound = prefs.getString("offline_chat_archive_origin", "");
+                    String key = offlineArchiveKey(origin);
+                    if (!bound.isEmpty() && !bound.equals(key)) return;
+                    if (bound.isEmpty()) prefs.edit().putString("offline_chat_archive_origin", key).apply();
                     OfflineChatStore.IO.execute(() -> {
                         try { OfflineChatStore.shared(getApplicationContext()).apply(payload); }
                         catch (Exception error) { android.util.Log.w("OfflineChat", "保存离线聊天副本失败", error); }
                     });
                 });
+        androidx.webkit.WebViewCompat.addWebMessageListener(webView, "AionOfflineChatRead",
+                java.util.Collections.singleton("*"), (view, message, origin, mainFrame, reply) -> {
+                    if (!isOfflineChatOrigin(view, origin) || message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING) return;
+                    String payload = message.getData();
+                    if (payload == null || payload.length() > 2048) return;
+                    boolean bound = offlineArchiveKey(origin).equals(prefs.getString("offline_chat_archive_origin", ""));
+                    OfflineChatStore.IO.execute(() -> {
+                        try {
+                            org.json.JSONObject request = new org.json.JSONObject(payload);
+                            org.json.JSONObject result = new org.json.JSONObject().put("requestId", request.optString("requestId"));
+                            if (bound) result.put("rows", OfflineChatStore.shared(getApplicationContext()).read(request));
+                            view.post(() -> {
+                                if (!isFinishing() && isOfflineChatOrigin(view, origin)) reply.postMessage(result.toString());
+                            });
+                        } catch (Exception error) { android.util.Log.w("OfflineChat", "读取离线聊天副本失败", error); }
+                    });
+                });
+    }
+
+    private boolean isOfflineChatOrigin(WebView view, Uri origin) {
+        String url = view.getUrl();
+        String actual = offlineOrigin(origin);
+        return url != null && !actual.isEmpty() && isAionContentHost(origin.getHost())
+                && actual.equals(offlineOrigin(Uri.parse(url)));
+    }
+
+    private static String offlineOrigin(Uri uri) {
+        int port = offlineOriginPort(uri);
+        if (uri.getHost() == null || port < 0
+                || !("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))) return "";
+        return uri.getScheme() + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + ":" + port;
+    }
+
+    private static String offlineArchiveKey(Uri uri) {
+        String origin = offlineOrigin(uri);
+        for (String route : new String[]{LauncherActivity.URL_HOME, LauncherActivity.URL_CLOUDFLARE, LauncherActivity.URL_OUTDOOR}) {
+            if (origin.equals(offlineOrigin(Uri.parse(route)))) return "builtin-home";
+        }
+        return origin;
     }
 
     private static int offlineOriginPort(Uri uri) {

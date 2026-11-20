@@ -82,3 +82,20 @@ test('录音消息听完才登记；外站音频保持原来的播放器', async
   assert.deepEqual(saved, [['', [path]]]);
   assert.ok(root.createAionVoiceMessageAudio('https://elsewhere.example' + path) instanceof HtmlAudio);
 });
+
+test('在原聊天离线点录音时只能走本机播放器', async () => {
+  const local = [];
+  const root = {
+    location: {href: 'https://home.example/chat', origin: 'https://home.example'},
+    AionOfflineChat: {isOffline: () => true},
+    AionTtsAudio: {
+      play() { assert.fail('离线录音不允许尝试下载'); },
+      playLocal(id, path) { local.push(path); return true; },
+      rememberOfflineVoice() {},
+      stop() {},
+    },
+  };
+  installAionTtsAudio(root);
+  await root.createAionVoiceMessageAudio('/uploads/123.wav').play();
+  assert.deepEqual(local, ['/uploads/123.wav']);
+});

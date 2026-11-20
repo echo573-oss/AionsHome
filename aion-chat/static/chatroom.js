@@ -892,6 +892,10 @@ async function crReplayTTS(msgId, triggerBtn = null) {
     return;
   }
   // 点按瞬间解锁音频，避免 await 合成后丢失浏览器播放许可。
+  if (window.AionOfflineChat?.isOffline?.()) {
+    toast('这条朗读没有完整缓存在手机上');
+    return;
+  }
   if (!crReplayAudio.isNativeAudio) try {
     crReplayAudio.muted = true;
     crReplayAudio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -1093,6 +1097,7 @@ const messagesEl = document.getElementById('messages');
 
 // ── 消息分页状态 ──
 let oldestMsgTs = null;   // 当前已加载的最早消息时间戳
+let oldestMsgId = ""; // 本机分页时区分同一秒的消息
 let noMoreMessages = false; // 是否已加载全部历史
 let loadingOlder = false; // 防重复加载锁
 const composer = document.getElementById('composer');
@@ -1192,6 +1197,19 @@ window.addEventListener('pagehide', cancelPendingInputResize);
 // ══════════════════════════════════════════════════
 
 async function api(path, opts = {}) {
+  const archive = window.AionOfflineChat;
+  const method = (opts.method || 'GET').toUpperCase();
+  if (method === 'GET' && archive?.handles?.(API + path)) {
+    return archive.read(API + path, () => fetchRoomApi(path, {...opts, timeoutMs: Math.min(opts.timeoutMs || 4500, 4500)}));
+  }
+  if (archive?.isOffline?.()) {
+    if (method === 'GET' && path === '/config') return {};
+    throw new Error('当前离线，此操作需要连到小家');
+  }
+  return fetchRoomApi(path, opts);
+}
+
+async function fetchRoomApi(path, opts) {
   const timeoutMs = Number(opts.timeoutMs || 15000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -3168,12 +3186,13 @@ function crFetchRoomMessages(options = {}) {
       // A live create/edit/delete crossed this request. Re-read instead of
       // guessing whether the HTTP snapshot or the event is newer.
       if (revision !== crMessageRevision) continue;
-      window.AionOfflineChat?.page('room:' + roomId, currentRoom.title, msgs, {limit: 100});
+      window.AionOfflineChat?.page('room:' + roomId, currentRoom.title, msgs, {limit: 100, roomType: currentRoom.type});
       if (!options.snapshot && (isSending || isAiChatting || isReplyOnce)) {
         msgs.forEach(crApplyReceivedMessage);
         return true;
       }
       oldestMsgTs = msgs[0]?.created_at || null;
+      oldestMsgId = msgs[0]?.id || "";
       noMoreMessages = msgs.length < 100;
       loadingOlder = false;
       const displayed = Object.values(crMessagesById);
@@ -3181,7 +3200,7 @@ function crFetchRoomMessages(options = {}) {
         renderMessages(msgs);
       }
       if (options.scroll) scrollToBottom(true);
-      try {
+      if (!window.AionOfflineChat?.isOffline?.()) try {
         const payload = JSON.stringify({ savedAt: Date.now(), messages: msgs });
         if (payload.length < 900000) {
           localStorage.setItem(snapshotKey, payload);
@@ -3216,7 +3235,8 @@ async function loadOlderMessages() {
   const room = currentRoom;
   let msgs;
   try {
-    msgs = await api(`/rooms/${room.id}/messages?limit=50&before=${oldestMsgTs}`);
+    const beforeId = window.AionOfflineChat?.supported?.() ? '&before_id=' + encodeURIComponent(oldestMsgId) : '';
+    msgs = await api(`/rooms/${room.id}/messages?limit=50&before=${oldestMsgTs}${beforeId}`);
   } finally {
     if (currentRoom?.id === room.id) loadingOlder = false;
   }
@@ -3229,6 +3249,7 @@ async function loadOlderMessages() {
   }
   if (msgs.length < 50) noMoreMessages = true;
   oldestMsgTs = msgs[0].created_at;
+  oldestMsgId = msgs[0].id;
   // 将旧消息插入到顶部
   const fragment = document.createDocumentFragment();
   msgs.forEach(m => {
@@ -3452,6 +3473,7 @@ async function jumpToChatSearchResult(msgId) {
         return;
       }
       oldestMsgTs = msgs[0]?.created_at || null;
+      oldestMsgId = msgs[0]?.id || "";
       noMoreMessages = !result.has_more_older;
       loadingOlder = false;
       renderMessages(msgs);
@@ -7714,8 +7736,12 @@ function crPlayVoice(el, url) {
     _crVoiceAudio = null;
   };
   audio.onended = reset;
-  audio.onerror = reset;
-  audio.play().catch(reset);
+  const failed = () => {
+    reset();
+    if (window.AionOfflineChat?.isOffline?.()) toast('这条语音没有缓存在手机上');
+  };
+  audio.onerror = failed;
+  audio.play().catch(failed);
 }
 
 function crToggleVoiceMode() {
@@ -8379,6 +8405,8 @@ function consumeLaunchQueryParams(keys) {
     if (targetMsgId) setTimeout(() => jumpToChatSearchResult(targetMsgId), 100);
   } else if (!currentRoom && rooms.length > 0) {
     await selectRoom(rooms[0].id);
+  } else if (window.AionOfflineChat?.isOffline?.()) {
+    messagesEl.textContent = '这台手机还没有保存的聊天室消息。联网打开会话后，下次可在这里查看。';
   }
   crAmbientSyncRunning();
   connectWS();
