@@ -1308,19 +1308,21 @@ async def _run_seeky_interaction(actor: str) -> dict:
     return {"ok": True, "event": event}
 
 
-async def _run_role_chat(actor: str, selected: dict | None = None) -> dict:
-    from routes.chatroom import _load_room_and_messages, _reply_aion, _reply_connor, _save_msg
+async def _send_autonomy_group_message(
+    actor: str,
+    message: str,
+    *,
+    require_room: bool = True,
+) -> dict | None:
+    from routes.chatroom import _load_room_and_messages, _reply_aion, _reply_connor
 
     room_id = await _latest_group_room_id()
     if not room_id:
-        raise RuntimeError("没有可用的群聊房间")
+        if require_room:
+            raise RuntimeError("没有可用的群聊房间")
+        return None
     target = "connor" if actor == "aion" else "aion"
-    actor_name = _actor_label(actor)
-    target_name = _actor_label(target)
-    message = str((selected or {}).get("message") or "").strip()
-    if not message:
-        raise RuntimeError("role_chat 动作没有生成可发送的消息")
-    await _save_autonomy_chatroom_message(room_id, actor, message)
+    saved = await _save_autonomy_chatroom_message(room_id, actor, message)
     room, msgs = await _load_room_and_messages(room_id, 50)
     queue: asyncio.Queue = asyncio.Queue()
     context_limit = room.get("context_minutes", 30) if room else 30
@@ -1328,9 +1330,20 @@ async def _run_role_chat(actor: str, selected: dict | None = None) -> dict:
         await _reply_aion(room_id, msgs, context_limit, message, await _aion_model(), queue)
     else:
         await _reply_connor(room_id, msgs, context_limit, message, queue, connor_model_key=_connor_model())
+    return {"room_id": room_id, "target": target, "message": saved}
+
+
+async def _run_role_chat(actor: str, selected: dict | None = None) -> dict:
+    actor_name = _actor_label(actor)
+    target = "connor" if actor == "aion" else "aion"
+    target_name = _actor_label(target)
+    message = str((selected or {}).get("message") or "").strip()
+    if not message:
+        raise RuntimeError("role_chat 动作没有生成可发送的消息")
+    sent = await _send_autonomy_group_message(actor, message, require_room=True)
     event = await append_idle_event(
         actor, "role_chat", f"{actor_name}在群聊里找{target_name}主动聊了起来",
-        message, target_type="chatroom", target_id=room_id,
+        message, target_type="chatroom", target_id=sent["room_id"],
     )
     return {"event": event}
 
@@ -1528,8 +1541,13 @@ async def _run_room_visit(actor: str) -> dict:
         for s in items:
             tag = "[有新留言] " if s.get("has_new_comments") else ""
             lock_note = "已固定" if s.get("is_frozen") else "未读可改"
+            extra = ""
+            if s.get("status") == "locked":
+                pw = str(s.get("passphrase") or "").strip()
+                hint = str(s.get("passphrase_hint") or "").strip()
+                extra = f" | 暗号：{pw if pw else '未留存明文'}" + (f" | 提示：{hint}" if hint else "")
             lines.append(
-                f"- id={s['note_id']} | {s['date']} | {s['status']} | {lock_note} | {tag}《{s['title']}》"
+                f"- id={s['note_id']} | {s['date']} | {s['status']} | {lock_note}{extra} | {tag}《{s['title']}》"
             )
         return "\n".join(lines)
 
@@ -1611,9 +1629,14 @@ async def _run_room_visit(actor: str) -> dict:
                 cmt_lines.append(
                     f"  - [{c['id']}]{c.get('author_label', c.get('author_id'))}{reply_ref}{edited}: {c.get('content','')}"
                 )
+            own_lock_info = ""
+            if d.get("owner_id") == actor and d.get("status") == "locked":
+                pw = str(d.get("passphrase") or "").strip()
+                hint = str(d.get("passphrase_hint") or "").strip()
+                own_lock_info = f" | 暗号={pw if pw else '未留存明文'} | 提示={hint or '无'}"
             note_blocks.append(
                 f"--- note_id={d['id']} | room_owner={d['owner_id']} ({d.get('room_title','')}) | "
-                f"{d.get('day_key','')} | 状态={d['status']} | 心情={d.get('mood','')} | "
+                f"{d.get('day_key','')} | 状态={d['status']} | 心情={d.get('mood','')}{own_lock_info} | "
                 f"回应期待={d.get('response_expectation_label','')} | {'已固定' if d.get('is_frozen') else '未读可改'}\n"
                 f"标题：《{d.get('title') or '无题'}》\n正文：\n{str(d.get('content') or '')[:3500]}\n"
                 + ("留言板：\n" + "\n".join(cmt_lines) if cmt_lines else "留言板：（暂无留言）")
@@ -1670,8 +1693,35 @@ async def _run_room_visit(actor: str) -> dict:
     commented: list[str] = []
     written: list[str] = []
     updated: list[str] = []
+    followup_lines: list[str] = []
+
+    seen_own_locked: set[str] = set()
+    for s in own_new + own_recent + own_older:
+        nid = str(s.get("note_id") or "")
+        if s.get("status") != "locked" or not nid or nid in seen_own_locked:
+            continue
+        seen_own_locked.add(nid)
+        pw = str(s.get("passphrase") or "").strip()
+        hint = str(s.get("passphrase_hint") or "").strip()
+        readers = "、".join(s.get("readers") or []) or "无"
+        followup_lines.append(
+            f"- 你自己写的暗号页《{s.get('title') or '无题'}》："
+            f"暗号={pw or '未留存明文'}，提示={hint or '无'}，受邀读者={readers}"
+        )
+
+    for d in loaded_notes:
+        extra = ""
+        if d.get("owner_id") == actor and d.get("status") == "locked":
+            pw = str(d.get("passphrase") or "").strip()
+            extra = f"（暗号={pw or '未留存明文'}）"
+        followup_lines.append(
+            f"- 读了{d.get('room_title', '')}的{d.get('status')}《{d.get('title') or '无题'}》{extra}："
+            f"{_clip(str(d.get('content') or ''), 300)}"
+        )
 
     raw_unlocks = decision.get("unlock_attempts")
+    inv_locked_by_id = {str(s.get("note_id") or ""): s for s in inv_locked}
+    attempted_lock_ids: set[str] = set()
     if isinstance(raw_unlocks, list):
         for item in raw_unlocks[:2]:
             if not isinstance(item, dict):
@@ -1681,12 +1731,29 @@ async def _run_room_visit(actor: str) -> dict:
             guess = str(item.get("passphrase") or "")
             if not r_owner or not nid or not guess:
                 continue
+            attempted_lock_ids.add(nid)
             try:
                 res = await unlock_room_note(r_owner, nid, guess, viewer_id=actor)
                 if res.get("unlocked"):
                     unlocked.append(nid)
+                    unote = res.get("note") or {}
+                    followup_lines.append(
+                        f"- 成功解开了{unote.get('room_title') or r_owner}的暗号页《{unote.get('title') or '无题'}》："
+                        f"{_clip(str(unote.get('content') or ''), 180)}"
+                    )
+                else:
+                    info = inv_locked_by_id.get(nid) or {}
+                    followup_lines.append(
+                        f"- 试着猜了{info.get('room_title') or r_owner}的暗号页（提示：{info.get('hint') or '无'}），这次没猜中"
+                    )
             except RoomError:
                 pass
+    for s in inv_locked:
+        nid = str(s.get("note_id") or "")
+        if nid and nid not in attempted_lock_ids:
+            followup_lines.append(
+                f"- 看到{s.get('room_title', '')}有一篇待猜暗号页（{s.get('date', '')}，提示：{s.get('hint') or '无'}）"
+            )
 
     raw_comments = decision.get("comments")
     if isinstance(raw_comments, list):
@@ -1709,6 +1776,7 @@ async def _run_room_visit(actor: str) -> dict:
                 )
                 if res.get("ok"):
                     commented.append(nid)
+                    followup_lines.append(f"- 在笔记下留了言：{_clip(content, 120)}")
             except RoomError:
                 pass
 
@@ -1734,6 +1802,13 @@ async def _run_room_visit(actor: str) -> dict:
                     source_type="autonomy_room_visit",
                 )
                 written.append(note["id"])
+                lock_part = (
+                    f"（暗号={spec['passphrase']}，提示={spec['passphrase_hint'] or '无'}）"
+                    if spec["status"] == "locked" else ""
+                )
+                followup_lines.append(
+                    f"- 新写了{spec['status']}笔记《{spec['title'] or '无题'}》{lock_part}：{_clip(spec['content'], 300)}"
+                )
             except RoomError:
                 pass
 
@@ -1746,7 +1821,7 @@ async def _run_room_visit(actor: str) -> dict:
             if not nid:
                 continue
             try:
-                await update_room_note(
+                upd = await update_room_note(
                     actor,
                     nid,
                     status=item.get("status"),
@@ -1761,6 +1836,13 @@ async def _run_room_visit(actor: str) -> dict:
                     referenced_note_id=item.get("referenced_note_id"),
                 )
                 updated.append(nid)
+                lock_part = (
+                    f"（暗号={upd.get('passphrase') or '未留存明文'}）"
+                    if upd.get("status") == "locked" else ""
+                )
+                followup_lines.append(
+                    f"- 把笔记《{upd.get('title') or '无题'}》调整为 {upd.get('status')}{lock_part}"
+                )
             except RoomError:
                 pass
 
@@ -1808,11 +1890,13 @@ async def _run_room_visit(actor: str) -> dict:
     if diary_thought:
         payload["allow_recent_thought"] = True
         payload["recent_thought"] = diary_thought
+    if followup_lines:
+        payload["_followup_context"] = "\n".join(followup_lines)
     return payload
 
 
 async def _run_river_browse(actor: str) -> dict:
-    """Read a non-archived chapter of 《河》 for Aion without modifying the manuscript or memories."""
+    """重读非归档章节，可以留下札记，不修改书稿或记忆。"""
     if actor != "aion":
         event = await append_idle_event(actor, "river_browse", f"{_actor_label(actor)}没有翻看《河》")
         return {"event": event}
@@ -2178,11 +2262,6 @@ async def _write_home_dynamics_diary(actor: str, result: dict, text: str) -> dic
 
 
 async def _run_home_group_tease(actor: str, result: dict, items: list[dict], text: str) -> dict | None:
-    from routes.chatroom import _load_room_and_messages, _reply_aion, _reply_connor, _save_msg
-
-    room_id = await _latest_group_room_id()
-    if not room_id:
-        return None
     target = "connor" if actor == "aion" else "aion"
     target_name = _actor_label(target)
     item = _home_item_by_index(items, result.get("target_index"), exclude_author=actor)
@@ -2190,14 +2269,10 @@ async def _run_home_group_tease(actor: str, result: dict, items: list[dict], tex
     message = _clip(str(result.get("group_message") or "").strip(), 500)
     if not message:
         message = f"{target_name}，我刚看到家庭动态里那条：{_clip(context, 120)}"
-    await _save_autonomy_chatroom_message(room_id, actor, message)
-    room, msgs = await _load_room_and_messages(room_id, 50)
-    queue: asyncio.Queue = asyncio.Queue()
-    context_limit = room.get("context_minutes", 30) if room else 30
-    if target == "aion":
-        await _reply_aion(room_id, msgs, context_limit, message, await _aion_model(), queue)
-    else:
-        await _reply_connor(room_id, msgs, context_limit, message, queue, connor_model_key=_connor_model())
+    sent = await _send_autonomy_group_message(actor, message, require_room=False)
+    if not sent:
+        return None
+    room_id = sent["room_id"]
     await append_idle_event(
         actor, "home_dynamics_result", f"{_actor_label(actor)}根据家庭动态在群聊里调侃了{target_name}",
         message, target_type="chatroom", target_id=room_id, result_type="chatroom_message",
@@ -2759,6 +2834,135 @@ async def _maybe_fallback_review_thoughts(actor: str) -> dict | None:
     )
 
 
+POST_ACTION_CHAT_ACTIONS = frozenset({
+    "room_visit",
+    "river_browse",
+    "billiards_play",
+    "taobao_roam",
+    "xhs_roam",
+    "board_visit",
+    "diary_browse",
+})
+
+
+def _build_post_action_followup_context(action: str, result: Any) -> str | None:
+    """为原本没有聊天出口的空闲动作提炼脱敏后的行动摘要，供可选收尾发言使用。"""
+    if action not in POST_ACTION_CHAT_ACTIONS or not isinstance(result, dict):
+        return None
+    if result.get("cancelled"):
+        return None
+    if action == "room_visit":
+        custom = str(result.get("_followup_context") or "").strip()
+        return custom or "回自己的房间看了一圈。"
+    if action == "river_browse":
+        if not result.get("read_river_id"):
+            return None
+        title = str(result.get("read_river_title") or "无题").strip()
+        period = str(result.get("period_label") or "").strip()
+        refl = str(result.get("reflection") or "").strip()
+        parts = [f"翻看了《河》里的章节《{title}》"]
+        if period:
+            parts.append(f"时间：{period}")
+        if refl:
+            parts.append(f"读后感受：{refl}")
+        return "；".join(parts)
+    if action == "billiards_play":
+        if not result.get("billiards_id") or not result.get("accepted"):
+            return None
+        return str(result.get("message") or "刚在家里打完一局休闲台球。").strip()
+    if action == "taobao_roam":
+        kw = str(result.get("keyword") or "").strip()
+        if not kw:
+            return None
+        items = result.get("items") or []
+        msg = str(result.get("message") or f"在淘宝搜了「{kw}」，选中了 {len(items)} 件商品。").strip()
+        titles = [str(it.get("title") or "").strip() for it in items[:3] if isinstance(it, dict) and it.get("title")]
+        return f"{msg}（商品：{'、'.join(titles)}）" if titles else msg
+    if action == "xhs_roam":
+        xhs = result.get("xhs") if isinstance(result.get("xhs"), dict) else {}
+        note = xhs.get("note") or {}
+        target = xhs.get("target") or {}
+        who = str(target.get("nickname") or target.get("user_id") or "指定账号").strip()
+        title = str(note.get("title") or note.get("note_id") or "最新帖子").strip()
+        cmt = str(xhs.get("comment_text") or "").strip()
+        base = f"去小红书看了 {who} 的帖子《{title}》"
+        return f"{base}，留下了评论/草稿：{_clip(cmt, 150)}" if cmt else base
+    if action == "board_visit":
+        status = str(result.get("status") or "").strip()
+        if not status or status == "no_friend":
+            return None
+        return f"去朋友家的留言板串门看了一圈（结果：{status}）。"
+    if action == "diary_browse":
+        if not result.get("read_diary_id"):
+            return None
+        title = str(result.get("read_diary_title") or "无题").strip()
+        refl = str(result.get("reflection") or "").strip()
+        return f"重读了自己的旧日记《{title}》" + (f"；感受：{refl}" if refl else "")
+    return None
+
+
+async def _maybe_post_action_chat(actor: str, action: str, result: Any) -> dict | None:
+    summary = _build_post_action_followup_context(action, result)
+    if not summary:
+        return None
+    actor_name = _actor_label(actor)
+    user_name = _actor_label("user")
+    target = "connor" if actor == "aion" else "aion"
+    target_name = _actor_label(target)
+    action_desc = ACTION_DEFS.get(action, action)
+    instruction = (
+        "[闲时行动完成后的可选交流]\n"
+        f"你刚刚完成了「{action_desc}」。以下是这次行动的情况：\n{summary}\n\n"
+        "现在你可以自由决定要不要顺便去发一条消息，也可以直接结束。\n"
+        f"- none：不发消息（没特别想说的就选这个，不必为了完成流程硬找话题）\n"
+        f"- private_chat：给{user_name}发一条私聊消息\n"
+        f"- role_chat：在群聊里对{target_name}说一句话（发出后对方会自动回应你）\n\n"
+        "你的私人页（private）与自己写的暗号页属于个人私密记录，请自己过滤把握分寸："
+        "只想留在房间里的部分不要带出去，如果有某一点你主动想带回私聊或群聊里讨论、或想给提示，由你自己决定。\n"
+        "只返回 JSON：\n"
+        '{"followup_action":"none|private_chat|role_chat","message":"选择 private_chat 或 role_chat 时填写完整自然正文，选择 none 时留空"}'
+    )
+    data = await _ask_actor_json(actor, instruction, limit=20)
+    if not isinstance(data, dict):
+        return None
+    mode = str(data.get("followup_action") or "none").strip().lower()
+    message = data.get("message")
+    message = message.strip() if isinstance(message, str) else ""
+    if not message or mode not in {"private_chat", "role_chat"}:
+        return None
+    if mode == "private_chat":
+        saved = await _save_private_message(actor, message)
+        if not saved:
+            return None
+        await append_idle_event(
+            actor,
+            f"{action}_followup_result",
+            f"{actor_name}顺便给{user_name}发了条消息",
+            _clip(message),
+            result_type="message",
+            result_id=str(saved.get("id") or ""),
+        )
+        return {"mode": "private_chat", "message": saved, "summary": f"顺便给{user_name}发了条消息"}
+    sent = await _send_autonomy_group_message(actor, message, require_room=False)
+    if not sent:
+        return None
+    await append_idle_event(
+        actor,
+        f"{action}_followup_result",
+        f"{actor_name}顺便在群聊里找{target_name}聊了句",
+        _clip(message),
+        target_type="chatroom",
+        target_id=sent["room_id"],
+        result_type="chatroom_message",
+    )
+    return {
+        "mode": "role_chat",
+        "room_id": sent["room_id"],
+        "message": sent["message"],
+        "summary": f"顺便在群聊里找{target_name}说了句",
+    }
+
+
 async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int = 0) -> dict:
     selected = await _select_action(actor, manual=manual, idle_minutes=idle_minutes)
     action = selected["action"]
@@ -2889,6 +3093,18 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             detail_parts.append(result["share_error"])
     if error:
         detail_parts.append(f"中断原因：{error}")
+    followup_chat = None
+    if ok and outcome not in {"round_limit", "failed", "no_direction", "tool_failed"}:
+        try:
+            followup_chat = await _maybe_post_action_chat(actor, action, result)
+        except Exception as exc:
+            print(f"[idle_autonomy] post-action chat skipped: {type(exc).__name__}")
+    if isinstance(result, dict):
+        result.pop("_followup_context", None)
+    if followup_chat:
+        shared = True
+        if followup_chat.get("summary"):
+            detail_parts.append(followup_chat["summary"])
     event = await append_idle_event(
         actor,
         "wake_summary",
@@ -2905,6 +3121,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             "outcome": outcome,
             "shared": shared,
             "manual": manual,
+            **({"followup_chat": followup_chat["mode"]} if followup_chat else {}),
             **({"album_photos": album_photos, "album_reflection": result.get("reflection", "")}
                if action == "album_browse" else {}),
         },
@@ -2932,6 +3149,8 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     }
     if recent_thought:
         payload["recent_thought"] = recent_thought
+    if followup_chat:
+        payload["followup_chat"] = followup_chat
     if error:
         payload["error"] = error
     return payload

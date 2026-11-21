@@ -460,5 +460,104 @@ class IdleAutonomyRoleChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[1][0][1], "role_chat")
 
 
+class IdleAutonomyPostActionChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_room_visit_followup_can_send_group_chat_and_trigger_other_actor_reply(self):
+        prompts = []
+
+        async def fake_ask(_actor, instruction, **_kwargs):
+            prompts.append(instruction)
+            return {
+                "followup_action": "role_chat",
+                "message": "Lumi，我在房间里留了一页暗号，提示是吹过码头的。",
+            }
+
+        events = []
+
+        async def fake_append(*args, **kwargs):
+            events.append((args, kwargs))
+            return {"id": f"evt_{len(events)}"}
+
+        room_result = {
+            "event": {"id": "rv_1"},
+            "summary": "岚回房间看了看",
+            "_followup_context": "- 你自己写的暗号页《码头笔记》：暗号=海风，提示=吹过码头的，受邀读者=connor",
+        }
+        with patch.object(autonomy, "_select_action", new=AsyncMock(return_value={
+            "action": "room_visit", "reason": "回房间看看", "message": "",
+        })), \
+             patch.object(autonomy, "_run_room_visit", new=AsyncMock(return_value=room_result)), \
+             patch.object(autonomy, "_ask_actor_json", new=fake_ask), \
+             patch.object(autonomy, "_latest_group_room_id", new=AsyncMock(return_value="room_group")), \
+             patch.object(autonomy, "append_idle_event", new=fake_append), \
+             patch.object(autonomy, "_maybe_fallback_review_thoughts", new=AsyncMock()), \
+             patch.object(autonomy, "_maybe_save_autonomous_thought", new=AsyncMock(return_value=None)), \
+             patch("routes.chatroom._save_msg", new=AsyncMock(return_value={"id": "cm_1"})) as save_msg, \
+             patch("routes.chatroom._load_room_and_messages", new=AsyncMock(return_value=({"context_minutes": 30}, []))), \
+             patch("routes.chatroom._reply_connor", new=AsyncMock()) as reply_connor, \
+             patch("routes.chatroom._reply_aion", new=AsyncMock()) as reply_aion:
+            payload = await autonomy._run_actor_once("aion", manual=True)
+
+        self.assertTrue(payload["ok"])
+        self.assertEqual("room_visit", payload["action"])
+        self.assertNotIn("_followup_context", payload["result"])
+        self.assertIn("暗号=海风", prompts[0])
+        self.assertIn("没特别想说的就选这个", prompts[0])
+        save_msg.assert_awaited_once_with(
+            "room_group",
+            "aion",
+            "Lumi，我在房间里留了一页暗号，提示是吹过码头的。",
+        )
+        reply_connor.assert_awaited_once()
+        reply_aion.assert_not_awaited()
+        self.assertEqual("role_chat", payload["followup_chat"]["mode"])
+        wake_summary_meta = events[-1][1]["metadata"]
+        self.assertTrue(wake_summary_meta["shared"])
+        self.assertEqual("role_chat", wake_summary_meta["followup_chat"])
+
+    async def test_post_action_followup_supports_private_chat_and_none(self):
+        with patch.object(autonomy, "_ask_actor_json", new=AsyncMock(return_value={
+            "followup_action": "private_chat",
+            "message": "刚去朋友留言板转了一圈回来。",
+        })), \
+             patch.object(autonomy, "_save_private_message", new=AsyncMock(return_value={"id": "pm_1"})) as save_private, \
+             patch.object(autonomy, "append_idle_event", new=AsyncMock(return_value={"id": "evt_pm"})):
+            res_pm = await autonomy._maybe_post_action_chat("connor", "board_visit", {"status": "read", "friend_id": "f1"})
+
+        self.assertEqual("private_chat", res_pm["mode"])
+        save_private.assert_awaited_once_with("connor", "刚去朋友留言板转了一圈回来。")
+
+        with patch.object(autonomy, "_ask_actor_json", new=AsyncMock(return_value={
+            "followup_action": "none",
+            "message": "",
+        })), \
+             patch.object(autonomy, "_save_private_message", new=AsyncMock()) as save_private_none, \
+             patch.object(autonomy, "_send_autonomy_group_message", new=AsyncMock()) as send_group_none:
+            res_none = await autonomy._maybe_post_action_chat("connor", "xhs_roam", {"xhs": {"note": {"title": "穿搭"}}})
+
+        self.assertIsNone(res_none)
+        save_private_none.assert_not_awaited()
+        send_group_none.assert_not_awaited()
+
+    async def test_actions_with_existing_chat_choice_skip_unified_followup(self):
+        for action in (
+            "rest",
+            "private_chat",
+            "role_chat",
+            "wish_pool",
+            "seeky_interaction",
+            "memory_browse",
+            "home_dynamics",
+            "album_browse",
+            "board_check",
+            "web_roam",
+            "friend_visit",
+        ):
+            with self.subTest(action=action), \
+                 patch.object(autonomy, "_ask_actor_json", new=AsyncMock()) as ask_actor:
+                res = await autonomy._maybe_post_action_chat("aion", action, {"ok": True, "message": None})
+            self.assertIsNone(res)
+            ask_actor.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
