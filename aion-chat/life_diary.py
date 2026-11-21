@@ -27,11 +27,16 @@ log = logging.getLogger(__name__)
 
 DEFAULT_ROOT = Path(r'D:\obvault\DiaryInbox')
 QUIET_MINUTES_DEFAULT = 30
-FALLBACK_HOUR_DEFAULT = 23
-FALLBACK_MINUTE_DEFAULT = 30
+DAILY_HOUR_DEFAULT = 21
+DAILY_MINUTE_DEFAULT = 0
 BATCH_LIMIT = 300
 MAX_DAYS = 7
 MAX_BLOCK_CHARS = 200
+
+_SCOPE_TABLES = {
+    'private': ('messages', 'conv_id', 'role'),
+    'chatroom': ('chatroom_messages', 'room_id', 'sender'),
+}
 
 _worker: asyncio.Task | None = None
 _wake: asyncio.Event | None = None
@@ -58,15 +63,15 @@ def quiet_seconds() -> int:
     return max(0, minutes) * 60
 
 
-def _fallback_moment() -> tuple[int, int]:
+def _daily_moment() -> tuple[int, int]:
     try:
-        hour = int(SETTINGS.get('life_diary_daily_hour', FALLBACK_HOUR_DEFAULT))
+        hour = int(SETTINGS.get('life_diary_daily_hour', DAILY_HOUR_DEFAULT))
     except (TypeError, ValueError):
-        hour = FALLBACK_HOUR_DEFAULT
+        hour = DAILY_HOUR_DEFAULT
     try:
-        minute = int(SETTINGS.get('life_diary_daily_minute', FALLBACK_MINUTE_DEFAULT))
+        minute = int(SETTINGS.get('life_diary_daily_minute', DAILY_MINUTE_DEFAULT))
     except (TypeError, ValueError):
-        minute = FALLBACK_MINUTE_DEFAULT
+        minute = DAILY_MINUTE_DEFAULT
     return max(0, min(23, hour)), max(0, min(59, minute))
 
 
@@ -191,7 +196,7 @@ async def _pending_jobs() -> list[dict]:
 
 
 async def _daily_due(now: float) -> bool:
-    hour, minute = _fallback_moment()
+    hour, minute = _daily_moment()
     local = datetime.fromtimestamp(now)
     if (local.hour, local.minute) < (hour, minute):
         return False
@@ -201,14 +206,10 @@ async def _daily_due(now: float) -> bool:
 async def maybe_run_batch(*, force: bool = False) -> bool:
     if not enabled():
         return False
+    if not force and not await _daily_due(time.time()):
+        return False
     jobs = await _pending_jobs()
     if not jobs:
-        return False
-    now = time.time()
-    newest = max(job['source_ts'] for job in jobs)
-    quiet_ok = (now - newest) >= quiet_seconds()
-    daily_ok = await _daily_due(now)
-    if not (force or quiet_ok or daily_ok):
         return False
     return await run_batch()
 
@@ -220,26 +221,31 @@ async def run_batch() -> bool:
 
 async def _load_messages(jobs: list[dict]) -> tuple[list[dict], dict, list[dict], dict]:
     """读出仍然存在的本人消息，附带上下文、来源标签与来源时间。"""
-    private = jobs[0]['scope'] == 'private'
-    table, parent, role = ('messages', 'conv_id', 'role') if private else ('chatroom_messages', 'room_id', 'sender')
-    ids = [job['message_id'] for job in jobs]
+    grouped_ids: dict[str, list[str]] = {}
+    for job in jobs:
+        scope = job.get('scope')
+        if scope in _SCOPE_TABLES:
+            grouped_ids.setdefault(scope, []).append(job['message_id'])
+
+    found: dict[tuple[str, str], dict] = {}
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
-        found: dict[str, dict] = {}
-        for start in range(0, len(ids), 100):
-            chunk = ids[start:start + 100]
-            marks = ','.join('?' * len(chunk))
-            rows = await (await db.execute(
-                f'SELECT id,{parent} AS parent,{role} AS role,content,created_at FROM {table} '
-                f'WHERE id IN ({marks})', chunk)).fetchall()
-            for row in rows:
-                found[row['id']] = dict(row)
+        for scope, ids in grouped_ids.items():
+            table, parent, role = _SCOPE_TABLES[scope]
+            for start in range(0, len(ids), 100):
+                chunk = ids[start:start + 100]
+                marks = ','.join('?' * len(chunk))
+                rows = await (await db.execute(
+                    f'SELECT id,{parent} AS parent,{role} AS role,content,created_at FROM {table} '
+                    f'WHERE id IN ({marks})', chunk)).fetchall()
+                for row in rows:
+                    found[(scope, row['id'])] = dict(row)
     messages: list[dict] = []
     sources: dict[str, str] = {}
     source_times: dict[str, float] = {}
     alive: list[dict] = []
     for index, job in enumerate(jobs, 1):
-        row = found.get(job['message_id'])
+        row = found.get((job.get('scope'), job['message_id']))
         if not row or row['content'] != job['content']:
             continue
         # 消息行可能缺时间戳（导入数据 created_at=0），此时退回任务记录的时间
@@ -255,14 +261,26 @@ async def _load_messages(jobs: list[dict]) -> tuple[list[dict], dict, list[dict]
         alive.append(job)
     context: list[dict] = []
     if alive:
-        first_ts = min(job['source_ts'] for job in alive)
+        earliest_by_parent: dict[tuple[str, str], float] = {}
+        for job in alive:
+            key = (job['scope'], job['parent_id'])
+            if key not in earliest_by_parent or job['source_ts'] < earliest_by_parent[key]:
+                earliest_by_parent[key] = job['source_ts']
+        ctx_rows: list[dict] = []
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
-            rows = await (await db.execute(
-                f'SELECT id,{role} AS role,content,created_at FROM {table} '
-                f'WHERE {parent}=? AND created_at<? AND {role}=? ORDER BY created_at DESC LIMIT 12',
-                (alive[0]['parent_id'], first_ts, 'user'))).fetchall()
-        for row in reversed(rows):
+            for (scope, parent_id), first_ts in earliest_by_parent.items():
+                spec = _SCOPE_TABLES.get(scope)
+                if not spec:
+                    continue
+                table, parent, role = spec
+                rows = await (await db.execute(
+                    f'SELECT id,{role} AS role,content,created_at FROM {table} '
+                    f'WHERE {parent}=? AND created_at<? AND {role}=? ORDER BY created_at DESC LIMIT 12',
+                    (parent_id, first_ts, 'user'))).fetchall()
+                ctx_rows.extend(dict(row) for row in rows)
+        ctx_rows.sort(key=lambda row: row['created_at'] or 0)
+        for row in ctx_rows[-12:]:
             # 老消息可能没有时间戳：保留文本当上下文，时间标为未知，不能因此崩掉整批
             context.append({'time': _local_iso(row['created_at']) or '时间未知',
                             'text': row['content'][:200]})
@@ -272,7 +290,7 @@ async def _load_messages(jobs: list[dict]) -> tuple[list[dict], dict, list[dict]
 def _existing_diary(dates: list[str]) -> dict:
     """给模型看已写入的内容，避免重复。"""
     existing: dict[str, str] = {}
-    for date in dates[:3]:
+    for date in dates[:MAX_DAYS]:
         path = file_for(date)
         if not path.exists():
             continue
@@ -522,6 +540,7 @@ async def snapshot(date: str = '') -> dict:
     fragments = [{'field_key': row[1], 'value': row[2],
                   'sources': json.loads(row[3]) if row[3] else [],
                   'date_inferred': bool(row[4]), 'created_at': row[5]} for row in rows]
+    hour, minute = _daily_moment()
     last_run = await _get_state('last_run_at')
     return {
         'enabled': enabled(),
@@ -536,6 +555,7 @@ async def snapshot(date: str = '') -> dict:
         'last_run_at': float(last_run) if last_run else 0,
         'last_error': await _get_state('last_error'),
         'quiet_minutes': quiet_seconds() // 60,
+        'daily_time': f'{hour:02d}:{minute:02d}',
         'model': get_sentinel_config().get('model', ''),
         'root': str(diary_root()),
     }

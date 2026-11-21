@@ -249,10 +249,43 @@ class LifeDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0][1], 'block:自由记录')
         self.assertIn('private:a', rows[0][3])
 
-    async def test_quiet_window_defers_the_batch_until_forced(self):
-        await self.service.enqueue_event(await self.message('a'))
-        self.assertFalse(await self.service.maybe_run_batch())
+    async def test_daily_schedule_waits_for_2100_and_runs_once_per_day(self):
+        # 老消息（即使超过 30 分钟）在 21:00 前也不会自动触发；手动 force 仍可立刻跑
+        old_ts = datetime(2026, 11, 18, 0, 29).timestamp()
+        await self.service.enqueue_event(await self.message('old', ts=old_ts))
+        with patch.object(self.service.time, 'time', return_value=datetime(2026, 11, 18, 20, 59).timestamp()):
+            self.assertFalse(await self.service.maybe_run_batch())
         self.assertTrue(await self.service.maybe_run_batch(force=True))
+
+        # 当天 21:00 后自动跑一次，并记住当天已完成
+        day1_msg_ts = datetime(2026, 11, 18, 20, 30).timestamp()
+        await self.service.enqueue_event(await self.message('d1', ts=day1_msg_ts))
+        with patch.object(self.service.time, 'time', return_value=datetime(2026, 11, 18, 21, 0).timestamp()):
+            self.assertTrue(await self.service.maybe_run_batch())
+        # 当天 21:00 跑完后新来的消息，当天不再重复跑，次日白天也不提前跑，次日 21:00 才一起跑
+        late_ts = datetime(2026, 11, 18, 22, 0).timestamp()
+        await self.service.enqueue_event(await self.message('late', ts=late_ts))
+        with patch.object(self.service.time, 'time', return_value=datetime(2026, 11, 18, 23, 0).timestamp()):
+            self.assertFalse(await self.service.maybe_run_batch())
+        with patch.object(self.service.time, 'time', return_value=datetime(2026, 11, 19, 9, 0).timestamp()):
+            self.assertFalse(await self.service.maybe_run_batch())
+        with patch.object(self.service.time, 'time', return_value=datetime(2026, 11, 19, 21, 0).timestamp()):
+            self.assertTrue(await self.service.maybe_run_batch())
+
+    async def test_mixed_private_and_chatroom_messages_both_reach_model(self):
+        t0 = datetime(2026, 11, 18, 10, 0).timestamp()
+        await self.service.enqueue_event(await self.message('p1', text='上午去打网球了', scope='private', ts=t0))
+        await self.service.enqueue_event(await self.message('c1', text='晚上煮了番茄汤', scope='chatroom', ts=t0 + 60))
+        captured = {}
+
+        async def capture(prompt):
+            captured['prompt'] = prompt
+            return {'days': []}
+
+        with patch.object(self.service, '_call_model', capture):
+            self.assertTrue(await self.service.maybe_run_batch(force=True))
+        self.assertIn('上午去打网球了', captured['prompt'])
+        self.assertIn('晚上煮了番茄汤', captured['prompt'])
 
     async def test_snapshot_reports_path_and_pending_count(self):
         await self.service.enqueue_event(await self.message('a'))
@@ -260,7 +293,7 @@ class LifeDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data['enabled'])
         self.assertEqual(data['pending'], 1)
         self.assertIn('DiaryInbox', data['path'])
-        self.assertEqual(data['quiet_minutes'], 30)
+        self.assertEqual(data['daily_time'], '21:00')
 
     async def test_zero_timestamp_context_does_not_break_the_batch(self):
         # 导入的旧消息没有时间戳（created_at=0），取上下文时不能把整批带崩

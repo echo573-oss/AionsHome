@@ -294,7 +294,7 @@ async function loadDiary() {
     profileEl('diaryEnabled').checked = !!data.enabled;
     profileEl('diaryContent').value = data.content || '';
     profileEl('diaryStatus').textContent = data.enabled
-      ? `已开启 · 静默 ${data.quiet_minutes || 30} 分钟后整理当天 · ${data.pending ? `${data.pending} 条待整理` : '没有待整理'}`
+      ? `已开启 · 每天 ${data.daily_time || '21:00'} 后整理 · ${data.pending ? `${data.pending} 条待整理` : '没有待整理'}`
         + `${data.failed ? ` · ${data.failed} 条未处理完整` : ''}${data.last_run_at ? ` · 最近整理 ${profileTime(data.last_run_at)}` : ''}`
       : '已关闭，不会收集也不会写入';
     profileEl('diaryPath').textContent = data.path || '';
