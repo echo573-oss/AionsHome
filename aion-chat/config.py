@@ -372,19 +372,53 @@ def save_chat_status(status: str):
     CHAT_STATUS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
 
 # ── Digest Anchor ────────────────────────────────
+# 锚点文件被写坏过一次：读取失败若当成「从未总结过」，整张 messages 表会重新
+# 进入 digest 取数范围，造成大面积重复总结。所以主文件之外再留一份备份值，
+# 写入也改成「临时文件 + 原子替换」，避免进程中途被杀留下半截 JSON。
+DIGEST_ANCHOR_BACKUP_PATH = DIGEST_ANCHOR_PATH.with_name(DIGEST_ANCHOR_PATH.name + ".bak")
+
+
+def _read_anchor_value(path) -> float | None:
+    """读取锚点文件；文件缺失或内容损坏时返回 None（由调用方决定怎么兜底）。"""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return float(data.get("last_digest_ts", 0.0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _write_anchor_atomically(path, ts: float):
+    """临时文件 + os.replace 原子写，避免中途被杀留下半截 JSON。"""
+    payload = json.dumps({"last_digest_ts": ts, "updated_at": time.time()},
+                         ensure_ascii=False, indent=2)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(payload, encoding='utf-8')
+    os.replace(tmp, path)
+
+
 def load_digest_anchor() -> float:
-    """返回上次总结的时间戳锚点，0.0 表示从未总结过"""
-    if DIGEST_ANCHOR_PATH.exists():
-        try:
-            data = json.loads(DIGEST_ANCHOR_PATH.read_text(encoding='utf-8'))
-            return float(data.get("last_digest_ts", 0.0))
-        except:
-            pass
+    """返回上次总结的时间戳锚点，0.0 表示从未总结过。
+
+    主文件损坏时回退到上一份备份锚点，而不是当成「从未总结过」。
+    """
+    value = _read_anchor_value(DIGEST_ANCHOR_PATH)
+    if value is not None:
+        return value
+    backup = _read_anchor_value(DIGEST_ANCHOR_BACKUP_PATH)
+    if backup is not None:
+        return backup
     return 0.0
 
+
 def save_digest_anchor(ts: float):
-    data = {"last_digest_ts": ts, "updated_at": time.time()}
-    DIGEST_ANCHOR_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    # 覆盖前先把当前好值留一份备份，主文件万一损坏还能回退。
+    previous = _read_anchor_value(DIGEST_ANCHOR_PATH)
+    if previous is not None:
+        try:
+            _write_anchor_atomically(DIGEST_ANCHOR_BACKUP_PATH, previous)
+        except OSError:
+            pass
+    _write_anchor_atomically(DIGEST_ANCHOR_PATH, ts)
 
 # ── 文件索引 ─────────────────────────────────────
 def load_file_index():
