@@ -15,10 +15,15 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from typing import Any
 
 import aiosqlite
 
 from database import get_db
+
+
+class ThoughtCardConflictError(RuntimeError):
+    pass
 
 
 ACTORS = {"aion", "connor"}
@@ -367,6 +372,8 @@ async def _ensure_embedding_stale_column(db, table: str) -> None:
         }
         if cols and "embedding_stale" not in cols:
             await db.execute(f"ALTER TABLE {table} ADD COLUMN embedding_stale INTEGER NOT NULL DEFAULT 0")
+        if cols and "thought_edit_times" not in cols:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN thought_edit_times TEXT DEFAULT '[]'")
     except aiosqlite.Error:
         pass
 
@@ -380,6 +387,8 @@ async def list_long_term_thought_cards(
     """Read long-term thought cards directly from main/chatroom memory store."""
     if actor not in ACTORS:
         return []
+    from memory import _memory_time_payload, strip_thought_content_prefix
+
     safe_limit = max(1, min(100, int(limit)))
     state_clause = "" if include_archived else "AND COALESCE(archive_state,'active')='active' "
     async with get_db() as db:
@@ -388,7 +397,8 @@ async def list_long_term_thought_cards(
             await _ensure_embedding_stale_column(db, "memories")
             rows = await (await db.execute(
                 "SELECT id, content, keywords, importance, created_at, source_start_ts, "
-                "source_end_ts, source_conv, embedding, COALESCE(embedding_stale, 0) AS embedding_stale, archive_state, archived_at "
+                "source_end_ts, COALESCE(thought_edit_times, '[]') AS thought_edit_times, "
+                "source_conv, embedding, COALESCE(embedding_stale, 0) AS embedding_stale, archive_state, archived_at "
                 f"FROM memories WHERE LOWER(type)=? {state_clause}"
                 "ORDER BY COALESCE(source_end_ts, source_start_ts, created_at) DESC, created_at DESC LIMIT ?",
                 (LAN_THOUGHT_TYPE, safe_limit),
@@ -397,17 +407,22 @@ async def list_long_term_thought_cards(
             for row in rows:
                 r = dict(row)
                 raw_content = str(r["content"] or "")
+                time_info = _memory_time_payload({**r, "type": LAN_THOUGHT_TYPE, "memory_kind": LAN_THOUGHT_TYPE})
                 cards.append({
                     "id": r["id"],
                     "actor": "aion",
                     "store": "main",
                     "memory_kind": LAN_THOUGHT_TYPE,
-                    "content": raw_content.removeprefix(LAN_THOUGHT_PREFIX),
+                    "content": strip_thought_content_prefix(raw_content, LAN_THOUGHT_TYPE),
                     "raw_content": raw_content,
                     "keywords": r.get("keywords") or "",
                     "importance": float(r.get("importance") or 0.8),
                     "created_at": r.get("created_at"),
                     "updated_at": r.get("source_end_ts") or r.get("created_at"),
+                    "source_start_ts": r.get("source_start_ts"),
+                    "source_end_ts": r.get("source_end_ts"),
+                    "thought_edit_times": time_info.get("thought_edit_times", []),
+                    "memory_time_label": time_info.get("memory_time_label", ""),
                     "archive_state": r.get("archive_state") or "active",
                     "embedding_ready": r.get("embedding") is not None,
                     "embedding_stale": bool(r.get("embedding_stale")),
@@ -417,7 +432,8 @@ async def list_long_term_thought_cards(
         await _ensure_embedding_stale_column(db, "chatroom_memories")
         rows = await (await db.execute(
             "SELECT id, content, keywords, importance, created_at, source_start_ts, "
-            "source_end_ts, room_id, embedding, COALESCE(embedding_stale, 0) AS embedding_stale, archive_state, archived_at "
+            "source_end_ts, COALESCE(thought_edit_times, '[]') AS thought_edit_times, "
+            "room_id, embedding, COALESCE(embedding_stale, 0) AS embedding_stale, archive_state, archived_at "
             f"FROM chatroom_memories WHERE scope='connor' AND COALESCE(memory_kind,'long_term')=? {state_clause}"
             "ORDER BY COALESCE(source_end_ts, source_start_ts, created_at) DESC, created_at DESC LIMIT ?",
             (LUMI_THOUGHT_KIND, safe_limit),
@@ -425,6 +441,7 @@ async def list_long_term_thought_cards(
         cards = []
         for row in rows:
             r = dict(row)
+            time_info = _memory_time_payload({**r, "memory_kind": LUMI_THOUGHT_KIND})
             cards.append({
                 "id": r["id"],
                 "actor": "connor",
@@ -436,6 +453,10 @@ async def list_long_term_thought_cards(
                 "importance": float(r.get("importance") or 0.8),
                 "created_at": r.get("created_at"),
                 "updated_at": r.get("source_end_ts") or r.get("created_at"),
+                "source_start_ts": r.get("source_start_ts"),
+                "source_end_ts": r.get("source_end_ts"),
+                "thought_edit_times": time_info.get("thought_edit_times", []),
+                "memory_time_label": time_info.get("memory_time_label", ""),
                 "archive_state": r.get("archive_state") or "active",
                 "embedding_ready": r.get("embedding") is not None,
                 "embedding_stale": bool(r.get("embedding_stale")),
@@ -469,15 +490,16 @@ async def create_long_term_thought_card(
         card_id = "mem_lan_thought_" + uuid.uuid4().hex
         origin = f"{THOUGHT_SOURCE}{source_ref}" if source_ref else "room_thought_card"
         async with get_db() as db:
+            await _ensure_embedding_stale_column(db, "memories")
             await db.execute(
                 "INSERT INTO memories "
                 "(id,content,type,created_at,source_conv,embedding,keywords,importance,"
-                "source_start_ts,source_end_ts,unresolved,source_msg_id,evidence_summary,evidence_detail_level,archive_state) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "source_start_ts,source_end_ts,unresolved,source_msg_id,evidence_summary,evidence_detail_level,archive_state,thought_edit_times) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     card_id, body, LAN_THOUGHT_TYPE, now, origin,
                     emb_blob, kw or "[]", imp, now, now, 0, "[]",
-                    "岚的长期想法卡片", "summary", "active",
+                    "岚的长期想法卡片", "summary", "active", "[]",
                 ),
             )
             await db.commit()
@@ -495,6 +517,7 @@ async def create_long_term_thought_card(
             "updated_at": now,
             "source_start_ts": now,
             "source_end_ts": now,
+            "thought_edit_times": [],
             "archive_state": "active",
             "embedding_ready": bool(vec),
         }
@@ -505,16 +528,17 @@ async def create_long_term_thought_card(
     room_id = "connor_unified"
     card_id = "cr_lumi_thought_" + uuid.uuid4().hex
     async with get_db() as db:
+        await _ensure_embedding_stale_column(db, "chatroom_memories")
         await db.execute(
             "INSERT INTO chatroom_memories "
             "(id,room_id,scope,content,keywords,importance,created_at,embedding,"
             "source_start_ts,source_end_ts,unresolved,source_msg_id,memory_kind,"
-            "evidence_summary,evidence_detail_level,archive_state) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "evidence_summary,evidence_detail_level,archive_state,thought_edit_times) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 card_id, room_id, "connor", body, kw, imp, now, emb_blob,
                 now, now, 0, "[]", LUMI_THOUGHT_KIND,
-                "Lumi 的长期想法卡片", "summary", "active",
+                "Lumi 的长期想法卡片", "summary", "active", "[]",
             ),
         )
         await db.commit()
@@ -532,12 +556,145 @@ async def create_long_term_thought_card(
         "updated_at": now,
         "source_start_ts": now,
         "source_end_ts": now,
+        "thought_edit_times": [],
         "archive_state": "active",
         "embedding_ready": bool(vec),
     }
     item.update(_memory_time_payload(item))
     await _broadcast_long_term_card("connor", "memory_added", item)
     return item
+
+
+def thought_row_version(row: dict[str, Any], store: str) -> tuple:
+    """Build an optimistic-lock version tuple covering all mutable fields of a memory/thought row."""
+    from memory import _extract_thought_edit_times, _parse_thought_edit_times
+
+    if store == "main":
+        kind = str(row.get("type") or "").strip().lower()
+    else:
+        kind = str(row.get("memory_kind") or "long_term").strip().lower()
+    is_thought = kind in (LAN_THOUGHT_TYPE, LUMI_THOUGHT_KIND)
+    edits = (
+        _extract_thought_edit_times(row)
+        if is_thought
+        else _parse_thought_edit_times(row.get("thought_edit_times"))
+    )
+    return (
+        str(row.get("content") or ""),
+        str(row.get("keywords") or ""),
+        kind,
+        row.get("importance"),
+        int(bool(row.get("unresolved") or 0)),
+        str(row.get("evidence_summary") or ""),
+        tuple(edits),
+        row.get("source_start_ts"),
+        row.get("source_end_ts"),
+        str(row.get("archive_state") or "active").strip().lower(),
+        str(row.get("review_state") or ""),
+        row.get("reviewed_at"),
+    )
+
+
+async def apply_thought_card_update_in_tx(
+    db: aiosqlite.Connection,
+    *,
+    store: str,
+    card_id: str,
+    expected_content: str = "",
+    new_content: str,
+    new_memory_kind: str,
+    extra_updates: dict[str, Any] | None = None,
+    expected_version: tuple | None = None,
+    require_thought_row: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Apply an optimistic-locked update on a thought card inside caller's write transaction."""
+    from memory import _coerce_ts, _extract_thought_edit_times, _parse_thought_edit_times
+
+    table = "memories" if store == "main" else "chatroom_memories"
+    if store == "main":
+        where_clause = "id=? AND LOWER(type)=?" if require_thought_row else "id=?"
+        where_args: tuple[Any, ...] = (card_id, LAN_THOUGHT_TYPE) if require_thought_row else (card_id,)
+    else:
+        where_clause = (
+            "id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?"
+            if require_thought_row
+            else "id=? AND scope='connor'"
+        )
+        where_args = (card_id, LUMI_THOUGHT_KIND) if require_thought_row else (card_id,)
+
+    row = await (await db.execute(
+        f"SELECT * FROM {table} WHERE {where_clause}",
+        where_args,
+    )).fetchone()
+    if not row:
+        return None
+
+    live = dict(row)
+    live_content = str(live.get("content") or "")
+    if expected_version is not None:
+        if thought_row_version(live, store) != expected_version:
+            raise ThoughtCardConflictError("这条记忆刚被其他修改更新，请刷新后重试")
+    elif live_content != str(expected_content or ""):
+        raise ThoughtCardConflictError("这条长期想法刚被其他修改更新，请刷新后重试")
+
+    edit_now = time.time() if now_ts is None else float(now_ts)
+    live_kind = (
+        str(live.get("type") or "").strip().lower()
+        if store == "main"
+        else str(live.get("memory_kind") or "long_term").strip().lower()
+    )
+    live_is_thought = live_kind in (LAN_THOUGHT_TYPE, LUMI_THOUGHT_KIND)
+    target_is_thought = str(new_memory_kind or "").strip().lower() in (LAN_THOUGHT_TYPE, LUMI_THOUGHT_KIND)
+
+    base_ts = _coerce_ts(live.get("source_start_ts")) or _coerce_ts(live.get("created_at")) or edit_now
+    live_end = _coerce_ts(live.get("source_end_ts"))
+    edits = (
+        _extract_thought_edit_times(live, base_ts) if live_is_thought
+        else sorted(_parse_thought_edit_times(live.get("thought_edit_times")))
+    )
+    if target_is_thought and not live_is_thought:
+        # 普通记忆的发生区间不能当作想法的修订历史。
+        live_end = max([base_ts, *edits])
+    content_changed = (new_content != live_content)
+
+    updates: dict[str, Any] = dict(extra_updates or {})
+    updates["content"] = new_content
+    if live_is_thought or target_is_thought:
+        # 无论保留为想法还是转回普通记忆，都不允许外部日期覆盖原创建基准或丢弃既有修订点
+        updates.pop("source_end_ts", None)
+        if live.get("source_start_ts") is None:
+            updates["source_start_ts"] = base_ts
+        else:
+            updates.pop("source_start_ts", None)
+
+        if target_is_thought and content_changed:
+            edits.append(edit_now)
+            new_end = max(live_end or 0.0, edit_now)
+            updates["source_end_ts"] = new_end
+            updates["thought_edit_times"] = json.dumps(edits)
+        else:
+            new_end = live_end or base_ts
+            if live.get("source_end_ts") is None or (target_is_thought and not live_is_thought):
+                updates["source_end_ts"] = new_end
+            if edits:
+                updates["thought_edit_times"] = json.dumps(edits)
+    else:
+        new_end = live_end or base_ts
+
+    set_sql = ", ".join(f"{col}=?" for col in updates)
+    await db.execute(
+        f"UPDATE {table} SET {set_sql} WHERE {where_clause}",
+        (*updates.values(), *where_args),
+    )
+    return {
+        "live": live,
+        "base_ts": base_ts,
+        "new_end": new_end,
+        "edits": edits,
+        "content_changed": content_changed,
+        "now": edit_now,
+    }
 
 
 async def update_long_term_thought_card(
@@ -555,28 +712,29 @@ async def update_long_term_thought_card(
         return None
     from memory import _memory_time_payload, _pack_embedding, get_embedding, memory_kind_label
 
-    now = time.time()
+    store = "main" if actor == "aion" else "chatroom"
+    table = "memories" if actor == "aion" else "chatroom_memories"
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await _ensure_embedding_stale_column(db, table)
         if actor == "aion":
             row = await (await db.execute(
-                "SELECT id,content,keywords,importance,created_at,archive_state,embedding "
-                "FROM memories WHERE id=? AND LOWER(type)=?",
+                "SELECT * FROM memories WHERE id=? AND LOWER(type)=?",
                 (card_id, LAN_THOUGHT_TYPE),
             )).fetchone()
         else:
             row = await (await db.execute(
-                "SELECT id,content,keywords,importance,created_at,archive_state,embedding,room_id "
-                "FROM chatroom_memories WHERE id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?",
+                "SELECT * FROM chatroom_memories WHERE id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?",
                 (card_id, LUMI_THOUGHT_KIND),
             )).fetchone()
     if not row:
         return None
 
     old = dict(row)
-    kw = _parse_keywords(keywords) if keywords is not None else (old.get("keywords") or "")
+    expected_version = thought_row_version(old, store)
+    expected_content = str(old.get("content") or "")
     old_emb = old.get("embedding")
-    content_unchanged = (body == (old.get("content") or ""))
+    content_unchanged = (body == expected_content)
     if content_unchanged and old_emb is not None:
         emb_blob = old_emb
         embedding_ready = True
@@ -592,35 +750,56 @@ async def update_long_term_thought_card(
             emb_blob = old_emb
             embedding_ready = False
             embedding_stale = old_emb is not None
+
+    extra_updates: dict[str, Any] = {
+        "embedding": emb_blob,
+        "embedding_stale": 1 if embedding_stale else 0,
+    }
+    if keywords is not None:
+        extra_updates["keywords"] = _parse_keywords(keywords)
+
+    kind = LAN_THOUGHT_TYPE if actor == "aion" else LUMI_THOUGHT_KIND
     async with get_db() as db:
-        if actor == "aion":
-            await _ensure_embedding_stale_column(db, "memories")
-            await db.execute(
-                "UPDATE memories SET content=?, keywords=?, embedding=?, embedding_stale=?, source_end_ts=? WHERE id=? AND LOWER(type)=?",
-                (body, kw, emb_blob, 1 if embedding_stale else 0, now, card_id, LAN_THOUGHT_TYPE),
+        db.row_factory = aiosqlite.Row
+        await _ensure_embedding_stale_column(db, table)
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            res = await apply_thought_card_update_in_tx(
+                db,
+                store=store,
+                card_id=card_id,
+                expected_content=expected_content,
+                new_content=body,
+                new_memory_kind=kind,
+                extra_updates=extra_updates,
+                expected_version=expected_version,
+                require_thought_row=True,
+                now_ts=time.time(),
             )
-        else:
-            await _ensure_embedding_stale_column(db, "chatroom_memories")
-            await db.execute(
-                "UPDATE chatroom_memories SET content=?, keywords=?, embedding=?, embedding_stale=?, source_end_ts=? "
-                "WHERE id=? AND scope='connor' AND COALESCE(memory_kind,'long_term')=?",
-                (body, kw, emb_blob, 1 if embedding_stale else 0, now, card_id, LUMI_THOUGHT_KIND),
-            )
+        except Exception:
+            await db.rollback()
+            raise
+        if not res:
+            await db.rollback()
+            return None
         await db.commit()
 
+    live = res["live"]
+    final_kw = extra_updates["keywords"] if "keywords" in extra_updates else (live.get("keywords") or "")
     item = {
         "id": card_id,
         "actor": actor,
-        "store": "main" if actor == "aion" else "chatroom",
-        "memory_kind": LAN_THOUGHT_TYPE if actor == "aion" else LUMI_THOUGHT_KIND,
+        "store": store,
+        "memory_kind": kind,
         "content": body,
-        "keywords": kw,
-        "importance": float(old.get("importance") or 0.8),
-        "created_at": old.get("created_at"),
-        "updated_at": now,
-        "source_start_ts": old.get("created_at"),
-        "source_end_ts": now,
-        "archive_state": old.get("archive_state") or "active",
+        "keywords": final_kw,
+        "importance": float(live.get("importance") or 0.8),
+        "created_at": live.get("created_at"),
+        "updated_at": res["new_end"],
+        "source_start_ts": res["base_ts"],
+        "source_end_ts": res["new_end"],
+        "thought_edit_times": res["edits"],
+        "archive_state": live.get("archive_state") or "active",
         "embedding_ready": embedding_ready,
         "embedding_stale": embedding_stale,
     }

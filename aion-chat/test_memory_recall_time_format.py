@@ -107,6 +107,96 @@ class MemoryRecallTimeFormatTests(unittest.TestCase):
         self.assertTrue(rendered.endswith("..."))
         self.assertLessEqual(len(rendered), 70)
 
+    def test_thought_cards_render_identity_and_edit_time_points(self):
+        created_ts = local_ts("2026-11-18 22:45")
+        edit_1 = local_ts("2026-11-19 22:24")
+        edit_2 = local_ts("2026-11-20 08:10")
+        rendered = memory.format_recalled_memories_for_prompt(
+            [
+                {
+                    "memory_kind": "lumi_thought",
+                    "content": "记忆系统改造的核心是主体性。",
+                    "created_at": created_ts,
+                    "source_start_ts": created_ts,
+                    "source_end_ts": created_ts,
+                    "thought_edit_times": [],
+                },
+                {
+                    "type": "lan_thought",
+                    "content": "岚的想法：把长期想法和日常总结区分开。",
+                    "created_at": created_ts,
+                    "source_start_ts": created_ts,
+                    "source_end_ts": edit_2,
+                    "thought_edit_times": [edit_1, edit_2],
+                },
+                {
+                    "memory_kind": "lumi_thought",
+                    "content": "旧数据只有起止字段，也应退化成建于加改于。",
+                    "created_at": created_ts,
+                    "source_start_ts": created_ts,
+                    "source_end_ts": edit_1,
+                },
+            ]
+        )
+        lines = rendered.splitlines()
+        self.assertEqual(lines[0], "- 来自Lumi的长期想法（建于 2026-11-18 22:45）：记忆系统改造的核心是主体性。")
+        self.assertEqual(lines[1], "- 来自岚的长期想法（建于 2026-11-18 22:45，改于 2026-11-19 22:24、2026-11-20 08:10）：把长期想法和日常总结区分开。")
+        self.assertEqual(lines[2], "- 来自Lumi的长期想法（建于 2026-11-18 22:45，改于 2026-11-19 22:24）：旧数据只有起止字段，也应退化成建于加改于。")
+
+        many_edits = [local_ts(f"2026-11-19 10:0{i}") for i in range(1, 7)]
+        many_rendered = memory.format_recalled_memories_for_prompt([
+            {
+                "memory_kind": "lumi_thought",
+                "content": "改了很多次。",
+                "created_at": created_ts,
+                "source_start_ts": created_ts,
+                "source_end_ts": many_edits[-1],
+                "thought_edit_times": many_edits,
+            }
+        ])
+        self.assertIn("共改6次，近期改于 2026-11-19 10:03、2026-11-19 10:04、2026-11-19 10:05、2026-11-19 10:06", many_rendered)
+        self.assertNotIn("至", many_rendered)
+
+        # 同分钟多次修改也按真实次数计数，仅展示时按分钟去重
+        same_min_edits = [
+            local_ts("2026-11-19 10:01") + 5,
+            local_ts("2026-11-19 10:01") + 20,
+            local_ts("2026-11-19 10:01") + 40,
+            local_ts("2026-11-19 10:02"),
+            local_ts("2026-11-19 10:03"),
+            local_ts("2026-11-19 10:04"),
+        ]
+        same_min_rendered = memory.format_recalled_memories_for_prompt([
+            {
+                "memory_kind": "lumi_thought",
+                "content": "同一分钟连续改了三次。",
+                "created_at": created_ts,
+                "source_start_ts": created_ts,
+                "source_end_ts": same_min_edits[-1],
+                "thought_edit_times": same_min_edits,
+            }
+        ])
+        self.assertIn("共改6次，近期改于 2026-11-19 10:01、2026-11-19 10:02、2026-11-19 10:03、2026-11-19 10:04", same_min_rendered)
+
+        # 旧数据跨分钟但不足 60 秒不误判为修订，且 memory_time 与认定修订点一致
+        sub60_start = local_ts("2026-11-18 22:45") + 50
+        sub60_end = local_ts("2026-11-18 22:46") + 10
+        sub60_mem = {
+            "memory_kind": "lumi_thought",
+            "content": "岚的想法：测试保留这段开头。",
+            "created_at": sub60_start,
+            "source_start_ts": sub60_start,
+            "source_end_ts": sub60_end,
+        }
+        payload = memory._memory_time_payload(sub60_mem)
+        self.assertEqual([], payload["thought_edit_times"])
+        self.assertEqual(sub60_start, payload["memory_time"])
+        lumi_rendered = memory.format_recalled_memories_for_prompt([sub60_mem])
+        self.assertEqual(
+            lumi_rendered,
+            "- 来自Lumi的长期想法（建于 2026-11-18 22:45）：岚的想法：测试保留这段开头。",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

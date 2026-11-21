@@ -212,6 +212,8 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(c_card["embedding_ready"])
         self.assertEqual("main", a_card["store"])
         self.assertEqual("chatroom", c_card["store"])
+        self.assertEqual([], a_card["thought_edit_times"])
+        self.assertEqual([], c_card["thought_edit_times"])
 
         # 语义召回可命中，Stage 3 近期条数补足必须跳过 lan_thought / lumi_thought
         a_recalled, _ = await memory.recall_memories("记忆和理解怎样变化", query_keywords=[], threshold=0.45)
@@ -224,12 +226,29 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(c_card["id"], [m["id"] for m in c_recalled])
         self.assertNotIn(c_card["id"], [m["id"] for m in c_recent])
 
-        # 原地修改并重算向量 + 归档同步从 active 列表移除
-        updated_c = await recent_thoughts.update_long_term_thought_card(
-            "connor", c_card["id"], "挑个晴朗傍晚一起去海边堤坝看日落。", keywords="海边,日落",
-        )
-        self.assertEqual("挑个晴朗傍晚一起去海边堤坝看日落。", updated_c["content"])
+        # 原地修改并追加编辑时间点（保留创建时间 source_start_ts），格式化带身份前缀 + 建于/改于
+        base_created = c_card["created_at"]
+        edit1_ts = base_created + 3600
+        edit2_ts = base_created + 7200
+        with patch.object(recent_thoughts.time, "time", return_value=edit1_ts):
+            updated_c = await recent_thoughts.update_long_term_thought_card(
+                "connor", c_card["id"], "挑个晴朗傍晚一起去海边堤坝看日落。", keywords="海边,日落",
+            )
+        with patch.object(recent_thoughts.time, "time", return_value=edit2_ts):
+            updated_c = await recent_thoughts.update_long_term_thought_card(
+                "connor", c_card["id"], "挑个晴朗傍晚一起去海边堤坝看日落并听风声。", keywords="海边,日落",
+            )
+        self.assertEqual("挑个晴朗傍晚一起去海边堤坝看日落并听风声。", updated_c["content"])
         self.assertEqual("海边,日落", updated_c["keywords"])
+        self.assertAlmostEqual(base_created, updated_c["source_start_ts"], places=3)
+        self.assertEqual(2, len(updated_c["thought_edit_times"]))
+        recalled_after = await chatroom.recall_chatroom_memories("海边堤坝看日落", "connor_unified", "connor", [], threshold=0.45)
+        c_hit = next(m for m in recalled_after if m["id"] == c_card["id"])
+        prompt_line = memory.format_recalled_memories_for_prompt([c_hit])
+        self.assertTrue(prompt_line.startswith("- 来自Lumi的长期想法（建于 "))
+        self.assertIn("，改于 ", prompt_line)
+        self.assertNotIn("至", prompt_line)
+
         self.assertTrue(await recent_thoughts.archive_long_term_thought_card("aion", a_card["id"]))
         self.assertFalse(await recent_thoughts.archive_long_term_thought_card("aion", a_card["id"]))
         self.assertEqual([], await recent_thoughts.list_long_term_thought_cards("aion"))
@@ -366,6 +385,253 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(healed["embedding_stale"])
         reloaded_healed = [c for c in await recent_thoughts.list_long_term_thought_cards("aion") if c["id"] == created["id"]]
         self.assertFalse(reloaded_healed[0]["embedding_stale"])
+
+    async def test_concurrent_thought_updates_conflict_409_and_date_guard(self):
+        import asyncio
+        from datetime import date
+        from fastapi import HTTPException
+        import database
+        from routes import memory_library
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "CREATE TABLE IF NOT EXISTS sync_events ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, "
+                "entity_type TEXT NOT NULL DEFAULT '', entity_id TEXT NOT NULL DEFAULT '', "
+                "payload TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL)"
+            )
+            await db.commit()
+
+        with patch.object(database, "get_db", side_effect=self.connect), \
+             patch.object(memory_library, "get_db", side_effect=self.connect):
+            created = await recent_thoughts.create_long_term_thought_card(
+                "connor", "最初的想法版本。", keywords="想法"
+            )
+            base_created = created["created_at"]
+            t1 = base_created + 1800
+            t2 = base_created + 3600
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_first_embedding(text):
+                if "并发版本A" in text:
+                    entered.set()
+                    await release.wait()
+                return [0.4, 0.6]
+
+            with patch("recent_thoughts.time.time", return_value=t1), \
+                 patch("routes.memory_library.time.time", return_value=t1), \
+                 patch("memory.get_embedding", side_effect=slow_first_embedding), \
+                 patch("routes.memory_library.get_embedding", side_effect=slow_first_embedding):
+                task_first = asyncio.create_task(
+                    recent_thoughts.update_long_term_thought_card("connor", created["id"], "并发版本A")
+                )
+                await entered.wait()
+                res_b = await memory_library.update_memory(
+                    "chatroom",
+                    created["id"],
+                    memory_library.MemoryWrite(
+                        content="抢先提交版本B",
+                        memory_kind="lumi_thought",
+                        keywords="新版",
+                        importance=0.9,
+                        date=date(2025, 1, 2),
+                    ),
+                )
+                self.assertTrue(res_b["ok"])
+                release.set()
+                with self.assertRaises(recent_thoughts.ThoughtCardConflictError):
+                    await task_first
+
+            async with database.get_db() as db:
+                row = await (await db.execute(
+                    "SELECT content, source_start_ts, source_end_ts, thought_edit_times FROM chatroom_memories WHERE id=?",
+                    (created["id"],),
+                )).fetchone()
+            self.assertEqual("抢先提交版本B", row[0])
+            self.assertAlmostEqual(base_created, row[1], places=3)
+            self.assertAlmostEqual(t1, row[2], places=3)
+            self.assertEqual([t1], memory._parse_thought_edit_times(row[3]))
+
+            # 记忆库入口遇到并发改动也返回 409
+            entered2 = asyncio.Event()
+            release2 = asyncio.Event()
+
+            async def slow_lib_embedding(text):
+                if "版本C-冲突" in text:
+                    entered2.set()
+                    await release2.wait()
+                return [0.5, 0.5]
+
+            with patch("recent_thoughts.time.time", return_value=t2), \
+                 patch("routes.memory_library.time.time", return_value=t2), \
+                 patch("memory.get_embedding", side_effect=slow_lib_embedding), \
+                 patch("routes.memory_library.get_embedding", side_effect=slow_lib_embedding):
+                task_lib = asyncio.create_task(
+                    memory_library.update_memory(
+                        "chatroom",
+                        created["id"],
+                        memory_library.MemoryWrite(content="版本C-冲突", memory_kind="lumi_thought"),
+                    )
+                )
+                await entered2.wait()
+                updated_b2 = await recent_thoughts.update_long_term_thought_card(
+                    "connor", created["id"], "再次修订版本B2", keywords="再次"
+                )
+                self.assertEqual(2, len(updated_b2["thought_edit_times"]))
+                release2.set()
+                with self.assertRaises(HTTPException) as ctx:
+                    await task_lib
+                self.assertEqual(409, ctx.exception.status_code)
+
+            # 仅改 keywords 不改正文时，不伪造修订时间点，也不覆盖历史列表与基准
+            with patch("routes.memory_library.time.time", return_value=t2 + 900):
+                await memory_library.update_memory(
+                    "chatroom",
+                    created["id"],
+                    memory_library.MemoryWrite(
+                        content="再次修订版本B2",
+                        memory_kind="lumi_thought",
+                        keywords="仅改标签",
+                        importance=0.95,
+                        date=date(2025, 1, 2),
+                    ),
+                )
+            async with database.get_db() as db:
+                row2 = await (await db.execute(
+                    "SELECT source_start_ts, source_end_ts, thought_edit_times FROM chatroom_memories WHERE id=?",
+                    (created["id"],),
+                )).fetchone()
+            self.assertAlmostEqual(base_created, row2[0], places=3)
+            self.assertAlmostEqual(t2, row2[1], places=3)
+            self.assertEqual([t1, t2], memory._parse_thought_edit_times(row2[2]))
+
+            # 仅改关键词且正文不变时的并发编辑也应命中整行版本冲突返回 409
+            kw_entered = asyncio.Event()
+            kw_release = asyncio.Event()
+            orig_ensure_rev = memory_library._ensure_review_columns
+            ensure_calls = 0
+
+            async def pause_on_second_ensure(db, table=None):
+                nonlocal ensure_calls
+                ensure_calls += 1
+                if ensure_calls == 2:
+                    kw_entered.set()
+                    await kw_release.wait()
+                return await orig_ensure_rev(db, table)
+
+            with patch.object(memory_library, "_ensure_review_columns", side_effect=pause_on_second_ensure):
+                task_kw_a = asyncio.create_task(
+                    memory_library.update_memory(
+                        "chatroom",
+                        created["id"],
+                        memory_library.MemoryWrite(
+                            content="再次修订版本B2",
+                            memory_kind="lumi_thought",
+                            keywords="并发关键词A",
+                        ),
+                    )
+                )
+                await kw_entered.wait()
+                res_kw_b = await recent_thoughts.update_long_term_thought_card(
+                    "connor", created["id"], "再次修订版本B2", keywords="先提交关键词B"
+                )
+                self.assertEqual("先提交关键词B", res_kw_b["keywords"])
+                kw_release.set()
+                with self.assertRaises(HTTPException) as ctx_kw:
+                    await task_kw_a
+                self.assertEqual(409, ctx_kw.exception.status_code)
+
+            # 想法卡改为普通记忆并带 date 时，也不得用 date 覆写创建基准或抹掉历史修订点
+            await memory_library.update_memory(
+                "chatroom",
+                created["id"],
+                memory_library.MemoryWrite(
+                    content="再次修订版本B2",
+                    memory_kind="long_term",
+                    keywords="降为普通记忆",
+                    date=date(2020, 1, 1),
+                ),
+            )
+            async with database.get_db() as db:
+                row3 = await (await db.execute(
+                    "SELECT memory_kind, source_start_ts, source_end_ts, thought_edit_times FROM chatroom_memories WHERE id=?",
+                    (created["id"],),
+                )).fetchone()
+            self.assertEqual("long_term", row3[0])
+            self.assertAlmostEqual(base_created, row3[1], places=3)
+            self.assertAlmostEqual(t2, row3[2], places=3)
+            self.assertEqual([t1, t2], memory._parse_thought_edit_times(row3[3]))
+
+            # 普通记忆在编辑并发窗口内被转成想法卡时，旧普通编辑应返回 409
+            async with database.get_db() as db:
+                await db.execute(
+                    "INSERT INTO chatroom_memories (id, room_id, scope, content, keywords, importance, created_at, memory_kind, archive_state) "
+                    "VALUES ('norm_to_thought', 'connor_unified', 'connor', '一条普通日记记忆。', '日常', 0.5, ?, 'daily', 'active')",
+                    (base_created,),
+                )
+                await db.commit()
+
+            promote_entered = asyncio.Event()
+            promote_release = asyncio.Event()
+            norm_calls = 0
+
+            async def pause_normal_branch(db, table=None):
+                nonlocal norm_calls
+                norm_calls += 1
+                if norm_calls == 2:
+                    promote_entered.set()
+                    await promote_release.wait()
+                return await orig_ensure_rev(db, table)
+
+            with patch.object(memory_library, "_ensure_review_columns", side_effect=pause_normal_branch):
+                task_norm = asyncio.create_task(
+                    memory_library.update_memory(
+                        "chatroom",
+                        "norm_to_thought",
+                        memory_library.MemoryWrite(
+                            content="一条普通日记记忆。",
+                            memory_kind="daily",
+                            date=date(2021, 5, 1),
+                        ),
+                    )
+                )
+                await promote_entered.wait()
+                async with database.get_db() as db:
+                    await db.execute(
+                        "UPDATE chatroom_memories SET memory_kind='lumi_thought' WHERE id='norm_to_thought'"
+                    )
+                    await db.commit()
+                promote_release.set()
+                with self.assertRaises(HTTPException) as ctx_norm:
+                    await task_norm
+                self.assertEqual(409, ctx_norm.exception.status_code)
+
+    async def test_promoting_ordinary_range_does_not_invent_thought_revision(self):
+        from routes import memory_library
+
+        base_ts = 1_700_000_000.0
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO chatroom_memories "
+                "(id, room_id, scope, content, created_at, source_start_ts, source_end_ts, memory_kind) "
+                "VALUES ('ordinary_range', 'connor_unified', 'connor', '原本是普通记忆', ?, ?, ?, 'daily')",
+                (base_ts, base_ts, base_ts + 3600),
+            )
+            await db.commit()
+        with patch.object(memory_library, "get_db", side_effect=self.connect), \
+             patch.object(memory_library, "_broadcast", new=AsyncMock()):
+            await memory_library.update_memory(
+                "chatroom", "ordinary_range",
+                memory_library.MemoryWrite(content="原本是普通记忆", memory_kind="lumi_thought"),
+            )
+        item = next(card for card in await recent_thoughts.list_long_term_thought_cards("connor")
+                    if card["id"] == "ordinary_range")
+        self.assertEqual(item["source_start_ts"], base_ts)
+        self.assertEqual(item["source_end_ts"], base_ts)
+        self.assertEqual(item["thought_edit_times"], [])
+        self.assertNotIn("改于", item["memory_time_label"])
 
     async def test_apply_thought_reviews_isolates_per_entry_exception(self):
         t_bad = await recent_thoughts.save_recent_thought("aion", "第一条在回看时主动抛异常。", source_action="web_roam")

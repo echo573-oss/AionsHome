@@ -374,8 +374,11 @@ async def update_room_thought_card(room_owner: str, card_id: str, body: ThoughtC
         return _err(exc)
     if len(str(body.content or "").strip()) < 4:
         return JSONResponse({"error": "想法内容至少需要 4 个字"}, status_code=422)
-    from recent_thoughts import update_long_term_thought_card
-    card = await update_long_term_thought_card(actor, card_id, body.content, keywords=body.keywords)
+    from recent_thoughts import ThoughtCardConflictError, update_long_term_thought_card
+    try:
+        card = await update_long_term_thought_card(actor, card_id, body.content, keywords=body.keywords)
+    except ThoughtCardConflictError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
     if not card:
         return JSONResponse({"error": "长期想法卡片不存在"}, status_code=404)
     return {"ok": True, "card": card}

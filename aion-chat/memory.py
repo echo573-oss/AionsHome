@@ -103,10 +103,145 @@ def _format_ts_label(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
 
+def _thought_kind(mem: dict | None) -> str:
+    if not isinstance(mem, dict):
+        return ""
+    for key in ("memory_kind", "type"):
+        val = str(mem.get(key) or "").strip().lower()
+        if val in ("lan_thought", "lumi_thought"):
+            return val
+    return ""
+
+
+def thought_actor_label(thought_kind: str) -> str:
+    kind = str(thought_kind or "").strip().lower()
+    if kind not in ("lan_thought", "lumi_thought"):
+        return ""
+    ai_name = ""
+    companion_name = ""
+    try:
+        from chatroom import get_chatroom_names
+        _, ai_name, companion_name = get_chatroom_names()
+    except Exception:
+        pass
+    ai_clean = str(ai_name or "").strip()
+    if not ai_clean or ai_clean == "AI":
+        ai_clean = "岚"
+    comp_clean = str(companion_name or "").strip()
+    if not comp_clean or comp_clean == "第二AI":
+        comp_clean = "Lumi"
+    return ai_clean if kind == "lan_thought" else comp_clean
+
+
+def strip_thought_content_prefix(content: str, thought_kind: str) -> str:
+    text = str(content or "").strip()
+    kind = str(thought_kind or "").strip().lower()
+    prefixes: list[str] = []
+    if kind == "lan_thought":
+        for p in (f"{thought_actor_label('lan_thought')}的想法：", "岚的想法："):
+            if p and p not in prefixes:
+                prefixes.append(p)
+    elif kind == "lumi_thought":
+        for p in (f"{thought_actor_label('lumi_thought')}的想法：", "Lumi的想法：", "Lumi 的想法："):
+            if p and p not in prefixes:
+                prefixes.append(p)
+    else:
+        return text
+    for p in prefixes:
+        if text.startswith(p):
+            stripped = text[len(p):].strip()
+            return stripped or text
+    return text
+
+
+def _parse_thought_edit_times(raw) -> list[float]:
+    if raw is None:
+        return []
+    vals = []
+    if isinstance(raw, list):
+        vals = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+            vals = parsed if isinstance(parsed, list) else [parsed]
+        except Exception:
+            vals = [text]
+    else:
+        vals = [raw]
+    out: list[float] = []
+    for item in vals:
+        ts = _coerce_ts(item)
+        if ts is not None:
+            out.append(ts)
+    return out
+
+
+def _extract_thought_edit_times(mem: dict, base_ts: float | None = None) -> list[float]:
+    if not isinstance(mem, dict):
+        return []
+    base = base_ts if base_ts is not None else (_coerce_ts(mem.get("source_start_ts")) or _coerce_ts(mem.get("created_at")))
+    edits = _parse_thought_edit_times(mem.get("thought_edit_times"))
+    if not edits:
+        end = _coerce_ts(mem.get("source_end_ts"))
+        if end is not None and (base is None or end >= base + 60):
+            edits = [end]
+    return sorted(edits)
+
+
+def _format_thought_time_label(base_ts: float | None, edits: list[float]) -> str:
+    parts: list[str] = []
+    if base_ts:
+        parts.append(f"建于 {_format_ts_label(base_ts)}")
+    total_edits = len(edits)
+    unique_edit_labels: list[str] = []
+    seen_labels: set[str] = set()
+    for ts in edits:
+        lbl = _format_ts_label(ts)
+        if lbl in seen_labels:
+            continue
+        seen_labels.add(lbl)
+        unique_edit_labels.append(lbl)
+    if total_edits > 0 and unique_edit_labels:
+        if total_edits <= 5:
+            parts.append("改于 " + "、".join(unique_edit_labels))
+        else:
+            parts.append(f"共改{total_edits}次，近期改于 " + "、".join(unique_edit_labels[-4:]))
+    return "，".join(parts)
+
+
+async def _table_columns(db: aiosqlite.Connection, table_name: str) -> set[str]:
+    if table_name not in ("memories", "chatroom_memories"):
+        raise ValueError(f"Unsupported table: {table_name}")
+    cur = await db.execute(f"PRAGMA table_info({table_name})")
+    rows = await cur.fetchall()
+    cols: set[str] = set()
+    for row in rows:
+        try:
+            cols.add(str(row["name"] if hasattr(row, "keys") and "name" in row.keys() else row[1]))
+        except Exception:
+            cols.add(str(row[1]))
+    return cols
+
+
 def _memory_time_payload(mem: dict) -> dict:
     start = _coerce_ts(mem.get("source_start_ts"))
     end = _coerce_ts(mem.get("source_end_ts"))
     created = _coerce_ts(mem.get("created_at"))
+    if _thought_kind(mem):
+        base_ts = start or created
+        edits = _extract_thought_edit_times(mem, base_ts)
+        label = _format_thought_time_label(base_ts, edits)
+        candidates = [t for t in ([base_ts] + edits) if t]
+        latest = max(candidates) if candidates else None
+        return {
+            "memory_time": latest,
+            "memory_time_end": latest,
+            "memory_time_label": label,
+            "thought_edit_times": edits,
+        }
     if start:
         if end and abs(end - start) >= 60:
             if datetime.fromtimestamp(start).date() == datetime.fromtimestamp(end).date():
@@ -124,7 +259,27 @@ def _memory_time_payload(mem: dict) -> dict:
     return {"memory_time": None, "memory_time_end": None, "memory_time_label": ""}
 
 
+def format_thought_card_line(
+    mem: dict,
+    *,
+    limit: int | None = None,
+    unresolved: bool = False,
+) -> tuple[str, dict]:
+    tkind = _thought_kind(mem)
+    speaker = thought_actor_label(tkind)
+    body = strip_thought_content_prefix(mem.get("content") or "", tkind)
+    if limit is not None and len(body) > limit:
+        body = body[:limit].rstrip() + "..."
+    tinfo = _memory_time_payload(mem)
+    tlabel = mem.get("memory_time_label") or tinfo.get("memory_time_label") or ""
+    head = f"来自{speaker}的长期想法（{tlabel}）：{body}" if tlabel else f"来自{speaker}的长期想法：{body}"
+    line = f"📌 {head}（还没做/还没去）" if unresolved else f"- {head}"
+    return line, tinfo
+
+
 def _memory_line_with_evidence(mem: dict, limit: int | None = None) -> str:
+    if _thought_kind(mem):
+        return format_thought_card_line(mem, limit=limit, unresolved=False)[0]
     content = str(mem.get("content") or "").strip()
     if limit is not None and len(content) > limit:
         content = content[:limit].rstrip() + "..."
@@ -626,9 +781,12 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
         query_keywords = []
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        mem_cols = await _table_columns(db, "memories")
+        opt_cols = [c for c in ("compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in mem_cols]
+        opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
         cur = await db.execute(
-            "SELECT id, content, type, created_at, source_conv, embedding, keywords, importance, "
-            "source_start_ts, source_end_ts, source_msg_id, evidence_summary "
+            f"SELECT id, content, type, created_at, source_conv, embedding, keywords, importance, "
+            f"source_start_ts, source_end_ts, source_msg_id, evidence_summary{opt_sql} "
             "FROM memories WHERE embedding IS NOT NULL "
             "AND COALESCE(archive_state,'active')='active' "
             "AND id NOT IN (SELECT value FROM json_each(?))",
@@ -638,6 +796,7 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
     corpus_size, kw_df = _build_keyword_df(rows)
     all_scored = []
     for row in rows:
+        row_keys = set(row.keys())
         mem_vec = _unpack_embedding(row["embedding"])
         vec_sim = cosine_similarity(query_vec, mem_vec)
         kw_score = _keyword_match_score(
@@ -663,7 +822,11 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
             "source_end_ts": row["source_end_ts"],
             "source_conv": row["source_conv"],
             "source_msg_id": row["source_msg_id"],
-            "evidence_summary": row["evidence_summary"] if "evidence_summary" in row.keys() else "",
+            "evidence_summary": row["evidence_summary"] if "evidence_summary" in row_keys else "",
+            "compression_stage": row["compression_stage"] if "compression_stage" in row_keys else 0,
+            "period_kind": row["period_kind"] if "period_kind" in row_keys else "",
+            "compression_batch_id": row["compression_batch_id"] if "compression_batch_id" in row_keys else "",
+            "thought_edit_times": row["thought_edit_times"] if "thought_edit_times" in row_keys else "[]",
         }
         item.update(_memory_time_payload(item))
         all_scored.append(item)
@@ -891,9 +1054,12 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
     # 1. unresolved 优先
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        mem_cols = await _table_columns(db, "memories")
+        opt_cols = [c for c in ("source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in mem_cols]
+        opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
         cur = await db.execute(
-            "SELECT id, content, type, created_at, keywords, importance, unresolved, "
-            "source_start_ts, source_end_ts, evidence_summary "
+            f"SELECT id, content, type, created_at, keywords, importance, unresolved, "
+            f"source_start_ts, source_end_ts, source_conv, evidence_summary{opt_sql} "
             "FROM memories WHERE unresolved = 1 "
             "AND COALESCE(archive_state,'active')='active' "
             "AND id NOT IN (SELECT value FROM json_each(?)) "
@@ -902,10 +1068,17 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
         )
         unresolved_rows = await cur.fetchall()
     for row in unresolved_rows:
+        row_keys = set(row.keys())
         item = {
-            "id": row["id"], "content": row["content"], "created_at": row["created_at"],
+            "id": row["id"], "content": row["content"], "type": row["type"], "created_at": row["created_at"],
             "source_start_ts": row["source_start_ts"], "source_end_ts": row["source_end_ts"],
+            "source_conv": row["source_conv"] or "",
+            "source_msg_id": row["source_msg_id"] if "source_msg_id" in row_keys else "[]",
             "unresolved": True, "evidence_summary": row["evidence_summary"] or "",
+            "compression_stage": row["compression_stage"] if "compression_stage" in row_keys else 0,
+            "period_kind": row["period_kind"] if "period_kind" in row_keys else "",
+            "compression_batch_id": row["compression_batch_id"] if "compression_batch_id" in row_keys else "",
+            "thought_edit_times": row["thought_edit_times"] if "thought_edit_times" in row_keys else "[]",
         }
         item.update(_memory_time_payload(item))
         result.append(item)
@@ -917,9 +1090,12 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
         if topic_vec:
             async with get_db() as db:
                 db.row_factory = aiosqlite.Row
+                mem_cols = await _table_columns(db, "memories")
+                opt_cols = [c for c in ("source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in mem_cols]
+                opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
                 cur = await db.execute(
-                    "SELECT id, content, type, created_at, embedding, keywords, importance, "
-                    "source_start_ts, source_end_ts, evidence_summary "
+                    f"SELECT id, content, type, created_at, embedding, keywords, importance, "
+                    f"source_start_ts, source_end_ts, source_conv, evidence_summary{opt_sql} "
                     "FROM memories WHERE embedding IS NOT NULL "
                     "AND COALESCE(archive_state,'active')='active' "
                     "AND id NOT IN (SELECT value FROM json_each(?))",
@@ -930,16 +1106,24 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
             for row in rows:
                 if row["id"] in surfaced_ids:
                     continue
+                row_keys = set(row.keys())
                 mem_vec = _unpack_embedding(row["embedding"])
                 sim = cosine_similarity(topic_vec, mem_vec)
                 if sim >= 0.50:
                     scored.append({
                         "id": row["id"],
                         "content": row["content"],
+                        "type": row["type"],
                         "created_at": row["created_at"],
                         "source_start_ts": row["source_start_ts"],
                         "source_end_ts": row["source_end_ts"],
+                        "source_conv": row["source_conv"] or "",
+                        "source_msg_id": row["source_msg_id"] if "source_msg_id" in row_keys else "[]",
                         "evidence_summary": row["evidence_summary"] or "",
+                        "compression_stage": row["compression_stage"] if "compression_stage" in row_keys else 0,
+                        "period_kind": row["period_kind"] if "period_kind" in row_keys else "",
+                        "compression_batch_id": row["compression_batch_id"] if "compression_batch_id" in row_keys else "",
+                        "thought_edit_times": row["thought_edit_times"] if "thought_edit_times" in row_keys else "[]",
                         "sim": sim,
                         "unresolved": False,
                     })
@@ -960,8 +1144,11 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
         three_days_ago = time.time() - 3 * 86400
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
+            mem_cols = await _table_columns(db, "memories")
+            opt_cols = [c for c in ("source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in mem_cols]
+            opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
             cur = await db.execute(
-                "SELECT id, content, type, created_at, source_start_ts, source_end_ts, evidence_summary FROM memories "
+                f"SELECT id, content, type, created_at, source_start_ts, source_end_ts, source_conv, evidence_summary{opt_sql} FROM memories "
                 "WHERE COALESCE(archive_state,'active')='active' "
                 "AND LOWER(type)!='lan_thought' "
                 "AND COALESCE(source_end_ts, source_start_ts, created_at) > ? "
@@ -977,13 +1164,21 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
                 continue
             if any_memory_overlap(row["content"], result):
                 continue
+            row_keys = set(row.keys())
             result.append({
                 "id": row["id"],
                 "content": row["content"],
+                "type": row["type"],
                 "created_at": row["created_at"],
                 "source_start_ts": row["source_start_ts"],
                 "source_end_ts": row["source_end_ts"],
+                "source_conv": row["source_conv"] or "",
+                "source_msg_id": row["source_msg_id"] if "source_msg_id" in row_keys else "[]",
                 "evidence_summary": row["evidence_summary"] or "",
+                "compression_stage": row["compression_stage"] if "compression_stage" in row_keys else 0,
+                "period_kind": row["period_kind"] if "period_kind" in row_keys else "",
+                "compression_batch_id": row["compression_batch_id"] if "compression_batch_id" in row_keys else "",
+                "thought_edit_times": row["thought_edit_times"] if "thought_edit_times" in row_keys else "[]",
                 "unresolved": False,
             })
             result[-1].update(_memory_time_payload(result[-1]))
