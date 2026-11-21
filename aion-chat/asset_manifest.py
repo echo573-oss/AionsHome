@@ -11,12 +11,18 @@ from config import BASE_DIR, PUBLIC_DIR
 
 
 _LOCK = Lock()
-_CACHED_SIGNATURE: tuple[tuple[str, int, int], ...] | None = None
+_CACHED_SIGNATURE: tuple[tuple[str, str, int, int], ...] | None = None
 _CACHED_MANIFEST: dict | None = None
 _BILLIARDS_ENABLED = False
 _SPICY_BOARD_ENABLED = False
 _COREAD_DOOR_ENABLED = False
 _STUDY_ENABLED = False
+
+# 保留在清单中供首次访问时校验，但不阻塞 Android 缓存版本激活。
+_ON_DEMAND_SCRIPTS = frozenset({
+    "three.min.js",
+    "vendor/strudel-1.3.0/strudel.js",
+})
 
 
 def enable_billiards_assets():
@@ -123,13 +129,17 @@ def _iter_client_assets():
         if path.is_file():
             yield route, path, "document"
     for path in static_dir.rglob("*"):
-        if path.is_file() and path.suffix.lower() in {".js", ".css", ".json"}:
-            yield "/static/" + path.relative_to(static_dir).as_posix(), path, "frontend"
-        elif (path.is_file() and path.relative_to(static_dir).as_posix().startswith("vendor/strudel-1.3.0/samples/")
-              and path.suffix.lower() in {".mp3", ".wav"}):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(static_dir).as_posix()
+        suffix = path.suffix.lower()
+        if suffix in {".js", ".css", ".json"}:
+            category = "on_demand" if relative in _ON_DEMAND_SCRIPTS else "frontend"
+            yield "/static/" + relative, path, category
+        elif relative.startswith("vendor/strudel-1.3.0/samples/") and suffix in {".mp3", ".wav"}:
             # Audio is retained on first use, without staging the whole bank
             # before Android can activate the updated frontend.
-            yield "/static/" + path.relative_to(static_dir).as_posix(), path, "audio"
+            yield "/static/" + relative, path, "audio"
 
     for directory, prefix in ((BASE_DIR / "entertainment", "/entertainment-assets/"),
                               (pool, "/billiards-assets/"),
@@ -164,10 +174,10 @@ def _iter_client_assets():
         yield "/public/" + relative, path, "visual"
 
 
-def _signature(items) -> tuple[tuple[str, int, int], ...]:
+def _signature(items) -> tuple[tuple[str, str, int, int], ...]:
     return tuple(
-        (url_path, stat.st_size, stat.st_mtime_ns)
-        for url_path, file_path, _category in items
+        (url_path, category, stat.st_size, stat.st_mtime_ns)
+        for url_path, file_path, category in items
         for stat in (file_path.stat(),)
     )
 
@@ -194,7 +204,8 @@ def get_client_asset_manifest() -> dict:
                 or "application/octet-stream",
                 "category": category,
             }
-            version_seed.append(f"{url_path}:{digest}:{size}")
+            # 仅资源分类变化时，客户端也必须能识别到清单更新。
+            version_seed.append((url_path, digest, size, category))
 
         version = hashlib.sha256(
             json.dumps(version_seed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

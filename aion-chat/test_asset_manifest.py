@@ -1,5 +1,6 @@
 import hashlib
 
+import asset_manifest
 from asset_manifest import get_client_asset_manifest
 from config import BASE_DIR, PUBLIC_DIR
 
@@ -46,6 +47,40 @@ def test_nested_markdown_vendor_is_in_the_verified_frontend_cache():
     assert entry["sha256"] == hashlib.sha256(
         (BASE_DIR / asset_path.lstrip("/")).read_bytes()
     ).hexdigest()
+
+
+def test_page_specific_scripts_stay_verified_without_blocking_activation():
+    files = get_client_asset_manifest()["files"]
+    for asset_path in ("/static/three.min.js", "/static/vendor/strudel-1.3.0/strudel.js"):
+        script = (BASE_DIR / asset_path.lstrip("/")).read_bytes()
+        assert files[asset_path]["category"] == "on_demand"
+        assert files[asset_path]["sha256"] == hashlib.sha256(script).hexdigest()
+        assert files[asset_path]["size"] == len(script)
+    assert files["/static/chat.js"]["category"] == "frontend"
+    assert files["/static/chatroom.js"]["category"] == "frontend"
+    assert files["/ghost-forest"]["category"] == "document"
+    assert files["/static/composition-player.html"]["category"] == "document"
+
+
+def test_changing_only_asset_category_updates_manifest_version(monkeypatch, tmp_path):
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "three.min.js").write_bytes(b"window.ready = true;")
+    monkeypatch.setattr(asset_manifest, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(asset_manifest, "PUBLIC_DIR", tmp_path / "public")
+    monkeypatch.setattr(asset_manifest, "_CACHED_SIGNATURE", None)
+    monkeypatch.setattr(asset_manifest, "_CACHED_MANIFEST", None)
+
+    with monkeypatch.context() as previous_policy:
+        previous_policy.setattr(asset_manifest, "_ON_DEMAND_SCRIPTS", frozenset())
+        before = get_client_asset_manifest()
+    after = get_client_asset_manifest()
+
+    asset_path = "/static/three.min.js"
+    assert before["files"][asset_path]["category"] == "frontend"
+    assert after["files"][asset_path] == {**before["files"][asset_path], "category": "on_demand"}
+    assert before["version"] != after["version"]
+    assert get_client_asset_manifest() is after
 
 
 def test_music_samples_are_verified_but_do_not_block_frontend_startup():
