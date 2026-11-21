@@ -1,25 +1,41 @@
-fastapi
-uvicorn
-httpx
+# Direct dependencies, pinned to the versions actually installed.
+#
+#   requirements.txt      this file: direct dependencies with exact versions
+#   requirements.lock.txt full transitive closure (pip freeze) for reproducing an env
+#   requirements-dev.txt  packages needed only for running the test suites
+#
+# IMPORTANT: keep this file ASCII-only. pip reads requirements files with the
+# system locale encoding, so UTF-8 comments (e.g. Chinese) break
+# "pip install -r requirements.txt" on a GBK-locale Windows machine.
+#
+# After changing a version here, refresh the lock file:
+#   .venv\Scripts\python.exe -m pip list --format=freeze > aion-chat\requirements.lock.txt
+
+fastapi==0.136.1
+uvicorn==0.46.0
+httpx==0.28.1
 edge-tts==7.3.1
-aiosqlite
-opencv-python
-Pillow
-python-docx>=1.2.0,<2
-sounddevice
-numpy
-webrtcvad-wheels
-pyncm
-pydantic
-python-multipart
-ebooklib
-beautifulsoup4
-lxml
-websockets>=13
-pywin32
-psutil
-akshare
-chinese-calendar
-mcp
-cryptography
-google-auth[requests]>=2.30,<3
+aiosqlite==0.22.1
+opencv-python==4.13.0.92
+Pillow==12.2.0
+python-docx==1.2.0
+sounddevice==0.5.5
+# numpy and pandas ship different builds per Python version (vendor/ keeps
+# numpy 2.2.6 for cp310 and 2.4.4 for cp311+, pandas 2.3.3 vs 3.0.2).
+# Pinning them to a single version breaks the offline install on cp310.
+numpy>=2.2.6,<2.5
+webrtcvad-wheels==2.0.14
+pyncm==1.8.1
+pydantic==2.13.3
+python-multipart==0.0.27
+ebooklib==0.20
+beautifulsoup4==4.14.3
+lxml==6.1.0
+websockets==16.0
+pywin32==311
+psutil==7.2.2
+akshare==1.18.60
+chinese-calendar==1.11.0
+mcp==1.27.0
+cryptography==50.0.2
+google-auth[requests]==2.62.1

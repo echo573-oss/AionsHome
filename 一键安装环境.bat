@@ -116,14 +116,14 @@ echo    ✅ 所有依赖安装完成
 :: ────────────────────────────────────────
 echo.
 echo [5/5] 检查安装结果...
-.venv\Scripts\python -c "import fastapi; print('    FastAPI', fastapi.__version__)"
-.venv\Scripts\python -c "import cv2; print('    OpenCV ', cv2.__version__)"
-.venv\Scripts\python -c "import numpy; print('    NumPy  ', numpy.__version__)"
-.venv\Scripts\python -c "import pyncm; print('    PyNCM   OK')"
-.venv\Scripts\python -c "import psutil; print('    psutil ', psutil.__version__)"
-.venv\Scripts\python -c "import ebooklib; print('    ebooklib OK')"
-.venv\Scripts\python -c "import bs4; print('    BeautifulSoup4 OK')"
-.venv\Scripts\python -c "import mcp; print('    MCP SDK ', mcp.__version__)"
+"%~dp0.venv\Scripts\python.exe" "%~dp0scripts\verify-offline-install.py" "%~dp0aion-chat\requirements.txt"
+if errorlevel 1 (
+    echo.
+    echo ❌ 依赖检查未通过（见上方 [!] 标记）
+    echo.
+    pause
+    exit /b 1
+)
 
 echo.
 echo ========================================

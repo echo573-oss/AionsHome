@@ -130,12 +130,7 @@ if errorlevel 1 (
     echo.
     echo    离线安装出错，正在尝试逐个安装...
     echo.
-    for %%p in (
-        fastapi uvicorn httpx aiosqlite opencv-python
-        Pillow sounddevice numpy webrtcvad-wheels pyncm
-        pydantic python-multipart ebooklib beautifulsoup4
-        lxml websockets pywin32 psutil akshare chinese-calendar
-    ) do (
+    for /f "usebackq delims=" %%p in (`"%~dp0.venv\Scripts\python.exe" "%~dp0scripts\verify-offline-install.py" --list`) do (
         echo    正在安装 %%p ...
         .venv\Scripts\python -m pip install --no-index --find-links "%~dp0vendor" %%p -q 2>nul
         if errorlevel 1 (
@@ -143,38 +138,30 @@ if errorlevel 1 (
         )
     )
 )
-echo    依赖安装完成
 
 :: ────────────────────────────────────────
 :: 5. 验证安装结果
 :: ────────────────────────────────────────
 echo.
 echo [5/5] 检查安装结果...
-set "ALL_OK=1"
-
-.venv\Scripts\python -c "import fastapi; print('    FastAPI  ', fastapi.__version__)" 2>nul || (echo     [!] FastAPI 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import cv2; print('    OpenCV   ', cv2.__version__)" 2>nul || (echo     [!] OpenCV 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import numpy; print('    NumPy    ', numpy.__version__)" 2>nul || (echo     [!] NumPy 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import pyncm; print('    PyNCM     OK')" 2>nul || (echo     [!] PyNCM 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import psutil; print('    psutil   ', psutil.__version__)" 2>nul || (echo     [!] psutil 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import ebooklib; print('    ebooklib  OK')" 2>nul || (echo     [!] ebooklib 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import bs4; print('    BS4       OK')" 2>nul || (echo     [!] BeautifulSoup4 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import lxml; print('    lxml      OK')" 2>nul || (echo     [!] lxml 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import websockets; print('    websockets OK')" 2>nul || (echo     [!] websockets 未安装 & set "ALL_OK=0")
-.venv\Scripts\python -c "import pandas; print('    pandas   ', pandas.__version__)" 2>nul || (echo     [!] pandas 未安装 & set "ALL_OK=0")
-
-echo.
-if "%ALL_OK%"=="1" (
+"%~dp0.venv\Scripts\python.exe" "%~dp0scripts\verify-offline-install.py" "%~dp0aion-chat\requirements.txt"
+if errorlevel 1 (
+    echo.
     echo ════════════════════════════════════════
-    echo   安装完成！所有依赖已就绪
-    echo   现在可以双击「一键启动.bat」运行了
-    echo ════════════════════════════════════════
-) else (
-    echo ════════════════════════════════════════
-    echo   部分依赖安装失败（见上方 [!] 标记）
+    echo   离线安装不完整（见上方 [!] 标记）
     echo   可能原因：Python 版本与预编译包不兼容
     echo   推荐使用 Python 3.10 ~ 3.13
     echo ════════════════════════════════════════
+    echo.
+    pause
+    exit /b 1
 )
+
+echo.
+echo ════════════════════════════════════════
+echo   安装完成！所有依赖已就绪
+echo   现在可以双击「一键启动.bat」运行了
+echo ════════════════════════════════════════
 echo.
 pause
+exit /b 0
