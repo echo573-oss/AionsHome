@@ -18,6 +18,7 @@ from ghost_forest import (
     maybe_compress_history,
 )
 from ai_providers import stream_ai
+from background_tasks import spawn
 from config import load_settings
 
 router = APIRouter(prefix="/api/ghost-forest", tags=["ghost-forest"])
@@ -198,9 +199,11 @@ async def api_generate_outline(sid: str, req: IdeaReq):
                     if first_line.startswith("#"):
                         session_reload["title"] = first_line.lstrip("# ").strip()
                 save_session(session_reload)
-        await queue.put({"type": "done"})
+        finally:
+            # 结束标记必须无条件入队：这里一旦抛错，生成器会永久阻塞、请求挂死
+            await queue.put({"type": "done"})
 
-    asyncio.create_task(_bg())
+    spawn(_bg())
 
     async def generate():
         while True:
@@ -367,11 +370,13 @@ async def api_narrate(sid: str,
                         tts.feed(parsed["narration"])
                         await tts.flush()
 
-        await queue.put({"type": "done"})
+        finally:
+            # 结束标记必须无条件入队：这里一旦抛错，生成器会永久阻塞、请求挂死
+            await queue.put({"type": "done"})
         # 趁玩家阅读剧情时，后台压缩历史
-        asyncio.create_task(maybe_compress_history(sid))
+        spawn(maybe_compress_history(sid))
 
-    asyncio.create_task(_bg())
+    spawn(_bg())
 
     async def generate():
         while True:
@@ -570,11 +575,13 @@ async def api_choose(sid: str, req: ChoiceReq,
                             tts.feed(tts_text)
                             await tts.flush()
 
-        await queue.put({"type": "done"})
+        finally:
+            # 结束标记必须无条件入队：这里一旦抛错，生成器会永久阻塞、请求挂死
+            await queue.put({"type": "done"})
         # 趁玩家阅读剧情时，后台压缩历史
-        asyncio.create_task(maybe_compress_history(sid))
+        spawn(maybe_compress_history(sid))
 
-    asyncio.create_task(_bg())
+    spawn(_bg())
 
     async def generate():
         while True:
@@ -694,9 +701,11 @@ async def api_finale(sid: str,
                 save_session(s)
             if tts_streamer:
                 await tts_streamer.flush()
-        await queue.put({"type": "done"})
+        finally:
+            # 结束标记必须无条件入队：这里一旦抛错，生成器会永久阻塞、请求挂死
+            await queue.put({"type": "done"})
 
-    asyncio.create_task(_bg())
+    spawn(_bg())
 
     async def generate():
         while True:
