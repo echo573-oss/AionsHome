@@ -57,10 +57,10 @@ class ChatroomPersonaMobilePerformanceTests(unittest.TestCase):
         )
 
     def test_chatroom_assets_are_cache_busted_for_the_persona_performance_fix(self):
-        version = "20261104-image-retry"
-        self.assertGreaterEqual(self.html.count(version), 2)
-        self.assertRegex(self.html, rf'chatroom\.css\?v=[^"\n]*{version}')
-        self.assertRegex(self.html, rf'chatroom\.js\?v=[^"\n]*{version}')
+        # 版本号由 scripts/bump-static-versions.py 自动生成，不能写死具体值，
+        # 只锁定"引用带缓存击穿版本"这个性质。
+        self.assertRegex(self.html, r'chatroom\.css\?v=[^"\n]+')
+        self.assertRegex(self.html, r'chatroom\.js\?v=[^"\n]+')
 
 
 if __name__ == "__main__":

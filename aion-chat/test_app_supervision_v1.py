@@ -264,7 +264,7 @@ class AppSupervisionV1FrontendTest(unittest.TestCase):
 
     def test_group_editor_uses_searchable_automatic_package_selection(self):
         page = self.page()
-        self.assertIn('src="/static/app-supervision-ui.js?v=20260719-4"', page)
+        self.assertRegex(page, r'src="/static/app-supervision-ui\.js\?v=[^"]+"')
         for element_id in (
             "appSearch",
             "appResults",

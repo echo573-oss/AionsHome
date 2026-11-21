@@ -15,7 +15,7 @@ class ChatroomMobileFocusTests(unittest.TestCase):
         self.assertIn("matchMedia('(pointer: coarse)')", js)
         self.assertIn("navigator.maxTouchPoints", js)
         self.assertIn("function crRefocusComposerAfterSend()", js)
-        self.assertIn("chatroom.js?v=20261104-image-retry", html)
+        self.assertRegex(html, r'chatroom\.js\?v=[^"]+')
 
         voice_call_send = re.search(
             r"window\.ChatroomVoiceCallAdapter = \{.*?async sendText\(text\).*?\n  \}\n\};",

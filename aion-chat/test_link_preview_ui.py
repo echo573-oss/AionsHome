@@ -23,7 +23,7 @@ class LinkPreviewUiTests(unittest.TestCase):
         self.assertIn("--user-link-preview-offset", css)
         self.assertIn("margin-right:var(--user-link-preview-offset)", css)
         self.assertNotIn("padding-right:var(--user-link-preview-offset)", css)
-        self.assertIn("chat.css?v=20261106-tts-label", html)
+        self.assertRegex(html, r'chat\.css\?v=[^"]+')
 
     def test_chatroom_renders_clickable_link_preview_cards(self):
         js = (ROOT / "static" / "chatroom.js").read_text(encoding="utf-8")
@@ -46,7 +46,7 @@ class LinkPreviewUiTests(unittest.TestCase):
         self.assertIn("gap: var(--chatroom-message-avatar-gap)", css)
         self.assertIn("width: var(--chatroom-message-avatar-size)", css)
         self.assertIn("margin-left: auto", css)
-        self.assertIn("chatroom.css?v=20261104-image-retry-small", html)
+        self.assertRegex(html, r'chatroom\.css\?v=[^"]+')
 
 
 if __name__ == "__main__":
