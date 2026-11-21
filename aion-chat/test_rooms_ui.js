@@ -71,4 +71,7 @@ test('rooms.js renders sealed, locked_invited, and frozen cards properly', () =>
   assert.match(roomsJs, /向量待重建/);
   assert.match(roomsJs, /saved\?\.card\?\.embedding_stale/);
   assert.match(roomsJs, /暂时沿用旧向量索引/);
+  assert.match(roomsJs, /isOwner && note\.status === 'locked'/);
+  assert.match(roomsJs, /note\.passphrase/);
+  assert.match(roomsJs, /existingNote\.passphrase/);
 });

@@ -166,6 +166,7 @@ async def ensure_rooms_schema(db: aiosqlite.Connection) -> None:
             commenters_json TEXT NOT NULL DEFAULT '[]',
             response_expectation TEXT NOT NULL DEFAULT 'open',
             passphrase_hash TEXT NOT NULL DEFAULT '',
+            passphrase_plain TEXT NOT NULL DEFAULT '',
             passphrase_hint TEXT NOT NULL DEFAULT '',
             passphrase_updated_at REAL,
             referenced_note_id TEXT,
@@ -178,6 +179,9 @@ async def ensure_rooms_schema(db: aiosqlite.Connection) -> None:
             updated_at REAL NOT NULL
         )
     """)
+    cols = {r[1] for r in await (await db.execute("PRAGMA table_info(room_notes)")).fetchall()}
+    if "passphrase_plain" not in cols:
+        await db.execute("ALTER TABLE room_notes ADD COLUMN passphrase_plain TEXT NOT NULL DEFAULT ''")
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_room_notes_owner_created "
         "ON room_notes(owner_id, created_at DESC)"
@@ -720,6 +724,7 @@ def _project_note_list_item(
 
     if viewer_id == owner_id:
         base.update({
+            "passphrase": note.get("passphrase_plain") or "",
             "passphrase_hint": note.get("passphrase_hint") or "",
             "has_passphrase": bool(note.get("passphrase_hash")),
             "referenced_note_id": note.get("referenced_note_id"),
@@ -1188,10 +1193,12 @@ async def create_room_note(
         )
 
     passphrase_hash = ""
+    passphrase_plain = ""
     clean_hint = ""
     passphrase_updated_at = None
     if status == "locked":
         passphrase_hash = hash_passphrase(passphrase)
+        passphrase_plain = str(passphrase or "").strip()[:200]
         clean_hint = str(passphrase_hint or "").strip()[:160]
         passphrase_updated_at = time.time()
 
@@ -1214,10 +1221,10 @@ async def create_room_note(
         await db.execute(
             "INSERT INTO room_notes "
             "(id, owner_id, status, title, content, mood, readers_json, commenters_json, "
-            "response_expectation, passphrase_hash, passphrase_hint, passphrase_updated_at, "
+            "response_expectation, passphrase_hash, passphrase_plain, passphrase_hint, passphrase_updated_at, "
             "referenced_note_id, source_type, source_ref, source_start_ts, source_end_ts, "
             "first_opened_at, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
             (
                 note_id,
                 owner_id,
@@ -1229,6 +1236,7 @@ async def create_room_note(
                 json.dumps(clean_commenters, ensure_ascii=False),
                 expect,
                 passphrase_hash,
+                passphrase_plain,
                 clean_hint,
                 passphrase_updated_at,
                 ref_id,
@@ -1355,6 +1363,7 @@ async def update_room_note(
             next_readers = []
             next_commenters = []
             next_hash = ""
+            next_plain = ""
             next_hint = ""
             next_pw_ts = None
         else:
@@ -1373,16 +1382,19 @@ async def update_room_note(
                 next_commenters = list(next_readers)
 
             next_hash = note["passphrase_hash"]
+            next_plain = str(note.get("passphrase_plain") or "")
             next_hint = (passphrase_hint if passphrase_hint is not None else note["passphrase_hint"]).strip()[:160]
             next_pw_ts = note["passphrase_updated_at"]
             if next_status == "locked":
                 if passphrase is not None and passphrase.strip():
                     next_hash = hash_passphrase(passphrase)
+                    next_plain = passphrase.strip()[:200]
                     next_pw_ts = time.time()
                 elif not next_hash:
                     raise RoomError("暗号页需要设置暗号", 422)
             else:
                 next_hash = ""
+                next_plain = ""
                 next_hint = ""
                 next_pw_ts = None
 
@@ -1403,7 +1415,7 @@ async def update_room_note(
         now = time.time()
         await db.execute(
             "UPDATE room_notes SET status=?, title=?, content=?, mood=?, readers_json=?, commenters_json=?, "
-            "response_expectation=?, passphrase_hash=?, passphrase_hint=?, passphrase_updated_at=?, "
+            "response_expectation=?, passphrase_hash=?, passphrase_plain=?, passphrase_hint=?, passphrase_updated_at=?, "
             "referenced_note_id=?, updated_at=? WHERE id=?",
             (
                 next_status,
@@ -1414,6 +1426,7 @@ async def update_room_note(
                 json.dumps(next_commenters, ensure_ascii=False),
                 next_expect,
                 next_hash,
+                next_plain,
                 next_hint,
                 next_pw_ts,
                 next_ref_id,
@@ -1943,6 +1956,9 @@ async def build_actor_room_visit_context(actor: str) -> dict[str, Any]:
                 "is_frozen": note.get("first_opened_at") is not None,
                 "readers": _json_actor_list(note.get("readers_json"), owner_id=actor),
             }
+            if note["status"] == "locked":
+                stub["passphrase"] = note.get("passphrase_plain") or ""
+                stub["passphrase_hint"] = note.get("passphrase_hint") or ""
             own_index_map[nid] = stub
             if has_new and len(with_new_comments) < 5:
                 with_new_comments.append(stub)

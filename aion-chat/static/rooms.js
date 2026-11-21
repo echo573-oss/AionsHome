@@ -512,6 +512,15 @@
       freezeHtml = `<div class="detail-freeze-banner">📖 你已打开过这篇正文：作者为你保留了永久可见权，原文也会保持此刻的原貌。</div>`;
     }
 
+    let passphraseHtml = '';
+    if (isOwner && note.status === 'locked') {
+      const pwText = note.passphrase
+        ? `🔑 暗号：<strong>${escHtml(note.passphrase)}</strong>`
+        : '🔑 暗号：未保留原文（写于支持查看原暗号之前，未读前可编辑重设）';
+      const hintPart = note.passphrase_hint ? ` · 提示：${escHtml(note.passphrase_hint)}` : '';
+      passphraseHtml = `<div class="detail-expect-banner">${pwText}${hintPart}</div>`;
+    }
+
     let refHtml = '';
     if (note.referenced_note) {
       const ref = note.referenced_note;
@@ -562,6 +571,7 @@
         ${isOwner ? `<span class="note-chip">可留言：${note.commenters?.length ? note.commenters.map(actorName).join('、') : '仅作者'}</span>` : ''}
       </div>
       <div class="detail-expect-banner">${escHtml(EXPECT_ICONS[note.response_expectation] || note.response_expectation_label || '')}</div>
+      ${passphraseHtml}
       ${freezeHtml}
       ${refHtml}
       ${ttsSection}
@@ -743,9 +753,9 @@
     $('noteTitleInput').value = existingNote?.title || '';
     $('noteMoodInput').value = existingNote?.mood || '';
     $('noteContentInput').value = existingNote?.content || '';
-    $('notePassphraseInput').value = '';
+    $('notePassphraseInput').value = existingNote?.status === 'locked' ? (existingNote.passphrase || '') : '';
     $('notePassphraseInput').placeholder = existingNote?.status === 'locked'
-      ? '留空则保持原暗号，输入新词则更换暗号'
+      ? (existingNote.passphrase ? '输入开启这一页的暗号' : (isFrozen ? '历史旧笔记未保留暗号原文' : '留空则保持原暗号，输入新词则更换暗号'))
       : '输入开启这一页的暗号';
     $('noteHintInput').value = existingNote?.passphrase_hint || '';
     $('noteExpectSelect').value = existingNote?.response_expectation || 'open';

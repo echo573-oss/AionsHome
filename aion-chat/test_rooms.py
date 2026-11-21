@@ -466,6 +466,9 @@ class RoomsSystemTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["unlocked_count"], 0)
         self.assertEqual(res["comment_count"], 1)
         self.assertEqual(res["wrote_count"], 1)
+        self.assertIn("AION_PRIVATE_THOUGHT", res.get("_followup_context", ""))
+        self.assertIn("这是岚自己写给自己的私密反思", res.get("_followup_context", ""))
+        self.assertNotIn("USER_SECRET", res.get("_followup_context", ""))
 
         # 未被挑中的 user_d2 依然保持未读且未固定
         d2_check = await rooms.get_room_note_detail("user", user_d2["id"], viewer_id="user", mark_opened=False)
@@ -654,6 +657,75 @@ class RoomsSystemTests(unittest.IsolatedAsyncioTestCase):
             evts = await (await db.execute("SELECT title, detail FROM idle_events")).fetchall()
         self.assertNotIn("PRIVATE_SHOULD_NOT_LEAK", str(evts))
         self.assertNotIn("SECRET_ROOM_BODY", str(evts))
+
+
+    async def test_owner_can_read_own_passphrase_while_invited_readers_cannot(self):
+        # 作者本人写暗号页与修改暗号后，列表中、详情中、以及 AI 巡房上下文都能看到原文暗号；受邀读者始终不可见
+        created = await rooms.create_room_note(
+            "aion",
+            status="locked",
+            title="岚的暗号页",
+            content="只给解开的人看的正文",
+            passphrase="  晚风与星海  ",
+            passphrase_hint="夜色里吹过的风",
+            readers=["user", "connor"],
+            commenters=["user", "connor"],
+        )
+        self.assertEqual(created["passphrase"], "晚风与星海")
+
+        owner_detail = await rooms.get_room_note_detail("aion", created["id"], viewer_id="aion", mark_opened=False)
+        self.assertEqual(owner_detail["passphrase"], "晚风与星海")
+
+        owner_list = await rooms.list_room_notes("aion", viewer_id="aion", record_visit=False)
+        self.assertEqual(owner_list["items"][0]["passphrase"], "晚风与星海")
+
+        # 邀请方（user）在未解锁与已解锁状态下都绝不能拿到明文 passphrase 字段
+        client = TestClient(self.app, base_url="http://localhost:8080")
+        inv_list = client.get("/api/rooms/aion/notes?filter=all&record_visit=false").json()
+        self.assertNotIn("晚风与星海", str(inv_list))
+        unlocked = await rooms.unlock_room_note("aion", created["id"], "晚风与星海", viewer_id="user")
+        self.assertTrue(unlocked["unlocked"])
+        self.assertNotIn("passphrase", unlocked["note"])
+
+        # 未读前更新暗号时，明文同步更新；切为 diary 时清空明文
+        note_u = await rooms.create_room_note(
+            "connor",
+            status="locked",
+            title="Lumi暗号页",
+            content="Lumi写的暗号正文",
+            passphrase="热牛奶",
+            passphrase_hint="睡前喝的",
+            readers=["aion"],
+        )
+        updated_u = await rooms.update_room_note("connor", note_u["id"], passphrase="冰美式")
+        self.assertEqual(updated_u["passphrase"], "冰美式")
+
+        # AI 回房间巡查上下文（Step 1 目录 + Step 2 正文 + followup_context）能读到自己的暗号
+        ctx = await rooms.build_actor_room_visit_context("connor")
+        self.assertEqual(ctx["own_recent"][0]["passphrase"], "冰美式")
+        prompts: list[str] = []
+
+        async def fake_ask(_actor, instruction, **_kwargs):
+            prompts.append(instruction)
+            if len(prompts) == 1:
+                return {"read_note_ids": [note_u["id"]]}
+            return {
+                "unlock_attempts": [],
+                "comments": [],
+                "write_notes": [],
+                "update_notes": [],
+                "thought_card_ops": [],
+            }
+
+        with patch.object(autonomy, "_ask_actor_json", side_effect=fake_ask):
+            rv = await autonomy._run_room_visit("connor")
+        self.assertIn("暗号：冰美式", prompts[0])
+        self.assertIn("暗号=冰美式", prompts[1])
+        self.assertIn("暗号=冰美式", rv.get("_followup_context", ""))
+
+        # 切回日记页后清除明文暗号
+        cleared = await rooms.update_room_note("connor", note_u["id"], status="diary")
+        self.assertEqual(cleared["passphrase"], "")
 
 
 if __name__ == "__main__":
