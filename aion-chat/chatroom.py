@@ -14,7 +14,7 @@ from database import get_db
 from model_json import extract_digest_json_object, extract_json_object
 from memory import (
     get_embedding, cosine_similarity, _pack_embedding, _unpack_embedding, _keyword_match_score,
-    _memory_time_payload, _format_raw_evidence_block,
+    _memory_time_payload, _format_raw_evidence_block, _table_columns,
     _select_lineage_source_rows, _resolve_lineage_source_groups, _evidence_filter_keywords,
     clean_timeline_query_text, dedupe_memories, any_memory_overlap,
     DEFAULT_RECALL_THRESHOLD, _MAIN_SELF_EN_TOKENS, _CHATROOM_SELF_EN_TOKENS,
@@ -497,6 +497,20 @@ def format_cross_context(messages: list[dict], label: str) -> str:
 #  聊天室记忆系统
 # ══════════════════════════════════════════════════
 
+def _chatroom_row_opt_fields(row) -> dict:
+    row_keys = set(row.keys())
+    return {
+        "room_id": row["room_id"] if "room_id" in row_keys else "",
+        "source_conv": row["source_conv"] if "source_conv" in row_keys else "",
+        "source_msg_id": row["source_msg_id"] if "source_msg_id" in row_keys else "[]",
+        "memory_kind": row["memory_kind"] if "memory_kind" in row_keys else "long_term",
+        "compression_stage": row["compression_stage"] if "compression_stage" in row_keys else 0,
+        "period_kind": row["period_kind"] if "period_kind" in row_keys else "",
+        "compression_batch_id": row["compression_batch_id"] if "compression_batch_id" in row_keys else "",
+        "thought_edit_times": row["thought_edit_times"] if "thought_edit_times" in row_keys else "[]",
+    }
+
+
 @timed("second_recall")
 async def recall_chatroom_memories(
     query_text: str,
@@ -508,8 +522,8 @@ async def recall_chatroom_memories(
     min_results: int = 0,
 ) -> list[dict]:
     """从 Connor 记忆库召回相关摘要记忆（所有聊天窗口共享）。"""
-    select_cols = (
-        "id, room_id, scope, scope AS type, memory_kind, content, keywords, importance, "
+    base_cols = (
+        "id, room_id, scope, scope AS type, content, keywords, importance, "
         "embedding, source_start_ts, source_end_ts, created_at, unresolved, source_msg_id, evidence_summary"
     )
     clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
@@ -519,6 +533,9 @@ async def recall_chatroom_memories(
             return []
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
+            cols = await _table_columns(db, "chatroom_memories")
+            opt_cols = [c for c in ("memory_kind", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
+            select_cols = base_cols + ((", " + ", ".join(opt_cols)) if opt_cols else "")
             cur = await db.execute(
                 f"SELECT {select_cols} FROM chatroom_memories "
                 "WHERE scope = ? AND COALESCE(archive_state,'active')='active' "
@@ -529,6 +546,8 @@ async def recall_chatroom_memories(
         fallback = []
         for row in rows:
             mem = dict(row)
+            for k, v in _chatroom_row_opt_fields(row).items():
+                mem.setdefault(k, v)
             mem["score"] = 0.0
             mem["vec_sim"] = 0.0
             mem["kw_score"] = 0.0
@@ -538,6 +557,9 @@ async def recall_chatroom_memories(
 
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        cols = await _table_columns(db, "chatroom_memories")
+        opt_cols = [c for c in ("memory_kind", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
+        select_cols = base_cols + ((", " + ", ".join(opt_cols)) if opt_cols else "")
         cur = await db.execute(
             f"SELECT {select_cols} FROM chatroom_memories WHERE embedding IS NOT NULL "
             "AND scope = ? AND COALESCE(archive_state,'active')='active'",
@@ -550,6 +572,8 @@ async def recall_chatroom_memories(
     scored = []
     for row in rows:
         mem = dict(row)
+        for k, v in _chatroom_row_opt_fields(row).items():
+            mem.setdefault(k, v)
         mem_emb = _unpack_embedding(mem["embedding"])
         vec_sim = cosine_similarity(query_emb, mem_emb)
         kw_score = _keyword_match_score(
@@ -611,9 +635,12 @@ async def build_surfacing_chatroom_memories(
     # 1. unresolved 优先
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        cols = await _table_columns(db, "chatroom_memories")
+        opt_cols = [c for c in ("memory_kind", "room_id", "source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
+        opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
         cur = await db.execute(
-            "SELECT id, content, scope AS type, created_at, keywords, importance, unresolved, "
-            "source_start_ts, source_end_ts, evidence_summary "
+            f"SELECT id, content, scope AS type, created_at, keywords, importance, unresolved, "
+            f"source_start_ts, source_end_ts, evidence_summary{opt_sql} "
             "FROM chatroom_memories WHERE scope = ? AND unresolved = 1 "
             "AND COALESCE(archive_state,'active')='active' "
             "ORDER BY created_at DESC LIMIT 2",
@@ -624,11 +651,13 @@ async def build_surfacing_chatroom_memories(
         item = {
             "id": row["id"],
             "content": row["content"],
+            "type": row["type"],
             "created_at": row["created_at"],
             "source_start_ts": row["source_start_ts"],
             "source_end_ts": row["source_end_ts"],
             "evidence_summary": row["evidence_summary"] or "",
             "unresolved": True,
+            **_chatroom_row_opt_fields(row),
         }
         item.update(_memory_time_payload(item))
         result.append(item)
@@ -640,9 +669,12 @@ async def build_surfacing_chatroom_memories(
         if topic_vec:
             async with get_db() as db:
                 db.row_factory = aiosqlite.Row
+                cols = await _table_columns(db, "chatroom_memories")
+                opt_cols = [c for c in ("memory_kind", "room_id", "source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
+                opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
                 cur = await db.execute(
-                    "SELECT id, content, scope AS type, created_at, embedding, keywords, importance, "
-                    "source_start_ts, source_end_ts, evidence_summary "
+                    f"SELECT id, content, scope AS type, created_at, embedding, keywords, importance, "
+                    f"source_start_ts, source_end_ts, evidence_summary{opt_sql} "
                     "FROM chatroom_memories WHERE embedding IS NOT NULL "
                     "AND scope = ? AND COALESCE(archive_state,'active')='active'",
                     ("connor",),
@@ -658,10 +690,12 @@ async def build_surfacing_chatroom_memories(
                     scored.append({
                         "id": row["id"],
                         "content": row["content"],
+                        "type": row["type"],
                         "created_at": row["created_at"],
                         "source_start_ts": row["source_start_ts"],
                         "source_end_ts": row["source_end_ts"],
                         "evidence_summary": row["evidence_summary"] or "",
+                        **_chatroom_row_opt_fields(row),
                         "sim": sim,
                         "unresolved": False,
                     })
@@ -682,10 +716,14 @@ async def build_surfacing_chatroom_memories(
         three_days_ago = time.time() - 3 * 86400
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
+            cols = await _table_columns(db, "chatroom_memories")
+            opt_cols = [c for c in ("memory_kind", "room_id", "source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
+            opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
+            thought_filter = "AND COALESCE(memory_kind,'long_term')!='lumi_thought' " if "memory_kind" in cols else ""
             cur = await db.execute(
-                "SELECT id, content, scope AS type, memory_kind, created_at, source_start_ts, source_end_ts, evidence_summary FROM chatroom_memories "
+                f"SELECT id, content, scope AS type, created_at, source_start_ts, source_end_ts, evidence_summary{opt_sql} FROM chatroom_memories "
                 "WHERE scope = ? AND COALESCE(archive_state,'active')='active' "
-                "AND COALESCE(memory_kind,'long_term')!='lumi_thought' "
+                f"{thought_filter}"
                 "AND COALESCE(source_end_ts, source_start_ts, created_at) > ? "
                 "ORDER BY COALESCE(source_end_ts, source_start_ts, created_at) DESC LIMIT ?",
                 ("connor", three_days_ago, max_total * 2)
@@ -701,10 +739,12 @@ async def build_surfacing_chatroom_memories(
             item = {
                 "id": row["id"],
                 "content": row["content"],
+                "type": row["type"],
                 "created_at": row["created_at"],
                 "source_start_ts": row["source_start_ts"],
                 "source_end_ts": row["source_end_ts"],
                 "evidence_summary": row["evidence_summary"] or "",
+                **_chatroom_row_opt_fields(row),
                 "unresolved": False,
             }
             item.update(_memory_time_payload(item))
@@ -1333,6 +1373,66 @@ async def append_now_playing_state(state: list) -> None:
         state.append(message)
 
 
+async def _build_merged_room_background_with_revision(
+    room_id: str,
+    *,
+    actor: str,
+    merged: list[dict],
+    mem_result: dict,
+    fallback_background: str = "",
+) -> tuple[str, object, dict]:
+    """在同一快照下构建聊天室 [背景记忆] 与窗口目录合流文本、版本令牌与复核元信息。"""
+    mem_dict = mem_result if isinstance(mem_result, dict) else {}
+    has_surfaced_list = "surfaced_memories" in mem_dict
+    surfaced = list(mem_dict.get("surfaced_memories") or [])
+    recalled = list(mem_dict.get("recalled_memories") or [])
+    meta = {
+        "surfaced_memories": surfaced,
+        "recalled_memories": recalled,
+        "timeline_messages": merged,
+        "fallback_background": fallback_background,
+        "has_surfaced_list": has_surfaced_list,
+    }
+    if not room_id:
+        return fallback_background, None, meta
+    try:
+        from window_toc import build_merged_background_with_revision
+
+        merged_block, rev_token = await build_merged_background_with_revision(
+            "chatroom",
+            room_id,
+            actor=actor,
+            surfaced_memories=surfaced,
+            recalled_memories=recalled,
+            timeline_messages=merged,
+        )
+        if not has_surfaced_list and fallback_background:
+            text = f"{fallback_background}\n\n{merged_block}" if merged_block else fallback_background
+            return text, rev_token, meta
+        return merged_block, rev_token, meta
+    except Exception:
+        return fallback_background, None, meta
+
+
+async def _build_merged_room_background(
+    room_id: str,
+    *,
+    actor: str,
+    merged: list[dict],
+    mem_result: dict,
+    fallback_background: str = "",
+) -> str:
+    """把聊天室 [背景记忆] 与早于近期原文且未被覆盖的窗口目录合流成正序时间线。"""
+    text, _, _ = await _build_merged_room_background_with_revision(
+        room_id,
+        actor=actor,
+        merged=merged,
+        mem_result=mem_result,
+        fallback_background=fallback_background,
+    )
+    return text
+
+
 async def _fetch_group_timeline(
     who: str,
     room_id: str,
@@ -1386,6 +1486,7 @@ async def build_aion_group_context(
     digest_result: dict = None,
     whisper_mode: bool = False,
     include_cross_messages: bool | None = None,
+    toc_refresh_out: dict | None = None,
 ) -> list[dict]:
     """为 Aion 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。"""
@@ -1466,10 +1567,16 @@ async def build_aion_group_context(
         if runtime_message is not None:
             state.append(runtime_message)
     await append_now_playing_state(state)
-    for text in (background_block, related_block):
-        message = context_message(CTX_MEMORY, text)
-        if message is not None:
-            data.append(message)
+    merged_background, toc_rev_before, bg_meta = await _build_merged_room_background_with_revision(
+        room_id, actor="aion", merged=merged, mem_result=mem_result, fallback_background=background_block
+    )
+    bg_data_offset = len(data)
+    bg_msg_ref = context_message(CTX_MEMORY, merged_background)
+    if bg_msg_ref is not None:
+        data.append(bg_msg_ref)
+    related_msg_ref = context_message(CTX_MEMORY, related_block)
+    if related_msg_ref is not None:
+        data.append(related_msg_ref)
 
     # 5. 群聊说明
     instructions.append({"role": "system", "content": (
@@ -1491,6 +1598,18 @@ async def build_aion_group_context(
         timeline_history.insert(0, transcript_note)
     # 指令 → 状态 → 资料 → 真实对话——各家 API 都能先收到系统指令
     history = instructions + state + data + timeline_history
+    if toc_refresh_out is not None:
+        toc_refresh_out.clear()
+        toc_refresh_out.update({
+            "scope_type": "chatroom",
+            "scope_id": room_id,
+            "actor": "aion",
+            "rev_before": toc_rev_before,
+            "bg_msg_ref": bg_msg_ref,
+            "related_msg_ref": related_msg_ref,
+            "insert_idx": len(instructions) + len(state) + bg_data_offset,
+            **bg_meta,
+        })
 
     return history, mem_result.get("digest_result", {})
 
@@ -1508,6 +1627,7 @@ async def build_connor_group_context(
     digest_result: dict = None,
     whisper_mode: bool = False,
     include_cross_messages: bool | None = None,
+    toc_refresh_out: dict | None = None,
 ) -> list[dict]:
     """为 Connor 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。
@@ -1604,10 +1724,16 @@ async def build_connor_group_context(
         if runtime_message is not None:
             state.append(runtime_message)
     await append_now_playing_state(state)
-    for text in (background_block, related_block):
-        message = context_message(CTX_MEMORY, text)
-        if message is not None:
-            data.append(message)
+    merged_background, toc_rev_before, bg_meta = await _build_merged_room_background_with_revision(
+        room_id, actor="connor", merged=merged, mem_result=mem_result, fallback_background=background_block
+    )
+    bg_data_offset = len(data)
+    bg_msg_ref = context_message(CTX_MEMORY, merged_background)
+    if bg_msg_ref is not None:
+        data.append(bg_msg_ref)
+    related_msg_ref = context_message(CTX_MEMORY, related_block)
+    if related_msg_ref is not None:
+        data.append(related_msg_ref)
 
     # 4. 群聊说明
     instructions.append({"role": "system", "content": (
@@ -1629,6 +1755,18 @@ async def build_connor_group_context(
     if transcript_note is not None:
         timeline_history.insert(0, transcript_note)
     history = instructions + state + data + timeline_history
+    if toc_refresh_out is not None:
+        toc_refresh_out.clear()
+        toc_refresh_out.update({
+            "scope_type": "chatroom",
+            "scope_id": room_id,
+            "actor": "connor",
+            "rev_before": toc_rev_before,
+            "bg_msg_ref": bg_msg_ref,
+            "related_msg_ref": related_msg_ref,
+            "insert_idx": len(instructions) + len(state) + bg_data_offset,
+            **bg_meta,
+        })
 
     return history, mem_result.get("digest_result", {})
 
@@ -1646,6 +1784,7 @@ async def build_connor_1v1_context(
     digest_result: dict = None,
     whisper_mode: bool = False,
     include_cross_messages: bool | None = None,
+    toc_refresh_out: dict | None = None,
 ) -> tuple[list[dict], dict]:
     """为 Connor 1v1 聊天构建 messages 列表（含本地路由、背景浮现、原文追溯、附件图片）。
     返回 (messages, digest_result)。"""
@@ -1741,10 +1880,16 @@ async def build_connor_1v1_context(
         if runtime_message is not None:
             state.append(runtime_message)
     await append_now_playing_state(state)
-    for text in (background_block, related_block):
-        message = context_message(CTX_MEMORY, text)
-        if message is not None:
-            data.append(message)
+    merged_background, toc_rev_before, bg_meta = await _build_merged_room_background_with_revision(
+        room_id, actor="connor", merged=merged, mem_result=mem_result, fallback_background=background_block
+    )
+    bg_data_offset = len(data)
+    bg_msg_ref = context_message(CTX_MEMORY, merged_background)
+    if bg_msg_ref is not None:
+        data.append(bg_msg_ref)
+    related_msg_ref = context_message(CTX_MEMORY, related_block)
+    if related_msg_ref is not None:
+        data.append(related_msg_ref)
 
     private_note = (
         "下面的对话记录可能混合了私聊和群聊的内容，让你了解完整上下文。"
@@ -1767,6 +1912,18 @@ async def build_connor_1v1_context(
     if transcript_note is not None:
         timeline_history.insert(0, transcript_note)
     messages = instructions + state + data + timeline_history
+    if toc_refresh_out is not None:
+        toc_refresh_out.clear()
+        toc_refresh_out.update({
+            "scope_type": "chatroom",
+            "scope_id": room_id,
+            "actor": "connor",
+            "rev_before": toc_rev_before,
+            "bg_msg_ref": bg_msg_ref,
+            "related_msg_ref": related_msg_ref,
+            "insert_idx": len(instructions) + len(state) + bg_data_offset,
+            **bg_meta,
+        })
 
     return messages, mem_result.get("digest_result", {})
 

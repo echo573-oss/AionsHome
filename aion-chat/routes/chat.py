@@ -146,6 +146,142 @@ from context_blocks import (
     insert_context_message,
     segments_to_messages,
 )
+
+
+def _render_private_plain_background(surfaced: list) -> str:
+    """渲染主私聊纯外部背景记忆（不包含任何 TOC，用于异常降级）。"""
+    if not surfaced:
+        return ""
+    unresolved_lines = [
+        f"📌 {format_recalled_memories_for_prompt([m])[2:]}（还没做/还没去）"
+        for m in surfaced
+        if m.get("unresolved")
+    ]
+    normal_lines = [
+        format_recalled_memories_for_prompt([m])
+        for m in surfaced
+        if not m.get("unresolved")
+    ]
+    mem_text = "\n".join(unresolved_lines + normal_lines)
+    if not mem_text:
+        return ""
+    return (
+        "[背景记忆]\n以下是你记得的近期事件和需要关注的事项，"
+        f"在对话中如果有关联可以自然提起：\n{mem_text}"
+    )
+
+
+async def _build_private_background_and_toc_with_rev(
+    *,
+    conv_id: str,
+    merged: list,
+    surfaced: list,
+    recalled: list,
+) -> tuple[str, object]:
+    """在同一快照下构建主私聊 [背景记忆] 合流文本与目录版本令牌。"""
+    try:
+        from window_toc import build_merged_background_with_revision
+
+        return await build_merged_background_with_revision(
+            "private",
+            conv_id or "",
+            actor="aion",
+            surfaced_memories=surfaced,
+            recalled_memories=recalled,
+            timeline_messages=merged,
+        )
+    except Exception:
+        return _render_private_plain_background(surfaced), None
+
+
+async def _build_private_background_and_toc(
+    *,
+    conv_id: str,
+    merged: list,
+    surfaced: list,
+    recalled: list,
+) -> str:
+    """构建主私聊 [背景记忆] 与早于近期原文且未被覆盖的窗口目录合流文本。"""
+    merged_bg, _ = await _build_private_background_and_toc_with_rev(
+        conv_id=conv_id,
+        merged=merged,
+        surfaced=surfaced,
+        recalled=recalled,
+    )
+    return merged_bg
+
+
+async def _inject_private_background_and_toc(
+    history: list,
+    index: int,
+    *,
+    conv_id: str,
+    merged: list,
+    surfaced: list,
+    recalled: list,
+    toc_meta: dict | None = None,
+) -> int:
+    """将主私聊 [背景记忆] 与早于近期原文且未被覆盖的窗口目录合流成正序时间线并注入资料通道。"""
+    merged_bg, rev_before = await _build_private_background_and_toc_with_rev(
+        conv_id=conv_id,
+        merged=merged,
+        surfaced=surfaced,
+        recalled=recalled,
+    )
+    inserted = insert_context_message(history, index, CTX_MEMORY, merged_bg) if merged_bg else 0
+    if toc_meta is not None:
+        toc_meta.clear()
+        toc_meta.update({
+            "rev_before": rev_before,
+            "bg_msg_ref": history[index] if inserted == 1 else None,
+            "insert_idx": index,
+        })
+    return inserted
+
+
+async def _refresh_private_toc_before_model(
+    history: list,
+    *,
+    conv_id: str,
+    merged: list,
+    surfaced: list,
+    recalled: list,
+    toc_meta: dict | None,
+) -> None:
+    """私聊调用模型前复核目录版本，命中变更则同步重建，异常时安全降级为纯背景记忆。"""
+    if not toc_meta or not conv_id:
+        return
+    try:
+        from window_toc import refresh_background_message_if_stale
+
+        updated_ref = await refresh_background_message_if_stale(
+            history,
+            scope_type="private",
+            scope_id=conv_id,
+            actor="aion",
+            rev_before=toc_meta.get("rev_before"),
+            bg_msg_ref=toc_meta.get("bg_msg_ref"),
+            insert_idx=int(toc_meta.get("insert_idx") or 0),
+            surfaced_memories=surfaced,
+            recalled_memories=recalled,
+            timeline_messages=merged,
+            fallback_background=_render_private_plain_background(surfaced),
+            has_surfaced_list=True,
+        )
+        toc_meta["bg_msg_ref"] = updated_ref
+    except Exception:
+        bg_ref = toc_meta.get("bg_msg_ref")
+        plain = _render_private_plain_background(surfaced)
+        msg_obj = context_message(CTX_MEMORY, plain) if plain else None
+        if msg_obj is not None:
+            if bg_ref is not None:
+                bg_ref["content"] = msg_obj["content"]
+            else:
+                target_idx = max(0, min(int(toc_meta.get("insert_idx") or 0), len(history)))
+                insert_context_message(history, target_idx, CTX_MEMORY, plain)
+        elif bg_ref is not None and bg_ref in history:
+            history.remove(bg_ref)
+            toc_meta["bg_msg_ref"] = None
 from music import search_songs, get_audio_url
 from schedule import (
     ALARM_CMD, MONITOR_CMD, REMINDER_CMD, SCHEDULE_DEL_CMD, SCHEDULE_LIST_CMD,
@@ -1347,6 +1483,11 @@ async def create_conversation(body: ConvCreate):
             "INSERT INTO conversations (id, title, model, include_group_messages, created_at, updated_at) VALUES (?,?,?,?,?,?)",
             (conv_id, body.title, model, int(include_group_messages), now, now)
         )
+        try:
+            import window_toc
+            await window_toc.ensure_scope_initialized(db, "private", conv_id, msgs=[])
+        except Exception:
+            pass
         await db.commit()
     conv = {
         "id": conv_id,
@@ -1407,6 +1548,7 @@ async def delete_conversation(conv_id: str):
     source_tags = set()
     async with get_db() as db:
         await db.execute("PRAGMA foreign_keys = ON")
+        await db.execute("BEGIN IMMEDIATE")
         # 1. 收集属于此对话的消息 ID
         cur = await db.execute("SELECT id FROM messages WHERE conv_id=?", (conv_id,))
         msg_ids = [row[0] for row in await cur.fetchall()]
@@ -1453,9 +1595,13 @@ async def delete_conversation(conv_id: str):
         await db.execute("DELETE FROM moments WHERE source_conv=?", (conv_id,))
         await db.execute("DELETE FROM heart_whispers WHERE conv_id=?", (conv_id,))
 
-        # 4. 删除会话自身（外键级联删除 messages）
+        # 4. 删除会话自身（外键级联删除 messages）及同窗目录
         await db.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
+        import window_toc
+        await window_toc.delete_scope_in_tx(db, "private", conv_id)
         await db.commit()
+
+    window_toc.cancel_scope_runtime("private", conv_id)
 
     # 5. 广播被删除的记忆事件
     for mid in deleted_mem_ids:
@@ -1526,11 +1672,16 @@ async def list_messages(conv_id: str, limit: int = Query(50, ge=1, le=500), befo
 async def delete_message(msg_id: str):
     conv_id = None
     deleted_mem_ids = []
+    toc_changed = False
+    import window_toc
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
         msg = await cur.fetchone()
-        if msg:
+        if not msg:
+            await db.rollback()
+        else:
             conv_id = msg["conv_id"]
             # 查找并处理挂载在该消息上的记忆
             cur = await db.execute("SELECT id, source_msg_id FROM memories WHERE source_msg_id IS NOT NULL AND source_msg_id != ''")
@@ -1560,16 +1711,21 @@ async def delete_message(msg_id: str):
             await db.execute("DELETE FROM moments WHERE source_msg_id=?", (msg_id,))
             await db.execute("DELETE FROM heart_whispers WHERE msg_id=?", (msg_id,))
             await db.execute("DELETE FROM messages WHERE id=?", (msg_id,))
+            toc_changed = await window_toc.apply_messages_changed_in_tx(
+                db, "private", conv_id, deleted_msg_ids=[msg_id]
+            )
             await db.commit()
-            await manager.broadcast({"type": "msg_deleted", "data": {"id": msg_id, "conv_id": conv_id}})
-            for mid in deleted_mem_ids:
-                await manager.broadcast({"type": "memory_deleted", "data": {"id": mid}})
     if conv_id:
+        await manager.broadcast({"type": "msg_deleted", "data": {"id": msg_id, "conv_id": conv_id}})
+        for mid in deleted_mem_ids:
+            await manager.broadcast({"type": "memory_deleted", "data": {"id": mid}})
         try:
             import post_sentinel
             await post_sentinel.prune_sources({f"private:{msg_id}"})
         except Exception:
             pass
+        if toc_changed:
+            await window_toc.notify_toc_updated("private", conv_id)
         await export_conversation(conv_id)
     return {"ok": True}
 
@@ -1577,19 +1733,29 @@ async def delete_message(msg_id: str):
 async def update_message(msg_id: str, body: MsgUpdate):
     if not body.content.strip():
         raise HTTPException(status_code=400, detail="内容不能为空")
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
         msg = await cur.fetchone()
         if not msg:
+            await db.rollback()
             raise HTTPException(status_code=404, detail="消息不存在")
         if msg["role"] not in ("user", "assistant"):
+            await db.rollback()
             raise HTTPException(status_code=400, detail="只能编辑聊天消息")
         await db.execute("UPDATE messages SET content=? WHERE id=?", (body.content, msg_id))
-        await db.commit()
         d = _message_dict_from_row(msg)
         d["content"] = body.content
+        toc_changed = await window_toc.apply_messages_changed_in_tx(
+            db, "private", d["conv_id"], edited_msg_ids=[msg_id]
+        )
+        await db.commit()
     await manager.broadcast({"type": "msg_updated", "data": d})
+    if toc_changed:
+        await window_toc.notify_toc_updated("private", d["conv_id"])
     await export_conversation(d["conv_id"])
     return {"ok": True, "message": d}
 
@@ -1733,11 +1899,15 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
     # Aion 侧：用户在 Aion 私聊发消息
 
     # 1. 查出原消息信息
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
         orig = await cur.fetchone()
         if not orig:
+            await db.rollback()
             return {"error": "message not found"}
         conv_id = orig["conv_id"]
         msg_created_at = orig["created_at"]
@@ -1763,6 +1933,14 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             "UPDATE conversations SET updated_at=? WHERE id=?",
             (resent_at, conv_id),
         )
+        toc_changed = await window_toc.apply_messages_changed_in_tx(
+            db,
+            "private",
+            conv_id,
+            deleted_msg_ids=[lm["id"] for lm in later_msgs],
+            edited_msg_ids=[msg_id],
+            moved_msg_ids=[msg_id],
+        )
         await db.commit()
 
     # 广播更新和删除事件
@@ -1775,6 +1953,8 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
     await manager.broadcast({"type": "msg_updated", "data": updated_d})
     for lm in later_msgs:
         await manager.broadcast({"type": "msg_deleted", "data": {"id": lm["id"], "conv_id": conv_id}})
+    if toc_changed:
+        await window_toc.notify_toc_updated("private", conv_id)
 
     # 4. 重新构建上下文并调用 AI（复用 send_message 的逻辑）
     model_key, include_group = await _load_conv_runtime_settings(conv_id)
@@ -1858,27 +2038,6 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         _do_surfacing(), _do_recall()
     )
 
-    if surfaced:
-        unresolved_lines = [
-            f"📌 {format_recalled_memories_for_prompt([m])[2:]}（还没做/还没去）"
-            for m in surfaced
-            if m.get("unresolved")
-        ]
-        normal_lines = [
-            format_recalled_memories_for_prompt([m])
-            for m in surfaced
-            if not m.get("unresolved")
-        ]
-        mem_text = "\n".join(unresolved_lines + normal_lines)
-        # 背景记忆属于资料通道：明确标注是记录，不是当前指令
-        inject_offset += insert_context_message(
-            history,
-            cap_idx + inject_offset,
-            CTX_MEMORY,
-            "[背景记忆]\n以下是你记得的近期事件和需要关注的事项，"
-            f"在对话中如果有关联可以自然提起：\n{mem_text}",
-        )
-
     if recall_query:
         recalled = select_recalled_memories(
             matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
@@ -1888,6 +2047,19 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                             # 取「第一条有来源的」而非固定 recalled[0]——最相关的可能是无来源的旧记忆。
                             top_source = next((r for r in recalled if r.get("source_start_ts")), None)
                             detail_text = await fetch_source_details([top_source], recall_keywords) if top_source else ""
+
+    bg_insert_idx = cap_idx + inject_offset
+    toc_meta: dict = {}
+    bg_count = await _inject_private_background_and_toc(
+        history,
+        bg_insert_idx,
+        conv_id=conv_id,
+        merged=merged,
+        surfaced=surfaced,
+        recalled=recalled,
+        toc_meta=toc_meta,
+    )
+    inject_offset += bg_count
 
     debug_recalled = [{"content": m["content"], "type": m["type"], "score": m["score"],
                        "vec_sim": m.get("vec_sim"), "kw_score": m.get("kw_score"),
@@ -1900,7 +2072,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
         if detail_text:
             mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
-        insert_context_message(
+        inject_offset += insert_context_message(
             history,
             cap_idx + inject_offset,
             CTX_MEMORY,
@@ -1946,9 +2118,20 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             kitchen_state = {}
 
             async def content_stream():
+                from window_toc import stream_with_fresh_toc
+
+                async def refresh(dispatch, *, toc_meta):
+                    await _refresh_private_toc_before_model(
+                        dispatch, conv_id=conv_id, merged=merged, surfaced=surfaced,
+                        recalled=recalled, toc_meta=toc_meta,
+                    )
+
                 _mark_first_text = model_started()
                 async for chunk in kitchen_stream(history,
-                        lambda prompts: stream_ai(prompts, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                        lambda prompts: stream_with_fresh_toc(
+                            prompts, toc_meta, refresh,
+                            lambda ready: stream_ai(ready, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                        ),
                         actor='aion', scope='private', parent_id=conv_id, query=body.content, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         await _q.put({"type": "cli_status", "text": chunk[len(CLI_STATUS_PREFIX):]})
@@ -2210,6 +2393,11 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             await _publish_private_memory_records(saved_memories, ai_msg_id, _q)
             await broadcast_app_supervision_command(supervision_command)
             await export_conversation(conv_id)
+            try:
+                import window_toc
+                window_toc.schedule_check("private", conv_id, context_limit=body.context_limit)
+            except Exception:
+                pass
 
             if toy_matches and allow_legacy_toy():
                 toy_data = {'type': 'toy_command', 'commands': toy_matches, 'msg_id': ai_msg_id, 'epoch': toy_selection_state()['epoch']}
@@ -2572,6 +2760,7 @@ async def send_message(conv_id: str, body: MsgCreate):
 
     # 2. 本地前置路由 + 记忆召回（fast_mode 时跳过以加快语音聊天响应）
     recall_keywords_str = ""
+    surfaced = []
     recalled = []
     detail_text = ""
     topic = ""
@@ -2615,28 +2804,7 @@ async def send_message(conv_id: str, body: MsgCreate):
             _do_surfacing(), _do_recall()
         )
 
-        # 注入背景记忆（动态内容，进资料通道）
-        if surfaced:
-            unresolved_lines = [
-                f"📌 {format_recalled_memories_for_prompt([m])[2:]}（还没做/还没去）"
-                for m in surfaced
-                if m.get("unresolved")
-            ]
-            normal_lines = [
-                format_recalled_memories_for_prompt([m])
-                for m in surfaced
-                if not m.get("unresolved")
-            ]
-            mem_text = "\n".join(unresolved_lines + normal_lines)
-            inject_offset += insert_context_message(
-                history,
-                cap_idx + inject_offset,
-                CTX_MEMORY,
-                "[背景记忆]\n以下是你记得的近期事件和需要关注的事项，"
-                f"在对话中如果有关联可以自然提起：\n{mem_text}",
-            )
-
-        # 4. RAG 精确召回（与背景记忆去重，使用已并行获取的结果）
+        # RAG 精确召回（与背景记忆去重，使用已并行获取的结果）
         if recall_query:
             recalled = select_recalled_memories(
                 matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
@@ -2654,19 +2822,31 @@ async def send_message(conv_id: str, body: MsgCreate):
         debug_top6_data = [{"content": m["content"], "score": m["score"],
                             "vec_sim": m.get("vec_sim"), "kw_score": m.get("kw_score"),
                             "importance": m.get("importance")} for m in debug_top6] if debug_top6 else []
-        # 5. 注入向量匹配到的相关记忆（在背景记忆之后，每次请求都可能不同）
-        if recalled:
-            mem_lines = format_recalled_memories_for_prompt(recalled)
-            mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
-            if detail_text:
-                mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
-            insert_context_message(
-                history,
-                cap_idx + inject_offset,
-                CTX_MEMORY,
-                mem_block,
-            )
 
+    # 3. 注入正序合流后的背景记忆与窗口前情脉络（含 fast_mode 兜底），再注入相关记忆
+    bg_insert_idx = cap_idx + inject_offset
+    toc_meta: dict = {}
+    bg_count = await _inject_private_background_and_toc(
+        history,
+        bg_insert_idx,
+        conv_id=conv_id,
+        merged=merged,
+        surfaced=surfaced,
+        recalled=recalled,
+        toc_meta=toc_meta,
+    )
+    inject_offset += bg_count
+    if recalled:
+        mem_lines = format_recalled_memories_for_prompt(recalled)
+        mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
+        if detail_text:
+            mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
+        inject_offset += insert_context_message(
+            history,
+            cap_idx + inject_offset,
+            CTX_MEMORY,
+            mem_block,
+        )
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
@@ -2710,9 +2890,20 @@ async def send_message(conv_id: str, body: MsgCreate):
             kitchen_state = {}
 
             async def content_stream():
+                from window_toc import stream_with_fresh_toc
+
+                async def refresh(dispatch, *, toc_meta):
+                    await _refresh_private_toc_before_model(
+                        dispatch, conv_id=conv_id, merged=merged, surfaced=surfaced,
+                        recalled=recalled, toc_meta=toc_meta,
+                    )
+
                 _mark_first_text = model_started()
                 async for chunk in kitchen_stream(history,
-                        lambda prompts: stream_ai(prompts, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                        lambda prompts: stream_with_fresh_toc(
+                            prompts, toc_meta, refresh,
+                            lambda ready: stream_ai(ready, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                        ),
                         actor='aion', scope='private', parent_id=conv_id, query=body.content, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         await _q.put({"type": "cli_status", "text": chunk[len(CLI_STATUS_PREFIX):]})
@@ -3026,6 +3217,11 @@ async def send_message(conv_id: str, body: MsgCreate):
             await _publish_private_memory_records(saved_memories, ai_msg_id, _q)
             await broadcast_app_supervision_command(supervision_command)
             await export_conversation(conv_id)
+            try:
+                import window_toc
+                window_toc.schedule_check("private", conv_id, context_limit=body.context_limit)
+            except Exception:
+                pass
 
             # 推送 [TOY:x] 指令到前端
             if toy_matches and allow_legacy_toy():
@@ -4715,6 +4911,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
 
     # 2. 本地前置路由 + 记忆召回（fast_mode 时跳过）
     recall_keywords_str = ""
+    surfaced = []
     recalled = []
     detail_text = ""
     topic = ""
@@ -4745,27 +4942,8 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         )
         surfacing_topic = "" if recall_query else topic
 
-        # 4. 注入背景记忆（动态内容，进资料通道）
+        # 4. 召回背景与相关记忆
         surfaced, surfaced_ids = await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
-        if surfaced:
-            unresolved_lines = [
-                f"📌 {format_recalled_memories_for_prompt([m])[2:]}（还没做/还没去）"
-                for m in surfaced
-                if m.get("unresolved")
-            ]
-            normal_lines = [
-                format_recalled_memories_for_prompt([m])
-                for m in surfaced
-                if not m.get("unresolved")
-            ]
-            mem_text = "\n".join(unresolved_lines + normal_lines)
-            inject_offset += insert_context_message(
-                history,
-                cap_idx + inject_offset,
-                CTX_MEMORY,
-                "[背景记忆]\n以下是你记得的近期事件和需要关注的事项，"
-                f"在对话中如果有关联可以自然提起：\n{mem_text}",
-            )
 
         if recall_query:
             matched_mems, debug_top6 = await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
@@ -4788,18 +4966,31 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         debug_top6_data = [{"content": m["content"], "score": m["score"],
                             "vec_sim": m.get("vec_sim"), "kw_score": m.get("kw_score"),
                             "importance": m.get("importance")} for m in debug_top6] if debug_top6 else []
-        # 5. 注入相关记忆（在背景记忆之后）
-        if recalled:
-            mem_lines = format_recalled_memories_for_prompt(recalled)
-            mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
-            if detail_text:
-                mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
-            insert_context_message(
-                history,
-                cap_idx + inject_offset,
-                CTX_MEMORY,
-                mem_block,
-            )
+
+    # 5. 注入正序合流后的背景记忆与窗口前情脉络，再注入相关记忆
+    bg_insert_idx = cap_idx + inject_offset
+    toc_meta: dict = {}
+    bg_count = await _inject_private_background_and_toc(
+        history,
+        bg_insert_idx,
+        conv_id=conv_id,
+        merged=merged,
+        surfaced=surfaced,
+        recalled=recalled,
+        toc_meta=toc_meta,
+    )
+    inject_offset += bg_count
+    if recalled:
+        mem_lines = format_recalled_memories_for_prompt(recalled)
+        mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
+        if detail_text:
+            mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
+        inject_offset += insert_context_message(
+            history,
+            cap_idx + inject_offset,
+            CTX_MEMORY,
+            mem_block,
+        )
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
@@ -4837,9 +5028,20 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             kitchen_state = {}
 
             async def content_stream():
+                from window_toc import stream_with_fresh_toc
+
+                async def refresh(dispatch, *, toc_meta):
+                    await _refresh_private_toc_before_model(
+                        dispatch, conv_id=conv_id, merged=merged, surfaced=surfaced,
+                        recalled=recalled, toc_meta=toc_meta,
+                    )
+
                 _mark_first_text = model_started()
                 async for chunk in kitchen_stream(history,
-                        lambda prompts: stream_ai(prompts, model_key, usage_meta, temperature, max_tokens=max_tokens, cancel_event=cancel_event),
+                        lambda prompts: stream_with_fresh_toc(
+                            prompts, toc_meta, refresh,
+                            lambda ready: stream_ai(ready, model_key, usage_meta, temperature, max_tokens=max_tokens, cancel_event=cancel_event),
+                        ),
                         actor='aion', scope='private', parent_id=conv_id, query=lounge_request_text, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):
                         await _q.put({"type": "cli_status", "text": chunk[len(CLI_STATUS_PREFIX):]})
@@ -5105,6 +5307,11 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             saved_memories.extend(await _remember_song_turn(lounge_request_text, full_text, conv_id, trigger_user_id, ai_msg_id))
             await _publish_private_memory_records(saved_memories, ai_msg_id, _q)
             await export_conversation(conv_id)
+            try:
+                import window_toc
+                window_toc.schedule_check("private", conv_id, context_limit=context_limit)
+            except Exception:
+                pass
 
             # 推送 [TOY:x] 指令到前端
             if toy_matches and allow_legacy_toy():

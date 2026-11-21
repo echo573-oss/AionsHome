@@ -139,6 +139,8 @@ from wechat_openclaw_runtime import openclaw_weixin_runtime
 from wechat_mode_dispatcher import wechat_mode_dispatcher
 from qq_social_process import supervise as supervise_qq_social
 from routes import qq_social as qq_social_routes
+from routes import window_toc as window_toc_routes
+import window_toc
 
 
 security_access_service = SecurityAccessService(DATA_DIR / "security_access")
@@ -259,6 +261,7 @@ async def lifespan(app: FastAPI):
     digest_task = asyncio.create_task(_auto_digest_loop())
     cr_digest_task = asyncio.create_task(_connor_1v1_auto_digest_loop())
     compression_task = asyncio.create_task(auto_calendar_compression_loop())
+    toc_idle_task = asyncio.create_task(window_toc.idle_loop())
     persona_evolution_task = asyncio.create_task(main_ai_persona_evolution_loop())
     connor_persona_evolution_task = asyncio.create_task(connor_persona_evolution_loop())
     # 聊天数据每日自动备份（凌晨 3 点；NAS 同步失败不影响服务）
@@ -315,11 +318,13 @@ async def lifespan(app: FastAPI):
             cr_digest_task.cancel()
             digest_task.cancel()
             compression_task.cancel()
+            toc_idle_task.cancel()
             await asyncio.gather(
                 connor_persona_evolution_task, persona_evolution_task,
-                cr_digest_task, digest_task, compression_task,
+                cr_digest_task, digest_task, compression_task, toc_idle_task,
                 return_exceptions=True,
             )
+            await window_toc.stop()
             fund_scheduler.stop()
             pc_display_tracker.stop()
             pc_tracker.stop()
@@ -511,6 +516,7 @@ app.include_router(english_corner_routes.router)
 app.include_router(wechat_routes.router)
 app.include_router(hearttree_routes.router)
 app.include_router(qq_social_routes.router)
+app.include_router(window_toc_routes.router)
 app.include_router(sync_routes.router)
 app.include_router(app_supervision_routes.router)
 app.include_router(homecoming_routes.router)

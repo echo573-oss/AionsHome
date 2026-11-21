@@ -171,6 +171,7 @@ async def init_db():
             ("source_memory_ids", "TEXT"),
             ("review_state", "TEXT DEFAULT ''"),
             ("reviewed_at", "REAL"),
+            ("thought_edit_times", "TEXT DEFAULT '[]'"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE memories ADD COLUMN {col} {defn}")
@@ -679,8 +680,6 @@ async def init_db():
             except:
                 pass
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_msg_room ON chatroom_messages(room_id, created_at)")
-        from chatroom_image_retry import init_storage as init_image_retries
-        await init_image_retries(db)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_msg_created ON chatroom_messages(created_at DESC)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_ai_feedback ON chatroom_messages(ai_feedback_updated_at)")
         await db.execute("""
@@ -787,6 +786,7 @@ async def init_db():
             ("source_memory_ids", "TEXT"),
             ("review_state", "TEXT DEFAULT ''"),
             ("reviewed_at", "REAL"),
+            ("thought_edit_times", "TEXT DEFAULT '[]'"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE chatroom_memories ADD COLUMN {col} {defn}")
@@ -1072,6 +1072,10 @@ async def init_db():
         await ensure_music_presence_schema(db)
         from rooms import ensure_rooms_schema
         await ensure_rooms_schema(db)
+        from window_toc import ensure_window_toc_schema
+        await ensure_window_toc_schema(db)
+        from chatroom_image_retry import init_storage as init_image_retries
+        await init_image_retries(db)
         await db.commit()
 
 

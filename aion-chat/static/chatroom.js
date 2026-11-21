@@ -2858,6 +2858,7 @@ function switchTab(tab) {
 }
 
 function renderRoomList() {
+  if (typeof window !== 'undefined') window.WindowTocUI?.setListCount?.(rooms.length);
   const filtered = rooms.filter(r => r.type === activeTab);
   roomListEl.innerHTML = filtered.map(r => {
     const active = currentRoom && currentRoom.id === r.id ? 'active' : '';
@@ -2909,6 +2910,7 @@ async function deleteRoom(roomId) {
   if (currentRoom && currentRoom.id === roomId) {
     currentRoom = null;
     renderEmptyChat();
+    if (typeof window !== 'undefined') window.WindowTocUI?.setScope?.('');
   }
   await loadRooms();
 }
@@ -3109,6 +3111,7 @@ async function selectRoom(roomId) {
   composer.style.display = 'flex';
   updateHeaderActions();
   resetChatSearch();
+  if (typeof window !== 'undefined') window.WindowTocUI?.setScope?.(roomId);
   await loadMessages();
   crAmbientSyncRunning();
   closeSidebar();
@@ -3460,13 +3463,20 @@ async function runChatSearch(e) {
   }
 }
 
-async function jumpToChatSearchResult(msgId) {
-  if (!currentRoom || !msgId) return;
+let crSearchJumpReqSeq = 0;
+
+async function jumpToChatSearchResult(msgId, expectedRoomId = '') {
+  const targetRoomId = expectedRoomId || currentRoom?.id || '';
+  if (!currentRoom || !msgId || currentRoom.id !== targetRoomId) return;
+  const reqSeq = ++crSearchJumpReqSeq;
   let row = messagesEl.querySelector(crMsgSelector(msgId));
   if (!row) {
     if (chatSearchMeta) chatSearchMeta.textContent = '正在定位...';
     try {
-      const result = await api(`/rooms/${currentRoom.id}/messages/around/${encodeURIComponent(msgId)}?before_count=80&after_count=30`);
+      const result = await api(`/rooms/${encodeURIComponent(targetRoomId)}/messages/around/${encodeURIComponent(msgId)}?before_count=80&after_count=30`);
+      if (!currentRoom || currentRoom.id !== targetRoomId || reqSeq !== crSearchJumpReqSeq) {
+        return;
+      }
       const msgs = Array.isArray(result?.messages) ? result.messages : [];
       if (!result?.ok || !msgs.length) {
         toast('这条消息可能已经被删除');
@@ -3479,6 +3489,9 @@ async function jumpToChatSearchResult(msgId) {
       renderMessages(msgs);
       row = messagesEl.querySelector(crMsgSelector(msgId));
     } catch (err) {
+      if (!currentRoom || currentRoom.id !== targetRoomId || reqSeq !== crSearchJumpReqSeq) {
+        return;
+      }
       console.error('定位聊天记录失败:', err);
       toast('定位失败');
       return;
@@ -3486,6 +3499,7 @@ async function jumpToChatSearchResult(msgId) {
   }
   closeChatSearch();
   await crCenterSearchResult(msgId);
+  if (!currentRoom || currentRoom.id !== targetRoomId || reqSeq !== crSearchJumpReqSeq) return;
   row = messagesEl.querySelector(crMsgSelector(msgId));
   row?.classList.add('search-hit');
   setTimeout(() => row?.classList.remove('search-hit'), 1600);
@@ -6618,6 +6632,7 @@ function connectWS() {
     crSendTTSState();
     ws.send(JSON.stringify({ type: 'ping' }));
     crReconcileSyncEvents();
+    window.WindowTocUI?.refresh?.();
   };
 
   ws.onmessage = (e) => {
@@ -6674,6 +6689,9 @@ function connectWS() {
         crAmbientApplyListenerState(data.data);
       }
       if (data.type === 'rps_updated' && data.data) window.AionRps?.onUpdate(data.data);
+      if (data.type === 'window_toc_updated' || data.type === 'window_toc_backfill_status') {
+        if (typeof window !== 'undefined') window.WindowTocUI?.onWsEvent?.(data);
+      }
 
       if (data.type === 'chatroom_msg_created' && currentRoom) {
         const msg = data.data;
@@ -8396,6 +8414,32 @@ function consumeLaunchQueryParams(keys) {
   }
   return consumed;
 }
+
+  if (typeof document !== 'undefined' && typeof window !== 'undefined' && window.WindowTocUI?.mount && !window.WindowTocUI.instance) {
+    const stackEl = document.getElementById('chatroomSidebarStack');
+    if (stackEl) {
+      window.WindowTocUI.mount({
+        scopeType: 'chatroom',
+        stackEl,
+        listPaneEl: document.getElementById('chatroomListPane'),
+        tocPaneEl: document.getElementById('chatroomTocPane'),
+        tocBodyEl: document.getElementById('chatroomTocBody'),
+        listCountEl: document.getElementById('chatroomListCount'),
+        tocCountEl: document.getElementById('chatroomTocCount'),
+        getScopeId: () => currentRoom?.id || '',
+        getContextLimit: () => Number(currentRoom?.context_limit || currentRoom?.context_minutes || 30) || 30,
+        onJump: async (msgId, _chapter, originScopeId) => {
+          if (!originScopeId || (currentRoom?.id || '') === originScopeId) {
+            await jumpToChatSearchResult(msgId, originScopeId || '');
+          }
+        },
+        closeMobileSidebar: () => {
+          if (typeof sidebarMobile !== 'undefined' && sidebarMobile?.matches) closeSidebar();
+        },
+      });
+      window.WindowTocUI.setListCount(rooms.length);
+    }
+  }
 
   // 记忆库「查看原文」带上的 ?room=&msg= 只用这一次，随即从地址栏去掉。
   const { room: targetRoomId, msg: targetMsgId } = consumeLaunchQueryParams(['room', 'msg']);

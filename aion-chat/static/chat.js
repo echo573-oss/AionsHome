@@ -164,6 +164,12 @@ async function init() {
     .catch(() => { chatroomConfig = {}; });
   loadProactiveCompanionshipStatus();
   [worldBook, conversations] = await bootstrap;
+  // 先恢复上下文条数设置，避免首屏选择会话时先按默认值 30 请求目录
+  const savedCtx = localStorage.getItem('aion_context_limit');
+  if (savedCtx && $("contextSlider")) {
+    $("contextSlider").value = savedCtx;
+    if ($("contextValue")) $("contextValue").textContent = savedCtx + '条';
+  }
   const { conv: targetConvId, msg: targetMsgId } = consumeLaunchQueryParams(['conv', 'msg']);
   const lastId = localStorage.getItem('aion_last_conv');
   if (currentConvId) {
@@ -188,9 +194,6 @@ async function init() {
     renderConvList();
     renderMessages();
   }
-  // 恢复上下文数量设置
-  const savedCtx = localStorage.getItem('aion_context_limit');
-  if (savedCtx) { $("contextSlider").value = savedCtx; $("contextValue").textContent = savedCtx + '条'; }
   // 恢复温度设置
   const savedTemp = localStorage.getItem('aion_temperature');
   const savedSiwcEffort = localStorage.getItem('aion_siwc_reasoning_effort');
@@ -1849,6 +1852,7 @@ function connectWS() {
     ws.send(JSON.stringify({type:'register_client',client_id:_clientId}));
     _sendTTSState();
     reconcilePrivateSync();
+    window.WindowTocUI?.refresh?.();
   };
   ws.onmessage = e => {
     const msg = JSON.parse(e.data);
@@ -1885,6 +1889,7 @@ function handleSync(msg) {
   if (msg.type === 'skin_changed') { window.AionSkin?.apply(msg.data, { broadcast: false }); return; }
   if (msg.type === 'rps_updated') { window.AionRps?.onUpdate(msg.data); return; }
   if (msg.type === 'generation_stopped') { _chatControl.remoteStop(msg.data); return; }
+  if (msg.type === 'window_toc_updated' || msg.type === 'window_toc_backfill_status') { window.WindowTocUI?.onWsEvent?.(msg); return; }
   if (!_chatControl.accepts(msg)) return;
   const { type, data } = msg;
 
@@ -1911,7 +1916,13 @@ function handleSync(msg) {
     window.AionOfflineChat?.remove('private:' + data.id);
     conversations = conversations.filter(c => c.id !== data.id);
     renderConvList();
-    if (data.id === currentConvId) { currentConvId = null; currentMessages = []; localStorage.removeItem('aion_last_conv'); renderMessages(); }
+    if (data.id === currentConvId) {
+      currentConvId = null;
+      currentMessages = [];
+      localStorage.removeItem('aion_last_conv');
+      renderMessages();
+      if (typeof window !== 'undefined') window.WindowTocUI?.setScope?.('');
+    }
   } else if (type === "msg_created") {
     if (data.conv_id && data.conv_id === currentConvId) {
       window.AionOfflineChat?.live('private:' + currentConvId, conversations.find(c => c.id === currentConvId)?.title, data);
@@ -2214,6 +2225,7 @@ function renderModelSelect() {
 }
 
 function renderConvList() {
+  if (typeof window !== 'undefined') window.WindowTocUI?.setListCount?.(conversations.length);
   $("convList").innerHTML = conversations.map(c => {
     const count = c.message_count != null ? c.message_count : '';
     return `
@@ -3471,12 +3483,16 @@ async function jumpToStarredMsg(convId, msgId) {
   await jumpToChatMessage(convId, msgId);
 }
 
+let _chatJumpSeq = 0;
+
 async function jumpToChatMessage(convId, msgId) {
+  const jumpSeq = ++_chatJumpSeq;
   _suppressScrollBottom = true;
   try {
     // 如果不在当前对话，先切换
     if (currentConvId !== convId) {
       await selectConv(convId);
+      if (currentConvId !== convId || jumpSeq !== _chatJumpSeq) return;
     }
     // 检查消息是否已在当前加载的列表中
     const existing = document.getElementById('m_' + msgId);
@@ -3488,11 +3504,13 @@ async function jumpToChatMessage(convId, msgId) {
     }
     // 消息不在已加载范围，用 around API 加载
     const msgs = await api("GET", `/api/conversations/${convId}/messages-around/${msgId}?limit=25`);
+    if (currentConvId !== convId || jumpSeq !== _chatJumpSeq) return;
     if (msgs.length === 0) return;
     setCurrentMessages(msgs);
     hasMoreMessages = true;  // 可能上下都有更多消息
     renderMessages();
     requestAnimationFrame(() => {
+      if (currentConvId !== convId || jumpSeq !== _chatJumpSeq) return;
       const el = document.getElementById('m_' + msgId);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -3501,7 +3519,11 @@ async function jumpToChatMessage(convId, msgId) {
       }
     });
   } catch(e) { console.error('跳转失败:', e); } finally {
-    requestAnimationFrame(() => { _suppressScrollBottom = false; });
+    if (jumpSeq === _chatJumpSeq) {
+      requestAnimationFrame(() => {
+        if (jumpSeq === _chatJumpSeq) _suppressScrollBottom = false;
+      });
+    }
   }
 }
 
@@ -3723,6 +3745,7 @@ async function selectConv(id) {
   hasMoreMessages = currentMessages.length >= MSG_PAGE_SIZE;
   renderConvList();
   renderMessages();
+  if (typeof window !== 'undefined') window.WindowTocUI?.setScope?.(id);
   $("sendBtn").disabled = false;
   closeSidebar();
 
@@ -7005,6 +7028,32 @@ window.AionPat?.bind({
   }),
   onSent: message => handleSync({ type: 'msg_created', data: message }),
 });
+function ensurePrivateTocMounted() {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || !window.WindowTocUI?.mount || window.WindowTocUI.instance) return;
+  const stackEl = document.getElementById('privateSidebarStack');
+  if (!stackEl) return;
+  window.WindowTocUI.mount({
+    scopeType: 'private',
+    stackEl,
+    listPaneEl: document.getElementById('privateListPane'),
+    tocPaneEl: document.getElementById('privateTocPane'),
+    tocBodyEl: document.getElementById('privateTocBody'),
+    listCountEl: document.getElementById('privateListCount'),
+    tocCountEl: document.getElementById('privateTocCount'),
+    getScopeId: () => currentConvId || '',
+    getContextLimit: () => parseInt(document.getElementById('contextSlider')?.value || localStorage.getItem('aion_context_limit') || '30', 10) || 30,
+    onJump: async (msgId, _chapter, originScopeId) => {
+      const targetConvId = originScopeId || currentConvId;
+      if (targetConvId && currentConvId === targetConvId) {
+        await jumpToChatMessage(targetConvId, msgId);
+      }
+    },
+    closeMobileSidebar: () => {
+      if (typeof sidebarMobile !== 'undefined' && sidebarMobile?.matches) closeSidebar();
+    },
+  });
+}
+ensurePrivateTocMounted();
 startChatApp();
 
 let expressiveReplaySequence = 0;

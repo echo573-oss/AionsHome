@@ -505,17 +505,29 @@ async def build_memory_blocks(
         elif label == "chatroom_recall":
             chatroom_mems = results[i]
 
-    # 背景记忆
+    # 背景记忆（未决事项置顶，普通记忆按发生时间从早到晚正序排列）
     if surfaced:
+        unresolved_mems = sorted(
+            (m for m in surfaced if m.get("unresolved")),
+            key=lambda m: (
+                float(m.get("source_start_ts") or m.get("created_at") or 0.0),
+                float(m.get("source_end_ts") or 0.0),
+            ),
+        )
+        normal_mems = sorted(
+            (m for m in surfaced if not m.get("unresolved")),
+            key=lambda m: (
+                float(m.get("source_start_ts") or m.get("created_at") or 0.0),
+                float(m.get("source_end_ts") or 0.0),
+            ),
+        )
         unresolved_lines = [
             f"📌 {format_recalled_memories_for_prompt([m])[2:]}（还没做/还没去）"
-            for m in surfaced
-            if m.get("unresolved")
+            for m in unresolved_mems
         ]
         normal_lines = [
             format_recalled_memories_for_prompt([m])
-            for m in surfaced
-            if not m.get("unresolved")
+            for m in normal_mems
         ]
         mem_text = "\n".join(unresolved_lines + normal_lines)
         background_block = (
@@ -592,6 +604,8 @@ async def build_memory_blocks(
         # 兼容旧调用方：运行时状态 + 背景记忆的合并文本
         "time_block": f"{runtime_block}\n\n{background_block}" if background_block else runtime_block,
         "memory_block": memory_block,
+        "surfaced_memories": surfaced,
+        "recalled_memories": recalled,
         "digest_result": debug_digest,
     }
 

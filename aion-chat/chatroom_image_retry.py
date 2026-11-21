@@ -21,10 +21,32 @@ async def init_storage(db):
             DELETE FROM chatroom_image_retries WHERE message_id=OLD.id;
         END""")
     # Workers do not survive a restart. Restore the button without resubmitting.
+    msg_cols = {
+        row[1]
+        for row in await (await db.execute("PRAGMA table_info(chatroom_messages)")).fetchall()
+    }
+    interrupted = []
+    if {"id", "room_id", "attachments"}.issubset(msg_cols):
+        interrupted = await (await db.execute("""SELECT id, room_id FROM chatroom_messages
+            WHERE id IN (SELECT message_id FROM chatroom_image_retries)
+            AND json_extract(attachments,'$[0].running')=1""")).fetchall()
     await db.execute("""UPDATE chatroom_messages SET content='上次重试已中断',
         attachments=json_set(attachments,'$[0].running',json('false'))
         WHERE id IN (SELECT message_id FROM chatroom_image_retries)
         AND json_extract(attachments,'$[0].running')=1""")
+    if interrupted:
+        by_room = {}
+        for row in interrupted:
+            mid = row[0]
+            rid = row[1]
+            if rid and mid:
+                by_room.setdefault(str(rid), []).append(str(mid))
+        if by_room:
+            import window_toc
+            for rid, mids in by_room.items():
+                await window_toc.apply_messages_changed_in_tx(
+                    db, "chatroom", rid, edited_msg_ids=mids,
+                )
 
 
 def _provider():

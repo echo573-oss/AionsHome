@@ -10,7 +10,10 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from database import get_db
-from memory import get_embedding, _pack_embedding, _memory_time_payload, memory_kind_for_type, _source_ids_for_memory
+from memory import (
+    get_embedding, _pack_embedding, _memory_time_payload,
+    memory_kind_for_type, _source_ids_for_memory,
+)
 from memory_compression import normalize_downgraded_fact, resolve_source_memories
 
 router = APIRouter(prefix='/api/memory-library')
@@ -19,7 +22,7 @@ OCCURRED = 'COALESCE(source_end_ts,source_start_ts,created_at)'
 FIELDS = ('id,content,keywords,importance,created_at,source_start_ts,source_end_ts,'
           'source_msg_id,unresolved,evidence_summary,evidence_detail_level,archive_state,'
           'compression_stage,compression_batch_id,source_memory_ids,period_kind,'
-          'review_state,reviewed_at')
+          'review_state,reviewed_at,thought_edit_times')
 
 _MAILBOX_CATEGORY_LABELS = {
     'week': '周卡',
@@ -47,7 +50,7 @@ async def _ensure_review_columns(db, table: str | None = None):
         cols = {row[1] for row in await (await db.execute(f'PRAGMA table_info({name})')).fetchall()}
         if not cols:
             continue
-        for col, spec in (('review_state', "TEXT DEFAULT ''"), ('reviewed_at', 'REAL')):
+        for col, spec in (('review_state', "TEXT DEFAULT ''"), ('reviewed_at', 'REAL'), ('thought_edit_times', "TEXT DEFAULT '[]'")):
             if col not in cols:
                 await db.execute(f'ALTER TABLE {name} ADD COLUMN {col} {spec}')
 
@@ -328,16 +331,31 @@ async def create_memory(store: Store, body: MemoryWrite):
         raise HTTPException(400, 'Lumi 的想法只属于 Lumi 记忆库')
     mem_id = 'mem_' + uuid.uuid4().hex
     vec = await get_embedding(body.content)
-    occurred = datetime.combine(body.date, datetime.min.time()).timestamp() if body.date else None
-    values = dict(id=mem_id, content=body.content, keywords=body.keywords, importance=body.importance,
-                  unresolved=int(body.unresolved), evidence_summary=body.evidence_summary, created_at=time.time(),
-                  source_start_ts=occurred, source_end_ts=occurred, source_msg_id='[]', embedding=_pack_embedding(vec) if vec else None)
+    is_thought = body.memory_kind in ('lan_thought', 'lumi_thought')
+    now = time.time()
+    occurred = None if is_thought else (datetime.combine(body.date, datetime.min.time()).timestamp() if body.date else None)
+    values = dict(
+        id=mem_id,
+        content=body.content,
+        keywords=body.keywords,
+        importance=body.importance,
+        unresolved=int(body.unresolved),
+        evidence_summary=body.evidence_summary,
+        created_at=now,
+        source_start_ts=now if is_thought else occurred,
+        source_end_ts=now if is_thought else occurred,
+        source_msg_id='[]',
+        embedding=_pack_embedding(vec) if vec else None,
+    )
+    if is_thought:
+        values['thought_edit_times'] = '[]'
     if store == 'main':
         values['type'] = {'daily':'daily','friend':'friend','long_term':'important','lan_thought':'lan_thought'}[body.memory_kind]
     else:
         values.update(memory_kind=body.memory_kind, scope='connor', room_id='connor_unified')
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
         await db.execute(f'INSERT INTO {_table(store)} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})', tuple(values.values()))
         await db.commit()
         item = await _get(db, store, mem_id)
@@ -367,16 +385,58 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
             values['type'] = {'daily':'daily','friend':'friend','long_term':'important','lan_thought':'lan_thought'}[body.memory_kind]
     else:
         values['memory_kind'] = body.memory_kind
-    if body.date:
-        values['source_start_ts'] = values['source_end_ts'] = datetime.combine(body.date, datetime.min.time()).timestamp()
-    async with get_db() as db:
-        db.row_factory = aiosqlite.Row
-        await _get(db, store, mem_id)
-        await db.execute(f'UPDATE {_table(store)} SET {",".join(k+"=?" for k in values)} WHERE id=? AND {_scope(store)}', (*values.values(), mem_id))
-        if body.memory_kind == 'daily':
-            await normalize_downgraded_fact(db, _table(store), mem_id)
-        await db.commit()
-        item = await _get(db, store, mem_id)
+
+    from recent_thoughts import ThoughtCardConflictError, apply_thought_card_update_in_tx, thought_row_version
+
+    old_is_thought = old.get('memory_kind') in ('lan_thought', 'lumi_thought')
+    target_is_thought = body.memory_kind in ('lan_thought', 'lumi_thought')
+    expected_version = thought_row_version(old, store)
+
+    if target_is_thought or old_is_thought:
+        extra_updates = dict(values)
+        extra_updates.pop('content', None)
+        async with get_db() as db:
+            db.row_factory = aiosqlite.Row
+            await _ensure_review_columns(db, _table(store))
+            await db.execute('BEGIN IMMEDIATE')
+            try:
+                res = await apply_thought_card_update_in_tx(
+                    db,
+                    store=store,
+                    card_id=mem_id,
+                    expected_content=old['content'],
+                    new_content=body.content,
+                    new_memory_kind=body.memory_kind,
+                    extra_updates=extra_updates,
+                    expected_version=expected_version,
+                    require_thought_row=False,
+                )
+            except ThoughtCardConflictError as exc:
+                await db.rollback()
+                raise HTTPException(409, str(exc))
+            if not res:
+                await db.rollback()
+                raise HTTPException(404, '这条记忆不存在或已被删除')
+            if body.memory_kind == 'daily':
+                await normalize_downgraded_fact(db, _table(store), mem_id)
+            await db.commit()
+            item = await _get(db, store, mem_id)
+    else:
+        if body.date:
+            values['source_start_ts'] = values['source_end_ts'] = datetime.combine(body.date, datetime.min.time()).timestamp()
+        async with get_db() as db:
+            db.row_factory = aiosqlite.Row
+            await _ensure_review_columns(db, _table(store))
+            await db.execute('BEGIN IMMEDIATE')
+            live = await _get(db, store, mem_id)
+            if live.get('memory_kind') in ('lan_thought', 'lumi_thought'):
+                await db.rollback()
+                raise HTTPException(409, '这条记忆刚被修改为长期想法，请刷新后重试')
+            await db.execute(f'UPDATE {_table(store)} SET {",".join(k+"=?" for k in values)} WHERE id=? AND {_scope(store)}', (*values.values(), mem_id))
+            if body.memory_kind == 'daily':
+                await normalize_downgraded_fact(db, _table(store), mem_id)
+            await db.commit()
+            item = await _get(db, store, mem_id)
     await _broadcast(store, 'memory_updated', item)
     return {'ok': True, 'embedding_ready': embedding_ready}
 

@@ -198,18 +198,25 @@ async def read_chat_file(conv_id: str):
 
 @router.put("/api/files/{conv_id}")
 async def save_chat_file(conv_id: str, body: FileContent):
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute("SELECT title, model FROM conversations WHERE id=?", (conv_id,))
         conversation = await cursor.fetchone()
         if conversation is None:
+            await db.rollback()
             raise HTTPException(404, "对话不存在")
         try:
             parsed = parse_chat_file(body.content)
         except (ValueError, OverflowError, OSError) as exc:
+            await db.rollback()
             raise HTTPException(422, "消息时间格式有误，原对话未更改") from exc
         if not parsed["messages"]:
+            await db.rollback()
             raise HTTPException(422, "未找到有效消息，原对话未更改")
         if parsed["conv_id"] and parsed["conv_id"] != conv_id:
+            await db.rollback()
             raise HTTPException(422, "文件与当前对话不匹配，原对话未更改")
 
         title = parsed["title"] or conversation[0]
@@ -233,8 +240,12 @@ async def save_chat_file(conv_id: str, body: FileContent):
         if idx.get(conv_id) != fp.name:
             idx[conv_id] = fp.name
             save_file_index(idx)
+        toc_changed = await window_toc.reset_scope_after_replace_in_tx(db, "private", conv_id)
         await db.commit()
 
+    window_toc.cancel_scope_runtime("private", conv_id)
     await manager.broadcast({"type": "conv_updated", "data": {"id": conv_id, "title": title, "model": model}})
     await manager.broadcast({"type": "file_synced", "data": {"conv_id": conv_id}})
+    if toc_changed:
+        await window_toc.notify_toc_updated("private", conv_id)
     return {"ok": True}

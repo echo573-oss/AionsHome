@@ -3,7 +3,7 @@ from toy_profiles import allow_legacy as allow_legacy_toy, state as toy_selectio
 聊天室 API 路由：房间 CRUD、发消息(SSE)、AI 互聊、记忆接口
 """
 
-import json, time, asyncio, random, re, mimetypes
+import json, time, asyncio, inspect, random, re, mimetypes
 from dataclasses import replace
 from functools import wraps
 from typing import Optional, List, Dict
@@ -60,10 +60,13 @@ from context_builder import (
     render_transcript_note,
 )
 from context_blocks import (
+    CTX_MEMORY,
     CTX_RULES,
     INSTRUCTION_KINDS,
     STATE_KINDS,
     build_persona_prefix,
+    context_message,
+    insert_context_message,
 )
 from music_station import record_music_request
 from memory import (
@@ -2526,19 +2529,28 @@ async def _run_image_retry(message, attempt, snapshot):
     with room_log_context(message.get("room_id")):
         filename, error = await _image_result(image_retry.generate(snapshot, on_snapshot=remember_snapshot))
     attachments = [f'/uploads/{filename}'] if filename else [image_retry.marker(attempt)]
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await db.execute('BEGIN IMMEDIATE')
         cur = await db.execute("""UPDATE chatroom_messages SET content=?,attachments=?
             WHERE id=? AND room_id=? AND json_extract(attachments,'$[0].running')=1
             AND json_extract(attachments,'$[0].attempt')=?""",
             (error, json.dumps(attachments), message['id'], message['room_id'], attempt))
         if not cur.rowcount:
+            await db.rollback()
             return
         if filename:
             await db.execute('DELETE FROM chatroom_image_retries WHERE message_id=?', (message['id'],))
         row = await (await db.execute('SELECT * FROM chatroom_messages WHERE id=?', (message['id'],))).fetchone()
+        toc_changed = await window_toc.apply_messages_changed_in_tx(
+            db, 'chatroom', message['room_id'], edited_msg_ids=[message['id']],
+        )
         await db.commit()
     await broadcast_synced(manager, {'type': 'chatroom_msg_updated', 'data': _chatroom_message_dict(row)})
+    if toc_changed:
+        await window_toc.notify_toc_updated('chatroom', message['room_id'])
 
 
 _image_retry_tasks = set()
@@ -2549,6 +2561,8 @@ async def retry_room_image(room_id: str, msg_id: str, body: ImageRetryClick):
     from capabilities import is_capability_enabled
     if not is_capability_enabled('image_gen'):
         raise HTTPException(409, '请先开启生图功能')
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await db.execute('BEGIN IMMEDIATE')
@@ -2567,7 +2581,12 @@ async def retry_room_image(room_id: str, msg_id: str, body: ImageRetryClick):
         msg.update(content='正在重新生成图片', attachments=[image_retry.marker(attempt, True)])
         await db.execute('UPDATE chatroom_messages SET content=?,attachments=? WHERE id=?',
                          (msg['content'], json.dumps(msg['attachments']), msg_id))
+        toc_changed = await window_toc.apply_messages_changed_in_tx(
+            db, 'chatroom', room_id, edited_msg_ids=[msg_id],
+        )
         await db.commit()
+    if toc_changed:
+        await window_toc.notify_toc_updated('chatroom', room_id)
     task = asyncio.create_task(_run_image_retry(msg, attempt, saved['snapshot']))
     _image_retry_tasks.add(task)
     task.add_done_callback(_image_retry_tasks.discard)
@@ -2846,6 +2865,68 @@ async def _maybe_handle_connor_browser_context(
             })
     except Exception:
         pass
+
+
+async def _call_room_context_builder(builder, *args, toc_meta: dict, **kwargs):
+    try:
+        sig = inspect.signature(builder)
+        accepts_meta = "toc_refresh_out" in sig.parameters
+    except (TypeError, ValueError):
+        accepts_meta = False
+    if accepts_meta:
+        kwargs["toc_refresh_out"] = toc_meta
+    return await builder(*args, **kwargs)
+
+
+async def _refresh_room_toc_before_model(history: list[dict], toc_meta: dict | None) -> None:
+    """聊天室等待 MCP/浏览器准备完成后、送入模型前复核目录版本；异常时安全降级为纯背景记忆。"""
+    if not toc_meta:
+        return
+    scope_type = str(toc_meta.get("scope_type") or "chatroom")
+    scope_id = str(toc_meta.get("scope_id") or "").strip()
+    if not scope_id:
+        return
+    related_ref = toc_meta.get("related_msg_ref")
+    insert_idx = int(toc_meta.get("insert_idx") or 0)
+    if related_ref is not None and related_ref in history:
+        insert_idx = history.index(related_ref)
+    try:
+        from window_toc import refresh_background_message_if_stale
+
+        updated_ref = await refresh_background_message_if_stale(
+            history,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            actor=str(toc_meta.get("actor") or "aion"),
+            rev_before=toc_meta.get("rev_before"),
+            bg_msg_ref=toc_meta.get("bg_msg_ref"),
+            insert_idx=insert_idx,
+            surfaced_memories=toc_meta.get("surfaced_memories"),
+            recalled_memories=toc_meta.get("recalled_memories"),
+            timeline_messages=toc_meta.get("timeline_messages"),
+            fallback_background=str(toc_meta.get("fallback_background") or ""),
+            has_surfaced_list=bool(toc_meta.get("has_surfaced_list", True)),
+        )
+        toc_meta["bg_msg_ref"] = updated_ref
+    except Exception:
+        bg_ref = toc_meta.get("bg_msg_ref")
+        plain = str(toc_meta.get("fallback_background") or "")
+        if bool(toc_meta.get("has_surfaced_list", True)):
+            try:
+                from window_toc import render_plain_background_block
+
+                plain = render_plain_background_block(toc_meta.get("surfaced_memories")) or plain
+            except Exception:
+                pass
+        msg_obj = context_message(CTX_MEMORY, plain) if plain else None
+        if msg_obj is not None:
+            if bg_ref is not None:
+                bg_ref["content"] = msg_obj["content"]
+            else:
+                insert_context_message(history, max(0, min(insert_idx, len(history))), CTX_MEMORY, plain)
+        elif bg_ref is not None and bg_ref in history:
+            history.remove(bg_ref)
+            toc_meta["bg_msg_ref"] = None
 
 
 async def _finalize_chatroom_turn_tools(
@@ -3762,6 +3843,11 @@ async def create_room(body: RoomCreate):
             "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (room_id, body.title, body.type, "", "", aion_model, connor_model, int(include_cross_messages), now, now),
         )
+        try:
+            import window_toc
+            await window_toc.ensure_scope_initialized(db, "chatroom", room_id, msgs=[])
+        except Exception:
+            pass
         await db.commit()
 
     room = {
@@ -3811,8 +3897,10 @@ async def update_room(room_id: str, body: RoomUpdate):
 @router.delete("/rooms/{room_id}")
 async def delete_room(room_id: str):
     source_tags = set()
+    import window_toc
     async with get_db() as db:
         await db.execute("PRAGMA foreign_keys = ON")
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT id FROM chatroom_messages WHERE room_id=?", (room_id,))
         msg_ids = [row[0] for row in await cur.fetchall()]
         source_tags = {f"chatroom:{mid}" for mid in msg_ids}
@@ -3825,7 +3913,9 @@ async def delete_room(room_id: str):
         await db.execute("DELETE FROM chatroom_rooms WHERE id=?", (room_id,))
         # 清理锚点（记忆跨房间共享，不随房间删除）
         await db.execute("DELETE FROM chatroom_digest_anchors WHERE room_id=?", (room_id,))
+        await window_toc.delete_scope_in_tx(db, "chatroom", room_id)
         await db.commit()
+    window_toc.cancel_scope_runtime("chatroom", room_id)
     try:
         import post_sentinel
         await post_sentinel.prune_sources(source_tags, parent_id=room_id)
@@ -3939,21 +4029,31 @@ async def messages_around(room_id: str, msg_id: str, before_count: int = Query(6
 @router.delete("/messages/{msg_id}")
 async def delete_message(msg_id: str):
     row = None
+    toc_changed = False
+    import window_toc
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT room_id FROM chatroom_messages WHERE id=?", (msg_id,))
         row = await cur.fetchone()
-        if row:
+        if not row:
+            await db.rollback()
+        else:
             await db.execute("DELETE FROM post_sentinel_jobs WHERE message_id=?", (msg_id,))
             await db.execute("DELETE FROM chatroom_messages WHERE id=?", (msg_id,))
+            toc_changed = await window_toc.apply_messages_changed_in_tx(
+                db, "chatroom", row["room_id"], deleted_msg_ids=[msg_id]
+            )
             await db.commit()
-            await broadcast_synced(manager, {"type": "chatroom_msg_deleted", "data": {"id": msg_id, "room_id": row["room_id"]}})
     if row:
+        await broadcast_synced(manager, {"type": "chatroom_msg_deleted", "data": {"id": msg_id, "room_id": row["room_id"]}})
         try:
             import post_sentinel
             await post_sentinel.prune_sources({f"chatroom:{msg_id}"})
         except Exception:
             pass
+        if toc_changed:
+            await window_toc.notify_toc_updated("chatroom", row["room_id"])
     return {"ok": True}
 
 
@@ -3962,19 +4062,29 @@ async def update_message(msg_id: str, body: MsgUpdate):
     """Save an AI text correction without invoking reply/command processing."""
     if not body.content.strip():
         raise HTTPException(status_code=400, detail="内容不能为空")
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT * FROM chatroom_messages WHERE id=?", (msg_id,))
         msg = await cur.fetchone()
         if not msg:
+            await db.rollback()
             raise HTTPException(status_code=404, detail="消息不存在")
         if msg["sender"] not in ("aion", "connor"):
+            await db.rollback()
             raise HTTPException(status_code=400, detail="这里只能编辑 AI 回复")
         await db.execute("UPDATE chatroom_messages SET content=? WHERE id=?", (body.content, msg_id))
-        await db.commit()
         data = _chatroom_message_dict(msg)
         data["content"] = body.content
+        toc_changed = await window_toc.apply_messages_changed_in_tx(
+            db, "chatroom", data["room_id"], edited_msg_ids=[msg_id]
+        )
+        await db.commit()
     await broadcast_synced(manager, {"type": "chatroom_msg_updated", "data": data})
+    if toc_changed:
+        await window_toc.notify_toc_updated("chatroom", data["room_id"])
     return {"ok": True, "message": data}
 
 
@@ -4139,10 +4249,21 @@ async def _save_msg(
     # Connor 相关消息产生时重置自动总结计时器（私聊和群聊都触发）
     async with get_db() as _db:
         _db.row_factory = aiosqlite.Row
-        _cur = await _db.execute("SELECT type FROM chatroom_rooms WHERE id=?", (room_id,))
+        _cur = await _db.execute("SELECT * FROM chatroom_rooms WHERE id=?", (room_id,))
         _room = await _cur.fetchone()
-        if _room and _room["type"] in ("connor_1v1", "group"):
+        _room_d = dict(_room) if _room else {}
+        if _room_d.get("type") in ("connor_1v1", "group"):
             connor_1v1_on_message()
+        if _room_d and sender not in ("system", "user"):
+            try:
+                import window_toc
+                window_toc.schedule_check(
+                    "chatroom",
+                    room_id,
+                    context_limit=int(_room_d.get("context_minutes") or 30),
+                )
+            except Exception:
+                pass
 
     return msg
 
@@ -4605,13 +4726,18 @@ async def ambient_voice_evaluate(room_id: str, body: AmbientVoiceEvaluate):
 @cancellable("chatroom", _save_cancelled_reply)
 async def edit_resend_chatroom_message(msg_id: str, body: MsgEditResend):
     """编辑用户消息后重发：更新内容，删除后续消息，再按房间类型重新生成回复。"""
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT * FROM chatroom_messages WHERE id=?", (msg_id,))
         orig = await cur.fetchone()
         if not orig:
+            await db.rollback()
             return {"error": "message not found"}
         if orig["sender"] != "user":
+            await db.rollback()
             return {"error": "only user messages can be edited"}
         room_id = orig["room_id"]
         msg_created_at = orig["created_at"]
@@ -4627,6 +4753,14 @@ async def edit_resend_chatroom_message(msg_id: str, body: MsgEditResend):
             (body.content, resent_at, msg_id),
         )
         await db.execute("UPDATE chatroom_rooms SET updated_at=? WHERE id=?", (resent_at, room_id))
+        toc_changed = await window_toc.apply_messages_changed_in_tx(
+            db,
+            "chatroom",
+            room_id,
+            deleted_msg_ids=[lm["id"] for lm in later_msgs],
+            edited_msg_ids=[msg_id],
+            moved_msg_ids=[msg_id],
+        )
         await db.commit()
 
     updated = dict(orig)
@@ -4639,6 +4773,8 @@ async def edit_resend_chatroom_message(msg_id: str, body: MsgEditResend):
     await broadcast_synced(manager, {"type": "chatroom_msg_updated", "data": updated})
     for lm in later_msgs:
         await broadcast_synced(manager, {"type": "chatroom_msg_deleted", "data": {"id": lm["id"], "room_id": room_id}})
+    if toc_changed:
+        await window_toc.notify_toc_updated("chatroom", room_id)
 
     room, msgs = await _load_room_and_messages(room_id)
     if not room:
@@ -4695,13 +4831,18 @@ async def edit_resend_chatroom_message(msg_id: str, body: MsgEditResend):
 @cancellable("chatroom", _save_cancelled_reply)
 async def regenerate_chatroom_message(msg_id: str, body: MsgRegenerate):
     """重新生成一条 AI 消息：删除该消息及其后的消息，再让同一位 AI 重答。"""
+    import window_toc
+    toc_changed = False
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT * FROM chatroom_messages WHERE id=?", (msg_id,))
         target = await cur.fetchone()
         if not target:
+            await db.rollback()
             return {"error": "message not found"}
         if target["sender"] not in ("aion", "connor"):
+            await db.rollback()
             return {"error": "only AI messages can be regenerated"}
         room_id = target["room_id"]
         msg_created_at = target["created_at"]
@@ -4712,10 +4853,16 @@ async def regenerate_chatroom_message(msg_id: str, body: MsgRegenerate):
         later_msgs = await cur2.fetchall()
         await db.execute("DELETE FROM chatroom_messages WHERE room_id=? AND created_at>=?", (room_id, msg_created_at))
         await db.execute("UPDATE chatroom_rooms SET updated_at=? WHERE id=?", (time.time(), room_id))
+        if later_msgs:
+            toc_changed = await window_toc.apply_messages_changed_in_tx(
+                db, "chatroom", room_id, deleted_msg_ids=[lm["id"] for lm in later_msgs]
+            )
         await db.commit()
 
     for lm in later_msgs:
         await broadcast_synced(manager, {"type": "chatroom_msg_deleted", "data": {"id": lm["id"], "room_id": room_id}})
+    if toc_changed:
+        await window_toc.notify_toc_updated("chatroom", room_id)
 
     room, msgs = await _load_room_and_messages(room_id)
     if not room:
@@ -4778,12 +4925,15 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     query_text = msgs[-1]["content"] if msgs else ""
 
     await _q.put({"type": "preparing", "sender": "connor"})
-    connor_messages, digest_out = await build_connor_1v1_context(
+    toc_meta: dict = {}
+    connor_messages, digest_out = await _call_room_context_builder(
+        build_connor_1v1_context,
         room_id, msgs,
         context_limit=context_limit,
         query_text=query_text,
         include_kitchen=True,
         whisper_mode=whisper_mode,
+        toc_meta=toc_meta,
     )
     _process_voice_attachments(connor_messages)
 
@@ -4817,13 +4967,16 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     await _maybe_handle_connor_browser_context(
         connor_messages, query_text, room_id, scope_type="chatroom" if room.get("type") != "connor_1v1" else "private",
     )
-
     async def content_stream():
         nonlocal has_reply
+        from window_toc import stream_with_fresh_toc
+
         usage_meta.pop("provider_error", None)
         _mark_first_text = model_started()
         async for chunk in kitchen_stream(connor_messages,
-                lambda prompts: _stream_connor_model(prompts, connor_model_key, usage_meta),
+                lambda prompts: stream_with_fresh_toc(
+                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: _stream_connor_model(ready, connor_model_key, usage_meta),
+                ),
                 actor='connor', scope='chatroom', parent_id=room_id, query=query_text, queue=_q, state=kitchen_state):
             if usage_meta.get("provider_error"):
                 raise RuntimeError(usage_meta["provider_error"])
@@ -5025,12 +5178,15 @@ async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_k
 async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *, tts_enabled=False, tts_voice="", digest_result=None, whisper_mode=False, ambient_context: str = ""):
     ai_label = _name_for_identity("aion")
     await _q.put({"type": "preparing", "sender": "aion"})
-    aion_history, digest_out = await build_aion_group_context(
+    toc_meta: dict = {}
+    aion_history, digest_out = await _call_room_context_builder(
+        build_aion_group_context,
         room_id, msgs, context_limit, query_text,
         include_image_attachments=not bool(ambient_context),
         include_kitchen=True,
         digest_result=digest_result,
         whisper_mode=whisper_mode,
+        toc_meta=toc_meta,
     )
     if ambient_context:
         aion_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
@@ -5062,12 +5218,15 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
             aion_history, msgs, query_text, model_key, actor="aion", room_id=room_id,
             ambient_context=ambient_context,
         )
-
     async def content_stream():
+        from window_toc import stream_with_fresh_toc
+
         usage_meta.pop("provider_error", None)
         _mark_first_text = model_started()
         async for chunk in kitchen_stream(aion_history,
-                lambda prompts: stream_ai(prompts, model_key, usage_meta),
+                lambda prompts: stream_with_fresh_toc(
+                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: stream_ai(ready, model_key, usage_meta),
+                ),
                 actor='aion', scope='chatroom', parent_id=room_id, query=query_text, queue=_q, state=kitchen_state):
             if usage_meta.get("provider_error"):
                 raise RuntimeError(usage_meta["provider_error"])
@@ -5195,12 +5354,15 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
 async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_model_key="Codex", tts_enabled=False, tts_voice="", digest_result=None, whisper_mode=False, ambient_context: str = ""):
     connor_label = _name_for_identity("connor")
     await _q.put({"type": "preparing", "sender": "connor"})
-    connor_history, digest_out = await build_connor_group_context(
+    toc_meta: dict = {}
+    connor_history, digest_out = await _call_room_context_builder(
+        build_connor_group_context,
         room_id, msgs, context_limit, query_text,
         include_image_attachments=not bool(ambient_context),
         include_kitchen=True,
         digest_result=digest_result,
         whisper_mode=whisper_mode,
+        toc_meta=toc_meta,
     )
     if ambient_context:
         connor_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
@@ -5236,12 +5398,15 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         connor_history, query_text, room_id,
         scope_type="private" if await _get_room_type(room_id) == "connor_1v1" else "chatroom",
     )
-
     async def content_stream():
+        from window_toc import stream_with_fresh_toc
+
         usage_meta.pop("provider_error", None)
         _mark_first_text = model_started()
         async for chunk in kitchen_stream(connor_history,
-                lambda prompts: _stream_connor_model(prompts, connor_model_key, usage_meta),
+                lambda prompts: stream_with_fresh_toc(
+                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: _stream_connor_model(ready, connor_model_key, usage_meta),
+                ),
                 actor='connor', scope='chatroom', parent_id=room_id, query=query_text, queue=_q, state=kitchen_state):
             if usage_meta.get("provider_error"):
                 raise RuntimeError(usage_meta["provider_error"])
