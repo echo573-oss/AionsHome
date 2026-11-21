@@ -51,6 +51,39 @@ class BusyTimeoutTests(unittest.IsolatedAsyncioTestCase):
                 await first.commit()
 
 
+class SchemaVersionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_init_db_stamps_schema_version(self):
+        with _temp_dir() as tmp:
+            path = Path(tmp) / "chat.db"
+            with patch.object(database, "DB_PATH", path):
+                await database.init_db()
+            conn = sqlite3.connect(path)
+            try:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(version, database.SCHEMA_VERSION)
+
+    async def test_newer_schema_version_does_not_block_startup(self):
+        """用旧代码打开新库不该起不来：只警告，幂等迁移照常跑。"""
+        with _temp_dir() as tmp:
+            path = Path(tmp) / "chat.db"
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute(f"PRAGMA user_version = {database.SCHEMA_VERSION + 5}")
+                conn.commit()
+            finally:
+                conn.close()
+            with patch.object(database, "DB_PATH", path):
+                await database.init_db()  # 不抛异常即为通过
+            conn = sqlite3.connect(path)
+            try:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(version, database.SCHEMA_VERSION + 5, "不该把更新的版本号改小")
+
+
 class MemoriesIndexTests(unittest.IsolatedAsyncioTestCase):
     async def test_init_db_creates_memories_indexes(self):
         with _temp_dir() as tmp:

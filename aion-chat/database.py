@@ -7,6 +7,38 @@ from config import DB_PATH
 from db_connection import DB_BUSY_TIMEOUT_SECONDS, connect_db
 from message_dedup import ensure_message_ingress_dedupe_table
 
+# 数据库结构版本。写在 SQLite 的 PRAGMA user_version 里，
+# 以后新增迁移时按版本号顺序推进，而不是继续堆裸 ALTER TABLE。
+# 现有表结构都是「幂等迁移」写出来的，改结构时顺手把这里往上加一。
+SCHEMA_VERSION = 1
+
+
+async def _read_schema_version(db) -> int:
+    row = await (await db.execute("PRAGMA user_version")).fetchone()
+    return int(row[0]) if row else 0
+
+
+async def _stamp_schema_version(db) -> None:
+    """把当前结构版本写进 PRAGMA user_version。
+
+    库里版本比当前代码新时（用旧代码开新库）只警告不阻断——
+    宁可让旧代码多跑一次幂等迁移，也不要让服务起不来。
+    """
+    try:
+        current = await _read_schema_version(db)
+        if current > SCHEMA_VERSION:
+            print(
+                f"[db] 数据库结构版本 {current} 高于当前代码的 {SCHEMA_VERSION}，"
+                "可能是用更新的代码创建的；幂等迁移会照常执行。",
+                flush=True,
+            )
+            return
+        if current != SCHEMA_VERSION:
+            await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[db] 写入结构版本失败（不影响使用）：{exc!r}", flush=True)
+
 
 async def _recover_lounge_runtime_state(db):
     """Converge locally persisted visits and their temporary UI status lines."""
@@ -1083,6 +1115,7 @@ async def init_db():
         from chatroom_image_retry import init_storage as init_image_retries
         await init_image_retries(db)
         await db.commit()
+        await _stamp_schema_version(db)
 
 
 def get_db():
