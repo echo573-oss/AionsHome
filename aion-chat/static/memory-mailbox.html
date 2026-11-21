@@ -44,6 +44,9 @@ body[data-theme=dark] .mailbox-cat.important{color:#e38c94;border-color:#e38c944
 .mailbox-source-body{font-size:12px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
 .header-link{font-size:12px;text-decoration:none;display:inline-flex;align-items:center;padding:5px 10px;min-height:32px}
 .forward-targets{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+#editDialog{width:min(760px,calc(100% - 16px));max-width:none}
+#editForm{display:flex;flex-direction:column;max-height:calc(var(--dialog-height,100dvh) - 18px)}
+#editContent{height:clamp(180px,34dvh,340px);max-height:none;font-size:15px;line-height:1.65}
 @media(max-width:749px){
   .mailbox-list{padding:10px 12px 24px}
   .mailbox-card{padding:12px}
