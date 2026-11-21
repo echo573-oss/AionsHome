@@ -6,6 +6,7 @@
   let chapters = [];
   let navigation = {};
   let navigationFailed = false;
+  let navigationRequest = 0;
   let directoryMode = "volume";
   let activeSearch = "";
   let showArchived = false;
@@ -132,8 +133,16 @@
   }
 
   async function loadNavigation() {
-    try { navigation = await request("GET", "/navigation"); }
-    catch (_) { navigationFailed = true; }
+    const ticket = ++navigationRequest;
+    try {
+      const loaded = await request("GET", "/navigation");
+      if (ticket !== navigationRequest) return;
+      navigation = loaded;
+      navigationFailed = false;
+    } catch (_) {
+      if (ticket !== navigationRequest) return;
+      navigationFailed = true;
+    }
     drawSidebar();
   }
 
@@ -612,6 +621,7 @@
       else await loadDigestStatus(true);
       const createdId = (result.river_generation && result.river_generation.chapter_id) || result.chapter_id || "";
       if (createdId || (result.river_generation && (result.river_generation.written || result.river_generation.reflection_added)) || result.written || result.reflection_added) {
+        await loadNavigation();
         await refreshChapters(createdId || undefined);
       }
       const msg = result.message || "处理完成";
@@ -691,6 +701,7 @@
         }
         if (!editorDirty || byId("editorOverlay").hidden) {
           const changedId = msg.data?.id;
+          loadNavigation().catch(() => {});
           refreshChapters(current && changedId === current.id ? changedId : undefined).catch(() => {});
         }
       } else if (msg.type === "river_digest_changed") {
@@ -704,6 +715,7 @@
       }
     }, {
       reconcile: () => {
+        loadNavigation().catch(() => {});
         if (!editorDirty || byId("editorOverlay").hidden) refreshChapters().catch(() => {});
         refreshCurrentMarginNotes().catch(() => {});
         if (!byId("digestOverlay").hidden) loadDigestStatus(true).catch(() => {});

@@ -24,6 +24,7 @@ from config import DEFAULT_MODEL, load_digest_anchor, load_worldbook
 from database import get_db
 from diary import diary_response_error
 from model_json import extract_json_object_with_repair
+from river_navigation import digest_navigation_choices, read_local_navigation, save_digest_navigation
 from ws import manager
 
 
@@ -475,6 +476,7 @@ def build_river_digest_prompt(
     created_memories: list[dict[str, Any]],
     recent_chapters: list[dict[str, Any]],
     now_ts: float | None = None,
+    navigation_choices: dict | None = None,
 ) -> str:
     """构建严格符合《河》文风与原则的续写判定提示词。"""
     now_dt = datetime.fromtimestamp(now_ts or time.time())
@@ -513,6 +515,27 @@ def build_river_digest_prompt(
     else:
         memories_section = "（本段无额外原子记忆索引）"
 
+    navigation_section = ""
+    navigation_field = ""
+    if navigation_choices and any(navigation_choices.values()):
+        options = "\n".join(
+            f"- {label} {group['title']}：" + "；".join(f"{key}《{title}》" for key, title in group["anchors"].items())
+            for kind, label in (("volume", "卷尾"), ("echo", "主题"))
+            for group in navigation_choices.get(kind, [])
+        )
+        navigation_section = (
+            "【已有卷目与回声索引（以下标题与编号仅作参考）】\n" + options + "\n"
+            "仅新写一篇时可顺手更新导航，完全可以不更新。"
+            "新篇是某卷篇章的叙事接续，且适合放在那一卷的卷尾，才填 volume；仅话题相似不算。"
+            "新篇和某主题中的旧篇有具体、值得并读的回声，才加入 echoes，最多选三个。"
+            "填已有的卷名或主题名 title 和该组内最能说明这种联系的手稿编号 anchor；"
+            "volume 是单个 {title, anchor} 或 null，echoes 是由 {title, anchor} 组成的数组。"
+            "不另建卷或主题，不重排原目录。拿不准就留 null 或 []。只追加「后来」或跳过时不改导航。\n\n"
+        )
+        navigation_field = (
+            '  "navigation": {"volume": null, "echoes": []},\n'
+        )
+
     return (
         f"{persona_block}"
         f"当前时间：{time_str}\n\n"
@@ -532,12 +555,14 @@ def build_river_digest_prompt(
         f"{chapters_section}\n\n"
         f"【原子记忆索引（仅作锚点参考，不可替代原文）】\n"
         f"{memories_section}\n\n"
+        f"{navigation_section}"
         f"【完整聊天原文（按时间正序）】\n"
         f"{transcript_text}\n\n"
         f"请只输出一个合法 JSON 对象，不要输出任何额外解释或 Markdown 代码块包裹。字符串正文如果出现英文双引号请务必写成 \\\"：\n"
         f"{{\n"
         f"  \"decision\": \"skip | new_chapter | append_reflection\",\n"
         f"  \"reason\": \"用一两句平实中文说明为什么写入新章、追加后来或跳过\",\n"
+        f"{navigation_field}"
         f"  \"chapter\": {{\n"
         f"    \"title\": \"仅 new_chapter 填写，自然凝练的中文标题\",\n"
         f"    \"subtitle\": \"可选副题，不需要则留空字符串\",\n"
@@ -738,6 +763,7 @@ async def _apply_decision(
     prompt_msgs: list[dict[str, Any]],
     created_memories: list[dict[str, Any]],
     now: float,
+    navigation_choices: dict | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """根据模型解析结果校验并原子落库，返回 (结果字典, river_changed action)。"""
     from routes.river import EDITABLE, SELECT_CHAPTER, _decode, _unique_strings
@@ -886,6 +912,7 @@ async def _apply_decision(
                 now,
             ),
         )
+        navigation = await save_digest_navigation(db, chapter_id, payload.get("navigation"), navigation_choices or {})
         final_reason = reason or "这段经历有清晰的重心与回响，已新写一篇草稿"
         run_info = await _record_digest_run(
             db,
@@ -911,6 +938,7 @@ async def _apply_decision(
             "chapter_id": chapter_id,
             "chapter_title": title,
             "source_key": source_key,
+            "navigation": navigation,
             "run": run_info,
             "message": f"《河》新写了草稿《{title}》",
         }, "created"
@@ -1114,6 +1142,11 @@ async def _run_river_digest_core(
         }
 
     async with RIVER_DIGEST_LOCK:
+        try:
+            base_navigation = await read_local_navigation()
+        except (OSError, ValueError):
+            # 本机索引不可读时仍照常写篇章，不能因分类辅助资料缺失而丢稿。
+            base_navigation = {"volumes": [], "themes": []}
         async with get_db() as db:
             db.row_factory = aiosqlite_row_factory()
             await ensure_river_digest_schema(db)
@@ -1140,6 +1173,7 @@ async def _run_river_digest_core(
                     "message": "《河》本轮无可写文本",
                 }
             recent_chapters = await _fetch_recent_chapters(db, limit=_RECENT_CHAPTERS_LIMIT)
+            navigation_choices = await digest_navigation_choices(db, base_navigation)
 
         prompt = build_river_digest_prompt(
             ai_name=ai_name,
@@ -1149,6 +1183,7 @@ async def _run_river_digest_core(
             created_memories=created_memories,
             recent_chapters=recent_chapters,
             now_ts=now,
+            navigation_choices=navigation_choices,
         )
 
         start_ts = float(prompt_msgs[0].get("created_at") or 0)
@@ -1213,6 +1248,7 @@ async def _run_river_digest_core(
                         prompt_msgs=prompt_msgs,
                         created_memories=created_memories,
                         now=time.time(),
+                        navigation_choices=navigation_choices,
                     )
                     await db.commit()
             except Exception:

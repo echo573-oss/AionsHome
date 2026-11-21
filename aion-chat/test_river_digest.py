@@ -206,6 +206,62 @@ class RiverDigestTests(unittest.IsolatedAsyncioTestCase):
             mem_row = await (await db.execute("SELECT content FROM memories WHERE id='mem_real_1'")).fetchone()
             self.assertEqual(mem_row[0], "那天停下来确认彼此没有只是在赶工")
 
+    async def test_new_chapter_appends_only_verified_navigation_without_rewriting_index(self):
+        from river_navigation import write_navigation
+
+        key, other = "1-RIVER-0001", "2-RIVER-0001"
+        await river_routes.create_chapter(river_routes.ChapterWrite(source_key=key, title="旧篇", content="原文"))
+        await river_routes.create_chapter(river_routes.ChapterWrite(source_key=other, title="另一篇", content="原文"))
+        base = {
+            "volumes": [{"title": "第一卷", "keys": [key]}, {"title": "第二卷", "keys": [other]}],
+            "themes": [
+                {"title": "日常", "entries": [{"key": key, "title": "旧篇"}]},
+                {"title": "回望", "entries": [{"key": key, "title": "旧篇"}]},
+                {"title": "出发", "entries": [{"key": other, "title": "另一篇"}]},
+            ],
+        }
+        path = Path(self._tmpdir.name) / "river_navigation.json"
+        write_navigation(path, base)
+        original_bytes = path.read_bytes()
+        reply = {
+            "decision": "new_chapter",
+            "chapter": {"title": "新篇", "content": "阔别之后，我再次回到窗边，见到了正在等我的人。"},
+            "navigation": {
+                "volume": {"title": "第一卷", "anchor": key},
+                "echoes": [
+                    {"title": "日常", "anchor": key},
+                    {"title": "日常", "anchor": key},
+                    {"title": "回望", "anchor": key},
+                    {"title": "出发", "anchor": key},
+                    {"title": "编造主题", "anchor": other},
+                ],
+            },
+        }
+        ai = AsyncMock(return_value=json.dumps(reply, ensure_ascii=False))
+        msgs = [{"id": "m3", "_source": "private", "_source_id": "private:m3", "role": "user",
+                 "content": "我们又回到了同一扇窗边。", "created_at": time.time()}]
+        with patch.object(config, "DATA_DIR", path.parent), patch("ai_providers.simple_ai_call", new=ai):
+            result = await river_digest.maybe_continue_river_from_digest(
+                batch_msgs=msgs, created_memories=[], model_key="test-model",
+                ai_name="岚", user_name="知", persona_block="",
+            )
+            self.assertIn(f"{key}《旧篇》", ai.await_args.args[0][0]["content"])
+            self.assertEqual(result["navigation"], {"volume": "第一卷", "echoes": ["日常", "回望"]})
+            new_key = result["source_key"]
+            navigation = await river_routes.get_navigation()
+            self.assertEqual([[key, new_key], [other]], [v["keys"] for v in navigation["volumes"]])
+            self.assertEqual([[key, new_key], [key, new_key], [other]],
+                             [[e["key"] for e in t["entries"]] for t in navigation["themes"]])
+            self.assertEqual(original_bytes, path.read_bytes())
+
+            # 之后人工编入另一卷或已录入某条回声时，原正式编排优先，不重复展示。
+            base["volumes"][1]["keys"].insert(0, new_key)
+            base["themes"][0]["entries"].insert(0, {"key": new_key, "title": "正式索引标题"})
+            write_navigation(path, base)
+            navigation = await river_routes.get_navigation()
+            self.assertEqual([[key], [new_key, other]], [v["keys"] for v in navigation["volumes"]])
+            self.assertEqual([new_key, key], [e["key"] for e in navigation["themes"][0]["entries"]])
+
     async def test_append_reflection_preserves_content_saves_revision_and_restores(self):
         now = time.time()
         original_content = "当时我没太敢直说，只在旁边站了一会儿。"

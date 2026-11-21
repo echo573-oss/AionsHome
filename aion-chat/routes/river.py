@@ -15,9 +15,8 @@ import aiosqlite
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from config import DATA_DIR
 from database import get_db
-from river_navigation import load_navigation
+from river_navigation import ensure_navigation_additions, merge_navigation_additions, read_local_navigation
 
 router = APIRouter(prefix="/api/river", tags=["river"])
 _schema_lock = asyncio.Lock()
@@ -108,6 +107,7 @@ async def ensure_river_tables(db):
         CREATE INDEX IF NOT EXISTS idx_river_margin_notes_chapter
         ON river_margin_notes(chapter_id, id DESC)
     """)
+    await ensure_navigation_additions(db)
 
 
 async def _ensure_schema():
@@ -348,9 +348,12 @@ async def add_autonomy_margin_note(actor: str, chapter_id: str, version: int, bo
 async def get_navigation():
     """返回本地整理的卷目和主题，不开放读取任意手稿路径。"""
     try:
-        return await asyncio.to_thread(load_navigation, DATA_DIR / "river_navigation.json")
+        base = await read_local_navigation()
     except (OSError, ValueError) as exc:
         raise HTTPException(500, "暂时无法读取《河》的卷目和回声索引") from exc
+    await _ensure_schema()
+    async with get_db() as db:
+        return await merge_navigation_additions(db, base)
 
 
 @router.get("/chapters")
