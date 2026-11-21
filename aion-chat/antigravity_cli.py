@@ -36,8 +36,8 @@ _catalog_time = 0.0
 _catalog_fail_time = 0.0
 _CATALOG_TTL_SECONDS = 300.0
 _CATALOG_FAILURE_COOLDOWN_SECONDS = 60.0
-_DEFAULT_SESSION_IDLE_TTL_SECONDS = 300.0
-_SESSION_POOL_MAX_WORKERS = 3
+_DEFAULT_SESSION_IDLE_TTL_SECONDS = 900.0
+_SESSION_POOL_MAX_WORKERS = 6
 _ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
 # AGY 偶尔把「我先去调用工具」这类自言自语混进 agent_response 正文，实测样例：
@@ -733,7 +733,8 @@ class _AgySessionWorker:
         async with self._get_lock(), _requests:
             for attempt in range(2):
                 now = time.monotonic()
-                if self.session_meta and (now - self.last_used_at > idle_ttl_seconds):
+                was_expired = bool(self.session_meta and (now - self.last_used_at > idle_ttl_seconds))
+                if was_expired:
                     await self.close()
 
                 active_state = (
@@ -749,6 +750,14 @@ class _AgySessionWorker:
                 reused = bool(reuse_session and self.is_alive() and self.initialized)
                 if not reused and self.is_alive():
                     await self.close()
+
+                if (
+                    was_expired
+                    and not reused
+                    and isinstance(next_meta, dict)
+                    and next_meta.get('cache_miss_reason') in (None, '', 'no_active_session')
+                ):
+                    next_meta = {**next_meta, 'cache_miss_reason': 'ttl_expired'}
 
                 if on_turn_resolved is not None:
                     res = on_turn_resolved(turn_prompt, list(turn_images), reused, next_meta)

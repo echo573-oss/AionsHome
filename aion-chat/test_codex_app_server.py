@@ -603,6 +603,58 @@ class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
             gate_b.set()
             await pool.close_all()
 
+    async def test_expired_thread_reports_ttl_expired_miss_reason(self):
+        spawned: list[_MultiTurnProcess] = []
+        observed: list[tuple[bool, dict]] = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnProcess()
+            spawned.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return "delta", [], True, {
+                    "turn_count": int(active["turn_count"]) + 1,
+                    "cache_miss_reason": "",
+                }
+            return "full", [], False, {
+                "turn_count": 1,
+                "cache_miss_reason": "no_active_session",
+            }
+
+        def on_resolved(_p, _imgs, reused, next_meta):
+            observed.append((reused, dict(next_meta or {})))
+
+        self.assertEqual(_CodexSessionPool()._max_workers, 6)
+
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="ttl_check",
+                resolve_turn=resolve, on_turn_resolved=on_resolved,
+                idle_ttl_seconds=0.01,
+            )
+        ]
+        await asyncio.sleep(0.03)
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="ttl_check",
+                resolve_turn=resolve, on_turn_resolved=on_resolved,
+                idle_ttl_seconds=0.01,
+            )
+        ]
+        self.assertEqual(len(observed), 2)
+        self.assertFalse(observed[0][0])
+        self.assertEqual(observed[0][1]["cache_miss_reason"], "no_active_session")
+        self.assertFalse(observed[1][0])
+        self.assertEqual(observed[1][1]["cache_miss_reason"], "ttl_expired")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1152,6 +1152,110 @@ class AntigravityPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta2['prompt_tokens'], 1000)
         self.assertEqual(meta2['raw']['prompt_tokens_details']['cached_tokens'], 800)
 
+    async def test_agy_session_dedups_unchanged_slow_blocks_and_reports_ttl_expired(self):
+        import ai_providers
+        import asyncio
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        def build_msgs(conv, time_str='19:30:00'):
+            raw = [
+                context_message(CTX_PERSONA, '你是 Lumi'),
+                context_message(CTX_RUNTIME, '【当前日程列表】\n- 📋 【Lumi】设定了日程 #1: 2026-11-22 10:00 — 散步'),
+                context_message(CTX_RUNTIME, f'系统当前的准确时间是 2026年11月21日  {time_str}'),
+                context_message(CTX_MEMORY, '[背景记忆]\n以下是你记得的近期事件：\n📌 [11-20] 买茶叶（还没做/还没去）'),
+                context_message(CTX_TRANSCRIPT, '[历史记录说明] 读法'),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        c1 = [
+            {'role': 'user', 'content': '历史消息 - 知：hi\n<meta>发送时间：19:30</meta>', '_timeline_sender': 'user'},
+            {'role': 'user', 'content': '历史消息 - Lumi：在呀\n<meta>发送时间：19:31</meta>', '_timeline_sender': 'connor'},
+            {'role': 'user', 'content': '当前用户消息 - 知：今天忙啥呢\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'user'},
+        ]
+        c2 = [
+            *c1[:2],
+            {'role': 'user', 'content': '历史消息 - 知：今天忙啥呢\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'user'},
+            {'role': 'user', 'content': '历史消息 - Lumi：第1轮回复\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'connor'},
+            {'role': 'user', 'content': '当前用户消息 - 知：我泡杯茶\n<meta>发送时间：19:33</meta>', '_timeline_sender': 'user'},
+        ]
+
+        spawned = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            spawned.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy, 'CHAT_WORKSPACE', Path(directory)
+        ), patch.object(
+            ai_providers, '_find_antigravity_binary', return_value='agy.exe'
+        ), patch.object(
+            ai_providers, 'get_cli_version', AsyncMock(return_value='1.5.9')
+        ), patch.object(
+            agy, 'discover_models', AsyncMock(return_value=[])
+        ), patch(
+            'capabilities.is_capability_enabled', return_value=True
+        ), patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn
+        ):
+            _ = [
+                c async for c in ai_providers.call_antigravity_cli(
+                    build_msgs(c1, '19:30:00'), 'gemini-4-argon',
+                    {'_room_log': {'room_id': 'cr_lumi_dedup', 'actor': 'connor'}}, effort='low',
+                )
+            ]
+            _ = [
+                c async for c in ai_providers.call_antigravity_cli(
+                    build_msgs(c2, '19:33:00'), 'gemini-4-argon',
+                    {'_room_log': {'room_id': 'cr_lumi_dedup', 'actor': 'connor'}}, effort='low',
+                )
+            ]
+
+            self.assertEqual(len(spawned), 1)
+            self.assertIn('买茶叶', spawned[0].sent_prompts[0])
+            self.assertNotIn('买茶叶', spawned[0].sent_prompts[1])
+            self.assertNotIn('设定了日程 #1', spawned[0].sent_prompts[1])
+            self.assertIn('19:33:00', spawned[0].sent_prompts[1])
+            self.assertIn('我泡杯茶', spawned[0].sent_prompts[1])
+
+            await agy.close_antigravity_sessions()
+            self.assertEqual(agy._SESSION_POOL._max_workers, 6)
+
+            observed = []
+
+            def resolve(active):
+                if active:
+                    return 'delta', [], True, {'turn_count': int(active['turn_count']) + 1, 'cache_miss_reason': ''}
+                return 'full', [], False, {'turn_count': 1, 'cache_miss_reason': 'no_active_session'}
+
+            def on_resolved(_p, _imgs, reused, next_meta):
+                observed.append((reused, dict(next_meta or {})))
+
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:ttl_check', resolve_turn=resolve,
+                    on_turn_resolved=on_resolved, idle_ttl_seconds=0.01,
+                )
+            ]
+            await asyncio.sleep(0.03)
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:ttl_check', resolve_turn=resolve,
+                    on_turn_resolved=on_resolved, idle_ttl_seconds=0.01,
+                )
+            ]
+            self.assertEqual(len(observed), 2)
+            self.assertEqual(observed[0][1]['cache_miss_reason'], 'no_active_session')
+            self.assertFalse(observed[1][0])
+            self.assertEqual(observed[1][1]['cache_miss_reason'], 'ttl_expired')
+
 
 if __name__ == '__main__':
     unittest.main()

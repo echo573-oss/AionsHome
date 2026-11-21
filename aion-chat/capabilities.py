@@ -70,6 +70,11 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         default_enabled=True,
     ),
     CapabilityDef(
+        "session_context_dedup", "同会话慢变背景去重", "context",
+        "在同一 Codex / AGY 缓存会话内续写时，跳过与此前完全相同的慢变背景块（当前日程、背景记忆、近期生活与待办、外部回忆），节省上下文并减少 AI 反复追问同一事项；相关记忆、实时时间与设备状态仍每轮下发。关闭后立即恢复每轮全量附带。",
+        default_enabled=True,
+    ),
+    CapabilityDef(
         "life_diary", "生活日记", "life",
         "从聊天里捕捉本人随口提到的生活片段，按事情发生的那一天写进日记本文件。关闭后停止收集与写入，已写入的日记文件不受影响。",
         default_enabled=False,

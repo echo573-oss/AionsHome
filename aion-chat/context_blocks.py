@@ -357,10 +357,18 @@ def strip_latest_message_tags(text: str) -> str:
     return cleaned
 
 
+def _normalize_timeline_sender(sender) -> str:
+    """将主私聊历史('assistant')与私聊二次回复/群聊('aion')归一化为同一 AI 说话人。"""
+    raw = str(sender or "").strip().lower()
+    if raw == "assistant":
+        return "aion"
+    return raw
+
+
 def _timeline_entry_fingerprint(message: dict) -> str:
     content = str(message.get("content") or "")
     normalized = _CURRENT_USER_PREFIX_RE.sub(r"\1历史消息 - ", content, count=1)
-    sender = str(message.get("_timeline_sender") or "")
+    sender = _normalize_timeline_sender(message.get("_timeline_sender"))
     return f"{sender}\x00{normalized}"
 
 

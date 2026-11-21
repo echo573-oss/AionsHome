@@ -25,6 +25,9 @@ from system_logs import (
     update_runtime_info,
 )
 from context_blocks import (
+    CACHE_LAYOUT_TAIL_ANCHOR,
+    CTX_EXTERNAL,
+    CTX_MEMORY,
     CTX_RUNTIME,
     CTX_TRANSCRIPT,
     DATA_KINDS,
@@ -1638,10 +1641,7 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
         if resolve_turn is not None:
             async def _on_agy_turn_resolved(_turn_prompt, _turn_images, reused, next_meta):
                 update_runtime_info({
-                    "environment": {
-                        "session_reuse": bool(reused),
-                        "thread_turn": int((next_meta or {}).get("turn_count") or 1),
-                    }
+                    "environment": _build_session_runtime_environment(reused, next_meta)
                 })
 
             stream_kwargs["session_key"] = f"agy:{_codex_session_scope_key(meta)}"
@@ -2022,7 +2022,7 @@ def _apply_codex_usage_meta(meta: dict | None, usage: dict | None) -> None:
     meta["raw"] = raw
 
 
-_CODEX_THREAD_MAX_INCREMENTAL_TURNS = 12
+_CODEX_THREAD_MAX_INCREMENTAL_TURNS = 20
 _CODEX_HISTORY_PREFIX_RE = re.compile(r"^\s*历史消息\s*-\s*[^：\n]+：\s*")
 _CODEX_META_FOOTER_RE = re.compile(r"\n?<meta>[\s\S]*?</meta>\s*$")
 _CODEX_PROTOCOL_TAG_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*(?::[^\]]*)?\]")
@@ -2086,7 +2086,156 @@ def _codex_session_scope_key(meta: dict | None) -> str:
     return "companion_chat"
 
 
-_AGY_SESSION_MAX_INCREMENTAL_TURNS = 8
+_AGY_SESSION_MAX_INCREMENTAL_TURNS = 16
+
+
+def _is_session_context_dedup_enabled() -> bool:
+    try:
+        from capabilities import is_capability_enabled
+
+        return bool(is_capability_enabled("session_context_dedup"))
+    except Exception:
+        return True
+
+
+def _strip_context_wrapper(kind: str, content: str) -> tuple[str, bool]:
+    text = str(content or "").strip()
+    had_anchor = False
+    if text == CACHE_LAYOUT_TAIL_ANCHOR:
+        text = ""
+        had_anchor = True
+    elif text.endswith(f"\n\n{CACHE_LAYOUT_TAIL_ANCHOR}"):
+        text = text[:-len(CACHE_LAYOUT_TAIL_ANCHOR) - 2].rstrip()
+        had_anchor = True
+    elif text.endswith(CACHE_LAYOUT_TAIL_ANCHOR):
+        text = text[:-len(CACHE_LAYOUT_TAIL_ANCHOR)].rstrip()
+        had_anchor = True
+
+    if kind in DATA_KINDS:
+        if text.startswith(f"{DATA_NOTICE}\n"):
+            text = text[len(DATA_NOTICE) + 1:]
+        elif text.startswith(DATA_NOTICE):
+            text = text[len(DATA_NOTICE):]
+    elif kind in STATE_KINDS:
+        if text.startswith(f"{STATE_NOTICE}\n"):
+            text = text[len(STATE_NOTICE) + 1:]
+        elif text.startswith(STATE_NOTICE):
+            text = text[len(STATE_NOTICE):]
+    return text.strip(), had_anchor
+
+
+def _classify_slow_context_slot(message: dict) -> tuple[str | None, str, bool]:
+    if not isinstance(message, dict):
+        return None, "", False
+    kind = context_kind(message)
+    clean_body, had_anchor = _strip_context_wrapper(kind, message.get("content") or "")
+    if not clean_body:
+        return None, "", had_anchor
+    slot: str | None = None
+    if kind == CTX_RUNTIME and clean_body.startswith("【当前日程列表】"):
+        slot = "schedule"
+    elif kind == CTX_MEMORY and clean_body.startswith("[背景记忆]"):
+        slot = "background_memory"
+    elif kind == CTX_MEMORY and clean_body.startswith("[本窗口前情目录]"):
+        slot = "window_toc"
+    elif kind == CTX_EXTERNAL:
+        first_line = clean_body.splitlines()[0] if clean_body else ""
+        if (
+            clean_body.startswith("以下是基于近期聊天记录整理的")
+            and "的近期生活与待办，供参考。" in first_line
+        ):
+            slot = "post_sentinel"
+        elif clean_body.startswith("[最近从外面带回的回忆]"):
+            slot = "external_memories"
+    if slot is None:
+        return None, "", had_anchor
+    digest = hashlib.sha256(clean_body.encode("utf-8")).hexdigest()
+    return slot, digest, had_anchor
+
+
+def _next_slow_slot_key(slot: str, counts: dict[str, int]) -> str:
+    idx = counts.get(slot, 0) + 1
+    counts[slot] = idx
+    return slot if idx == 1 else f"{slot}#{idx}"
+
+
+def _collect_slow_context_hashes(messages: list[dict]) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for msg in messages or ():
+        slot, digest, _ = _classify_slow_context_slot(msg)
+        if slot:
+            hashes[_next_slow_slot_key(slot, counts)] = digest
+    return hashes
+
+
+def _dedup_incremental_context_messages(
+    data: list[dict],
+    state: list[dict],
+    prev_hashes: dict[str, str] | None,
+    *,
+    enabled: bool,
+) -> tuple[list[dict], list[dict], dict[str, str], list[str], int]:
+    prev_map = prev_hashes if isinstance(prev_hashes, dict) else {}
+    next_hashes: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    deduped_slots: list[str] = []
+    saved_chars = 0
+    dropped_anchor = False
+
+    def _filter_bucket(bucket: list[dict]) -> list[dict]:
+        nonlocal saved_chars, dropped_anchor
+        kept: list[dict] = []
+        for msg in bucket or ():
+            slot, digest, had_anchor = _classify_slow_context_slot(msg)
+            if slot:
+                slot_key = _next_slow_slot_key(slot, counts)
+                next_hashes[slot_key] = digest
+                if enabled and prev_map.get(slot_key) == digest:
+                    deduped_slots.append(slot_key)
+                    saved_chars += len(str(msg.get("content") or ""))
+                    if had_anchor:
+                        dropped_anchor = True
+                    continue
+            kept.append(msg)
+        return kept
+
+    kept_data = _filter_bucket(data)
+    kept_state = _filter_bucket(state)
+
+    if dropped_anchor:
+        target_list = kept_state if kept_state else (kept_data if kept_data else None)
+        if target_list is not None and not any(
+            CACHE_LAYOUT_TAIL_ANCHOR in str(m.get("content") or "")
+            for m in (kept_data + kept_state)
+        ):
+            last_msg = target_list[-1]
+            existing = str(last_msg.get("content") or "")
+            copied_last = dict(last_msg)
+            copied_last["content"] = (
+                f"{existing}\n\n{CACHE_LAYOUT_TAIL_ANCHOR}"
+                if existing
+                else CACHE_LAYOUT_TAIL_ANCHOR
+            )
+            target_list[-1] = copied_last
+
+    return kept_data, kept_state, next_hashes, deduped_slots, saved_chars
+
+
+def _build_session_runtime_environment(reused: bool, next_meta: dict | None) -> dict:
+    meta_dict = next_meta if isinstance(next_meta, dict) else {}
+    env_updates: dict = {
+        "session_reuse": bool(reused),
+        "thread_turn": int(meta_dict.get("turn_count") or 1),
+    }
+    miss_reason = str(meta_dict.get("cache_miss_reason") or "").strip()
+    if miss_reason:
+        env_updates["cache_miss_reason"] = miss_reason
+    deduped_slots = list(meta_dict.get("deduped_slots") or ())
+    if deduped_slots:
+        env_updates["deduped_slots"] = deduped_slots
+        env_updates["deduped_saved_chars"] = int(meta_dict.get("deduped_saved_chars") or 0)
+    return env_updates
 
 
 def _build_cli_session_resolver(
@@ -2149,20 +2298,26 @@ def _build_cli_session_resolver(
     conv_fps = [timeline_turn_fingerprint(m) for m in real_conv]
 
     def resolve_turn(active_state: dict | None):
+        fresh_slow_hashes = _collect_slow_context_hashes(list(data) + list(state))
+        miss_reason = "no_active_session"
         if active_state:
             sent_fps = list(active_state.get("conv_fps") or ())
             prev_turns = int(active_state.get("turn_count") or 0)
             prev_sig = active_state.get("instructions_sig")
-            if (
-                prev_sig == instructions_sig
-                and 0 < prev_turns < max_incremental_turns
-                and sent_fps
-            ):
+            if prev_sig != instructions_sig:
+                miss_reason = "instructions_changed"
+            elif not (0 < prev_turns < max_incremental_turns):
+                miss_reason = "turn_limit"
+            elif not sent_fps:
+                miss_reason = "no_sent_fps"
+            else:
                 overlap = _find_codex_thread_overlap(sent_fps, conv_fps)
-                if overlap is not None:
+                if overlap is None:
+                    miss_reason = "overlap_miss"
+                else:
                     tail_msgs = real_conv[overlap:]
                     first_tail = tail_msgs[0]
-                    if (
+                    if not (
                         len(tail_msgs) >= 2
                         and first_tail.get("_timeline_sender") not in ("user", "", None)
                         and _codex_reply_matches_thread(
@@ -2170,7 +2325,17 @@ def _build_cli_session_resolver(
                             str(first_tail.get("content") or ""),
                         )
                     ):
-                        delta_messages = list(tail_msgs[1:]) + list(data) + list(state)
+                        miss_reason = "reply_mismatch"
+                    else:
+                        kept_data, kept_state, next_hashes, deduped_slots, saved_chars = (
+                            _dedup_incremental_context_messages(
+                                data,
+                                state,
+                                active_state.get("slow_context_hashes"),
+                                enabled=_is_session_context_dedup_enabled(),
+                            )
+                        )
+                        delta_messages = list(tail_msgs[1:]) + kept_data + kept_state
                         delta_images = list(_collect_cli_image_paths(delta_messages))
                         if allow_delta_images or not delta_images:
                             delta_prompt = _build_cli_prompt(
@@ -2180,13 +2345,22 @@ def _build_cli_session_resolver(
                                 "instructions_sig": instructions_sig,
                                 "conv_fps": conv_fps,
                                 "turn_count": prev_turns + 1,
+                                "slow_context_hashes": next_hashes,
+                                "cache_miss_reason": "",
+                                "deduped_slots": deduped_slots,
+                                "deduped_saved_chars": saved_chars,
                             }
                             return delta_prompt, delta_images, True, next_meta
+                        miss_reason = "delta_images_blocked"
 
         fresh_meta = {
             "instructions_sig": instructions_sig,
             "conv_fps": conv_fps,
             "turn_count": 1,
+            "slow_context_hashes": fresh_slow_hashes,
+            "cache_miss_reason": miss_reason,
+            "deduped_slots": [],
+            "deduped_saved_chars": 0,
         }
         return full_prompt, list(full_image_paths), False, fresh_meta
 
@@ -2338,10 +2512,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                         images=turn_images,
                     )
                     update_runtime_info({
-                        "environment": {
-                            "session_reuse": bool(reused),
-                            "thread_turn": int((next_meta or {}).get("turn_count") or 1),
-                        }
+                        "environment": _build_session_runtime_environment(reused, next_meta)
                     })
 
                 stream_kwargs["on_turn_resolved"] = _on_turn_resolved

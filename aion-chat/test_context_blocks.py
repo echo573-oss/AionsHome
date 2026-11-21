@@ -29,6 +29,7 @@ from context_blocks import (
     context_message,
     insert_context_message,
     split_context_messages,
+    timeline_turn_fingerprint,
 )
 from context_builder import split_memory_blocks
 
@@ -733,6 +734,61 @@ class PromptCacheLayoutTest(unittest.TestCase):
         # conv_b 首次建锚应裁剪到 anchor_idx=min(8, 22//4)=5（len 22 - 5 = 17 条），而非误命中第 14 条 anchor_msg 跳成只剩 8 条
         self.assertEqual(17, len(conv_b_out))
         self.assertEqual("历史消息 - 用户：[B] 对话第 5 句", conv_b_out[0]["content"])
+
+    def test_timeline_turn_fingerprint_normalizes_assistant_and_aion_senders(self):
+        msg_assistant = {
+            "role": "user",
+            "content": "历史消息 - 岚：早安呀\n<meta>发送时间：10:01</meta>",
+            "_timeline_sender": "assistant",
+        }
+        msg_aion = {
+            "role": "user",
+            "content": "历史消息 - 岚：早安呀\n<meta>发送时间：10:01</meta>",
+            "_timeline_sender": "aion",
+        }
+        msg_user = {
+            "role": "user",
+            "content": "历史消息 - 岚：早安呀\n<meta>发送时间：10:01</meta>",
+            "_timeline_sender": "user",
+        }
+        msg_connor = {
+            "role": "user",
+            "content": "历史消息 - 岚：早安呀\n<meta>发送时间：10:01</meta>",
+            "_timeline_sender": "connor",
+        }
+        self.assertEqual(
+            timeline_turn_fingerprint(msg_assistant),
+            timeline_turn_fingerprint(msg_aion),
+        )
+        self.assertNotEqual(timeline_turn_fingerprint(msg_aion), timeline_turn_fingerprint(msg_user))
+        self.assertNotEqual(timeline_turn_fingerprint(msg_aion), timeline_turn_fingerprint(msg_connor))
+
+        clear_timeline_cache_anchors()
+
+        def build_conv(sender_ai: str, start: int) -> list[dict]:
+            msgs = [
+                {"role": "system", "content": "人设正文", "_ctx": CTX_PERSONA},
+                context_message(CTX_RUNTIME, f"系统当前的准确时间是 12:00:{start:02d}"),
+            ]
+            for idx in range(start, start + 24):
+                is_user = idx % 2 == 0
+                msgs.append({
+                    "role": "user",
+                    "content": f"历史消息 - {'知' if is_user else '岚'}：第 {idx} 句",
+                    "_timeline_sender": "user" if is_user else sender_ai,
+                })
+            msgs.append({
+                "role": "user",
+                "content": f"当前用户消息 - 知：续聊 {start}",
+                "_timeline_sender": "user",
+            })
+            return msgs
+
+        first = apply_prompt_cache_layout(build_conv("assistant", 0), enabled=True, scope_key="mixed_ai")
+        second = apply_prompt_cache_layout(build_conv("aion", 2), enabled=True, scope_key="mixed_ai")
+        first_head = [m["content"] for m in first if "_timeline_sender" in m][0]
+        second_head = [m["content"] for m in second if "_timeline_sender" in m][0]
+        self.assertEqual(first_head, second_head)
 
 
 if __name__ == "__main__":

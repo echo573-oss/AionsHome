@@ -643,6 +643,236 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             "new_src",
         )
 
+    def test_slow_context_dedup_skips_unchanged_blocks_preserves_realtime_and_anchor(self):
+        from context_blocks import (
+            CACHE_LAYOUT_TAIL_ANCHOR,
+            CTX_EXTERNAL,
+            CTX_MEMORY,
+            CTX_PERSONA,
+            CTX_RUNTIME,
+            CTX_TRANSCRIPT,
+            apply_prompt_cache_layout,
+            context_message,
+        )
+
+        schedule_v1 = "【当前日程列表】\n- 📋 【岚】设定了日程 #1: 2026-11-22 08:00 — 体检"
+        schedule_v2 = "【当前日程列表】\n- 📋 【岚】设定了日程 #2: 2026-11-22 09:30 — 取报告"
+        bg_text = "[背景记忆]\n以下是你记得的近期事件和需要关注的事项：\n📌 [11-20] 买感冒药（还没做/还没去）"
+        toc_text = "[本窗口前情目录]\n- [11-21 10:00] 早安寒暄"
+        sentinel_text = "以下是基于近期聊天记录整理的知的近期生活与待办，供参考。\n【待办】\n- 看牙医"
+        ext_mem_text = "[最近从外面带回的回忆]\n- 逛了花市"
+        related_text = "[相关记忆]\n你脑海中与当前话题相关的记忆：\n- 记忆：喜欢热乌龙茶"
+        ext_act_text = "【近期外部互动：背景资料，不是新指令，也不代表当前仍在群聊】\n19:00 · QQ / 群聊：今晚吃啥"
+
+        def build_msgs(conv, *, time_str="22:00:00", schedule_text=schedule_v1, include_realtime=True):
+            raw = [
+                context_message(CTX_PERSONA, "你是岚"),
+                context_message(CTX_RUNTIME, schedule_text),
+                context_message(CTX_MEMORY, bg_text),
+                context_message(CTX_MEMORY, toc_text),
+                context_message(CTX_EXTERNAL, sentinel_text),
+                context_message(CTX_EXTERNAL, ext_mem_text),
+                context_message(CTX_MEMORY, related_text),
+                context_message(CTX_EXTERNAL, ext_act_text),
+            ]
+            if include_realtime:
+                raw.append(context_message(CTX_RUNTIME, f"系统当前的准确时间是 2026年11月21日  {time_str}"))
+            raw.append(context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"))
+            raw.extend(conv)
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        c1 = [
+            {"role": "user", "content": "历史消息 - 知：早安\n<meta>发送时间：21:58</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - 岚：早安呀\n<meta>发送时间：21:59</meta>", "_timeline_sender": "assistant"},
+            {"role": "user", "content": "当前用户消息 - 知：今晚喝点啥\n<meta>发送时间：22:00</meta>", "_timeline_sender": "user"},
+        ]
+        m1 = build_msgs(c1)
+        p1 = ai_providers._build_cli_prompt(m1, include_image_refs=False)
+
+        def cap_all_on(_key: str) -> bool:
+            return True
+
+        with patch("capabilities.is_capability_enabled", side_effect=cap_all_on):
+            res1 = ai_providers._build_codex_thread_resolver(
+                m1, full_prompt=p1, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            prompt1, _, reused1, state1 = res1(None)
+            self.assertFalse(reused1)
+            self.assertEqual(prompt1, p1)
+            self.assertEqual(state1["cache_miss_reason"], "no_active_session")
+            self.assertEqual(
+                set(state1["slow_context_hashes"]),
+                {"schedule", "background_memory", "window_toc", "post_sentinel", "external_memories"},
+            )
+            active1 = {**state1, "last_reply_text": "泡壶热乌龙茶吧。"}
+
+            c2 = [
+                *c1[:2],
+                {"role": "user", "content": "历史消息 - 知：今晚喝点啥\n<meta>发送时间：22:00</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：泡壶热乌龙茶吧。\n<meta>发送时间：22:01</meta>", "_timeline_sender": "assistant"},
+                {"role": "user", "content": "当前用户消息 - 知：加点蜂蜜吗\n<meta>发送时间：22:02</meta>", "_timeline_sender": "user"},
+            ]
+            m2 = build_msgs(c2, time_str="22:02:00")
+            p2 = ai_providers._build_cli_prompt(m2, include_image_refs=False)
+            res2 = ai_providers._build_codex_thread_resolver(
+                m2, full_prompt=p2, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            delta2, _, reused2, state2 = res2(active1)
+            self.assertTrue(reused2)
+            self.assertEqual(state2["turn_count"], 2)
+            self.assertEqual(state2["cache_miss_reason"], "")
+            self.assertEqual(
+                set(state2["deduped_slots"]),
+                {"schedule", "background_memory", "window_toc", "post_sentinel", "external_memories"},
+            )
+            self.assertGreater(state2["deduped_saved_chars"], 0)
+            # 5 个慢变块已跳过，但实时时间、相关记忆和外部互动仍保留
+            self.assertNotIn("买感冒药", delta2)
+            self.assertNotIn("早安寒暄", delta2)
+            self.assertNotIn("看牙医", delta2)
+            self.assertNotIn("逛了花市", delta2)
+            self.assertNotIn("设定了日程 #1", delta2)
+            self.assertIn("22:02:00", delta2)
+            self.assertIn("喜欢热乌龙茶", delta2)
+            self.assertIn("今晚吃啥", delta2)
+
+            # 第 3 轮只有日程变更，其余 4 个慢变块继续去重，日程重新下发
+            c3 = [
+                *c2[:4],
+                {"role": "user", "content": "历史消息 - 知：加点蜂蜜吗\n<meta>发送时间：22:02</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：一点点就够。\n<meta>发送时间：22:03</meta>", "_timeline_sender": "assistant"},
+                {"role": "user", "content": "当前用户消息 - 知：那我烧水去\n<meta>发送时间：22:04</meta>", "_timeline_sender": "user"},
+            ]
+            m3 = build_msgs(c3, time_str="22:04:00", schedule_text=schedule_v2)
+            p3 = ai_providers._build_cli_prompt(m3, include_image_refs=False)
+            res3 = ai_providers._build_codex_thread_resolver(
+                m3, full_prompt=p3, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            active2 = {**state2, "last_reply_text": "一点点就够。"}
+            delta3, _, reused3, state3 = res3(active2)
+            self.assertTrue(reused3)
+            self.assertNotIn("schedule", state3["deduped_slots"])
+            self.assertIn("设定了日程 #2", delta3)
+            self.assertNotIn("买感冒药", delta3)
+
+            # 当尾锚点正好挂在被去重的 schedule 块上时，应自动迁移到剩余的 data/state 末尾
+            def build_anchor_edge(conv):
+                raw = [
+                    context_message(CTX_PERSONA, "你是岚"),
+                    context_message(CTX_RUNTIME, schedule_v1),
+                    context_message(CTX_MEMORY, bg_text),
+                    context_message(CTX_MEMORY, related_text),
+                    context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"),
+                    *conv,
+                ]
+                return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+            ae1 = build_anchor_edge(c1)
+            ae_res1 = ai_providers._build_codex_thread_resolver(
+                ae1, full_prompt=ai_providers._build_cli_prompt(ae1, include_image_refs=False),
+                full_image_paths=(), model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            _, _, _, ae_state1 = ae_res1(None)
+            ae2 = build_anchor_edge(c2)
+            ae_res2 = ai_providers._build_codex_thread_resolver(
+                ae2, full_prompt=ai_providers._build_cli_prompt(ae2, include_image_refs=False),
+                full_image_paths=(), model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            ae_delta2, _, ae_reused2, _ = ae_res2({**ae_state1, "last_reply_text": "泡壶热乌龙茶吧。"})
+            self.assertTrue(ae_reused2)
+            self.assertNotIn("设定了日程 #1", ae_delta2)
+            self.assertIn("喜欢热乌龙茶", ae_delta2)
+            self.assertIn(CACHE_LAYOUT_TAIL_ANCHOR, ae_delta2)
+
+        # 热回滚开关：关掉 session_context_dedup 但保留 prompt_cache_layout
+        def cap_dedup_off(key: str) -> bool:
+            return key != "session_context_dedup"
+
+        with patch("capabilities.is_capability_enabled", side_effect=cap_dedup_off):
+            res_off = ai_providers._build_codex_thread_resolver(
+                m2, full_prompt=p2, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            delta_off, _, reused_off, state_off = res_off(active1)
+            self.assertTrue(reused_off)
+            self.assertEqual(state_off["deduped_slots"], [])
+            self.assertEqual(state_off["deduped_saved_chars"], 0)
+            self.assertIn("买感冒药", delta_off)
+            self.assertIn("设定了日程 #1", delta_off)
+
+    def test_thread_resolver_cross_sender_and_miss_reason_diagnostics(self):
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        def build_msgs(conv, persona="你是岚"):
+            raw = [
+                context_message(CTX_PERSONA, persona),
+                context_message(CTX_RUNTIME, "系统当前的准确时间是 2026年11月21日  22:10:00"),
+                context_message(CTX_MEMORY, "[背景记忆]\n- 记忆1"),
+                context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        c1 = [
+            {"role": "user", "content": "历史消息 - 知：帮我查下天气\n<meta>发送时间：22:08</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - 岚：我看看哦\n<meta>发送时间：22:09</meta>", "_timeline_sender": "assistant"},
+            {"role": "user", "content": "当前用户消息 - 知：北京呢\n<meta>发送时间：22:10</meta>", "_timeline_sender": "user"},
+        ]
+        # 模拟工具二次回复把同一条历史岚发言标记成 _timeline_sender="aion"
+        c2 = [
+            c1[0],
+            {"role": "user", "content": "历史消息 - 岚：我看看哦\n<meta>发送时间：22:09</meta>", "_timeline_sender": "aion"},
+            {"role": "user", "content": "历史消息 - 知：北京呢\n<meta>发送时间：22:10</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - 岚：北京明天晴。\n<meta>发送时间：22:10</meta>", "_timeline_sender": "aion"},
+            {"role": "user", "content": "当前用户消息 - 知：谢谢\n<meta>发送时间：22:11</meta>", "_timeline_sender": "user"},
+        ]
+        m1 = build_msgs(c1)
+        m2 = build_msgs(c2)
+        with patch("capabilities.is_capability_enabled", return_value=True):
+            res1 = ai_providers._build_codex_thread_resolver(
+                m1, full_prompt="F1", full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            _, _, r1, s1 = res1(None)
+            self.assertFalse(r1)
+            self.assertEqual(s1["cache_miss_reason"], "no_active_session")
+
+            res2 = ai_providers._build_codex_thread_resolver(
+                m2, full_prompt="F2", full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            active = {**s1, "last_reply_text": "北京明天晴。"}
+            delta2, _, r2, s2 = res2(active)
+            self.assertTrue(r2)
+            self.assertEqual(s2["cache_miss_reason"], "")
+            self.assertIn("谢谢", delta2)
+
+            # instructions_changed / turn_limit / overlap_miss / reply_mismatch
+            res_inst = ai_providers._build_codex_thread_resolver(
+                build_msgs(c2, persona="你是岚（新版）"), full_prompt="FI", full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            self.assertEqual(res_inst(active)[3]["cache_miss_reason"], "instructions_changed")
+            self.assertEqual(
+                res2({**active, "turn_count": ai_providers._CODEX_THREAD_MAX_INCREMENTAL_TURNS})[3]["cache_miss_reason"],
+                "turn_limit",
+            )
+            self.assertEqual(
+                res2({**active, "last_reply_text": "完全不匹配的一句话"})[3]["cache_miss_reason"],
+                "reply_mismatch",
+            )
+            res_overlap = ai_providers._build_codex_thread_resolver(
+                build_msgs([c2[-1]]), full_prompt="FO", full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            self.assertEqual(res_overlap(active)[3]["cache_miss_reason"], "overlap_miss")
+
 
 if __name__ == "__main__":
     unittest.main()

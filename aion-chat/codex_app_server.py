@@ -17,7 +17,7 @@ from typing import AsyncIterator, Awaitable, Callable
 
 _TEXT_BATCH_CHARS = 24
 _TEXT_BATCH_SECONDS = 0.05
-_DEFAULT_THREAD_IDLE_TTL_SECONDS = 300.0
+_DEFAULT_THREAD_IDLE_TTL_SECONDS = 900.0
 _MISMATCH_DRAIN_WAIT_SECONDS = 2.0
 
 
@@ -458,7 +458,8 @@ class _CodexSessionWorker:
                     await self.close()
                     raise
 
-            if self.thread_meta and (now - self.last_used_at > idle_ttl_seconds):
+            was_expired = bool(self.thread_meta and (now - self.last_used_at > idle_ttl_seconds))
+            if was_expired:
                 self.thread_id = ""
                 self.thread_meta = None
             self.last_used_at = now
@@ -476,6 +477,13 @@ class _CodexSessionWorker:
                 )
 
             reused = bool(reuse_thread and self.thread_id)
+            if (
+                was_expired
+                and not reused
+                and isinstance(next_meta, dict)
+                and next_meta.get("cache_miss_reason") in (None, "", "no_active_session")
+            ):
+                next_meta = {**next_meta, "cache_miss_reason": "ttl_expired"}
             if on_turn_resolved is not None:
                 res = on_turn_resolved(turn_prompt, list(turn_images), reused, next_meta)
                 if asyncio.iscoroutine(res):
@@ -550,7 +558,7 @@ class _CodexSessionWorker:
 class _CodexSessionPool:
     """Tracks persistent App Server workers by logical session key."""
 
-    def __init__(self, max_workers: int = 3, mismatch_drain_timeout: float = _MISMATCH_DRAIN_WAIT_SECONDS):
+    def __init__(self, max_workers: int = 6, mismatch_drain_timeout: float = _MISMATCH_DRAIN_WAIT_SECONDS):
         self._max_workers = max(1, int(max_workers))
         self._mismatch_drain_timeout = max(0.0, float(mismatch_drain_timeout))
         self._workers: dict[str, _CodexSessionWorker] = {}
