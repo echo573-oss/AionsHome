@@ -19,6 +19,7 @@ from config import (
     load_worldbook,
 )
 from database import get_db
+from db_connection import connect_db
 from ws import manager
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
 from tts import TTSStreamer
@@ -280,7 +281,7 @@ def build_analysis_prompt(data: dict, histories: dict[str, list], tendency: str 
 
 # ── 获取持仓列表 ─────────────────────────────────
 async def get_holdings() -> list[dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with connect_db(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT * FROM fund_holdings ORDER BY fund_code")
         return [dict(r) for r in await cur.fetchall()]

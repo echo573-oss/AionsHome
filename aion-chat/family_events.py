@@ -8,6 +8,7 @@ from pathlib import Path
 import aiosqlite
 
 from config import DB_PATH
+from db_connection import connect_db
 
 
 SESSION_GAP_SECONDS = 30 * 60
@@ -49,7 +50,7 @@ async def record_user_event(
     event_id = f"family_{uuid.uuid4().hex}"
     stable_source_id = source_id.strip() or event_id
     timestamp = float(created_at if created_at is not None else time.time())
-    async with aiosqlite.connect(db_path or DB_PATH) as db:
+    async with connect_db(db_path or DB_PATH) as db:
         await _ensure_table(db)
         cursor = await db.execute(
             "INSERT OR IGNORE INTO family_user_events "
@@ -72,7 +73,7 @@ async def list_grouped_user_events(
     limit: int,
     db_path: str | Path | None = None,
 ) -> list[dict]:
-    async with aiosqlite.connect(db_path or DB_PATH) as db:
+    async with connect_db(db_path or DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         await _ensure_table(db)
         cursor = await db.execute(

@@ -12,6 +12,7 @@ import aiosqlite
 
 from config import DB_PATH, DEFAULT_MODEL, load_worldbook, SETTINGS, resolve_model_transport_mode
 from database import get_db
+from db_connection import connect_db
 from ws import manager
 from system_logs import room_log_context
 from band_commands import process_band_vibration, with_band_vibration_attachment
@@ -312,7 +313,7 @@ class ScheduleManager:
 
     async def _tick(self):
         now_iso = datetime.now().strftime("%Y-%m-%d %H:%M")
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with connect_db(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
                 "SELECT * FROM schedules WHERE status='active' AND type='alarm' AND trigger_at <= ?",
@@ -551,7 +552,7 @@ class ScheduleManager:
             if not await claim_proactive_timer(sid):
                 return
         elif not is_app_checkpoint:
-            async with aiosqlite.connect(DB_PATH) as db:
+            async with connect_db(DB_PATH) as db:
                 changed = await finish_schedule(db, sid, "triggered")
                 await db.commit()
             if not changed:
@@ -901,7 +902,7 @@ class ScheduleManager:
             if not await claim_proactive_timer(sid):
                 return
         else:
-            async with aiosqlite.connect(DB_PATH) as db:
+            async with connect_db(DB_PATH) as db:
                 changed = await finish_schedule(db, sid, "triggered")
                 await db.commit()
             if not changed:

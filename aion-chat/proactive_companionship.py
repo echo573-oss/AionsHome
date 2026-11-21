@@ -11,6 +11,7 @@ from datetime import datetime
 import aiosqlite
 
 from config import DB_PATH, SETTINGS, save_settings
+from db_connection import connect_db
 from context_blocks import instruction_insert_index
 
 
@@ -103,7 +104,7 @@ async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
         clean_text, decision = extract_next_chat_decision(clean_text)
         data["content"] = clean_text
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with connect_db(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
         if actor == "user":
             cur = await db.execute(
@@ -145,7 +146,7 @@ async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
 
 
 async def claim_proactive_timer(schedule_id: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with connect_db(DB_PATH) as db:
         cur = await db.execute('SELECT origin,created_at FROM schedules WHERE id=? AND type=?',
                                (schedule_id,PROACTIVE_TYPE))
         timer = await cur.fetchone()
@@ -164,7 +165,7 @@ async def proactive_status_payload() -> dict:
     from chatroom import get_chatroom_names
 
     _user_name, ai_name, connor_name = get_chatroom_names()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with connect_db(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
             "SELECT origin, trigger_at FROM schedules "

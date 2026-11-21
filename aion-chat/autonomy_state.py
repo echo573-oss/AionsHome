@@ -14,6 +14,7 @@ from typing import Any
 import aiosqlite
 
 from config import DB_PATH
+from db_connection import connect_db
 from context_blocks import instruction_insert_index
 
 
@@ -219,7 +220,7 @@ async def get_actor_config(actor: str, db=None) -> dict:
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -247,7 +248,7 @@ async def update_actor_config(
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -321,7 +322,7 @@ async def schedule_actor_wake(
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -360,7 +361,7 @@ async def refresh_actor_wake_for_user(
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -386,7 +387,7 @@ async def claim_due_wake(actor: str, *, now: float | None = None, db=None) -> di
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -520,7 +521,7 @@ async def get_current_packet(actor: str, db=None) -> dict | None:
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -539,7 +540,7 @@ async def list_packets(actor: str, limit: int = 50, db=None) -> list[dict]:
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -566,7 +567,7 @@ async def record_persona_state(
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -603,7 +604,7 @@ async def record_persona_state(
 async def get_packet(packet_id: str, db=None) -> dict | None:
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         cur = await db.execute("SELECT * FROM autonomy_state_packets WHERE id=?", (packet_id,))
@@ -617,7 +618,7 @@ async def get_packet(packet_id: str, db=None) -> dict | None:
 async def expire_overdue_packets(db=None, *, now: float | None = None) -> int:
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
     try:
         timestamp = float(now or time.time())
         cur = await db.execute(
@@ -644,7 +645,7 @@ async def claim_due_packet(actor: str, *, now: float | None = None, db=None) -> 
     actor = normalize_actor(actor)
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
         db.row_factory = aiosqlite.Row
     try:
         await ensure_autonomy_tables(db)
@@ -679,7 +680,7 @@ async def finish_claimed_packet(packet_id: str, status: str, *, error: str = "",
         raise ValueError("invalid autonomy completion status")
     owns_db = db is None
     if owns_db:
-        db = await aiosqlite.connect(DB_PATH)
+        db = await connect_db(DB_PATH)
     try:
         await db.execute(
             "UPDATE autonomy_state_packets SET status=?,error=CASE WHEN ?='' THEN error ELSE ? END,updated_at=? "
@@ -728,7 +729,7 @@ async def _persist_clean_event_content(event: dict, content: str) -> None:
     if not message_id:
         return
     try:
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with connect_db(DB_PATH) as db:
             await db.execute(f"UPDATE {table} SET content=? WHERE id=?", (content, message_id))
             await db.commit()
     except aiosqlite.OperationalError:

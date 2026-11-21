@@ -2,9 +2,9 @@
 数据库初始化与连接
 """
 
-import aiosqlite
 from schedule_history import migrate_schedule_history
 from config import DB_PATH
+from db_connection import DB_BUSY_TIMEOUT_SECONDS, connect_db
 from message_dedup import ensure_message_ingress_dedupe_table
 
 
@@ -78,7 +78,7 @@ async def _bootstrap_english_corner_schema(
 
 
 async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with connect_db(DB_PATH) as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
@@ -178,6 +178,11 @@ async def init_db():
             except:
                 pass
         await db.execute("UPDATE memories SET compression_stage=1 WHERE type='seeky_compressed' AND COALESCE(compression_stage,0)=0")
+        # 记忆库列表按时间倒序翻页、按下钻取来源会话，此前只有主键索引，
+        # 每次翻页都会全表扫描后再排序。索引补齐后按 created_at 倒序直接取。
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_memories_source_conv ON memories(source_conv)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_memories_unresolved ON memories(unresolved)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS daily_memory_compress_reviews (
                 id TEXT PRIMARY KEY,
@@ -1080,4 +1085,5 @@ async def init_db():
 
 
 def get_db():
-    return aiosqlite.connect(DB_PATH)
+    # 显式传本模块的 DB_PATH，测试里 patch database.DB_PATH 才会生效。
+    return connect_db(DB_PATH)
