@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Re-runnable test entry point for AionsHome.
 
@@ -58,7 +58,22 @@ $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUNBUFFERED = '1'
 
 $previousDataDir = $env:AIONSHOME_DATA_DIR
-$testDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("aionshome-tests-{0}-{1}" -f $PID, [guid]::NewGuid().ToString('N').Substring(0, 8))
+$previousTemp = $env:TEMP
+$previousTmp = $env:TMP
+
+$tempRoot = [System.IO.Path]::GetTempPath()
+$driveRoot = [System.IO.Path]::GetPathRoot($workspace)
+if ($driveRoot -and $driveRoot -notmatch '^C:\\?$') {
+    $candidateTemp = Join-Path $driveRoot 'Temp'
+    try {
+        New-Item -ItemType Directory -Force -Path $candidateTemp | Out-Null
+        $tempRoot = $candidateTemp
+    } catch { }
+}
+$env:TEMP = $tempRoot
+$env:TMP = $tempRoot
+
+$testDataDir = Join-Path $tempRoot ("aionshome-tests-{0}-{1}" -f $PID, [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $testDataDir | Out-Null
 $env:AIONSHOME_DATA_DIR = $testDataDir
 
@@ -178,6 +193,8 @@ try {
 finally {
     Pop-Location
     $env:AIONSHOME_DATA_DIR = $previousDataDir
+    $env:TEMP = $previousTemp
+    $env:TMP = $previousTmp
     if ($testDataDir -and (Test-Path -LiteralPath $testDataDir)) {
         Remove-Item -LiteralPath $testDataDir -Recurse -Force -ErrorAction SilentlyContinue
     }

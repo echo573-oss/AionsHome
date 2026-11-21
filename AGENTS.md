@@ -87,6 +87,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 - **基线已全绿（2026-11-07）**。历史漂移的缓存版本号断言、CSS/DOM 契约断言、Playwright 硬编码路径、以及 `lounge_visit.py` 的超时判定均已清理完毕，unittest / pytest / JavaScript 三套测试均可作为回归基线。
 - **两个手工模拟工具原先叫 `test_simulate_home.py` / `test_simulate_outside.py`**，因文件名被 discover 收集、导入即发真实心跳。现已改名为 `simulate_home.py` / `simulate_outside.py` 并加 `__main__` 守卫，**只能手动执行**，不要再改回 `test_` 前缀。
 - **测试数据目录已完全隔离**：`config.py` 的 `_is_test_process()` 与 `scripts/run-tests.ps1` 的 `AIONSHOME_DATA_DIR` 会把整个 `DATA_DIR`（包括 `chat.db`、`location_*.json`、`uploads/`、`settings.json` 等）重定向到临时目录，即使服务在线运行也可安全跑测试。
+- **测试临时目录默认走 D 盘（`D:\Temp`，不占用 C 盘）**：`scripts/run-tests.ps1` 会自动把 `$env:TEMP` / `$env:TMP` 与 `AIONSHOME_DATA_DIR` 重定向到仓库所在非系统盘的 `Temp` 目录（本机为 `D:\Temp`），`config._preferred_test_temp_dir()` 在直接跑 `unittest` / `pytest` 时也会优先使用 `D:\Temp`。不要把测试或实验临时文件硬编码写到 C 盘 `%TEMP%`；若绕过 `run-tests.ps1` 手动跑含临时文件的脚本，也请先切 `$env:TEMP='D:\Temp'; $env:TMP='D:\Temp'`（本机 C 盘空间紧张）。
 - **不要在测试里直接用 `sqlite3` 连 `config.DB_PATH`**：测试进程里 `DB_PATH` 已指向临时目录，但 schema 不存在，要先 `await init_db()`。用 `database.get_db()` 而不是 `sqlite3.connect()`。
 - **图片合并类测试的时间窗口**：生产 `image_wait_seconds` 是 60–90 秒，测试里曾用 0.04–0.08 秒，那比一次同步 SQLite 写入还短，机器一忙就假失败。已放宽到 2.0 秒（回复由文本触发 `ready.set()` 立即释放，不增加耗时）。
 - **测试进程自动隔离**：通过 `config._is_test_process()` 自动检测 `unittest` / `pytest` 并创建独立临时 `DATA_DIR`。

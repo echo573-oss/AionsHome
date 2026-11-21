@@ -23,9 +23,22 @@ def _is_test_process() -> bool:
     )
 
 
+def _preferred_test_temp_dir() -> str | None:
+    """优先将测试临时目录放在仓库所在非系统盘（如 D:\\Temp），避免占满 C 盘空间。"""
+    drive = BASE_DIR.drive
+    if not drive or drive.upper() == "C:":
+        return None
+    candidate = Path(f"{drive}\\Temp")
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        return str(candidate)
+    except OSError:
+        return None
+
+
 if _env_data_dir and (not _is_test_process() or Path(_env_data_dir).resolve() != LIVE_DATA_DIR.resolve()): DATA_DIR = Path(_env_data_dir).resolve(); DB_PATH = DATA_DIR / "chat.db"
 elif _is_test_process():
-    _TEST_DB_DIR = Path(tempfile.mkdtemp(prefix=f"aionshome-tests-{os.getpid()}-"))
+    _TEST_DB_DIR = Path(tempfile.mkdtemp(prefix=f"aionshome-tests-{os.getpid()}-", dir=_preferred_test_temp_dir()))
     atexit.register(shutil.rmtree, _TEST_DB_DIR, ignore_errors=True)
     os.environ["AIONSHOME_DATA_DIR"] = str(_TEST_DB_DIR); DATA_DIR = _TEST_DB_DIR; DB_PATH = DATA_DIR / "chat.db"
 else:
