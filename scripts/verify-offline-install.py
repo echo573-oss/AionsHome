@@ -105,7 +105,47 @@ def list_packages() -> int:
     return 0
 
 
+def install_missing(vendor_dir: Path) -> int:
+    """逐个安装缺失的依赖（离线安装的兜底路径）。
+
+    整个 requirements 一次装不上时，通常是其中一两个包缺预编译轮子。
+    这里把缺的逐个补上，比在批处理里写 for 循环稳得多 —— cmd 的嵌套引号
+    很容易把这种调用搞坏。
+    """
+    import subprocess
+
+    requirements = parse_requirements(REPO_ROOT / "aion-chat" / "requirements.txt")
+    failed: list[str] = []
+    for name, _ in requirements:
+        module_name = IMPORT_NAME.get(name, name)
+        try:
+            importlib.import_module(module_name)
+            continue
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"  正在安装 {name} ...")
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pip", "install", "--no-index",
+                "--find-links", str(vendor_dir), name, "-q",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+        )
+        if result.returncode != 0:
+            failed.append(name)
+            print(f"  [跳过] {name} 安装失败（可能缺少对应 Python 版本的预编译包）")
+    if failed:
+        print(f"仍有 {len(failed)} 个包装不上：{', '.join(failed)}")
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
     if "--list" in sys.argv:
         raise SystemExit(list_packages())
+    if "--install-missing" in sys.argv:
+        vendor = Path(sys.argv[sys.argv.index("--install-missing") + 1]) if (
+            "--install-missing" in sys.argv and len(sys.argv) > sys.argv.index("--install-missing") + 1
+        ) else REPO_ROOT / "vendor"
+        raise SystemExit(install_missing(vendor))
     raise SystemExit(check())

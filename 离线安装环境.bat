@@ -128,15 +128,9 @@ if not exist "vendor" (
 .venv\Scripts\python -m pip install --no-index --find-links "%~dp0vendor" -r "%~dp0aion-chat\requirements.txt" -q
 if errorlevel 1 (
     echo.
-    echo    离线安装出错，正在尝试逐个安装...
+    echo    离线安装出错，改为逐个安装缺失的依赖...
     echo.
-    for /f "usebackq delims=" %%p in (`"%~dp0.venv\Scripts\python.exe" "%~dp0scripts\verify-offline-install.py" --list`) do (
-        echo    正在安装 %%p ...
-        .venv\Scripts\python -m pip install --no-index --find-links "%~dp0vendor" %%p -q 2>nul
-        if errorlevel 1 (
-            echo    [跳过] %%p 安装失败，可能缺少对应 Python %PYVER% 的预编译包
-        )
-    )
+    "%~dp0.venv\Scripts\python.exe" "%~dp0scripts\verify-offline-install.py" --install-missing "%~dp0vendor"
 )
 
 :: ────────────────────────────────────────

@@ -127,5 +127,40 @@ class ImportNameMapTests(unittest.TestCase):
                 self.fail(f"{name} -> {module} 导入失败：{type(exc).__name__}: {exc}")
 
 
+class InstallerScriptTests(unittest.TestCase):
+    """安装脚本必须能被 cmd 正确解析，并且失败要能被感知。"""
+
+    BAT_FILES = ["离线安装环境.bat", "一键安装环境.bat"]
+
+    def test_bat_files_use_crlf_line_endings(self):
+        """批处理文件用 LF 换行时 cmd 会解析错乱，必须保持 CRLF。"""
+        for name in self.BAT_FILES:
+            raw = (REPO_ROOT / name).read_bytes()
+            cr = raw.count(b"\r")
+            lf = raw.count(b"\n")
+            self.assertEqual(cr, lf, f"{name} 行尾混用（CR={cr} LF={lf}）")
+
+    def test_bat_files_are_utf8_without_bom(self):
+        for name in self.BAT_FILES:
+            raw = (REPO_ROOT / name).read_bytes()
+            self.assertNotEqual(raw[:3], b"\xef\xbb\xbf", f"{name} 带 BOM，cmd 会把第一行当乱码")
+            raw.decode("utf-8")  # 必须是合法 UTF-8
+
+    def test_bat_files_call_the_verifier_and_fail_loudly(self):
+        for name in self.BAT_FILES:
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("verify-offline-install.py", text, f"{name} 没有调用完整性检查")
+            self.assertIn("exit /b 1", text, f"{name} 失败时没有返回非 0 退出码")
+
+    def test_bat_files_do_not_keep_a_stale_hardcoded_package_list(self):
+        """以前逐包安装的列表是写死的，加了新依赖就会漏。"""
+        for name in self.BAT_FILES:
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn(
+                "for %%p in (", text,
+                f"{name} 还在用写死的包名列表，新依赖会被漏掉",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
