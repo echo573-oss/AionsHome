@@ -1368,9 +1368,9 @@ class CameraMonitor:
         activity_summary_text = ""
         user_dynamics_text = ""
         try:
-            from activity import get_monitor_activity_for_prompt, get_user_dynamics_for_prompt
+            from activity import get_monitor_activity_for_prompt, async_get_user_dynamics_for_prompt
             activity_summary_text = get_monitor_activity_for_prompt()
-            user_dynamics_text = get_user_dynamics_for_prompt(hours=1)
+            user_dynamics_text = await async_get_user_dynamics_for_prompt(hours=1)
         except Exception:
             pass
         user_dynamics_block = (

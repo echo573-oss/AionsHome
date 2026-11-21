@@ -43,7 +43,7 @@ from memory import (
 from memory_write_policy import resolve_memory_kind
 from memory_coverage import OWNER_MAIN, mark_covered
 from camera import cam, CAM_CHECK_CMD, perform_cam_check, build_monitor_alert_data
-from activity import get_activity_summary_for_prompt, get_user_dynamics_for_prompt
+from activity import get_activity_summary_for_prompt, async_get_user_dynamics_for_prompt
 from message_dedup import build_message_dedupe_key, reserve_message_ingress
 from routes.files import export_conversation
 from routes.music import MUSIC_CMD_PATTERN
@@ -4722,7 +4722,7 @@ async def perform_activity_check(
     summary_text = get_activity_summary_for_prompt(n)
     if not summary_text:
         summary_text = "（当前没有设备活动记录）"
-    user_dynamics_text = get_user_dynamics_for_prompt(hours=1)
+    user_dynamics_text = await async_get_user_dynamics_for_prompt(hours=1)
     user_dynamics_block = (
         f"\n\n【用户关键动态】\n{user_dynamics_text}"
         if user_dynamics_text else ""

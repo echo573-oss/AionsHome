@@ -3,12 +3,13 @@
 """
 
 from reply_timing import timed
-import json, time, threading, logging, sqlite3
+import json, time, threading, logging, sqlite3, asyncio
 from pathlib import Path
 from collections import defaultdict
 from datetime import datetime, timedelta
 
 from config import DATA_DIR, DB_PATH, load_worldbook
+from db_connection import DB_BUSY_TIMEOUT_SECONDS
 from device_context import DeviceContextStore
 from app_names import KNOWN_APPS, resolve_app_name
 from ws import manager
@@ -1183,7 +1184,7 @@ def get_user_dynamics_for_prompt(hours: int = 1, limit: int = 12) -> str:
     items: list[tuple[float, str]] = []
 
     try:
-        with sqlite3.connect(DB_PATH) as conn:
+        with sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_SECONDS) as conn:
             conn.row_factory = sqlite3.Row
 
             rows = conn.execute(
@@ -1265,6 +1266,15 @@ def get_user_dynamics_for_prompt(hours: int = 1, limit: int = 12) -> str:
         f"[{time.strftime('%H:%M', time.localtime(ts))}] {text}"
         for ts, text in items[-limit:]
     )
+
+
+async def async_get_user_dynamics_for_prompt(hours: int = 1, limit: int = 12) -> str:
+    """动态查询的异步版本。
+
+    同步版会在事件循环里直接跑 SQLite 查询，把整个服务的响应都卡住；
+    这里把同步查询放到工作线程，事件循环可以继续处理别的请求。
+    """
+    return await asyncio.to_thread(get_user_dynamics_for_prompt, hours, limit)
 
 
 pc_tracker = PCActivityTracker()
