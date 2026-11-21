@@ -63,7 +63,11 @@ class ChatStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
                        '_q': queue, 'history': [], 'model_key': 'test', 'usage_meta': {},
                        'body': SimpleNamespace(max_tokens=None, content=''), 'cancel_event': None,
                        'temperature': None, 'max_tokens': None, 'connor_messages': [],
-                       'connor_history': [], 'aion_history': [], 'connor_model_key': 'test'}
+                       'connor_history': [], 'aion_history': [], 'connor_model_key': 'test',
+                       # 窗内目录：content_stream 会把 toc_meta 交给 stream_with_fresh_toc，
+                       # 空字典即"没有目录"，走不刷新目录的直连路径。
+                       'toc_meta': {},
+                       '_refresh_room_toc_before_model': AsyncMock()}
                 factory = ast.parse('def factory():\n    has_reply = False\n    pass\n    return content_stream\n')
                 factory.body[0].body[1] = fn
                 ast.fix_missing_locations(factory)
