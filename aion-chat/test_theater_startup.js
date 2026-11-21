@@ -117,3 +117,34 @@ test('the embedded page becomes visible on DOM readiness without waiting for ima
   handlers.get('DOMContentLoaded')?.();
   assert.ok(revealed);
 });
+
+test('star gate opens the empty theater and the book introduces only a fresh novel', async () => {
+  const elements = new Map();
+  const context = vm.createContext({
+    mount() {}, action() {}, async init() {}, currentConvId: null,
+    window: {}, chapters: [], outlineDraft: null, discussion: { messages: [] },
+    discussionMessage: () => '<p>已有讨论</p>', button: text => `<button>${text}</button>`,
+    $: id => {
+      if (!elements.has(id)) elements.set(id, { innerHTML: '' });
+      return elements.get(id);
+    },
+  });
+  vm.runInContext(studio.slice(studio.indexOf('  async function boot()'), studio.lastIndexOf('  return {')), context);
+  vm.runInContext(studio.slice(studio.indexOf('  function renderPlanning()'), studio.indexOf('  function discussionMessage(')), context);
+  const assertOpeningImage = (name, title) => {
+    assert.match(context.$('messages').innerHTML, new RegExp(`/public/theater-opening/${name}\\.jpg`));
+    assert.ok(context.$('messages').innerHTML.includes(title));
+    assert.ok(fs.statSync(path.join(__dirname, '..', 'public', 'theater-opening', `${name}.jpg`)).size > 0);
+  };
+  await context.boot();
+  assertOpeningImage('star-gate', '今晚，去哪个宇宙？');
+  context.renderPlanning();
+  assertOpeningImage('book-lamplight', '故事，从一个念头开始');
+  context.discussion.messages.push({});
+  context.renderPlanning();
+  assert.doesNotMatch(context.$('messages').innerHTML, /studio-empty-art/);
+  context.discussion.messages.length = 0;
+  context.chapters.push({ id: 'existing' });
+  context.renderPlanning();
+  assert.doesNotMatch(context.$('messages').innerHTML, /studio-empty-art/);
+});

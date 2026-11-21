@@ -254,7 +254,11 @@ const Studio = (() => {
     $('studioReadingHeader').hidden=true;
     const el=$('messages'),bottom=el.scrollHeight-el.scrollTop-el.clientHeight<80;
     let html='<section class="studio-planning"><div class="studio-kicker">一起聊脑洞 → 拟定大纲 → 确认后写正文</div>';
-    if(!discussion.messages.length)html+='<div class="studio-empty"><div class="ornament">❧</div><h2>先一起想象，这个宇宙</h2><p>在下面说说想听什么。他会带着人设和你聊背景、人物与氛围。聊满意了，再点「按讨论生成大纲」。</p></div>';
+    if(!discussion.messages.length) {
+      const opening = chapters.length ? '<div class="ornament">❧</div><h2>先一起想象，这个宇宙</h2>' :
+        '<img class="studio-empty-art" src="/public/theater-opening/book-lamplight.jpg" width="940" height="553" alt="" decoding="async"><h2>故事，从一个念头开始</h2>';
+      html+=`<div class="studio-empty">${opening}<p>在下面说说想听什么。他会带着人设和你聊背景、人物与氛围。聊满意了，再点「按讨论生成大纲」。</p></div>`;
+    }
     for(const m of discussion.messages)html+=discussionMessage(m);
     if(discussion.error)html+=`<p class="studio-notice">${escHtml(discussion.error)}</p>`;
     if(outlineDraft)html+=`<section class="studio-outline-review"><h2>新的大纲草稿 · 待确认</h2><p class="studio-notice">共 ${outlineDraft.plans.length} 章。${chapters.length?'确认后创建新剧场，从第一章开始，当前作品保留。':'确认后在当前剧场开始写作，保留名字和讨论记录。'}</p>${button('查看并编辑完整大纲','Studio.outlineEditor(true)','primary')}</section>`;
@@ -270,12 +274,9 @@ const Studio = (() => {
     return `<div class="studio-talk ${isUser?'user':'assistant'}"><div class="studio-talk-name"><span>${escHtml(name)}</span>${menu}</div><div class="studio-talk-content">${body}</div></div>`;
   }
   function renderNovel() {
-    if(planningView || !chapter())return renderPlanning();
-    const el=$('messages'), c=chapter();
-    if (!c) {
-      el.innerHTML=`<div class="studio-empty"><div class="ornament">❧</div><span class="studio-kicker">A STORY WAITING TO UNFOLD</span><h2>故事，从一个念头开始</h2><p>${escHtml(book?.premise || '在下方随便说说你的脑洞，点「生成大纲」。背景、人物关系和剧情安排交给 AI，不用自己写完整设定。')}</p>${button('写下脑洞','Studio.settings()','primary')}</div>`;
-      return;
-    }
+    const c=chapter();
+    if(planningView || !c)return renderPlanning();
+    const el=$('messages');
     if (!el.querySelector(`[data-chapter="${c.id}"]`)) {
       el.innerHTML=`<article class="novel-reader" data-chapter="${c.id}"><div id="novelNotice" class="studio-notice"></div><div class="novel-body" id="novelBody"></div><footer id="novelCompletion" class="studio-chapter-completion"></footer></article>`;
     }
@@ -755,7 +756,7 @@ const Studio = (() => {
       if(currentConvId && novel())renderNovel();
     });
     await init();
-    if(!currentConvId)$('messages').innerHTML='<div class="studio-empty"><div class="ornament">❧</div><h2>今晚，去哪个宇宙？</h2><p>自由对话，或把一个念头写成一本小说。<br>故事留在这里，随时回来接着听。</p>'+button('创建第一个故事','newConversation()','primary')+'</div>';
+    if(!currentConvId)$('messages').innerHTML='<div class="studio-empty"><img class="studio-empty-art" src="/public/theater-opening/star-gate.jpg" width="940" height="559" alt="" decoding="async"><h2>今晚，去哪个宇宙？</h2><p>自由对话，或把一个念头写成一本小说。<br>故事留在这里，随时回来接着听。</p>'+button('创建第一个故事','newConversation()','primary')+'</div>';
   }
   return {
     exportNovel:()=>{

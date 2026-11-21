@@ -95,6 +95,8 @@ body.studio-shell .input-row textarea::placeholder { white-space:nowrap; }
 .studio-notice { color:var(--text2); font-size:12px; line-height:1.8; margin:12px 0; }
 .studio-empty { margin:auto; text-align:center; max-width:460px; padding:50px 18px; }
 .studio-empty .ornament { font:60px Georgia,serif; color:var(--accent); opacity:.75; margin-bottom:24px; }
+.studio-empty-art { display:block; width:100%; height:auto; max-height:clamp(120px,28dvh,225px); object-fit:contain; margin:0 auto 20px; }
+.studio-empty:has(.studio-empty-art) { padding-block:clamp(16px,4dvh,40px); }
 .studio-empty h2 { font-family:inherit; font-size:27px; font-weight:normal; margin-bottom:18px; }
 .studio-empty p { font-size:13px; color:var(--text3); line-height:2; margin-bottom:24px; }
 body .tts-top-player { position:relative; top:auto; left:auto; right:auto; margin:12px 22px 0; background:var(--studio-popup) !important; box-shadow:none; border-color:var(--border-strong); flex-wrap:wrap; }

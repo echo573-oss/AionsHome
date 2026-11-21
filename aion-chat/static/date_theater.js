@@ -1,6 +1,7 @@
 (function () {
   const $ = (id) => document.getElementById(id);
   const assetBase = "/public/去约会小剧场素材";
+  const RAIN_BACKGROUND_IDS = new Set(["背景-客厅", "背景-书房", "背景-阳台"]);
   const DEFAULT_MUSIC_VOLUME = 25;
 
   function clampPercent(value, fallback) {
@@ -166,7 +167,10 @@
     const layers = [document.querySelector(".date-bg-a"), document.querySelector(".date-bg-b")];
     const next = layers[state.bgLayer ? 0 : 1];
     const prev = layers[state.bgLayer ? 1 : 0];
-    next.style.backgroundImage = `url("${item.url}")`;
+    // 保留场景 ID（旧约会仍能回放），只让换过图的场景更新浏览器缓存。
+    const url = new URL(item.url, window.location.origin);
+    if (RAIN_BACKGROUND_IDS.has(item.id)) url.searchParams.set("v", "20261121-rain");
+    next.style.backgroundImage = `url("${url.href}")`;
     if (instant) {
       prev.classList.remove("active");
       next.classList.add("active");
