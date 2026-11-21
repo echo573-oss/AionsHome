@@ -18,6 +18,7 @@ from config import DEFAULT_MODEL, MODELS, load_worldbook
 from database import get_db
 from memory import get_embedding, _pack_embedding
 from ws import manager
+from background_tasks import spawn
 
 
 router = APIRouter(prefix="/api/seeky", tags=["seeky"])
@@ -1334,7 +1335,7 @@ async def send_message(body: SeekySendRequest):
         finally:
             await queue.put({"type": "done"})
 
-    asyncio.create_task(_bg_generate())
+    spawn(_bg_generate())
 
     async def generate():
         while True:
@@ -1370,7 +1371,7 @@ async def create_memory_review_draft(body: MemoryReviewDraftRequest | None = Non
             }),
             delete_count=len(candidates), status="processing",
         )
-        asyncio.create_task(_finish_compress_review_background(
+        spawn(_finish_compress_review_background(
             review_id, config["model"], start_ts, end_ts, source_label,
             detail_policy, compress_source, body.compress_strength,
         ))
@@ -1382,7 +1383,7 @@ async def create_memory_review_draft(body: MemoryReviewDraftRequest | None = Non
             source_label=source_label, detail_policy=detail_policy,
             delete_count=len(replace_candidates), status="processing",
         )
-        asyncio.create_task(_finish_source_review_background(
+        spawn(_finish_source_review_background(
             review_id, config["model"], start_ts, end_ts, source_label, detail_policy
         ))
     return await _read_review(review_id)

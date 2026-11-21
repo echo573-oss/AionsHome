@@ -40,6 +40,7 @@ from chatroom import get_chatroom_names, load_chatroom_config
 from music import get_audio_url, search_songs
 from tts import TTSStreamer
 from ws import manager
+from background_tasks import spawn
 
 
 router = APIRouter(prefix="/api/date-theater", tags=["date-theater"])
@@ -589,7 +590,7 @@ async def send_message(session_id: str, body: DateSendRequest):
                     pass
             await q.put({"type": "done"})
 
-    asyncio.create_task(_bg_generate())
+    spawn(_bg_generate())
 
     async def generate():
         while True:

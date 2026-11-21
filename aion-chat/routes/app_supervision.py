@@ -12,6 +12,7 @@ from app_supervision_ai import (
 )
 from capabilities import is_capability_enabled
 from database import get_db
+from background_tasks import spawn
 
 
 router = APIRouter()
@@ -86,7 +87,7 @@ async def report_state(body: StateReport):
             if trigger_group and body.checkpointMinutes > 0:
                 import asyncio
                 from schedule import schedule_mgr
-                asyncio.create_task(schedule_mgr.fire_app_supervision_checkpoint(
+                spawn(schedule_mgr.fire_app_supervision_checkpoint(
                     trigger_group,
                     event_id=body.eventId,
                     checkpoint_minutes=body.checkpointMinutes,

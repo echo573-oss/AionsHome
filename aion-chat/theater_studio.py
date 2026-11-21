@@ -551,7 +551,7 @@ async def start_writing(key: str, body: WriteRequest):
         updates['audio'] = None
         c = await change(key, **updates)
         _live[key] = dict(content=c['content'], done=False, revision=c['revision'], conv_id=c['conv_id'])
-        _writing[key] = asyncio.create_task(write_chapter(key, body.instruction))
+        _writing[key] = spawn(write_chapter(key, body.instruction))
         return c
 
 
@@ -717,7 +717,7 @@ async def retry_images(key: str):
         raise HTTPException(409, '请先完成本章正文')
     if key in _pictures:
         return {'ok': True}
-    asyncio.create_task(illustrate(key, retry=True))
+    spawn(illustrate(key, retry=True))
     return {'ok': True}
 
 
@@ -885,7 +885,7 @@ async def start_speech(key: str, body: SpeechRequest):
                                     offset=0, segments=[], status='running'))
         if audio['status'] != 'ready' or audio['offset'] < len(src['content']) or not src['done']:
             audio = await change(audio['id'], status='running', error='')
-            _speech[key] = asyncio.create_task(run_speech(key, audio['id']))
+            _speech[key] = spawn(run_speech(key, audio['id']))
         doc = await load(key)
         if doc and doc['kind'] == 'chapter':
             await change(key, audio=audio['id'])
@@ -941,4 +941,5 @@ async def cleanup_conversation(cid):
 
 
 from theater_planning import router as planning_router
+from background_tasks import spawn
 router.include_router(planning_router)

@@ -23,6 +23,7 @@ from stream_safety import (
 )
 from tts import TTSStreamer
 from theater_tts_cache import delete_message_audio_files, list_message_audio_segments
+from background_tasks import spawn
 
 router = APIRouter(prefix="/api/theater", tags=["theater"])
 
@@ -558,7 +559,7 @@ async def send_message(conv_id: str, body: MsgCreate):
                     _unregister_theater_tts(ai_msg_id, tts_streamer)
             await _q.put({"type": "done"})
 
-    asyncio.create_task(_bg_generate())
+    spawn(_bg_generate())
 
     async def generate():
         while True:
@@ -739,7 +740,7 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
                     _unregister_theater_tts(ai_msg_id, tts_streamer)
             await _q.put({"type": "done"})
 
-    asyncio.create_task(_bg_generate())
+    spawn(_bg_generate())
 
     async def generate():
         while True:
