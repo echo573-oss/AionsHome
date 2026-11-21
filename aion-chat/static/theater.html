@@ -164,6 +164,11 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 .msg-row.user .msg-role-name { color:var(--accent); }
 .msg-row.assistant .msg-role-name { color:#8ab87a; }
 .msg-time { font-size: 10px; color: var(--text3); }
+.msg-variant-nav { display:inline-flex; align-items:center; gap:2px; font-size:11px; color:var(--text3); white-space:nowrap; flex-shrink:0; font-variant-numeric:tabular-nums; user-select:none; }
+.msg-variant-nav button { background:none; border:none; color:var(--text3); cursor:pointer; font-size:14px; line-height:1; padding:0 4px; border-radius:4px; }
+.msg-variant-nav button:hover:not(:disabled) { color:var(--text); background:var(--surface); }
+.msg-variant-nav button:disabled { opacity:0.3; cursor:default; }
+.msg-variant-nav.locked { opacity:0.7; }
 .msg-word-count { font-size:11px; color:var(--text3); white-space:nowrap; flex-shrink:0; font-variant-numeric:tabular-nums; }
 .msg-actions { position:relative; display:flex; align-items:center; flex-shrink:0; }
 .msg-dots { background:none; border:none; color:var(--text3); font-size:14px; cursor:pointer; padding:0 4px; line-height:1; display:none; }
@@ -266,6 +271,7 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 <link id="aion-theme-css" rel="stylesheet" href="/static/theme.css?v=20261114-953757">
 <link rel="stylesheet" href="/static/chat-day-glass.css?v=20261115-c50c4e">
 <link rel="stylesheet" href="/static/theater-studio.css?v=20261121-opening">
+<link rel="stylesheet" href="/static/theater-lore.css?v=20261117-lore1">
 <link rel="stylesheet" href="/static/image-viewer.css?v=20261106-a1dcb4">
 <script src="/static/image-viewer.js?v=20261025-3ccd40"></script>
 </head>
@@ -836,6 +842,7 @@ function renderMessages() {
     }
     const isUser = m.role === 'user';
     const cls = isUser ? 'user' : 'assistant';
+    const variantHtml = !isUser ? variantNavHtml(m) : '';
     const name = isUser ? '你' : '🎭';
     const defaultAvatar = isUser ? '/public/UserIcon.png' : '/public/AIIcon.png';
     const avatar = window.AionSkin
@@ -878,9 +885,11 @@ function renderMessages() {
             <button onclick="delMsg('${m.id}')">删除</button>
           </div>
         </div>
+        ${variantHtml}
         ${!isUser ? `<span class="msg-word-count" title="正文字数（不含空白和思考过程）">${messageWordCount(m.content)} 字</span>` : ''}
       </div>
       <div class="msg-bubbles">${bubblesHtml}</div>
+      ${!isUser && window.TheaterLore ? TheaterLore.hitsHtml(m) : ''}
       ${attHtml}
     </div>`;
   }
@@ -1112,6 +1121,10 @@ async function send() {
           window._typeInterval = _typeInterval;
         }
 
+        if (data.type === 'lore' && aiMsgId) {
+          window.TheaterLore?.updateHits(aiMsgId, data.hits || []);
+        }
+
         if (data.type === 'reasoning' && aiMsgId) {
           updateStreamingReasoning(aiMsgId, data.content || '');
         }
@@ -1140,6 +1153,7 @@ async function send() {
 async function regenerateMsg(aiMsgId) {
   document.querySelectorAll('.msg-menu.show').forEach(m => m.classList.remove('show'));
   if (!currentConvId || isStreaming) return;
+  if (isVariantLocked(aiMsgId) && !confirm('这条回复之后已经继续聊了。重新生成会把它直接换成新版本（旧版本仍保留，但不能再翻回去），后面的对话不会跟着改。继续吗？')) return;
   const requestConvId = currentConvId;
   const requestTtsEnabled = false;
   isStreaming = true;
@@ -1157,10 +1171,11 @@ async function regenerateMsg(aiMsgId) {
         persona_id: currentPersonaId,
       }),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
     discardMessageTTS(aiMsgId, true);
-    currentMessages = currentMessages.filter(m => m.id !== aiMsgId);
-    renderMessages();
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -1188,11 +1203,20 @@ async function regenerateMsg(aiMsgId) {
             continue;
           }
           if (currentConvId === requestConvId) {
-            currentMessages.push({
-              id: newAiMsgId, conv_id: requestConvId, role: 'assistant',
-              content: '', reasoning_content: '', created_at: Date.now()/1000,
-              attachments: [], _streaming: true
-            });
+            // 原地生成新版本：旧版本保留在后端，生成完可左右翻
+            const existing = currentMessages.find(m => m.id === newAiMsgId);
+            if (existing) {
+              existing.content = '';
+              existing.reasoning_content = '';
+              existing.lore_hits = [];
+              existing._streaming = true;
+            } else {
+              currentMessages.push({
+                id: newAiMsgId, conv_id: requestConvId, role: 'assistant',
+                content: '', reasoning_content: '', created_at: Date.now()/1000,
+                attachments: [], _streaming: true
+              });
+            }
             renderMessages();
           }
           const row = document.querySelector(`.msg-row[data-id="${newAiMsgId}"] .msg-bubbles`);
@@ -1204,6 +1228,10 @@ async function regenerateMsg(aiMsgId) {
           }
         }
 
+        if (data.type === 'lore' && newAiMsgId) {
+          window.TheaterLore?.updateHits(newAiMsgId, data.hits || []);
+        }
+
         if (data.type === 'reasoning' && newAiMsgId) {
           updateStreamingReasoning(newAiMsgId, data.content || '');
         }
@@ -1213,16 +1241,89 @@ async function regenerateMsg(aiMsgId) {
           updateStreamingBody(newAiMsgId, aiText);
         }
 
+        if (data.type === 'error' && data.message) {
+          showToast(data.message);
+        }
+
         if (data.type === 'debug') {
-          if (newAiMsgId) finishStreamingMessage(newAiMsgId);
+          if (newAiMsgId) {
+            finishStreamingMessage(newAiMsgId);
+            const msg = currentMessages.find(m => m.id === newAiMsgId);
+            if (msg && data.variant_count) {
+              msg.variant_count = data.variant_count;
+              msg.variant_index = data.variant_index;
+              renderMessages();
+            }
+          }
         }
       }
     }
+    // 兜底：流结束仍在“生成中”（例如出错或空回复）就从服务器取回当前版本
+    const leftover = newAiMsgId && currentMessages.find(m => m.id === newAiMsgId && m._streaming);
+    if (leftover && currentConvId === requestConvId) await reloadMessage(newAiMsgId);
   } catch(e) {
-    showToast('重新生成失败');
+    showToast('重新生成失败' + (e && e.message ? ': ' + e.message : ''));
   } finally {
     isStreaming = false;
     $('sendBtn').disabled = false;
+  }
+}
+
+/* ── 重新生成的多个版本：左右翻 ── */
+function isVariantLocked(msgId) {
+  // 这条回复之后已经发过新消息 = 版本已锁定，后续对话基于当前显示的版本
+  const idx = currentMessages.findIndex(m => m.id === msgId);
+  if (idx < 0) return true;
+  return currentMessages.slice(idx + 1).some(m => m.role === 'user');
+}
+
+function variantNavHtml(m) {
+  const count = parseInt(m.variant_count) || 1;
+  if (count <= 1 || m._streaming) return '';
+  const index = Math.min(Math.max(parseInt(m.variant_index) || 0, 0), count - 1);
+  const label = `${index + 1}/${count}`;
+  if (isVariantLocked(m.id)) {
+    return `<span class="msg-variant-nav locked" title="已继续对话，这条回复固定为第 ${index + 1} 版（共 ${count} 版）">🔒 ${label}</span>`;
+  }
+  return `<span class="msg-variant-nav" title="重新生成的版本，翻到哪版，后面的对话就用哪版">
+    <button onclick="switchVariant('${m.id}',-1)" ${index <= 0 ? 'disabled' : ''} aria-label="上一版">‹</button>${label}<button onclick="switchVariant('${m.id}',1)" ${index >= count - 1 ? 'disabled' : ''} aria-label="下一版">›</button>
+  </span>`;
+}
+
+async function reloadMessage(msgId) {
+  try {
+    const res = await fetch(`/api/theater/messages/${msgId}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const i = currentMessages.findIndex(m => m.id === msgId);
+    if (i >= 0) { currentMessages[i] = data; renderMessages(); }
+  } catch (e) {}
+}
+
+let variantSwitching = false;
+async function switchVariant(msgId, delta) {
+  if (isStreaming || variantSwitching) return;
+  const msg = currentMessages.find(m => m.id === msgId);
+  if (!msg) return;
+  const count = parseInt(msg.variant_count) || 1;
+  const target = (parseInt(msg.variant_index) || 0) + delta;
+  if (target < 0 || target >= count) return;
+  variantSwitching = true;
+  try {
+    const res = await fetch(`/api/theater/messages/${msgId}/variant`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ index: target }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    discardMessageTTS(msgId, true);
+    const i = currentMessages.findIndex(m => m.id === msgId);
+    if (i >= 0) { currentMessages[i] = data; renderMessages(); }
+  } catch (e) {
+    showToast('切换版本失败: ' + e.message);
+  } finally {
+    variantSwitching = false;
   }
 }
 
@@ -2036,5 +2137,6 @@ document.addEventListener('DOMContentLoaded', () => {
 <script src="/static/theater-reading.js?v=20261106-d7b12d"></script>
 <script src="/static/theater-export.js?v=20261106-323cb5"></script>
 <script src="/static/theater-studio.js?v=20261121-opening"></script>
+<script src="/static/theater-lore.js?v=20261117-lore1"></script>
 </body>
 </html>

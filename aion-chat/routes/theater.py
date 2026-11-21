@@ -11,10 +11,11 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from config import DEFAULT_MODEL, DATA_DIR, SETTINGS, THEATER_TTS_CACHE_DIR, THEATER_TTS_SEGMENT_DELETE_DELAY_SECONDS
+from config import DEFAULT_MODEL, DATA_DIR, SETTINGS, THEATER_TTS_CACHE_DIR, THEATER_TTS_SEGMENT_DELETE_DELAY_SECONDS, load_worldbook
 from database import get_db
 from ws import manager
 import theater_studio
+import theater_lore
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
 from stream_safety import (
     THEATER_STREAM_POLICY,
@@ -112,24 +113,21 @@ async def _persist_theater_assistant_message(
     content: str,
     created_at: float,
     reasoning_content: str = "",
+    lore_hits: Optional[list] = None,
 ) -> bool:
     """Atomically persist a late reply only while its conversation still exists."""
+    columns = ["id", "conv_id", "role", "content", "created_at", "attachments", "reasoning_content"]
+    values = [msg_id, conv_id, "assistant", content, created_at, "[]", reasoning_content]
+    if lore_hits:
+        # 只有触发了世界书才写这一列（老库在 init_db 迁移前也能照常保存）
+        columns.append("lore_hits")
+        values.append(json.dumps(lore_hits, ensure_ascii=False))
     async with get_db() as db:
         cur = await db.execute(
-            "INSERT INTO theater_messages "
-            "(id, conv_id, role, content, created_at, attachments, reasoning_content) "
-            "SELECT ?,?,?,?,?,?,? WHERE EXISTS "
+            f"INSERT INTO theater_messages ({', '.join(columns)}) "
+            f"SELECT {','.join('?' * len(columns))} WHERE EXISTS "
             "(SELECT 1 FROM theater_conversations WHERE id=?)",
-            (
-                msg_id,
-                conv_id,
-                "assistant",
-                content,
-                created_at,
-                "[]",
-                reasoning_content,
-                conv_id,
-            ),
+            (*values, conv_id),
         )
         persisted = cur.rowcount == 1
         if persisted:
@@ -139,6 +137,214 @@ async def _persist_theater_assistant_message(
             )
         await db.commit()
     return persisted
+
+
+# ── 重新生成多版本（swipes） ──
+# 设计同小说章节 versions：版本列表以 JSON 存在记录本身上（theater_messages.variants），
+# content / reasoning_content 永远等于当前选中的版本，所以上下文、TTS、导出等旧逻辑无需改动。
+# variants 为空表示旧消息只有一版（向后兼容，第一次重新生成时再把原文收进列表）。
+THEATER_MAX_VARIANTS = 10
+
+
+def _parse_variants(raw) -> list:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return []
+    return [v for v in data if isinstance(v, dict)] if isinstance(data, list) else []
+
+
+def _public_message(row) -> dict:
+    """数据库行 → 前端消息：解析附件，只暴露版本数量和当前序号，不下发全部版本正文。"""
+    d = dict(row)
+    try:
+        d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
+    except Exception:
+        d["attachments"] = []
+    variants = _parse_variants(d.pop("variants", ""))
+    count = len(variants) or 1
+    try:
+        index = int(d.get("variant_index") or 0)
+    except (TypeError, ValueError):
+        index = 0
+    d["variant_count"] = count
+    d["variant_index"] = min(max(index, 0), count - 1)
+    d["lore_hits"] = _parse_json_list(d.get("lore_hits"))
+    return d
+
+
+def _parse_json_list(raw) -> list:
+    if isinstance(raw, list):
+        return raw
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _variant_snapshot(content: str, reasoning_content: str, created_at: float, model: str = "",
+                      lore_hits=None) -> dict:
+    return {
+        "content": content or "",
+        "reasoning_content": reasoning_content or "",
+        "created_at": created_at,
+        "model": model or "",
+        "lore_hits": _parse_json_list(lore_hits),
+    }
+
+
+async def _has_later_user_message(db, conv_id: str, created_at: float) -> bool:
+    cur = await db.execute(
+        "SELECT 1 FROM theater_messages WHERE conv_id=? AND role='user' AND created_at>? LIMIT 1",
+        (conv_id, created_at),
+    )
+    return await cur.fetchone() is not None
+
+
+async def _persist_theater_regenerated_variant(
+    conv_id: str,
+    msg_id: str,
+    content: str,
+    created_at: float,
+    reasoning_content: str = "",
+    model: str = "",
+    lore_hits: Optional[list] = None,
+) -> Optional[dict]:
+    """把新生成的回复追加为该消息的一个新版本并设为当前版本；消息已被删除则返回 None。"""
+    import aiosqlite
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM theater_messages WHERE id=? AND conv_id=? AND role='assistant'",
+            (msg_id, conv_id),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return None
+        variants = _parse_variants(row["variants"])
+        if not variants:
+            variants = [_variant_snapshot(row["content"], row["reasoning_content"] or "", row["created_at"],
+                                          lore_hits=_row_value(row, "lore_hits"))]
+        variants.append(_variant_snapshot(content, reasoning_content, created_at, model, lore_hits))
+        variants = variants[-THEATER_MAX_VARIANTS:]
+        index = len(variants) - 1
+        await db.execute(
+            "UPDATE theater_messages SET content=?, reasoning_content=?, variants=?, variant_index=?, lore_hits=? WHERE id=?",
+            (content, reasoning_content, json.dumps(variants, ensure_ascii=False), index,
+             json.dumps(lore_hits or [], ensure_ascii=False), msg_id),
+        )
+        await db.execute(
+            "UPDATE theater_conversations SET updated_at=? WHERE id=?",
+            (created_at, conv_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        updated = await cur.fetchone()
+    return _public_message(updated) if updated else None
+
+
+def _row_value(row, key, default=None):
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return default
+
+
+# ── 关键词世界书 + {{char}}/{{user}} 宏 ──
+def _find_persona(persona_id: str) -> Optional[dict]:
+    if not persona_id:
+        return None
+    for p in _load_personas():
+        if p.get("id") == persona_id:
+            return p
+    return None
+
+
+def _theater_names(persona: Optional[dict]) -> tuple[str, str]:
+    try:
+        wb = load_worldbook()
+    except Exception:
+        wb = {}
+    user_name = str(wb.get("user_name") or "").strip() or "你"
+    char_name = str((persona or {}).get("name") or "").strip() or "角色"
+    return char_name, user_name
+
+
+async def _conversation_lorebook_ids(conv_id: str) -> list:
+    try:
+        async with get_db() as db:
+            cur = await db.execute("SELECT lorebook_ids FROM theater_conversations WHERE id=?", (conv_id,))
+            row = await cur.fetchone()
+    except Exception:
+        return []
+    return [str(x) for x in _parse_json_list(row[0] if row else None)]
+
+
+async def _build_theater_prefix(conv_id: str, persona_id: str, history: list) -> tuple[list, list]:
+    """人设 + 本轮触发的世界书条目。返回 (prefix 消息列表, 触发记录)。"""
+    from context_blocks import CTX_PERSONA, context_message
+    persona = _find_persona(persona_id)
+    char_name, user_name = _theater_names(persona)
+    prefix = []
+    persona_text = theater_lore.apply_macros((persona or {}).get("persona", ""), char_name, user_name)
+    if persona_text:
+        persona_message = context_message(CTX_PERSONA, f"[角色设定]\n{persona_text}")
+        if persona_message is not None:
+            prefix.append(persona_message)
+    book_ids = []
+    for bid in list((persona or {}).get("lorebook_ids") or []) + await _conversation_lorebook_ids(conv_id):
+        if bid not in book_ids:
+            book_ids.append(bid)
+    hits = []
+    if book_ids:
+        books = {b["id"]: b for b in theater_lore.load_books()}
+        selected = [books[b] for b in book_ids if b in books]
+        entries, hits = theater_lore.activate(selected, history)
+        block = theater_lore.format_lore_block(entries, char_name, user_name)
+        if block:
+            lore_message = context_message(CTX_PERSONA, block)
+            if lore_message is not None:
+                prefix.append(lore_message)
+    return prefix, hits
+
+
+async def _insert_persona_greeting(conv_id: str, persona_id: str) -> Optional[dict]:
+    """角色卡开场白：对话还没有消息时插入，备选开场白作为可左右翻的版本。"""
+    persona = _find_persona(persona_id)
+    greetings = [g for g in ((persona or {}).get("greetings") or []) if isinstance(g, str) and g.strip()]
+    if not greetings:
+        return None
+    char_name, user_name = _theater_names(persona)
+    texts = [theater_lore.apply_macros(g, char_name, user_name) for g in greetings][:THEATER_MAX_VARIANTS]
+    now = time.time()
+    msg_id = f"tm_{int(now * 1000)}_greet"
+    variants = [_variant_snapshot(t, "", now, "开场白") for t in texts]
+    async with get_db() as db:
+        db.row_factory = __import__("aiosqlite").Row
+        cur = await db.execute(
+            "SELECT 1 FROM theater_messages WHERE conv_id=? AND role IN ('user','assistant') LIMIT 1", (conv_id,)
+        )
+        if await cur.fetchone():
+            return None
+        await db.execute(
+            "INSERT INTO theater_messages (id, conv_id, role, content, created_at, attachments, variants, variant_index) "
+            "SELECT ?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM theater_conversations WHERE id=?)",
+            (msg_id, conv_id, "assistant", texts[0], now, "[]",
+             json.dumps(variants, ensure_ascii=False) if len(variants) > 1 else "", 0, conv_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        row = await cur.fetchone()
+    if not row:
+        return None
+    msg = _public_message(row)
+    await manager.broadcast({"type": "theater_msg_created", "data": msg})
+    return msg
 
 
 class _StreamingReasoningMeta(dict):
@@ -179,23 +385,30 @@ def _save_personas(data: list):
 class PersonaCreate(BaseModel):
     name: str = "新角色"
     persona: str = ""
+    lorebook_ids: List[str] = []
+    greetings: List[str] = []
 
 
 class PersonaUpdate(BaseModel):
     name: Optional[str] = None
     persona: Optional[str] = None
+    lorebook_ids: Optional[List[str]] = None
+    greetings: Optional[List[str]] = None
 
 
 class ConvCreate(BaseModel):
     title: str = "新剧场"
     persona_id: str = ""
     model: str = DEFAULT_MODEL
+    lorebook_ids: List[str] = []
+    with_greeting: bool = True
 
 
 class ConvUpdate(BaseModel):
     title: Optional[str] = None
     persona_id: Optional[str] = None
     model: Optional[str] = None
+    lorebook_ids: Optional[List[str]] = None
 
 
 class MsgCreate(BaseModel):
@@ -209,6 +422,10 @@ class MsgCreate(BaseModel):
 
 class MsgUpdate(BaseModel):
     content: str
+
+
+class VariantSelect(BaseModel):
+    index: int
 
 
 class TheaterRegenerateRequest(BaseModel):
@@ -235,6 +452,10 @@ async def create_persona(body: PersonaCreate):
         "persona": body.persona,
         "created_at": time.time(),
     }
+    if body.lorebook_ids:
+        p["lorebook_ids"] = [str(x) for x in body.lorebook_ids][:50]
+    if body.greetings:
+        p["greetings"] = [str(g) for g in body.greetings][:THEATER_MAX_VARIANTS]
     personas.append(p)
     _save_personas(personas)
     return p
@@ -249,6 +470,10 @@ async def update_persona(pid: str, body: PersonaUpdate):
                 p["name"] = body.name
             if body.persona is not None:
                 p["persona"] = body.persona
+            if body.lorebook_ids is not None:
+                p["lorebook_ids"] = [str(x) for x in body.lorebook_ids][:50]
+            if body.greetings is not None:
+                p["greetings"] = [str(g) for g in body.greetings if str(g).strip()][:THEATER_MAX_VARIANTS]
             _save_personas(personas)
             return p
     return {"error": "not found"}
@@ -276,7 +501,12 @@ async def list_conversations():
             "FROM theater_conversations c ORDER BY c.updated_at DESC"
         )
         rows = await cur.fetchall()
-        return [dict(r) for r in rows]
+        result = []
+        for r in rows:
+            d = dict(r)
+            d["lorebook_ids"] = _parse_json_list(d.get("lorebook_ids"))
+            result.append(d)
+        return result
 
 
 @router.post("/conversations")
@@ -284,15 +514,18 @@ async def create_conversation(body: ConvCreate):
     now = time.time()
     conv_id = f"tc_{int(now * 1000)}"
     async with get_db() as db:
+        lorebook_ids = [str(x) for x in body.lorebook_ids][:50]
         await db.execute(
-            "INSERT INTO theater_conversations (id, title, persona_id, model, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-            (conv_id, body.title, body.persona_id, body.model, now, now),
+            "INSERT INTO theater_conversations (id, title, persona_id, model, created_at, updated_at, lorebook_ids) VALUES (?,?,?,?,?,?,?)",
+            (conv_id, body.title, body.persona_id, body.model, now, now, json.dumps(lorebook_ids)),
         )
         await db.commit()
     conv = {"id": conv_id, "title": body.title, "persona_id": body.persona_id,
-            "model": body.model, "created_at": now, "updated_at": now}
+            "model": body.model, "created_at": now, "updated_at": now, "lorebook_ids": lorebook_ids}
     _deleted_theater_conversations.discard(conv_id)
     await manager.broadcast({"type": "theater_conv_created", "data": conv})
+    if body.with_greeting and body.persona_id:
+        await _insert_persona_greeting(conv_id, body.persona_id)
     return conv
 
 
@@ -308,7 +541,13 @@ async def update_conversation(conv_id: str, body: ConvUpdate):
         if body.model is not None:
             await db.execute("UPDATE theater_conversations SET model=?, updated_at=? WHERE id=?",
                              (body.model, time.time(), conv_id))
+        if body.lorebook_ids is not None:
+            await db.execute("UPDATE theater_conversations SET lorebook_ids=?, updated_at=? WHERE id=?",
+                             (json.dumps([str(x) for x in body.lorebook_ids][:50]), time.time(), conv_id))
         await db.commit()
+    if body.persona_id:
+        # 空剧场换上带开场白的角色：自动放上开场白
+        await _insert_persona_greeting(conv_id, body.persona_id)
     await manager.broadcast({"type": "theater_conv_updated", "data": {"id": conv_id, **(body.dict(exclude_none=True))}})
     return {"ok": True}
 
@@ -356,12 +595,7 @@ async def list_messages(conv_id: str, limit: int = Query(50, ge=1, le=500), befo
             )
         rows = await cur.fetchall()
         rows = list(reversed(rows))
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
-            result.append(d)
-        return result
+        return [_public_message(r) for r in rows]
 
 
 @router.delete("/messages/{msg_id}")
@@ -390,18 +624,77 @@ async def update_message(msg_id: str, body: MsgUpdate):
     await theater_studio.invalidate_message(msg_id)
     async with get_db() as db:
         db.row_factory = __import__("aiosqlite").Row
-        await db.execute("UPDATE theater_messages SET content=? WHERE id=?", (body.content, msg_id))
+        cur = await db.execute("SELECT variants, variant_index FROM theater_messages WHERE id=?", (msg_id,))
+        existing = await cur.fetchone()
+        variants = _parse_variants(existing["variants"]) if existing else []
+        if variants:
+            # 编辑的是当前选中的那一版
+            index = min(max(int(existing["variant_index"] or 0), 0), len(variants) - 1)
+            variants[index]["content"] = body.content
+            await db.execute(
+                "UPDATE theater_messages SET content=?, variants=? WHERE id=?",
+                (body.content, json.dumps(variants, ensure_ascii=False), msg_id),
+            )
+        else:
+            await db.execute("UPDATE theater_messages SET content=? WHERE id=?", (body.content, msg_id))
         await db.commit()
         cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
         msg = await cur.fetchone()
         if msg:
-            d = dict(msg)
-            try:
-                d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
-            except Exception:
-                d["attachments"] = []
-            await manager.broadcast({"type": "theater_msg_updated", "data": d})
+            await manager.broadcast({"type": "theater_msg_updated", "data": _public_message(msg)})
     return {"ok": True}
+
+
+@router.get("/messages/{msg_id}")
+async def get_message(msg_id: str):
+    async with get_db() as db:
+        db.row_factory = __import__("aiosqlite").Row
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        row = await cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="theater message not found")
+    return _public_message(row)
+
+
+@router.post("/messages/{msg_id}/variant")
+async def select_message_variant(msg_id: str, body: VariantSelect):
+    """左右翻版本：把指定版本设为当前版本，之后的上下文都用它。"""
+    live = theater_studio._live.get(msg_id)
+    if live and not live.get("done"):
+        raise HTTPException(status_code=409, detail="这条回复正在生成中")
+    async with get_db() as db:
+        db.row_factory = __import__("aiosqlite").Row
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        row = await cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="theater message not found")
+        if row["role"] != "assistant":
+            raise HTTPException(status_code=400, detail="only AI messages have versions")
+        variants = _parse_variants(row["variants"])
+        if not variants:
+            variants = [_variant_snapshot(row["content"], row["reasoning_content"] or "", row["created_at"],
+                                          lore_hits=_row_value(row, "lore_hits"))]
+        if body.index < 0 or body.index >= len(variants):
+            raise HTTPException(status_code=400, detail="version index out of range")
+        if await _has_later_user_message(db, row["conv_id"], row["created_at"]):
+            raise HTTPException(status_code=409, detail="之后已经继续对话，这条回复的版本已锁定")
+        current = min(max(int(row["variant_index"] or 0), 0), len(variants) - 1)
+        if body.index == current:
+            return _public_message(row)
+        chosen = variants[body.index]
+        await db.execute(
+            "UPDATE theater_messages SET content=?, reasoning_content=?, variant_index=?, lore_hits=? WHERE id=?",
+            (chosen.get("content", ""), chosen.get("reasoning_content", ""), body.index,
+             json.dumps(_parse_json_list(chosen.get("lore_hits")), ensure_ascii=False), msg_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (msg_id,))
+        updated = _public_message(await cur.fetchone())
+    # 语音缓存属于旧版本正文，切换后作废
+    _cancel_theater_tts_message(msg_id)
+    await theater_studio.invalidate_message(msg_id)
+    await manager.broadcast({"type": "theater_msg_updated", "data": updated})
+    return updated
 
 
 # ══════════════════════════════════════════════════
@@ -453,22 +746,9 @@ async def send_message(conv_id: str, body: MsgCreate):
     for msg in history[:-1]:
         msg["attachments"] = []
 
-    # 加载角色人设
-    persona_text = ""
     temperature = body.temperature
-    personas = _load_personas()
-    for p in personas:
-        if p["id"] == persona_id:
-            persona_text = p.get("persona", "")
-            break
-
-    # 构建 prompt：仅注入人设 + 上下文，干净纯粹
-    from context_blocks import CTX_PERSONA, context_message
-    prefix = []
-    if persona_text:
-        persona_message = context_message(CTX_PERSONA, f"[角色设定]\n{persona_text}")
-        if persona_message is not None:
-            prefix.append(persona_message)
+    # 构建 prompt：人设 + 本轮触发的世界书条目 + 上下文
+    prefix, lore_hits = await _build_theater_prefix(conv_id, persona_id, history)
     if prefix:
         history = prefix + history
 
@@ -499,6 +779,8 @@ async def send_message(conv_id: str, body: MsgCreate):
         full_text = ""
         try:
             await _q.put({"id": ai_msg_id, "type": "start"})
+            if lore_hits:
+                await _q.put({"type": "lore", "msg_id": ai_msg_id, "hits": lore_hits})
             async def content_stream():
                 async for chunk in stream_ai(
                     history,
@@ -527,7 +809,7 @@ async def send_message(conv_id: str, body: MsgCreate):
             now2 = time.time()
             reasoning_content = str(usage_meta.get("reasoning_content") or "").strip()
             message_persisted = await _persist_theater_assistant_message(
-                conv_id, ai_msg_id, full_text, now2, reasoning_content
+                conv_id, ai_msg_id, full_text, now2, reasoning_content, lore_hits
             )
 
             if not message_persisted:
@@ -535,7 +817,7 @@ async def send_message(conv_id: str, body: MsgCreate):
 
             ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
                       "content": full_text, "created_at": now2, "attachments": [],
-                      "reasoning_content": reasoning_content}
+                      "reasoning_content": reasoning_content, "lore_hits": lore_hits}
             await manager.broadcast({"type": "theater_msg_created", "data": ai_msg})
 
             # debug 信息（精简版）
@@ -571,11 +853,14 @@ async def send_message(conv_id: str, body: MsgCreate):
     return StreamingResponse(generate(), media_type="text/event-stream")
 
 
-# ── 重新生成 ──
+# ── 重新生成（保留多个版本，可左右翻） ──
 @router.post("/conversations/{conv_id}/regenerate")
 async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
                              context_limit: int = 20, temperature: Optional[float] = None,
                              tts_enabled: bool = False, tts_voice: str = ""):
+    live = theater_studio._live.get(body.message_id)
+    if live and not live.get("done"):
+        raise HTTPException(status_code=409, detail="这条回复正在生成中")
     async with get_db() as db:
         db.row_factory = __import__("aiosqlite").Row
         cur = await db.execute("SELECT model, persona_id FROM theater_conversations WHERE id=?", (conv_id,))
@@ -584,7 +869,7 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
             raise HTTPException(status_code=404, detail="theater conversation not found")
 
         cur = await db.execute(
-            "SELECT role FROM theater_messages WHERE id=? AND conv_id=?",
+            "SELECT role, created_at FROM theater_messages WHERE id=? AND conv_id=?",
             (body.message_id, conv_id),
         )
         target = await cur.fetchone()
@@ -592,20 +877,24 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
             raise HTTPException(status_code=404, detail="theater message not found")
         if target["role"] != "assistant":
             raise HTTPException(status_code=400, detail="only AI messages can be regenerated")
+        target_created_at = target["created_at"]
 
         model_key = body.model.strip() or conv["model"] or DEFAULT_MODEL
         persona_id = body.persona_id
         now = time.time()
-        await db.execute("DELETE FROM theater_messages WHERE id=?", (body.message_id,))
+        # 旧回复不再删除：原地生成新版本，旧版本留在 variants 里可以翻回去
         await db.execute(
             "UPDATE theater_conversations SET model=?, persona_id=?, updated_at=? WHERE id=?",
             (model_key, persona_id, now, conv_id),
         )
         await db.commit()
 
+        # 上下文只取这条回复之前的消息（与原位置一致，不把它挪到末尾）
         cur = await db.execute(
-            "SELECT role, content, attachments FROM theater_messages WHERE conv_id=? AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT ?",
-            (conv_id, context_limit),
+            "SELECT role, content, attachments FROM theater_messages "
+            "WHERE conv_id=? AND role IN ('user','assistant') AND created_at<? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (conv_id, target_created_at, context_limit),
         )
         rows = await cur.fetchall()
         history = []
@@ -617,15 +906,12 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
                 d["attachments"] = []
             history.append(d)
 
-    _cancel_theater_tts_message(body.message_id)
-    await theater_studio.invalidate_message(body.message_id)
+    ai_msg_id = body.message_id
+    _cancel_theater_tts_message(ai_msg_id)
+    await theater_studio.invalidate_message(ai_msg_id)
     await asyncio.to_thread(
-        delete_message_audio_files, [body.message_id], THEATER_TTS_CACHE_DIR
+        delete_message_audio_files, [ai_msg_id], THEATER_TTS_CACHE_DIR
     )
-    await manager.broadcast({
-        "type": "theater_msg_deleted",
-        "data": {"id": body.message_id, "conv_id": conv_id},
-    })
 
     # 只保留最后一条用户消息的附件
     last_user_idx = -1
@@ -637,24 +923,10 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
         if i != last_user_idx:
             msg["attachments"] = []
 
-    # 加载角色人设
-    persona_text = ""
-    personas = _load_personas()
-    for p in personas:
-        if p["id"] == persona_id:
-            persona_text = p.get("persona", "")
-            break
-
-    from context_blocks import CTX_PERSONA, context_message
-    prefix = []
-    if persona_text:
-        persona_message = context_message(CTX_PERSONA, f"[角色设定]\n{persona_text}")
-        if persona_message is not None:
-            prefix.append(persona_message)
+    prefix, lore_hits = await _build_theater_prefix(conv_id, persona_id, history)
     if prefix:
         history = prefix + history
 
-    ai_msg_id = f"tm_{int(time.time() * 1000)}_regen"
     _q: asyncio.Queue = asyncio.Queue()
     theater_studio.begin_live(ai_msg_id, conv_id)
     usage_meta: dict = _StreamingReasoningMeta(_q)
@@ -680,7 +952,9 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
     async def _bg_generate():
         full_text = ""
         try:
-            await _q.put({"id": ai_msg_id, "type": "start"})
+            await _q.put({"id": ai_msg_id, "type": "start", "regenerate": True})
+            if lore_hits:
+                await _q.put({"type": "lore", "msg_id": ai_msg_id, "hits": lore_hits})
             async def content_stream():
                 async for chunk in stream_ai(
                     history,
@@ -705,26 +979,35 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
                 full_text = f"{full_text}\n\n[{stream_result.notice}]"
 
             full_text = full_text.strip()
-
-            now2 = time.time()
             reasoning_content = str(usage_meta.get("reasoning_content") or "").strip()
-            message_persisted = await _persist_theater_assistant_message(
-                conv_id, ai_msg_id, full_text, now2, reasoning_content
-            )
 
-            if not message_persisted:
+            if not full_text and not reasoning_content:
+                # 什么都没生成：不追加空版本，让前端恢复显示原来的当前版本
+                async with get_db() as db:
+                    db.row_factory = __import__("aiosqlite").Row
+                    cur = await db.execute("SELECT * FROM theater_messages WHERE id=?", (ai_msg_id,))
+                    row = await cur.fetchone()
+                if row:
+                    await manager.broadcast({"type": "theater_msg_updated", "data": _public_message(row)})
+                await _q.put({"type": "error", "message": "没有生成内容，已保留原来的版本"})
                 return
 
-            ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
-                      "content": full_text, "created_at": now2, "attachments": [],
-                      "reasoning_content": reasoning_content}
-            await manager.broadcast({"type": "theater_msg_created", "data": ai_msg})
+            now2 = time.time()
+            ai_msg = await _persist_theater_regenerated_variant(
+                conv_id, ai_msg_id, full_text, now2, reasoning_content, model_key, lore_hits
+            )
+            if not ai_msg:
+                return
+
+            await manager.broadcast({"type": "theater_msg_updated", "data": ai_msg})
 
             await _q.put({
                 "type": "debug",
                 "model": model_key,
                 "msg_id": ai_msg_id,
                 "usage": usage_meta if usage_meta else None,
+                "variant_index": ai_msg["variant_index"],
+                "variant_count": ai_msg["variant_count"],
             })
         except Exception:
             import traceback
@@ -753,3 +1036,6 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
 
 
 router.include_router(theater_studio.router)
+
+from routes import theater_lore as _theater_lore_routes  # noqa: E402  世界书 / 角色卡导入
+router.include_router(_theater_lore_routes.router)

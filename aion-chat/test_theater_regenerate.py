@@ -25,7 +25,10 @@ def _create_fixture(db_path: Path):
             content TEXT NOT NULL,
             created_at REAL NOT NULL,
             attachments TEXT DEFAULT '[]',
-            reasoning_content TEXT DEFAULT ''
+            reasoning_content TEXT DEFAULT '',
+            variants TEXT DEFAULT '',
+            variant_index INTEGER DEFAULT 0,
+            lore_hits TEXT DEFAULT ''
         );
         INSERT INTO theater_conversations VALUES
             ('tc_regen', 'test', 'old-persona', 'old-model', 1, 1);
@@ -42,7 +45,7 @@ def _create_fixture(db_path: Path):
 
 
 class TheaterRegenerateTests(unittest.IsolatedAsyncioTestCase):
-    async def test_regenerate_deletes_target_and_uses_requested_configuration(self):
+    async def test_regenerate_keeps_old_version_and_uses_requested_configuration(self):
         import database
         from routes import theater as route
 
@@ -105,7 +108,20 @@ class TheaterRegenerateTests(unittest.IsolatedAsyncioTestCase):
                     async for chunk in response.body_iterator:
                         body += chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
 
-                self.assertEqual(ids_after_acceptance, ["tm_user"])
+                conn = sqlite3.connect(db_path)
+                row = conn.execute(
+                    "SELECT content, created_at, variants, variant_index FROM theater_messages WHERE id='tm_old_ai'"
+                ).fetchone()
+                conn.close()
+
+                # 旧回复不再被删除，原地变成第 2 版
+                self.assertEqual(ids_after_acceptance, ["tm_user", "tm_old_ai"])
+                self.assertEqual(row[0], "new reply")
+                self.assertEqual(row[1], 3)
+                variants = json.loads(row[2])
+                self.assertEqual([v["content"] for v in variants], ["discard this reply", "new reply"])
+                self.assertEqual(variants[1]["model"], "new-model")
+                self.assertEqual(row[3], 1)
                 self.assertFalse((cache_dir / "tm_old_ai.mp3").exists())
                 self.assertFalse((cache_dir / "tm_old_ai_s0.mp3").exists())
                 self.assertEqual(captured["model"], "new-model")
@@ -117,12 +133,17 @@ class TheaterRegenerateTests(unittest.IsolatedAsyncioTestCase):
                         {"role": "system", "content": "[角色设定]\nfresh persona text", "_ctx": "persona"},
                     ],
                 )
-                broadcast.assert_any_await(
-                    {
-                        "type": "theater_msg_deleted",
-                        "data": {"id": "tm_old_ai", "conv_id": "tc_regen"},
-                    }
-                )
+                updated = [
+                    c.args[0] for c in broadcast.await_args_list
+                    if c.args[0].get("type") == "theater_msg_updated"
+                ]
+                self.assertEqual(updated[-1]["data"]["id"], "tm_old_ai")
+                self.assertEqual(updated[-1]["data"]["variant_count"], 2)
+                self.assertEqual(updated[-1]["data"]["variant_index"], 1)
+                self.assertNotIn("variants", updated[-1]["data"])
+                self.assertFalse(any(
+                    c.args[0].get("type") == "theater_msg_deleted" for c in broadcast.await_args_list
+                ))
                 self.assertIn("new reply", body)
             finally:
                 database.DB_PATH = old_db_path

@@ -59,3 +59,28 @@ test('regenerate sends the selected old message before tracking the new message'
   });
   assert.deepEqual(toasts, []);
 });
+
+test('variant nav shows arrows only before the user continues the conversation', () => {
+  const context = { console };
+  vm.createContext(context);
+  vm.runInContext(`
+    let currentMessages = [
+      { id: 'u1', role: 'user' },
+      { id: 'a1', role: 'assistant', variant_count: 3, variant_index: 1 },
+    ];
+    let isStreaming = false;
+    ${regenerateBlock}
+    globalThis.render = id => variantNavHtml(currentMessages.find(m => m.id === id));
+    globalThis.addUser = () => currentMessages.push({ id: 'u2', role: 'user' });
+    globalThis.single = () => variantNavHtml({ id: 'x', role: 'assistant' });
+  `, context);
+
+  const open = context.render('a1');
+  assert.match(open, /switchVariant\('a1',-1\)/);
+  assert.match(open, /2\/3/);
+  assert.equal(context.single(), '');
+  context.addUser();
+  const locked = context.render('a1');
+  assert.doesNotMatch(locked, /switchVariant/);
+  assert.match(locked, /🔒 2\/3/);
+});
