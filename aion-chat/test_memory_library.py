@@ -1,4 +1,5 @@
 """Small integration checks for the shared memory manager (temporary database only)."""
+import asyncio
 import json
 import tempfile
 import unittest
@@ -310,6 +311,51 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
                 result = self.client.put(f'{url}/{created}', json=body)
                 self.assertEqual(result.json()['review_state'], 'confirmed')
                 self.assertEqual({item['id'] for item in self.client.get(pending).json()['items']}, {'one'})
+
+    async def test_lumi_chat_writes_go_straight_to_its_own_mailbox(self):
+        import chatroom
+        from routes import chatroom as chatroom_routes
+        from ws import manager
+
+        pending = '/api/memory-library/chatroom/mailbox?status=pending&category=important'
+        unread_url = '/api/memory-library/mailbox/unread'
+        unread_before = self.client.get(unread_url).json()
+        async with self.connect() as db:
+            await db.execute("INSERT INTO chatroom_rooms VALUES ('group','group')")
+            await db.commit()
+
+        with patch.object(chatroom, 'get_db', self.connect), \
+             patch.object(chatroom_routes, 'get_db', self.connect), \
+             patch.object(chatroom, 'get_embedding', AsyncMock(return_value=None)), \
+             patch.object(chatroom_routes, '_name_for_identity', return_value='Lumi'), \
+             patch.object(chatroom_routes, '_chatroom_sys_msg', AsyncMock()), \
+             patch.object(manager, 'broadcast', AsyncMock()):
+            for offset, room_id in enumerate(('private', 'group'), start=1):
+                with self.subTest(room=room_id):
+                    user_id, reply_id = f'user-{room_id}', f'reply-{room_id}'
+                    user_text = '下周和我一起去看海。'
+                    reply_text = '我会记住这个约定。'
+                    content = f'我和知约好了一起去看海。知说：「{user_text}」我说：「{reply_text}」'
+                    async with self.connect() as db:
+                        await db.executemany("INSERT INTO chatroom_messages VALUES (?,?,?,?,?)", [
+                            (user_id, room_id, 'user', user_text, 200 + 2 * offset),
+                            (reply_id, room_id, 'connor', reply_text, 201 + 2 * offset),
+                        ])
+                        await db.commit()
+
+                    visible, triggered = await chatroom_routes._process_chatroom_commands(
+                        f'{reply_text} [MEMORY:长期重要|{content}]',
+                        room_id, 'connor', reply_id, asyncio.Queue(), user_text=user_text,
+                    )
+                    self.assertEqual(visible, reply_text)
+                    saved, = triggered['saved_memories']
+                    item, = [item for item in self.client.get(pending).json()['items'] if item['id'] == saved['mem_id']]
+                    self.assertEqual(item['content'], content)
+                    self.assertEqual(item['scope'], 'connor')
+                    self.assertEqual(json.loads(item['source_msg_id']), [f'chatroom:{user_id}', f'chatroom:{reply_id}'])
+                    unread = self.client.get(unread_url).json()
+                    self.assertEqual(unread['chatroom'], unread_before['chatroom'] + offset)
+                    self.assertEqual(unread['main'], unread_before['main'])
 
     async def test_chat_sidebar_kind_changes_reopen_the_mailbox_review(self):
         from routes import chatroom, memories

@@ -32,15 +32,18 @@ class MemoryWritingPromptTests(unittest.IsolatedAsyncioTestCase):
         import capabilities
         from memory import _atomic_digest_prompt
 
-        with patch.object(capabilities, 'is_capability_enabled', side_effect=lambda key: key == 'memory_write'):
-            prompts = await capabilities.build_capability_prompt_items('知')
-        explicit = next(prompt for prompt in prompts if '[MEMORY:内容]' in prompt)
-        digest = _atomic_digest_prompt(actor_name='岚', user_name='知', persona_block='', messages_text='')
-        important = digest.split('- important：', 1)[1].split('\n\n', 1)[0]
-        for prompt in (explicit, important):
-            self.assertIn('第一人称', prompt)
-            self.assertIn('逐字引用你和对方的原话', prompt)
-        self.assertIn('日常卡（daily）的人物称谓：content 使用第三人称', digest)
+        for actor, name in (('aion', '岚'), ('connor', 'Lumi')):
+            with self.subTest(actor=actor), patch.object(
+                capabilities, 'is_capability_enabled', side_effect=lambda key: key == 'memory_write',
+            ):
+                prompts = await capabilities.build_capability_prompt_items('知', who=actor)
+                explicit = next(prompt for prompt in prompts if '[MEMORY:内容]' in prompt)
+                digest = _atomic_digest_prompt(actor_name=name, user_name='知', persona_block='', messages_text='')
+                important = digest.split('- important：', 1)[1].split('\n\n', 1)[0]
+                for prompt in (explicit, important):
+                    self.assertIn('第一人称', prompt)
+                    self.assertIn('逐字引用你和对方的原话', prompt)
+                self.assertIn('日常卡（daily）的人物称谓：content 使用第三人称', digest)
 
 
 class MemoryInstructionParsingTests(unittest.TestCase):
