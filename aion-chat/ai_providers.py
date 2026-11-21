@@ -3,10 +3,13 @@ AI 模型调用：硅基流动 / Gemini 流式 + 多模态消息构建
 """
 
 import json, base64, hashlib, mimetypes, asyncio, shutil, subprocess, os, re, time, uuid
+import logging
 from functools import lru_cache
 from contextlib import nullcontext
 from pathlib import Path
 from threading import Lock
+
+log = logging.getLogger(__name__)
 
 from generation_control import own_stream, own_process
 from system_logs import (
@@ -606,6 +609,7 @@ def _capture_openai_chunk_runtime(chunk: dict, state: dict) -> None:
 @logged_ai_call("siliconflow")
 async def call_siliconflow(messages: list, model: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None):
     normal_stop_seen = False
+    dropped_chunks = 0  # 解析失败被丢弃的流式分片计数
     url = "https://api.siliconflow.cn/v1/chat/completions"
     headers = {"Authorization": f"Bearer {get_key('siliconflow')}", "Content-Type": "application/json"}
     api_messages = build_multimodal_messages(messages)
@@ -625,7 +629,8 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
                 body = await resp.aread()
                 try:
                     err = json.loads(body).get("error", {}).get("message", body.decode())
-                except:
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    # 错误体不是预期格式，退回原文；只影响错误提示，不该影响主流程
                     err = body.decode(errors="replace")[:500]
                 yield f"[硅基流动错误 {resp.status_code}] {err}"
                 return
@@ -655,8 +660,13 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
                             yield delta["content"]
                         if normal_stop_seen and isinstance(chunk.get("usage"), dict) and chunk["usage"]:
                             return
-                    except:
-                        pass
+                    except Exception as exc:
+                        # 单个分片解析失败不该中断整条流，但必须留下痕迹：
+                        # 以前这里静默吞掉，用户只会看到"回复少了一段"，服务端查不到原因。
+                        # 也不能用裸 except：它连 CancelledError 一起吞，客户端断开时取消信号传不出去。
+                        dropped_chunks += 1
+                        log.warning("[硅基流动] 丢弃无法解析的流式分片（累计 %d 个）: %s: %s",
+                                    dropped_chunks, type(exc).__name__, exc)
 
 
 # ── Gemini 安全设置（全局关闭内容过滤）─────────────
@@ -715,6 +725,7 @@ async def call_vertex(messages: list, model: str, meta: dict | None = None, temp
 
 async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio):
     normal_stop_seen = False
+    dropped_chunks = 0  # 解析失败被丢弃的流式分片计数
     provider_name = "vertex" if "aiplatform.googleapis.com" in url else "gemini"
     model_match = re.search(r"/models/([^/:?]+)", url)
     model_id = model_match.group(1) if model_match else "unknown"
@@ -754,7 +765,8 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
                 body = await resp.aread()
                 try:
                     err = json.loads(body).get("error", {}).get("message", body.decode())
-                except:
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    # 错误体不是预期格式，退回原文；只影响错误提示，不该影响主流程
                     err = body.decode(errors="replace")[:500]
                 yield f"[Gemini错误 {resp.status_code}] {err}"
                 return
@@ -793,13 +805,19 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
                                 yield text
                         if normal_stop_seen and isinstance(chunk.get("usageMetadata"), dict) and chunk["usageMetadata"]:
                             return
-                    except:
-                        pass
+                    except Exception as exc:
+                        # 单个分片解析失败不该中断整条流，但必须留下痕迹：
+                        # 以前这里静默吞掉，用户只会看到"回复少了一段"，服务端查不到原因。
+                        # 也不能用裸 except：它连 CancelledError 一起吞，客户端断开时取消信号传不出去。
+                        dropped_chunks += 1
+                        log.warning("[Gemini] 丢弃无法解析的流式分片（累计 %d 个）: %s: %s",
+                                    dropped_chunks, type(exc).__name__, exc)
 
 # ── AiPro 中转站  ────────────────────────────────────────https://vip.aipro.love
 @logged_ai_call("aipro")
 async def call_aipro(messages: list, model: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None):
     normal_stop_seen = False
+    dropped_chunks = 0  # 解析失败被丢弃的流式分片计数
     url = "https://shufulei.net/v1/chat/completions"	
     headers = {"Authorization": f"Bearer {get_key('aipro')}", "Content-Type": "application/json"}
     api_messages = build_multimodal_messages(messages)
@@ -850,8 +868,13 @@ async def call_aipro(messages: list, model: str, meta: dict | None = None, tempe
                         yield delta["content"]
                     if normal_stop_seen and isinstance(chunk.get("usage"), dict) and chunk["usage"]:
                         return
-                except:
-                    pass
+                except Exception as exc:
+                    # 单个分片解析失败不该中断整条流，但必须留下痕迹：
+                    # 以前这里静默吞掉，用户只会看到"回复少了一段"，服务端查不到原因。
+                    # 也不能用裸 except：它连 CancelledError 一起吞，客户端断开时取消信号传不出去。
+                    dropped_chunks += 1
+                    log.warning("[AiPro] 丢弃无法解析的流式分片（累计 %d 个）: %s: %s",
+                                dropped_chunks, type(exc).__name__, exc)
 
 
 def _openai_chat_completions_url(base_url: str) -> str:
