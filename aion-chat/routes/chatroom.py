@@ -73,7 +73,7 @@ from memory import (
     get_embedding, _pack_embedding, memory_kind_for_type, memory_kind_label,
     _memory_time_payload, instant_digest,
 )
-from memory_write_policy import resolve_memory_kind
+from memory_write_policy import long_term_promotion_review, resolve_memory_kind
 from memory_coverage import OWNER_MAIN, OWNER_SECOND, mark_covered
 from schedule import (
     process_schedule_commands, ALARM_CMD, REMINDER_CMD, MONITOR_CMD,
@@ -3427,7 +3427,8 @@ async def _ensure_chatroom_memory_source_column():
             "UPDATE chatroom_memories SET memory_kind='daily' "
             "WHERE (memory_kind IS NULL OR memory_kind='' OR memory_kind='long_term') "
             "AND source_start_ts IS NOT NULL AND source_end_ts IS NOT NULL "
-            "AND (source_msg_id IS NULL OR TRIM(source_msg_id)='')"
+            "AND (source_msg_id IS NULL OR TRIM(source_msg_id)='') "
+            "AND COALESCE(review_state,'')=''"
         )
         await db.commit()
 
@@ -5715,8 +5716,14 @@ async def update_memory(mem_id: str, body: MemoryUpdate):
             sets.append("importance=?")
             vals.append(body.importance)
         if body.memory_kind is not None:
+            kind = body.memory_kind if body.memory_kind in ('daily','friend') else 'long_term'
             sets.append("memory_kind=?")
-            vals.append(body.memory_kind if body.memory_kind in ('daily','friend') else 'long_term')
+            vals.append(kind)
+            if kind == 'long_term':
+                await db.execute('BEGIN IMMEDIATE')
+                review = await long_term_promotion_review(db, 'chatroom_memories', mem_id)
+                sets.extend(f"{name}=?" for name in review)
+                vals.extend(review.values())
         if body.unresolved is not None:
             sets.append("unresolved=?")
             vals.append(1 if body.unresolved else 0)

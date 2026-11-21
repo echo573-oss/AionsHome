@@ -801,7 +801,8 @@ async def init_db():
             "UPDATE chatroom_memories SET memory_kind='daily' "
             "WHERE (memory_kind IS NULL OR memory_kind='' OR memory_kind='long_term') "
             "AND source_start_ts IS NOT NULL AND source_end_ts IS NOT NULL "
-            "AND (source_msg_id IS NULL OR TRIM(source_msg_id)='')"
+            "AND (source_msg_id IS NULL OR TRIM(source_msg_id)='') "
+            "AND COALESCE(review_state,'')=''"
         )
         # ── 聊天室总结锚点表 ──
         await db.execute("""

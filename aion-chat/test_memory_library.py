@@ -272,12 +272,76 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
             emb = (await (await db.execute("SELECT embedding FROM memories WHERE id='imp'")).fetchone())[0]
         self.assertIsNone(emb)
 
-        # Editing via PUT auto-confirms pending item
-        res = self.client.put('/api/memory-library/chatroom/cr-imp', json={'content': '周日一起逛了美术馆', 'memory_kind': 'long_term'})
+        # 信箱的「保存并签收」显式确认，不与记忆库的普通保存混用。
+        res = self.client.put('/api/memory-library/chatroom/cr-imp', json={
+            'content': '周日一起逛了美术馆', 'memory_kind': 'long_term', 'confirm_review': True,
+        })
         self.assertEqual(res.status_code, 200)
         edited = self.client.get('/api/memory-library/chatroom/cr-imp').json()['item']
         self.assertEqual(edited['review_state'], 'confirmed')
         self.assertEqual(self.client.get('/api/memory-library/mailbox/unread').json()['chatroom'], 1)
+
+    async def test_new_and_reclassified_long_term_cards_are_delivered_without_compression(self):
+        for store in ('main', 'chatroom'):
+            with self.subTest(store=store):
+                url = f'/api/memory-library/{store}'
+                body = {'content': '我记得我们约好一起看海', 'memory_kind': 'long_term'}
+                created = self.client.post(url, json=body).json()['id']
+                pending = f'{url}/mailbox?status=pending&category=important'
+                self.assertEqual({item['id'] for item in self.client.get(pending).json()['items']}, {created})
+                edited = self.client.put(f'{url}/{created}', json=body)
+                self.assertEqual(edited.json()['review_state'], 'pending')
+
+                # 重新提级一张曾签收、后来降级的卡，以及一张冷藏原文。
+                self.client.post(f'{url}/{created}/mailbox-action', json={'action': 'downgrade_daily'})
+                for card_id in (created, 'one'):
+                    for _ in range(2):
+                        result = self.client.put(f'{url}/{card_id}', json=body)
+                        self.assertEqual(result.status_code, 200)
+                        self.assertEqual(result.json()['review_state'], 'pending')
+                items = {item['id']: item for item in self.client.get(pending).json()['items']}
+                self.assertEqual(set(items), {created, 'one'})
+                self.assertEqual(self.client.get('/api/memory-library/mailbox/unread').json()[store], 3)
+                self.assertIsNone(items[created]['reviewed_at'])
+                self.assertEqual(items['one']['archive_state'], 'cold')
+
+                result = self.client.put(f'{url}/{created}', json={**body, 'confirm_review': True})
+                self.assertEqual(result.json()['review_state'], 'confirmed')
+                result = self.client.put(f'{url}/{created}', json=body)
+                self.assertEqual(result.json()['review_state'], 'confirmed')
+                self.assertEqual({item['id'] for item in self.client.get(pending).json()['items']}, {'one'})
+
+    async def test_chat_sidebar_kind_changes_reopen_the_mailbox_review(self):
+        from routes import chatroom, memories
+
+        self.client.app.include_router(chatroom.router)
+        self.client.app.include_router(memories.router)
+        async with self.connect() as db:
+            await library._ensure_review_columns(db)
+            await db.execute("UPDATE chatroom_memories SET source_start_ts=100,source_end_ts=101 WHERE id='two'")
+            await db.commit()
+
+        with patch.object(memories, 'get_db', self.connect), \
+             patch.object(memories, 'append_sync_event', AsyncMock(return_value=1)), \
+             patch.object(memories.manager, 'broadcast', AsyncMock()), \
+             patch.object(chatroom, 'get_db', self.connect):
+            for store, method, url in (
+                ('main', 'PATCH', '/api/memories/two/kind'),
+                ('chatroom', 'PUT', '/api/chatroom/memories/two'),
+            ):
+                with self.subTest(store=store):
+                    mb = f'/api/memory-library/{store}'
+                    pending = f'{mb}/mailbox?status=pending&category=important'
+                    result = self.client.request(method, url, json={'memory_kind': 'long_term'})
+                    self.assertEqual(result.status_code, 200)
+                    self.assertEqual([item['id'] for item in self.client.get(pending).json()['items']], ['two'])
+                    self.client.post(f'{mb}/two/mailbox-action', json={'action': 'downgrade_daily'})
+                    self.assertEqual(self.client.get(pending).json()['total'], 0)
+                    for _ in range(2):
+                        result = self.client.request(method, url, json={'memory_kind': 'long_term'})
+                        self.assertEqual(result.status_code, 200)
+                    item, = self.client.get(pending).json()['items']
+                    self.assertEqual((item['id'], item['review_state'], item['reviewed_at']), ('two', 'pending', None))
 
     async def test_downgrading_week_and_month_never_regresses_stage_into_weekly_recompression(self):
         old_when = 1_700_000_000.0

@@ -11,6 +11,30 @@ from __future__ import annotations
 
 import re
 
+LONG_TERM_MEMORY_VOICE = (
+    "长期重要的记忆卡正文用你自己的第一人称书写，用“我”指自己。"
+    "如有需要，可以逐字引用你和对方的原话，标明是谁说的，保留引语里的原有人称。"
+    "只引用输入中确实出现的原话，没有原话就转述，不把转述写成引语。"
+)
+
+
+def long_term_memory_sql(table: str) -> str:
+    if table == "memories":
+        return "LOWER(TRIM(COALESCE(type,'')))='important'"
+    if table == "chatroom_memories":
+        return "LOWER(COALESCE(NULLIF(TRIM(memory_kind),''),'long_term')) IN ('long_term','important')"
+    raise ValueError(f"不支持的记忆表：{table}")
+
+
+async def long_term_promotion_review(db, table: str, mem_id: str) -> dict:
+    """在写事务内读取改标前的分类，仅在新标为长期重要时重置签收状态。"""
+    condition = long_term_memory_sql(table)
+    row = await (await db.execute(
+        f"SELECT 1 FROM {table} WHERE id=? AND NOT ({condition})", (mem_id,),
+    )).fetchone()
+    return {"review_state": "pending", "reviewed_at": None} if row else {}
+
+
 # 允许模型在指令里声明的分类别名。映射到记忆库里的 memory_kind。
 LONG_TERM_ALIASES = {
     "长期重要", "长期", "重要", "important", "long_term", "longterm", "important_memory",

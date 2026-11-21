@@ -20,6 +20,7 @@ import aiosqlite
 from ai_providers import simple_ai_call
 from config import MODELS, is_model_deprecated, load_worldbook
 from database import get_db
+from memory_write_policy import LONG_TERM_MEMORY_VOICE
 
 
 DAY_START_HOUR = 5
@@ -444,7 +445,7 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
         "逐组整理并原样返回 period，不跨组合并，不把未提供的经历补成完整日历。\n"
         "先取舍再概括：合并重复与同一事件，省略流水账、重复对话和不影响理解的过程。"
         "重要事实的含义不能改变，保留人名、书名、项目名等关键名词与重要转折；关键承诺、健康安全信息和重大变化不能省掉。\n"
-        "memories 与 durable_facts 的正文统一使用第三人称姓名叙述：记忆所属角色用配置中的 name，"
+        "普通压缩卡（memories）的正文使用第三人称姓名叙述：记忆所属角色用配置中的 name，"
         "用户用 user_name，其他人物沿用原文中的姓名；不使用“我、我们、你、你们、他、她、他们、她们”等人称代词代替人物姓名。"
         "每条须独立写清人物，不能依赖其他条目补足指代；原文引语若含人称代词，改为姓名明确的转述，不冒充逐字引用。"
         "将输入中有依据、对角色有意义的情绪自然融入事件，"
@@ -456,7 +457,8 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
         "每条围绕一个主题，尽量用简短的 1-3 句写清。最多保留 max_memories 条；"
         "不凑条数，若所有条目都原样放进 keep_ids 或（仅周/月清理过时流水时）无保留价值，memories 可返回空数组。原文已简洁且独立时不强改写，优先放入 keep_ids。\n"
         "durable_facts 只提取今后仍需单独记住的稳定偏好、健康禁忌或长期承诺，保持简短准确，"
-        "不要把普通经历升级为长期事实，不与 memories 重复保存同一事实，本批内去重，无则留空。\n"
+        "不要把普通经历升级为长期事实，不与 memories 重复保存同一事实，本批内去重，无则留空。"
+        f"durable_facts 属于长期重要卡。{LONG_TERM_MEMORY_VOICE}\n"
         f"本批输出上限：{json.dumps(_compression_budget(periods, rows_by_id), ensure_ascii=False)}。"
         "所有 memories、keep_ids 对应原文与 durable_facts 合计不得超过输入总条数和正文总字数（不计空白）；"
         "上限不是目标，长期事实也占预算，不靠拆条或长段落绕过压缩。\n"

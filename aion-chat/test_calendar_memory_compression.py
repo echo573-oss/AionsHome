@@ -881,6 +881,10 @@ class CompressionPromptTests(unittest.TestCase):
                 payload = json.loads(prompt.rsplit("输入：", 1)[1])[0]
                 self.assertIn(task, prompt)
                 self.assertIn("喜欢调侃", prompt)
+                self.assertIn("普通压缩卡（memories）的正文使用第三人称", prompt)
+                durable_rule = prompt.split("durable_facts 属于长期重要卡。", 1)[1].split("\n", 1)[0]
+                self.assertIn("第一人称", durable_rule)
+                self.assertIn("没有原话就转述", durable_rule)
                 self.assertEqual(payload["memories"][0]["memory_id"], "M1")
                 self.assertNotIn("private-row", prompt)
                 self.assertEqual(payload["period"], label)

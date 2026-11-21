@@ -41,7 +41,8 @@ function makeEl(id = '') {
     focus() { this.focused = true; },
     select() { this.selected = true; },
     setSelectionRange() {},
-    addEventListener() {},
+    listeners: {},
+    addEventListener(type, handler) { this.listeners[type] = handler; },
   };
 }
 
@@ -110,7 +111,7 @@ function buildMailboxHarness({ localStorage, windowOverrides = {} } = {}) {
 
   const code = sliceBetween(mailboxSrc, '  const CATEGORY_LABELS =', "  $('back').addEventListener");
   const exported = vm.runInContext(
-    `${code}\n({ state, loadMailbox, handleAction, openForwardDialog, dispatchForwardTarget });`,
+    `${code}\n({ state, loadMailbox, handleAction, openForwardDialog, dispatchForwardTarget, openEditDialog });`,
     ctx,
   );
   Object.assign(ctx, exported);
@@ -171,6 +172,33 @@ test('mailbox discards stale store responses and binds card actions to the card 
     req.resolve({ ok: true, json: async () => ({ items: [], total: 0, page: 1, limit: 20, counts: {} }) });
   }
   await actionPromise;
+});
+
+test('promoting a card to long-term saves it without signing for it', async () => {
+  const ctx = buildMailboxHarness();
+  const { getEl, pendingRequests } = ctx.__test;
+  vm.runInContext(
+    sliceBetween(mailboxSrc, "  $('editKind').addEventListener('change'", '  window.onAionSubPageVisibilityChanged'),
+    ctx,
+  );
+  ctx.openEditDialog({ id: 'daily-card', content: '在公园散步', memory_kind: 'daily' }, 'main');
+  assert.equal(getEl('saveEditBtn').textContent, '保存并签收');
+  getEl('editKind').value = 'long_term';
+  getEl('editKind').listeners.change();
+  assert.equal(getEl('saveEditBtn').textContent, '保存，待签收');
+
+  const save = getEl('editForm').listeners.submit({ preventDefault() {} });
+  assert.equal(pendingRequests[0].url, '/api/memory-library/main/daily-card');
+  const body = JSON.parse(pendingRequests[0].opts.body);
+  assert.equal(body.memory_kind, 'long_term');
+  assert.equal(body.confirm_review, false);
+  pendingRequests[0].resolve({ ok: true, json: async () => ({ review_state: 'pending' }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(getEl('toast').textContent, '已标为长期重要，待签收');
+  for (const req of pendingRequests.slice(1)) {
+    req.resolve({ ok: true, json: async () => ({ items: [], total: 0, page: 1, limit: 20 }) });
+  }
+  await save;
 });
 
 test('forward dialog retains draft and stays open on storage failure; normal forward never auto-sends (AH-20261118-11)', () => {

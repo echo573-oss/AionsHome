@@ -25,6 +25,7 @@ from song_gen import build_song_gen_ability_text
 from proactive_companionship import proactive_ability_text
 from autonomy_state import autonomy_prompt_text
 from database import get_db
+from memory_write_policy import LONG_TERM_MEMORY_VOICE
 from ws import manager
 
 
@@ -830,7 +831,7 @@ async def build_capability_prompt_items(
             "记住某件事的时候，可以用该指令录入记忆库。"
             "可在内容前用竖线声明分类：[MEMORY:长期重要|内容] 或 [MEMORY:日常|内容]；"
             "不声明时系统会按内容自动判断，普通日常不要用这条指令，"
-            "日常事件会由记忆总结自动收录。"
+            "日常事件会由记忆总结自动收录。" + LONG_TERM_MEMORY_VOICE
         )
 
     if _active("memory_search"):

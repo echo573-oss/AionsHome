@@ -15,6 +15,7 @@ from memory import (
     memory_kind_for_type, _source_ids_for_memory,
 )
 from memory_compression import normalize_downgraded_fact, resolve_source_memories
+from memory_write_policy import long_term_memory_sql, long_term_promotion_review
 
 router = APIRouter(prefix='/api/memory-library')
 Store = Literal['main', 'chatroom']
@@ -70,11 +71,7 @@ def _mailbox_category(row_dict: dict, store: str) -> str:
 
 
 def _mailbox_category_sql(store: str, category: str) -> str:
-    important_cond = (
-        "LOWER(COALESCE(type,''))='important'"
-        if store == 'main'
-        else "LOWER(COALESCE(NULLIF(memory_kind,''),'long_term')) IN ('long_term','important')"
-    )
+    important_cond = long_term_memory_sql(_table(store))
     if category in {'week', 'month', 'fact'}:
         return "COALESCE(period_kind,'')=?"
     if category == 'important':
@@ -83,7 +80,10 @@ def _mailbox_category_sql(store: str, category: str) -> str:
 
 
 def _mailbox_where(store: str, status: str = 'pending', category: str = 'all', q: str = '') -> tuple[str, list]:
-    where = [_scope(store), "COALESCE(archive_state,'active')='active'"]
+    # 重新打标的冷藏卡也可以签收，冷藏状态仍供记忆库判断是否参与召回。
+    important_cond = long_term_memory_sql(_table(store))
+    where = [_scope(store), "(COALESCE(archive_state,'active')='active' "
+             f"OR (review_state='pending' AND {important_cond}))"]
     args: list = []
     where.append(_mailbox_category_sql(store, category))
     if category in {'week', 'month', 'fact'}:
@@ -162,6 +162,7 @@ class MemoryWrite(BaseModel):
     unresolved: bool = False
     evidence_summary: str = Field(default='', max_length=5000)
     date: Date | None = None
+    confirm_review: bool = False
 
     @field_validator('content')
     @classmethod
@@ -392,13 +393,27 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
     target_is_thought = body.memory_kind in ('lan_thought', 'lumi_thought')
     expected_version = thought_row_version(old, store)
 
-    if target_is_thought or old_is_thought:
-        extra_updates = dict(values)
-        extra_updates.pop('content', None)
-        async with get_db() as db:
-            db.row_factory = aiosqlite.Row
-            await _ensure_review_columns(db, _table(store))
-            await db.execute('BEGIN IMMEDIATE')
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
+        await db.execute('BEGIN IMMEDIATE')
+        live = await _get(db, store, mem_id)
+        if body.memory_kind == 'long_term':
+            promotion = await long_term_promotion_review(db, _table(store), mem_id)
+            if promotion:
+                values.update(promotion)
+                if store == 'main':
+                    values['type'] = 'important'
+            elif not body.confirm_review:
+                # 记忆库重存同分类的卡，不改变签收状态或时间。
+                if live['review_state'] == 'confirmed':
+                    values.pop('review_state')
+                    values.pop('reviewed_at')
+                else:
+                    values.update(review_state='pending', reviewed_at=None)
+        if target_is_thought or old_is_thought:
+            extra_updates = dict(values)
+            extra_updates.pop('content', None)
             try:
                 res = await apply_thought_card_update_in_tx(
                     db,
@@ -417,28 +432,19 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
             if not res:
                 await db.rollback()
                 raise HTTPException(404, '这条记忆不存在或已被删除')
-            if body.memory_kind == 'daily':
-                await normalize_downgraded_fact(db, _table(store), mem_id)
-            await db.commit()
-            item = await _get(db, store, mem_id)
-    else:
-        if body.date:
-            values['source_start_ts'] = values['source_end_ts'] = datetime.combine(body.date, datetime.min.time()).timestamp()
-        async with get_db() as db:
-            db.row_factory = aiosqlite.Row
-            await _ensure_review_columns(db, _table(store))
-            await db.execute('BEGIN IMMEDIATE')
-            live = await _get(db, store, mem_id)
+        else:
+            if body.date:
+                values['source_start_ts'] = values['source_end_ts'] = datetime.combine(body.date, datetime.min.time()).timestamp()
             if live.get('memory_kind') in ('lan_thought', 'lumi_thought'):
                 await db.rollback()
                 raise HTTPException(409, '这条记忆刚被修改为长期想法，请刷新后重试')
             await db.execute(f'UPDATE {_table(store)} SET {",".join(k+"=?" for k in values)} WHERE id=? AND {_scope(store)}', (*values.values(), mem_id))
-            if body.memory_kind == 'daily':
-                await normalize_downgraded_fact(db, _table(store), mem_id)
-            await db.commit()
-            item = await _get(db, store, mem_id)
+        if body.memory_kind == 'daily':
+            await normalize_downgraded_fact(db, _table(store), mem_id)
+        await db.commit()
+        item = await _get(db, store, mem_id)
     await _broadcast(store, 'memory_updated', item)
-    return {'ok': True, 'embedding_ready': embedding_ready}
+    return {'ok': True, 'embedding_ready': embedding_ready, 'review_state': item['review_state']}
 
 
 @router.delete('/{store}/{mem_id}')

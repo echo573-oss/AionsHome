@@ -27,6 +27,7 @@ from memory_compression import (
     resolve_source_message_ids,
     run_calendar_compression,
 )
+from memory_write_policy import long_term_promotion_review
 from ws import manager
 from sync_events import append_sync_event, attach_sync_seq
 
@@ -355,6 +356,11 @@ async def update_memory(mem_id: str, body: MemoryUpdate):
         if body.type is not None:
             fields.append("type=?")
             params.append(body.type)
+            if body.type.strip().lower() == 'important':
+                await db.execute('BEGIN IMMEDIATE')
+                review = await long_term_promotion_review(db, 'memories', mem_id)
+                fields.extend(f"{name}=?" for name in review)
+                params.extend(review.values())
         if body.keywords is not None:
             fields.append("keywords=?")
             params.append(body.keywords)
@@ -389,12 +395,17 @@ async def update_memory_kind(mem_id: str, body: MemoryKindUpdate):
         raise HTTPException(status_code=400, detail="memory_kind must be daily, long_term, friend or lan_thought")
     new_type = {'daily':'daily','long_term':'important','friend':'friend','lan_thought':'lan_thought'}[selected_kind]
     async with get_db() as db:
+        review = {}
+        if selected_kind == 'long_term':
+            await db.execute('BEGIN IMMEDIATE')
+            review = await long_term_promotion_review(db, 'memories', mem_id)
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT id FROM memories WHERE id=?", (mem_id,))
         row = await cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Memory not found")
-        await db.execute("UPDATE memories SET type=? WHERE id=?", (new_type, mem_id))
+        fields = ['type=?', *(f"{name}=?" for name in review)]
+        await db.execute(f"UPDATE memories SET {', '.join(fields)} WHERE id=?", (new_type, *review.values(), mem_id))
         if selected_kind == "daily":
             await normalize_downgraded_fact(db, "memories", mem_id)
         event_data = {

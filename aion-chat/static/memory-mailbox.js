@@ -341,6 +341,15 @@
     select.value = options.some(([v]) => v === currentKind) ? currentKind : options[0][0];
   }
 
+  function isLongTermPromotion() {
+    return $('editKind').value === 'long_term'
+      && !['long_term', 'important'].includes(state.editingItem?.memory_kind);
+  }
+
+  function updateEditButton() {
+    $('saveEditBtn').textContent = isLongTermPromotion() ? '保存，待签收' : '保存并签收';
+  }
+
   function openEditDialog(item, itemStore) {
     const targetStore = itemStore || item._store || state.store;
     state.editingItem = { ...item, _store: targetStore };
@@ -351,6 +360,7 @@
     $('editUnresolved').checked = Boolean(item.unresolved);
     $('editError').textContent = '';
     populateKindOptions(targetStore, item.memory_kind || 'long_term');
+    updateEditButton();
     $('editDialog').showModal();
   }
 
@@ -495,6 +505,7 @@
     dispatchForwardTarget(btn.dataset.forwardTarget);
   });
 
+  $('editKind').addEventListener('change', updateEditButton);
   $('editForm').addEventListener('submit', async ev => {
     ev.preventDefault();
     const item = state.editingItem;
@@ -509,12 +520,14 @@
     saveBtn.disabled = true;
     $('editError').textContent = '';
     try {
-      await api(`/api/memory-library/${targetStore}/${encodeURIComponent(item.id)}`, {
+      const kind = $('editKind').value;
+      const result = await api(`/api/memory-library/${targetStore}/${encodeURIComponent(item.id)}`, {
         method: 'PUT',
         body: JSON.stringify({
           content,
           keywords: $('editKeywords').value.trim(),
-          memory_kind: $('editKind').value,
+          memory_kind: kind,
+          confirm_review: !isLongTermPromotion(),
           importance: Math.min(1, Math.max(0, Number($('editImportance').value) || 0.5)),
           unresolved: $('editUnresolved').checked,
           evidence_summary: $('editEvidence').value.trim(),
@@ -522,7 +535,7 @@
       });
       $('editDialog').close();
       state.sourcesCache.delete(`${targetStore}:${item.id}`);
-      showToast('已保存修改并签收');
+      showToast(result.review_state === 'pending' ? '已标为长期重要，待签收' : '已保存修改并签收');
       await loadMailbox();
     } catch (err) {
       $('editError').textContent = err.message;
