@@ -138,19 +138,19 @@ test('chat.html 和 chatroom.html 已接入侧栏纵向手风琴 TAB 与 window-
   const chatHtml = fs.readFileSync(path.join(STATIC, 'chat.html'), 'utf8');
   const chatroomHtml = fs.readFileSync(path.join(STATIC, 'chatroom.html'), 'utf8');
 
-  assert.match(chatHtml, /window-toc\.css\?v=20261120-wtoc10/);
-  assert.match(chatHtml, /window-toc\.js\?v=20261121-wtoc11/);
-  assert.match(chatHtml, /chat\.css\?v=20261119-wtoc1/);
-  assert.match(chatHtml, /src="\/static\/chat\.js\?v=([^"]+)"/);
+  assert.match(chatHtml, /window-toc\.css\?v=\d{8}-[0-9a-f]{6}/);
+  assert.match(chatHtml, /window-toc\.js\?v=\d{8}-[0-9a-f]{6}/);
+  assert.match(chatHtml, /chat\.css\?v=\d{8}-[0-9a-f]{6}/);
+  assert.match(chatHtml, /src="\/static\/chat\.js\?v=\d{8}-[0-9a-f]{6}"/);
   assert.match(chatHtml, /id="privateSidebarStack"/);
   assert.match(chatHtml, /id="privateListPane"/);
   assert.match(chatHtml, /id="privateTocPane"/);
   assert.match(chatHtml, /id="convList"/);
 
-  assert.match(chatroomHtml, /window-toc\.css\?v=20261120-wtoc10/);
-  assert.match(chatroomHtml, /window-toc\.js\?v=20261121-wtoc11/);
-  assert.match(chatroomHtml, /chatroom\.css\?v=20261119-wtoc1/);
-  assert.match(chatroomHtml, /src="\/static\/chatroom\.js\?v=([^"]+)"/);
+  assert.match(chatroomHtml, /window-toc\.css\?v=\d{8}-[0-9a-f]{6}/);
+  assert.match(chatroomHtml, /window-toc\.js\?v=\d{8}-[0-9a-f]{6}/);
+  assert.match(chatroomHtml, /chatroom\.css\?v=\d{8}-[0-9a-f]{6}/);
+  assert.match(chatroomHtml, /src="\/static\/chatroom\.js\?v=\d{8}-[0-9a-f]{6}"/);
   assert.match(chatroomHtml, /id="chatroomSidebarStack"/);
   assert.match(chatroomHtml, /id="chatroomListPane"/);
   assert.match(chatroomHtml, /id="chatroomTocPane"/);

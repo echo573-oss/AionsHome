@@ -61,9 +61,9 @@ assert.doesNotMatch(chatCss, /proactive-halo/);
 assert.doesNotMatch(chatroomCss, /proactive-halo/);
 assert.doesNotMatch(chat, /proactive-halo/);
 assert.doesNotMatch(chatroom, /proactive-halo/);
-assert.match(chatHtml, /proactive-orbit\.css[^"']*20260817/);
-assert.match(chatroomHtml, /proactive-orbit\.css[^"']*20260817/);
-assert.match(chatroomHtml, /schedule-command-filter\.js[^"']*next-chat-20260816/);
+assert.match(chatHtml, /proactive-orbit\.css\?v=\d{8}-[0-9a-f]{6}/);
+assert.match(chatroomHtml, /proactive-orbit\.css\?v=\d{8}-[0-9a-f]{6}/);
+assert.match(chatroomHtml, /schedule-command-filter\.js\?v=\d{8}-[0-9a-f]{6}/);
 assert.match(chatroomHtml, /chatroom\.js\?v=/);
 
 const elements = {
