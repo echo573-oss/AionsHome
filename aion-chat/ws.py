@@ -4,12 +4,13 @@ WebSocket 连接管理器
 
 from generation_control import current_generation, generation_event
 
-import json, logging, time
+import asyncio, json, logging, time
 from weakref import WeakKeyDictionary
 from fastapi import WebSocket
 from config import load_worldbook
 
 log = logging.getLogger("ws")
+WS_SEND_TIMEOUT_SECONDS = 5.0
 
 
 def _offer_wechat_mode_event(event: dict) -> bool:
@@ -96,6 +97,10 @@ class ConnectionManager:
         # "private" = Aion 私聊, "chatroom:<room_id>" = 群聊/Connor 私聊
         self._aion_last_active: str = "private"        # Aion 侧：用户最后在 Aion 私聊 or 群聊
         self._connor_last_active: str | None = None    # Connor 侧：用户最后在 Connor 私聊 or 群聊的 room_id
+        self._send_timeout: float = WS_SEND_TIMEOUT_SECONDS
+
+    async def _send_with_timeout(self, ws: WebSocket, text: str) -> None:
+        await asyncio.wait_for(ws.send_text(text), timeout=self._send_timeout)
 
     async def connect(self, ws: WebSocket):
         await ws.accept()
@@ -146,18 +151,24 @@ class ConnectionManager:
         return any(self.pet_clients.values())
 
     async def send_to_client(self, client_id: str, data: dict) -> bool:
-        data = generation_event(data)
         """定向推送消息到指定 client_id 的客户端"""
+        data = generation_event(data)
+        targets = [ws for ws, cid in list(self.client_ids.items()) if cid == client_id]
+        if not targets:
+            return False
         msg = json.dumps(data, ensure_ascii=False)
-        sent = False
-        for ws, cid in list(self.client_ids.items()):
-            if cid == client_id:
-                try:
-                    await ws.send_text(msg)
-                    sent = True
-                except Exception as e:
-                    log.warning("WS send_to_client failed: %s", e)
-        return sent
+
+        async def _deliver(ws: WebSocket) -> bool:
+            try:
+                await self._send_with_timeout(ws, msg)
+                return True
+            except Exception as e:
+                log.warning("WS send_to_client failed: %s", e)
+                self.disconnect(ws)
+                return False
+
+        results = await asyncio.gather(*(_deliver(ws) for ws in targets))
+        return any(results)
 
     async def send_to_last_sender(self, data: dict):
         """推送消息到最后发消息的客户端"""
@@ -239,7 +250,7 @@ class ConnectionManager:
             if isinstance(payload.get("data"), dict):
                 payload["data"]["target_client_id"] = self.client_ids.get(ws, "")
             try:
-                await ws.send_text(json.dumps(payload, ensure_ascii=False))
+                await self._send_with_timeout(ws, json.dumps(payload, ensure_ascii=False))
                 if generation is not None:
                     self._tts_generation_clients[generation] = ws
                 if msg_id and data.get("type") == "tts_chunk":
@@ -252,10 +263,7 @@ class ConnectionManager:
                 return payload
             except Exception as e:
                 log.warning("WS send_tts_event failed: %s", e)
-                if ws in self.active:
-                    self.active.remove(ws)
-                self.tts_clients.pop(ws, None)
-                self.client_ids.pop(ws, None)
+                self.disconnect(ws)
         if data.get("type") == "tts_done":
             self._tts_message_clients.pop(msg_id, None)
         log.debug("TTS event dropped because no playable client is active: %s", data.get("type"))
@@ -303,17 +311,19 @@ class ConnectionManager:
         msg = json.dumps(payload, ensure_ascii=False)
         msg_type = payload.get("type", "unknown")
         targets = [ws for ws in self.active.copy() if ws is not exclude]
-        sent = 0
-        failed = 0
-        for ws in targets:
+
+        async def _deliver(ws: WebSocket) -> bool:
             try:
-                await ws.send_text(msg)
-                sent += 1
+                await self._send_with_timeout(ws, msg)
+                return True
             except Exception as e:
                 log.warning("WS send failed: %s", e)
-                if ws in self.active:
-                    self.active.remove(ws)
-                failed += 1
+                self.disconnect(ws)
+                return False
+
+        results = await asyncio.gather(*(_deliver(ws) for ws in targets)) if targets else []
+        sent = sum(1 for ok in results if ok)
+        failed = len(results) - sent
         log.info("broadcast type=%s sent=%d failed=%d total_clients=%d",
                  msg_type, sent, failed, len(self.active))
         start_message(data, self, autoplay=expressive_autoplay)
