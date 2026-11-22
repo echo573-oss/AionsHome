@@ -379,12 +379,16 @@ async def _build_private_context_messages(
     （画像、外部回忆）在后。各通道内部不再配伪造的确认回复——那是旧做法，
     会让模型把上下文当成"上一轮谈好的条件"。
     """
-    segments = await build_context_segments(
-        user_name,
-        whisper_mode=whisper_mode,
-        model_key=model_key,
-        profile_query=query_text,
-        include_kitchen=True,
+    segments, health_text, now_playing_text = await asyncio.gather(
+        build_context_segments(
+            user_name,
+            whisper_mode=whisper_mode,
+            model_key=model_key,
+            profile_query=query_text,
+            include_kitchen=True,
+        ),
+        build_health_summary(),
+        build_now_playing_block(),
     )
 
     instructions = [s for s in segments if s.kind in INSTRUCTION_KINDS]
@@ -418,13 +422,11 @@ async def _build_private_context_messages(
     # 当前时间是 Prompt Cache 的分界点——之前的内容相对稳定，之后全是动态内容。
     now_str = datetime.now().strftime("%Y年%m月%d日  %H:%M:%S")
     runtime_text = f"系统当前的准确时间是 {now_str}"
-    health_text = await build_health_summary()
     if health_text:
         runtime_text += health_text
     messages += segments_to_messages([ContextSegment(CTX_RUNTIME, runtime_text)])
 
     # 当前时间之后都是动态事实。没在听、或心跳过期时这里什么都不加。
-    now_playing_text = await build_now_playing_block()
     if now_playing_text:
         messages += segments_to_messages([ContextSegment(CTX_RUNTIME, now_playing_text)])
 

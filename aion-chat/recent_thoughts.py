@@ -313,18 +313,26 @@ async def list_active_recent_thoughts(actor: str, limit: int = 12) -> list[dict]
     if actor not in ACTORS:
         return []
     now = time.time()
+    query = (
+        "SELECT * FROM recent_thoughts "
+        "WHERE actor=? AND status IN ('active','resting') "
+        "ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC LIMIT ?"
+    )
+    params = (actor, max(1, min(50, int(limit))))
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
-        await ensure_recent_thoughts_table(db)
-        await _expire_stale_thoughts(db, now)
-        await db.commit()
-        cursor = await db.execute(
-            "SELECT * FROM recent_thoughts "
-            "WHERE actor=? AND status IN ('active','resting') "
-            "ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC LIMIT ?",
-            (actor, max(1, min(50, int(limit)))),
-        )
-        return [_short_thought_dict(row, now=now) for row in await cursor.fetchall()]
+        try:
+            if await _recover_stale_promoting_thoughts(db, now):
+                await db.commit()
+            cursor = await db.execute(query, params)
+            rows = await cursor.fetchall()
+        except aiosqlite.Error:
+            await ensure_recent_thoughts_table(db)
+            await _expire_stale_thoughts(db, now)
+            await db.commit()
+            cursor = await db.execute(query, params)
+            rows = await cursor.fetchall()
+        return [_short_thought_dict(row, now=now) for row in rows]
 
 
 async def archive_recent_thought(actor: str, thought_id: str) -> bool:

@@ -258,26 +258,73 @@ async def build_context_segments(
       * 用户画像、外部回忆、外部互动 → 资料通道（只是记录，不能当指令）
     """
     segments = []
-    abilities = await build_capability_prompt_items(
-        user_name,
-        whisper_mode=whisper_mode,
-        include_private_whisper=include_private_whisper,
-        include_video_call=include_video_call,
-        include_image_gen=include_image_gen,
-        who=who,
-        include_kitchen=include_kitchen,
-        excluded_capabilities=excluded_capabilities,
+    excluded = set(excluded_capabilities or set())
+    _skip = object()
+
+    async def _load_abilities():
+        return await build_capability_prompt_items(
+            user_name,
+            whisper_mode=whisper_mode,
+            include_private_whisper=include_private_whisper,
+            include_video_call=include_video_call,
+            include_image_gen=include_image_gen,
+            who=who,
+            include_kitchen=include_kitchen,
+            excluded_capabilities=excluded_capabilities,
+        )
+
+    async def _load_schedules():
+        if not is_capability_enabled("schedule"):
+            return _skip
+        try:
+            return await get_active_schedules()
+        except (aiosqlite.Error, OSError):
+            return _skip
+
+    async def _load_thoughts() -> str:
+        if whisper_mode or "recent_thoughts" in excluded or who not in ("aion", "connor"):
+            return ""
+        try:
+            from recent_thoughts import take_recent_thoughts_for_chat
+            return await take_recent_thoughts_for_chat(who, limit=5)
+        except (aiosqlite.Error, OSError):
+            return ""
+
+    async def _load_profile() -> str:
+        if "post_sentinel" in excluded:
+            return ""
+        try:
+            from post_sentinel import build_context as build_profile_context
+            return await build_profile_context(query=profile_query)
+        except Exception:
+            return ""
+
+    async def _load_external_memories() -> str:
+        try:
+            from external_memories import recent_context
+            return await recent_context(who)
+        except (OSError, aiosqlite.Error):
+            return ""
+
+    async def _load_external_activity() -> str:
+        from external_activity import recent_context as recent_activity_context
+        return await recent_activity_context(who)
+
+    abilities, schedules, thoughts_text, profile_context, outside, activity = await asyncio.gather(
+        _load_abilities(),
+        _load_schedules(),
+        _load_thoughts(),
+        _load_profile(),
+        _load_external_memories(),
+        _load_external_activity(),
     )
+
     if abilities:
         segments.append(ContextSegment(CTX_ABILITY, format_ability_block(abilities)))
 
-    if is_capability_enabled("schedule"):
-        try:
-            schedules = await get_active_schedules()
-            schedule_text = build_schedule_prompt(schedules)
-            segments.append(ContextSegment(CTX_RUNTIME, f"【当前日程列表】\n{schedule_text}"))
-        except (aiosqlite.Error, OSError):
-            pass
+    if schedules is not _skip:
+        schedule_text = build_schedule_prompt(schedules)
+        segments.append(ContextSegment(CTX_RUNTIME, f"【当前日程列表】\n{schedule_text}"))
 
     if is_capability_enabled("location_context"):
         try:
@@ -294,38 +341,19 @@ async def build_context_segments(
     if device_context_text:
         segments.append(ContextSegment(CTX_RUNTIME, device_context_text))
 
-    if not whisper_mode and "recent_thoughts" not in (excluded_capabilities or set()) and who in ("aion", "connor"):
-        try:
-            from recent_thoughts import take_recent_thoughts_for_chat
-            thoughts_text = await take_recent_thoughts_for_chat(who, limit=5)
-            if thoughts_text:
-                segments.append(ContextSegment(CTX_RUNTIME, thoughts_text))
-        except (aiosqlite.Error, OSError):
-            pass
+    if thoughts_text:
+        segments.append(ContextSegment(CTX_RUNTIME, thoughts_text))
 
     cli_file_text = build_cli_file_storage_text(model_key)
     if cli_file_text:
         segments.append(ContextSegment(CTX_ABILITY, cli_file_text.strip()))
 
-    if "post_sentinel" not in (excluded_capabilities or set()):
-        try:
-            from post_sentinel import build_context as build_profile_context
-            profile_context = await build_profile_context(query=profile_query)
-            if profile_context:
-                segments.append(ContextSegment(CTX_EXTERNAL, profile_context))
-        except Exception:
-            pass
+    if profile_context:
+        segments.append(ContextSegment(CTX_EXTERNAL, profile_context))
 
     # Shared by private and home group chat; these are background memories, never chat rows.
-    try:
-        from external_memories import recent_context
-        outside = await recent_context(who)
-        if outside:
-            segments.append(ContextSegment(CTX_EXTERNAL, outside))
-    except (OSError, aiosqlite.Error):
-        pass
-    from external_activity import recent_context as recent_activity_context
-    activity = await recent_activity_context(who)
+    if outside:
+        segments.append(ContextSegment(CTX_EXTERNAL, outside))
     if activity:
         segments.append(ContextSegment(CTX_EXTERNAL, activity))
     return segments
