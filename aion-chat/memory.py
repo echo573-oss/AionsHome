@@ -3,6 +3,10 @@
 """
 
 from reply_timing import timed
+from collections import OrderedDict
+import contextlib
+import hashlib
+import weakref
 import json, time, struct, math, asyncio, re, os
 from datetime import datetime, timedelta
 
@@ -486,6 +490,12 @@ def batch_cosine_matrix(query_vecs, blobs) -> dict[tuple[int, int], float]:
 
 
 _embedding_clients: dict[str | None, httpx.AsyncClient] = {}
+_EMBEDDING_CACHE_MAX = 256
+_EMBEDDING_CACHE_TTL_SECONDS = 600.0
+_embedding_cache: OrderedDict[tuple, tuple[float, tuple[float, ...]]] = OrderedDict()
+_embedding_inflight: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, list]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _native_gemini_proxy() -> str | None:
@@ -503,7 +513,65 @@ def _get_embedding_client(proxy: str | None = None) -> httpx.AsyncClient:
     return client
 
 
+def clear_embedding_cache() -> None:
+    """清空内存中的向量查询短时缓存。"""
+    _embedding_cache.clear()
+
+
+def _embedding_cache_key(ecfg: dict, text: str, proxy: str | None) -> tuple:
+    key_digest = hashlib.sha256(str(ecfg["api_key"]).encode("utf-8")).hexdigest()[:16]
+    return (
+        bool(ecfg["use_openai"]),
+        str(ecfg.get("base_url") or ""),
+        str(ecfg.get("model") or ""),
+        key_digest,
+        proxy,
+        text,
+    )
+
+
+async def _fetch_embedding_once(ecfg: dict, text: str, proxy: str | None) -> list[float] | None:
+    if ecfg["use_openai"]:
+        # OpenAI 兼容格式（硅基流动等）
+        url = f"{ecfg['base_url']}/v1/embeddings"
+        headers = {"Authorization": f"Bearer {ecfg['api_key']}", "Content-Type": "application/json"}
+        body = {"model": ecfg["model"], "input": text}
+        try:
+            resp = await _get_embedding_client().post(url, json=body, headers=headers)
+            if resp.status_code != 200:
+                print(f"[Embedding] OpenAI 兼容调用失败 {resp.status_code}: {resp.text[:300]}")
+                return None
+            return resp.json()["data"][0]["embedding"]
+        except Exception as e:
+            print(f"[Embedding] 调用异常: {type(e).__name__}: {e}")
+            return None
+
+    # Gemini 原生格式
+    model = ecfg["model"]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent?key={ecfg['api_key']}"
+    body = {"content": {"parts": [{"text": text}]}}
+    try:
+        resp = await _get_embedding_client(proxy).post(url, json=body)
+        resp.raise_for_status()
+        return resp.json()["embedding"]["values"]
+    except Exception:
+        return None
+
+
 async def close_embedding_client() -> None:
+    _embedding_cache.clear()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        inflight = _embedding_inflight.pop(loop, None)
+        if inflight:
+            pending = [entry[0] for entry in inflight.values() if not entry[0].done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
     clients = tuple(_embedding_clients.values())
     _embedding_clients.clear()
     for client in clients:
@@ -516,33 +584,55 @@ async def get_embedding(text: str, *, timeout: float | None = None) -> list[floa
     ecfg = get_embedding_config()
     if not ecfg["api_key"]:
         return None
-    if ecfg["use_openai"]:
-        # OpenAI 兼容格式（硅基流动等）
-        url = f"{ecfg['base_url']}/v1/embeddings"
-        headers = {"Authorization": f"Bearer {ecfg['api_key']}", "Content-Type": "application/json"}
-        body = {"model": ecfg["model"], "input": text}
-        try:
-            async with asyncio.timeout(timeout):
-                resp = await _get_embedding_client().post(url, json=body, headers=headers)
-            if resp.status_code != 200:
-                print(f"[Embedding] OpenAI 兼容调用失败 {resp.status_code}: {resp.text[:300]}")
-                return None
-            return resp.json()["data"][0]["embedding"]
-        except Exception as e:
+
+    proxy = None if ecfg["use_openai"] else _native_gemini_proxy()
+    cache_key = _embedding_cache_key(ecfg, text, proxy)
+    cached = _embedding_cache.get(cache_key)
+    if cached is not None:
+        ts, vec = cached
+        if time.monotonic() - ts <= _EMBEDDING_CACHE_TTL_SECONDS:
+            _embedding_cache.move_to_end(cache_key)
+            return list(vec)
+        _embedding_cache.pop(cache_key, None)
+
+    loop = asyncio.get_running_loop()
+    loop_inflight = _embedding_inflight.setdefault(loop, {})
+    entry = loop_inflight.get(cache_key)
+    if entry is None or entry[0].done():
+        task = asyncio.create_task(_fetch_embedding_once(ecfg, text, proxy))
+        entry = [task, 0]
+        loop_inflight[cache_key] = entry
+
+    task = entry[0]
+    entry[1] += 1
+    try:
+        if timeout is not None:
+            result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        else:
+            result = await asyncio.shield(task)
+    except (TimeoutError, asyncio.TimeoutError) as e:
+        if ecfg["use_openai"]:
             print(f"[Embedding] 调用异常: {type(e).__name__}: {e}")
-            return None
-    else:
-        # Gemini 原生格式
-        model = ecfg["model"]
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent?key={ecfg['api_key']}"
-        body = {"content": {"parts": [{"text": text}]}}
-        try:
-            async with asyncio.timeout(timeout):
-                resp = await _get_embedding_client(_native_gemini_proxy()).post(url, json=body)
-            resp.raise_for_status()
-            return resp.json()["embedding"]["values"]
-        except Exception:
-            return None
+        return None
+    finally:
+        entry[1] -= 1
+        if entry[1] <= 0:
+            if loop_inflight.get(cache_key) is entry:
+                loop_inflight.pop(cache_key, None)
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(task, return_exceptions=True)
+        elif task.done() and loop_inflight.get(cache_key) is entry:
+            loop_inflight.pop(cache_key, None)
+
+    if isinstance(result, list) and result:
+        _embedding_cache[cache_key] = (time.monotonic(), tuple(result))
+        _embedding_cache.move_to_end(cache_key)
+        while len(_embedding_cache) > _EMBEDDING_CACHE_MAX:
+            _embedding_cache.popitem(last=False)
+        return list(result)
+    return None
 
 
 # ── 关键词匹配与去重辅助 ──────────────────────

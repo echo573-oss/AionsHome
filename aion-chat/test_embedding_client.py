@@ -12,6 +12,7 @@ class EmbeddingClientTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.clients = []
         self.response_delay = 0
+        self.next_status = None
         self.config = dict(api_key="first-key", base_url="https://first.test",
                            model="first-model", use_openai=True)
         real_client = httpx.AsyncClient
@@ -19,6 +20,10 @@ class EmbeddingClientTests(unittest.IsolatedAsyncioTestCase):
         async def respond(request):
             self.requests.append(request)
             await asyncio.sleep(self.response_delay)
+            if self.next_status is not None:
+                status = self.next_status
+                self.next_status = None
+                return httpx.Response(status, text="server error")
             if request.url.host == "generativelanguage.googleapis.com":
                 return httpx.Response(200, json={"embedding": {"values": [0.5]}})
             return httpx.Response(200, json={"data": [{"embedding": [0.5]}]})
@@ -88,6 +93,41 @@ class EmbeddingClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_background_embedding_can_finish_after_chat_recall_deadline(self):
         self.response_delay = 4.2
         self.assertEqual(await memory.get_embedding("background"), [0.5])
+
+    async def test_same_text_hits_ttl_cache_and_returns_isolated_copy(self):
+        first = await memory.get_embedding("same-query")
+        self.assertEqual(first, [0.5])
+        first[0] = 999.0
+
+        second = await memory.get_embedding("same-query")
+        self.assertEqual(second, [0.5])
+        self.assertEqual(len(self.requests), 1)
+
+        self.config["model"] = "another-model"
+        third = await memory.get_embedding("same-query")
+        self.assertEqual(third, [0.5])
+        self.assertEqual(len(self.requests), 2)
+
+        self.config["api_key"] = "another-key"
+        fourth = await memory.get_embedding("same-query")
+        self.assertEqual(fourth, [0.5])
+        self.assertEqual(len(self.requests), 3)
+
+    async def test_failed_embedding_is_never_cached(self):
+        self.next_status = 500
+        self.assertIsNone(await memory.get_embedding("flaky-text"))
+        self.assertEqual(await memory.get_embedding("flaky-text"), [0.5])
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_concurrent_identical_requests_coalesce_and_respect_independent_timeouts(self):
+        self.response_delay = 0.15
+        fast_res, slow_res = await asyncio.gather(
+            memory.get_embedding("shared-text", timeout=0.05),
+            memory.get_embedding("shared-text", timeout=None),
+        )
+        self.assertIsNone(fast_res)
+        self.assertEqual(slow_res, [0.5])
+        self.assertEqual(len(self.requests), 1)
 
 
 if __name__ == "__main__":
