@@ -9,6 +9,8 @@ from pathlib import Path
 
 import aiosqlite, httpx
 
+from http_pool import acquire_http_client
+
 from config import DATA_DIR, DEFAULT_MODEL, MODELS, load_worldbook, load_codex_custom_instructions
 from database import get_db
 from model_json import extract_digest_json_object, extract_json_object
@@ -248,7 +250,7 @@ async def send_to_connor(text: str, images: list[dict] = None) -> Optional[str]:
     if images:
         payload["images"] = images
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with acquire_http_client(httpx, timeout=10) as client:
             resp = await client.post(f"{base}/api/messages", json=payload)
             if resp.status_code != 200:
                 return None
@@ -259,7 +261,7 @@ async def send_to_connor(text: str, images: list[dict] = None) -> Optional[str]:
 
     # 2. 连接 SSE /api/stream，监听 message 事件等待 assistant 回复
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=timeout + 30)) as client:
+        async with acquire_http_client(httpx, timeout=httpx.Timeout(10, read=timeout + 30)) as client:
             async with client.stream("GET", f"{base}/api/stream") as sse_resp:
                 buffer = ""
                 deadline = asyncio.get_event_loop().time() + timeout
@@ -295,7 +297,7 @@ async def send_to_connor(text: str, images: list[dict] = None) -> Optional[str]:
 
     # 3. SSE 连接断开后，回退到单次查询，可能任务已经完成了
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with acquire_http_client(httpx, timeout=10) as client:
             resp = await client.get(f"{base}/api/messages")
             msgs = resp.json().get("messages", [])
             for m in reversed(msgs):
@@ -317,7 +319,7 @@ async def check_connor_online() -> bool:
     cfg = load_chatroom_config()
     base = cfg["connor_url"].rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=3) as client:
+        async with acquire_http_client(httpx, timeout=3) as client:
             resp = await client.get(f"{base}/api/health")
             return resp.status_code == 200
     except Exception:

@@ -47,6 +47,8 @@ from context_blocks import (
 import httpx
 import tempfile
 
+from http_pool import acquire_http_client
+
 from config import get_key, MODELS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, SCREENSHOTS_DIR, SETTINGS, get_sentinel_config, DATA_DIR, resolve_model_key, is_model_deprecated, get_siwc_base_url, normalize_codex_verbosity
 from codex_app_server import (
     CodexAppServerEvent,
@@ -625,7 +627,7 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
         payload["max_tokens"] = max_tokens
     _record_openai_request_log("siliconflow", model, url, payload)
     runtime_state = {}
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with acquire_http_client(httpx, timeout=120) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
             own_stream(resp)
             if resp.status_code != 200:
@@ -761,7 +763,7 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         unsupported=("reasoning_effort",),
     )
     version_recorded = False
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with acquire_http_client(httpx, timeout=120) as client:
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             own_stream(resp)
             if resp.status_code != 200:
@@ -832,7 +834,7 @@ async def call_aipro(messages: list, model: str, meta: dict | None = None, tempe
         payload["max_tokens"] = max_tokens
     _record_openai_request_log("aipro", model, url, payload)
     runtime_state = {}
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with acquire_http_client(httpx, timeout=120) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
             own_stream(resp)
             if resp.status_code != 200:
@@ -940,7 +942,7 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
     reasoning_status_sent = False
     content_started = False
     try:
-        async with httpx.AsyncClient(timeout=request_timeout) as client:
+        async with acquire_http_client(httpx, timeout=request_timeout) as client:
             async with client.stream("POST", url, json=payload, headers=headers) as resp:
                 own_stream(resp)
                 if resp.status_code != 200:
@@ -2970,7 +2972,7 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
     )
     runtime_state = {}
     try:
-        async with httpx.AsyncClient(timeout=request_timeout) as client:
+        async with acquire_http_client(httpx, timeout=request_timeout) as client:
             try:
                 async with client.stream("POST", url, json=payload) as resp:
                     own_stream(resp)

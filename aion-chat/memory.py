@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 
 import aiosqlite, httpx
 
+from http_pool import acquire_http_client
+
 from config import get_key, get_sentinel_config, get_embedding_config, load_worldbook, load_digest_anchor, save_digest_anchor, DEFAULT_MODEL
 from database import get_db
 from model_json import extract_digest_json_object, extract_json_object
@@ -1271,7 +1273,7 @@ async def _call_sentinel_text(scfg: dict, prompt: str, timeout: int = 60) -> str
             "enable_thinking": False,
         }
         await _record_sentinel_request_log(scfg, url=url, model=scfg["model"], payload=payload, use_openai=True, has_image=False)
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with acquire_http_client(httpx, timeout=timeout) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code != 200:
                 print(f"[Sentinel] OpenAI 兼容调用失败 {resp.status_code}: {resp.text[:500]}")
@@ -1291,7 +1293,7 @@ async def _call_sentinel_text(scfg: dict, prompt: str, timeout: int = 60) -> str
         ]
         payload = {"contents": contents, "safetySettings": safety_settings}
         await _record_sentinel_request_log(scfg, url=url, model=model, payload=payload, use_openai=False, has_image=False)
-        async with httpx.AsyncClient(timeout=timeout, proxy=_native_gemini_proxy()) as client:
+        async with acquire_http_client(httpx, timeout=timeout, proxy=_native_gemini_proxy()) as client:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
@@ -1325,7 +1327,7 @@ async def _call_sentinel_vision(scfg: dict, prompt: str, img_b64: str, mime_type
             "enable_thinking": False,
         }
         await _record_sentinel_request_log(scfg, url=url, model=scfg["model"], payload=payload, use_openai=True, has_image=True)
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with acquire_http_client(httpx, timeout=timeout) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code != 200:
                 print(f"[Sentinel] OpenAI 兼容 Vision 调用失败 {resp.status_code}: {resp.text[:500]}")
@@ -1348,7 +1350,7 @@ async def _call_sentinel_vision(scfg: dict, prompt: str, img_b64: str, mime_type
         ]
         payload = {"contents": contents, "safetySettings": safety_settings}
         await _record_sentinel_request_log(scfg, url=url, model=model, payload=payload, use_openai=False, has_image=True)
-        async with httpx.AsyncClient(timeout=timeout, proxy=_native_gemini_proxy()) as client:
+        async with acquire_http_client(httpx, timeout=timeout, proxy=_native_gemini_proxy()) as client:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()

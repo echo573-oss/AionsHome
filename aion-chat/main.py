@@ -349,6 +349,11 @@ async def lifespan(app: FastAPI):
             except Exception:
                 pass
             await close_embedding_client()
+            try:
+                from http_pool import close_all_http_clients
+                await close_all_http_clients()
+            except Exception:
+                pass
 
 
 app = FastAPI(lifespan=lifespan)

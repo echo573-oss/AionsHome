@@ -13,6 +13,8 @@ from pathlib import Path
 import httpx
 import weakref
 
+from http_pool import acquire_http_client
+
 from config import SETTINGS, get_key, TTS_CACHE_DIR, TTS_CACHE_MAX_BYTES
 from expressive_voice_markup import VOICE_SPAN, strip_voice_blocks
 from link_preview import strip_urls_for_message
@@ -82,7 +84,7 @@ async def list_minimax_system_voices(*, force: bool = False) -> list[dict]:
     try:
         # api.minimax.cn 是国内域名，直连即可；不读环境代理，避免系统里
         # 残留的 HTTP(S)_PROXY 指向已关闭的本地代理端口时连不上。
-        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+        async with acquire_http_client(httpx, timeout=30, trust_env=False) as client:
             resp = await client.post(
                 MINIMAX_VOICES_URL,
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -351,7 +353,7 @@ async def _request_tts_audio(text: str, voice: str, *, seq: int | None = None) -
 
     resp = None
     for attempt in range(3):
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with acquire_http_client(httpx, timeout=30) as client:
             resp = await client.post(
                 "https://api.siliconflow.cn/v1/audio/speech",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -411,7 +413,7 @@ async def _request_minimax_tts_audio(text: str, voice_id: str, *, seq: int | Non
     for attempt in range(3):
         try:
             # 与音色清单一致：走国内直连，不吃环境里的代理变量。
-            async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            async with acquire_http_client(httpx, timeout=60, trust_env=False) as client:
                 resp = await client.post(
                     "https://api.minimax.cn/v1/t2a_v2",
                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},

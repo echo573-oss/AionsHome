@@ -7,6 +7,8 @@ from pathlib import Path
 
 import httpx, aiosqlite
 
+from http_pool import acquire_http_client
+
 from config import (
     DATA_DIR, SETTINGS, get_key, get_sentinel_config,
     load_worldbook, save_chat_status,
@@ -190,7 +192,7 @@ async def amap_regeo(lng: float, lat: float, key: str) -> dict | None:
     url = "https://restapi.amap.com/v3/geocode/regeo"
     params = {"key": key, "location": f"{lng},{lat}", "extensions": "base"}
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with acquire_http_client(httpx, timeout=15) as client:
             record_amap_usage("regeo")
             resp = await client.get(url, params=params)
             data = resp.json()
@@ -212,7 +214,7 @@ async def amap_weather(adcode: str, key: str) -> dict:
     """天气查询：实况 + 预报"""
     result = {"live": {}, "forecast": []}
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with acquire_http_client(httpx, timeout=15) as client:
             record_amap_usage("weather")
             live_resp = await client.get(
                 "https://restapi.amap.com/v3/weather/weatherInfo",
@@ -251,7 +253,7 @@ async def amap_city_adcode(city_name: str, key: str) -> dict[str, str] | None:
     url = "https://restapi.amap.com/v3/config/district"
     params = {"key": key, "keywords": normalized, "subdistrict": 0, "extensions": "base"}
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with acquire_http_client(httpx, timeout=15) as client:
             resp = await client.get(url, params=params)
             data = resp.json()
         if data.get("status") == "1" and data.get("districts"):
@@ -376,7 +378,7 @@ async def amap_poi_search(lng: float, lat: float, types: str, key: str, radius: 
         "sortrule": "distance",
     }
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with acquire_http_client(httpx, timeout=15) as client:
             record_amap_usage("poi")
             resp = await client.get(url, params=params)
             data = resp.json()
