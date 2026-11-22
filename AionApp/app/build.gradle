@@ -2,6 +2,12 @@ plugins {
     id 'com.android.application'
 }
 
+// 私有域名只在打包时传入，不写进仓库；手机也可以自行设置。
+def cloudflarePresetHost = providers.gradleProperty('aionCloudflareHost').orElse('').get().trim()
+if (cloudflarePresetHost && !(cloudflarePresetHost ==~ /[A-Za-z0-9.-]+/)) {
+    throw new GradleException('aionCloudflareHost 只接受域名，不包含协议或路径')
+}
+
 android {
     namespace 'com.aion.chat'
     compileSdk 34
@@ -12,6 +18,7 @@ android {
         targetSdk 34
         versionCode 27
         versionName "1.26"
+        buildConfigField 'String', 'AION_CLOUDFLARE_HOST', "\"${cloudflarePresetHost}\""
     }
 
     buildTypes {

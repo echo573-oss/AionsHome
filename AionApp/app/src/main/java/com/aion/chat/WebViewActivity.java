@@ -99,8 +99,7 @@ public class WebViewActivity extends AppCompatActivity
     private final CloudflareReauthState cloudflareReauthState = new CloudflareReauthState();
     private ValueCallback<Uri[]> fileCallback;
     private PermissionRequest pendingPermRequest;
-    private static final String CLOUDFLARE_HOST = ConnectionEndpoint.CLOUDFLARE_HOST;
-    private static final String CLOUDFLARE_ACCESS_HOST = "cloudflareaccess.com";
+    private String configuredCloudflareUrl;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -152,6 +151,9 @@ public class WebViewActivity extends AppCompatActivity
 
         SharedPreferences launchPrefs =
                 getSharedPreferences("aion_prefs", MODE_PRIVATE);
+        configuredCloudflareUrl = ConnectionEndpoint.resolveCloudflarePageUrl(
+                launchPrefs.getString(ConnectionEndpoint.PREF_CLOUDFLARE_URL, null),
+                BuildConfig.AION_CLOUDFLARE_HOST);
         String savedUrl = launchPrefs.getString("saved_url", null);
         android.net.ConnectivityManager connectivity = getSystemService(android.net.ConnectivityManager.class);
         boolean reopenCached = savedUrl != null && connectivity != null && connectivity.getActiveNetwork() == null;
@@ -446,8 +448,12 @@ public class WebViewActivity extends AppCompatActivity
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                String requestUrl = request.getUrl().toString();
                 if (cloudflareReauthState.shouldBypass(
-                        targetUrl, request.getUrl().toString(), request.isForMainFrame())) {
+                        targetUrl, requestUrl, request.isForMainFrame(), configuredCloudflareUrl)
+                        || (ConnectionEndpoint.shouldBypassCloudflareMainDocument(
+                                targetUrl, requestUrl, request.isForMainFrame(), configuredCloudflareUrl)
+                                && !hasCloudflareSession(requestUrl))) {
                     android.util.Log.i("AionWebView",
                             "Bypassing cached Cloudflare document for Access authentication");
                     return super.shouldInterceptRequest(view, request);
@@ -501,6 +507,7 @@ public class WebViewActivity extends AppCompatActivity
                 // 只处理主页面加载失败（非子资源）
                 if (request.isForMainFrame()) {
                     pageLoaded = false;
+                    cloudflareReauthState.reset();
                     android.util.Log.e("AionWebView", "页面加载失败: " + error.getDescription());
                     showErrorPage(view, error.getDescription().toString());
                 }
@@ -617,6 +624,10 @@ public class WebViewActivity extends AppCompatActivity
         if (initialPageLoadStarted || webView == null) return;
         initialPageLoadStarted = true;
         sharedAssetCache.freezeForPageLoad();
+        if (!hasCloudflareSession(targetUrl)) {
+            // 首次由页面进入登录，后台清单检查不要并发重开同一个登录页。
+            cloudflareReauthState.begin(targetUrl, configuredCloudflareUrl);
+        }
         webView.loadUrl(targetUrl);
     }
 
@@ -626,7 +637,8 @@ public class WebViewActivity extends AppCompatActivity
 
     private boolean isAllowedInWebViewHost(String host) {
         return isAionContentHost(host)
-                || isCloudflareAccessHost(host);
+                || (ConnectionEndpoint.isCloudflareUrl(targetUrl, configuredCloudflareUrl)
+                    && ConnectionEndpoint.isCloudflareAccessHost(host));
     }
 
     private boolean handleExternalNavigation(Uri uri) {
@@ -664,13 +676,6 @@ public class WebViewActivity extends AppCompatActivity
         } catch (Exception e) {
             Toast.makeText(this, "无法打开链接", Toast.LENGTH_SHORT).show();
         }
-    }
-
-    private boolean isCloudflareAccessHost(String host) {
-        return host != null
-                && (CLOUDFLARE_ACCESS_HOST.equalsIgnoreCase(host)
-                || host.toLowerCase(java.util.Locale.ROOT)
-                        .endsWith("." + CLOUDFLARE_ACCESS_HOST));
     }
 
     private boolean isAionAccessibilityEnabled() {
@@ -1021,7 +1026,9 @@ public class WebViewActivity extends AppCompatActivity
 
     private static String offlineArchiveKey(Uri uri) {
         String origin = offlineOrigin(uri);
-        for (String route : new String[]{LauncherActivity.URL_HOME, LauncherActivity.URL_CLOUDFLARE, LauncherActivity.URL_OUTDOOR}) {
+        // 保留原有内建地址的归档别名；用户新填的域名不共享旧地址的聊天副本。
+        for (String route : new String[]{LauncherActivity.URL_HOME,
+                ConnectionEndpoint.CLOUDFLARE_PAGE_URL, LauncherActivity.URL_OUTDOOR}) {
             if (origin.equals(offlineOrigin(Uri.parse(route)))) return "builtin-home";
         }
         return origin;
@@ -1161,17 +1168,25 @@ public class WebViewActivity extends AppCompatActivity
         }
     }
 
+    private boolean hasCloudflareSession(String pageUrl) {
+        String cookieUrl = ConnectionEndpoint.cloudflareCookieUrl(pageUrl, configuredCloudflareUrl);
+        if (cookieUrl == null) return false;
+        try {
+            return ConnectionEndpoint.hasCloudflareAccessCookie(
+                    CookieManager.getInstance().getCookie(cookieUrl));
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     private void notifyCloudflareAuthReady(String pageUrl) {
         try {
-            Uri uri = Uri.parse(pageUrl);
-            if (!ConnectionEndpoint.isCloudflareHost(uri.getHost())) return;
-            String cookie = CookieManager.getInstance()
-                    .getCookie(ConnectionEndpoint.CLOUDFLARE_COOKIE_URL);
-            if (!ConnectionEndpoint.hasCloudflareAccessCookie(cookie)) return;
-            cloudflareReauthState.authenticationCompleted();
+            if (!ConnectionEndpoint.isCloudflareUrl(targetUrl, configuredCloudflareUrl)
+                    || !hasCloudflareSession(pageUrl)) return;
+            cloudflareReauthState.reset();
             Intent intent = new Intent(this, AionPushService.class);
             intent.putExtra("action", AionPushService.ACTION_REFRESH_CLOUDFLARE_AUTH);
-            intent.putExtra("url", pageUrl);
+            intent.putExtra("url", targetUrl);
             startService(intent);
             // Retry at most once if the cold-start check raced the Access cookie.
             if (!cloudflareAuthManifestRetried) {
@@ -1193,21 +1208,22 @@ public class WebViewActivity extends AppCompatActivity
         if (!force && now - last < CLIENT_ASSET_CHECK_INTERVAL_MS) return;
         prefs.edit().putLong(CLIENT_ASSET_LAST_CHECK, now).apply();
         clientAssetRefreshInFlight = true;
-        sharedAssetCache.refreshManifest(targetUrl, result -> mainHandler.post(() -> {
-            clientAssetRefreshInFlight = false;
-            if (result == SharedAssetCache.RefreshResult.AUTH_REQUIRED) {
-                beginCloudflareReauthentication();
-                return;
-            }
-            if (result == SharedAssetCache.RefreshResult.REFRESHED) {
-                pendingClientUpdateReady = true;
-                notifyClientUpdateReady();
-            }
-        }));
+        sharedAssetCache.refreshManifest(targetUrl, configuredCloudflareUrl,
+                result -> mainHandler.post(() -> {
+                    clientAssetRefreshInFlight = false;
+                    if (result == SharedAssetCache.RefreshResult.AUTH_REQUIRED) {
+                        beginCloudflareReauthentication();
+                        return;
+                    }
+                    if (result == SharedAssetCache.RefreshResult.REFRESHED) {
+                        pendingClientUpdateReady = true;
+                        notifyClientUpdateReady();
+                    }
+                }));
     }
 
     private void beginCloudflareReauthentication() {
-        if (webView == null || !cloudflareReauthState.begin(targetUrl)) return;
+        if (webView == null || !cloudflareReauthState.begin(targetUrl, configuredCloudflareUrl)) return;
         android.util.Log.i("AionWebView", "Opening Cloudflare Access authentication");
         pageLoaded = false;
         webView.loadUrl(targetUrl);

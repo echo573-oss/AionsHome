@@ -4,10 +4,14 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.InputType;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 
 import com.aion.chat.homecoming.HomecomingActivity;
@@ -28,7 +32,6 @@ public class LauncherActivity extends AppCompatActivity {
 
     // ★ 在这里修改你的连接地址
     static final String URL_HOME       = "http://192.168.3.39:8080/chat";
-    static final String URL_CLOUDFLARE = ConnectionEndpoint.CLOUDFLARE_PAGE_URL;
     static final String URL_OUTDOOR    = "http://100.66.80.37:8080/chat";
 
     @Override
@@ -80,7 +83,7 @@ public class LauncherActivity extends AppCompatActivity {
         CheckBox cbRemember   = findViewById(R.id.cbRemember);
 
         tvHome.setText(URL_HOME);
-        tvCloudflare.setText(URL_CLOUDFLARE);
+        renderCloudflareAddress(tvCloudflare, cloudflareAddress(prefs));
         tvOutdoor.setText(URL_OUTDOOR);
         boolean pendingReturn = false;
         try {
@@ -102,10 +105,18 @@ public class LauncherActivity extends AppCompatActivity {
         });
 
         btnCloudflare.setOnClickListener(v -> {
-            saveIfNeeded(prefs, cbRemember.isChecked(), URL_CLOUDFLARE);
-            refreshHomecomingBackup(URL_CLOUDFLARE, true);
-            launchWebView(URL_CLOUDFLARE);
+            String url = cloudflareAddress(prefs);
+            if (url == null) {
+                showCloudflareAddressEditor(prefs, tvCloudflare);
+                return;
+            }
+            // 用户选过的预填地址也要保留，下次更新 APK 不依赖打包参数。
+            prefs.edit().putString(ConnectionEndpoint.PREF_CLOUDFLARE_URL, url).apply();
+            saveIfNeeded(prefs, cbRemember.isChecked(), url);
+            refreshHomecomingBackup(url, true);
+            launchWebView(url);
         });
+        tvCloudflare.setOnClickListener(v -> showCloudflareAddressEditor(prefs, tvCloudflare));
 
         btnOutdoor.setOnClickListener(v -> {
             saveIfNeeded(prefs, cbRemember.isChecked(), URL_OUTDOOR);
@@ -119,6 +130,48 @@ public class LauncherActivity extends AppCompatActivity {
             intent.putExtra(HomecomingActivity.EXTRA_OPEN_RETURN, hasPendingReturn);
             startActivity(intent);
         });
+    }
+
+    private String cloudflareAddress(SharedPreferences prefs) {
+        return ConnectionEndpoint.resolveCloudflarePageUrl(
+                prefs.getString(ConnectionEndpoint.PREF_CLOUDFLARE_URL, null),
+                BuildConfig.AION_CLOUDFLARE_HOST);
+    }
+
+    private void renderCloudflareAddress(TextView label, String url) {
+        label.setText(url == null ? "点击设置 Cloudflare 地址" : url + "\n点击修改地址");
+    }
+
+    private void showCloudflareAddressEditor(SharedPreferences prefs, TextView label) {
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        input.setHint("例如 chat.example.com");
+        input.setText(cloudflareAddress(prefs));
+        input.selectAll();
+        FrameLayout wrapper = new FrameLayout(this);
+        int margin = Math.round(24 * getResources().getDisplayMetrics().density);
+        wrapper.setPadding(margin, 0, margin, 0);
+        wrapper.addView(input);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Cloudflare 地址")
+                .setMessage("填已启用 Access 登录保护的小家 HTTPS 域名。")
+                .setView(wrapper)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String url = ConnectionEndpoint.parseCloudflarePageUrl(input.getText().toString());
+                    if (url == null) {
+                        input.setError("请输入域名，或不带参数的 HTTPS 小家地址");
+                        return;
+                    }
+                    prefs.edit().putString(ConnectionEndpoint.PREF_CLOUDFLARE_URL, url).apply();
+                    renderCloudflareAddress(label, url);
+                    dialog.dismiss();
+                }));
+        dialog.show();
     }
 
     private void prepareHomecomingBackup() {

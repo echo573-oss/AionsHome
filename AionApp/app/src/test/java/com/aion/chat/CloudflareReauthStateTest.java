@@ -9,22 +9,19 @@ public class CloudflareReauthStateTest {
     @Test
     public void bypassesExactlyOneProtectedMainDocumentPerAuthenticationAttempt() {
         CloudflareReauthState state = new CloudflareReauthState();
+        String configured = "https://family.example.net/chat";
 
-        assertFalse(state.begin("http://100.64.0.1:8080/chat"));
-        assertTrue(state.begin(ConnectionEndpoint.CLOUDFLARE_PAGE_URL));
-        assertFalse(state.begin(ConnectionEndpoint.CLOUDFLARE_PAGE_URL));
+        assertFalse(state.begin("http://100.64.0.1:8080/chat", configured));
+        assertFalse(state.begin("https://other.example.net/chat", configured));
+        assertTrue(state.begin(configured, configured));
+        assertFalse(state.begin(configured, configured));
 
         assertFalse(state.shouldBypass(
-                ConnectionEndpoint.CLOUDFLARE_PAGE_URL,
-                "https://chat.example.com/static/chatroom.css", false));
-        assertTrue(state.shouldBypass(
-                ConnectionEndpoint.CLOUDFLARE_PAGE_URL,
-                ConnectionEndpoint.CLOUDFLARE_PAGE_URL, true));
-        assertFalse(state.shouldBypass(
-                ConnectionEndpoint.CLOUDFLARE_PAGE_URL,
-                ConnectionEndpoint.CLOUDFLARE_PAGE_URL, true));
+                configured, "https://family.example.net/static/chatroom.css", false, configured));
+        assertTrue(state.shouldBypass(configured, configured, true, configured));
+        assertFalse(state.shouldBypass(configured, configured, true, configured));
 
-        state.authenticationCompleted();
-        assertTrue(state.begin(ConnectionEndpoint.CLOUDFLARE_PAGE_URL));
+        state.reset();
+        assertTrue(state.begin(configured, configured));
     }
 }

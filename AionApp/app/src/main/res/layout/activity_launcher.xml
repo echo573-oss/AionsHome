@@ -61,9 +61,12 @@
         android:id="@+id/tvCloudflareUrl"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:focusable="true"
+        android:gravity="center"
+        android:paddingVertical="4dp"
         android:textSize="12sp"
-        android:textColor="#666666"
-        android:layout_marginBottom="24dp" />
+        android:textColor="#bec4da"
+        android:layout_marginBottom="16dp" />
 
     <!-- 户外 Tailscale -->
     <Button

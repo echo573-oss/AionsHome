@@ -7,8 +7,8 @@ final class CloudflareReauthState {
     private final AtomicBoolean inProgress = new AtomicBoolean(false);
     private final AtomicBoolean bypassMainDocumentOnce = new AtomicBoolean(false);
 
-    boolean begin(String targetUrl) {
-        if (!ConnectionEndpoint.isCloudflareUrl(targetUrl)
+    boolean begin(String targetUrl, String configuredPageUrl) {
+        if (!ConnectionEndpoint.isCloudflareUrl(targetUrl, configuredPageUrl)
                 || !inProgress.compareAndSet(false, true)) {
             return false;
         }
@@ -16,14 +16,15 @@ final class CloudflareReauthState {
         return true;
     }
 
-    boolean shouldBypass(String targetUrl, String requestUrl, boolean mainFrame) {
+    boolean shouldBypass(String targetUrl, String requestUrl, boolean mainFrame,
+                         String configuredPageUrl) {
         return bypassMainDocumentOnce.get()
                 && ConnectionEndpoint.shouldBypassCloudflareMainDocument(
-                        targetUrl, requestUrl, mainFrame)
+                        targetUrl, requestUrl, mainFrame, configuredPageUrl)
                 && bypassMainDocumentOnce.compareAndSet(true, false);
     }
 
-    void authenticationCompleted() {
+    void reset() {
         bypassMainDocumentOnce.set(false);
         inProgress.set(false);
     }

@@ -2779,18 +2779,22 @@ public class AionPushService extends Service {
     }
 
     private boolean isCloudflareServer() {
-        if (serverUrl == null) return false;
-        try {
-            return ConnectionEndpoint.isCloudflareHost(new java.net.URI(serverUrl).getHost());
-        } catch (Exception ignored) {
-            return false;
-        }
+        return cloudflareCookieUrl() != null;
+    }
+
+    private String cloudflareCookieUrl() {
+        String configuredUrl = ConnectionEndpoint.resolveCloudflarePageUrl(
+                getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .getString(ConnectionEndpoint.PREF_CLOUDFLARE_URL, null),
+                BuildConfig.AION_CLOUDFLARE_HOST);
+        return ConnectionEndpoint.cloudflareCookieUrl(serverUrl, configuredUrl);
     }
 
     private String getCloudflareCookie() {
         try {
-            String cookie = CookieManager.getInstance()
-                    .getCookie(ConnectionEndpoint.CLOUDFLARE_COOKIE_URL);
+            String cookieUrl = cloudflareCookieUrl();
+            if (cookieUrl == null) return null;
+            String cookie = CookieManager.getInstance().getCookie(cookieUrl);
             if (ConnectionEndpoint.hasCloudflareAccessCookie(cookie)) return cookie;
         } catch (Exception e) {
             Log.w(TAG, "Unable to read Cloudflare Access session: "

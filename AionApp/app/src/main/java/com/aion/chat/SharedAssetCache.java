@@ -91,7 +91,7 @@ final class SharedAssetCache {
         frozenForPageLoad = true;
     }
 
-    void refreshManifest(String pageUrl, Completion completion) {
+    void refreshManifest(String pageUrl, String configuredCloudflareUrl, Completion completion) {
         String manifestUrl = buildManifestUrl(pageUrl);
         if (manifestUrl == null) {
             completion.onComplete(RefreshResult.NOT_REFRESHED);
@@ -118,7 +118,8 @@ final class SharedAssetCache {
             public void onResponse(Call call, Response response) {
                 try (Response closeable = response) {
                     RefreshResult responseResult = classifyManifestResponse(
-                            pageUrl, response.code(), response.header("Location"));
+                            pageUrl, response.code(), response.header("Location"),
+                            configuredCloudflareUrl);
                     if (responseResult == RefreshResult.AUTH_REQUIRED) {
                         android.util.Log.i(TAG, "Cloudflare Access authentication required");
                         completion.onComplete(responseResult);
@@ -429,9 +430,9 @@ final class SharedAssetCache {
     }
 
     static RefreshResult classifyManifestResponse(
-            String pageUrl, int statusCode, String location) {
+            String pageUrl, int statusCode, String location, String configuredCloudflareUrl) {
         if (statusCode >= 300 && statusCode < 400
-                && ConnectionEndpoint.isCloudflareUrl(pageUrl)
+                && ConnectionEndpoint.isCloudflareUrl(pageUrl, configuredCloudflareUrl)
                 && ConnectionEndpoint.isCloudflareAccessUrl(location)) {
             return RefreshResult.AUTH_REQUIRED;
         }

@@ -27,19 +27,20 @@ public class CachePolicyTest {
     @Test
     public void manifestRedirectRequiresCloudflareAccessOnProtectedRoute() {
         String login = "https://super-paper-137a.cloudflareaccess.com/cdn-cgi/access/login";
+        String configured = "https://family.example.net/chat";
         assertEquals(SharedAssetCache.RefreshResult.AUTH_REQUIRED,
-                SharedAssetCache.classifyManifestResponse(
-                        ConnectionEndpoint.CLOUDFLARE_PAGE_URL, 302, login));
+                SharedAssetCache.classifyManifestResponse(configured, 302, login, configured));
         assertEquals(SharedAssetCache.RefreshResult.NOT_REFRESHED,
                 SharedAssetCache.classifyManifestResponse(
-                        "http://100.64.0.1:8080/chat", 302, login));
+                        "http://100.64.0.1:8080/chat", 302, login, configured));
         assertEquals(SharedAssetCache.RefreshResult.NOT_REFRESHED,
                 SharedAssetCache.classifyManifestResponse(
-                        ConnectionEndpoint.CLOUDFLARE_PAGE_URL, 200, login));
+                        "https://other.example.net/chat", 302, login, configured));
+        assertEquals(SharedAssetCache.RefreshResult.NOT_REFRESHED,
+                SharedAssetCache.classifyManifestResponse(configured, 200, login, configured));
         assertEquals(SharedAssetCache.RefreshResult.NOT_REFRESHED,
                 SharedAssetCache.classifyManifestResponse(
-                        ConnectionEndpoint.CLOUDFLARE_PAGE_URL, 302,
-                        "https://cloudflareaccess.com.evil.example/login"));
+                        configured, 302, "https://cloudflareaccess.com.evil.example/login", configured));
     }
 
     @Test

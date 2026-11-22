@@ -2,6 +2,7 @@ package com.aion.chat;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Locale;
 
 /** Keeps public and private connection routes isolated. */
 final class ConnectionEndpoint {
@@ -9,7 +10,7 @@ final class ConnectionEndpoint {
     static final String CLOUDFLARE_ACCESS_HOST = "cloudflareaccess.com";
     static final String LEGACY_CLOUDFLARE_WS_HOST = "legacy-ws.example.com";
     static final String CLOUDFLARE_PAGE_URL = "https://" + CLOUDFLARE_HOST + "/chat";
-    static final String CLOUDFLARE_COOKIE_URL = "https://" + CLOUDFLARE_HOST + "/";
+    static final String PREF_CLOUDFLARE_URL = "cloudflare_page_url";
 
     private ConnectionEndpoint() {}
 
@@ -51,38 +52,85 @@ final class ConnectionEndpoint {
         }
     }
 
-    static boolean isCloudflareHost(String host) {
-        return host != null && CLOUDFLARE_HOST.equalsIgnoreCase(host);
+    static String parseCloudflarePageUrl(String value) {
+        if (value == null || value.trim().isEmpty()) return null;
+        String input = value.trim();
+        try {
+            URI uri = new URI(input.contains("://") ? input : "https://" + input);
+            String host = uri.getHost();
+            if (!"https".equalsIgnoreCase(uri.getScheme())
+                    || !isDefaultHttpsPort(uri) || uri.getRawUserInfo() != null
+                    || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || !("/".equals(canonicalPath(uri.getRawPath()))
+                            || "/chat".equals(canonicalPath(uri.getRawPath())))
+                    || host == null || isCloudflareAccessHost(host)
+                    || !host.matches("(?i)(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")) {
+                return null;
+            }
+            return "https://" + host.toLowerCase(Locale.ROOT) + "/chat";
+        } catch (URISyntaxException ignored) {
+            return null;
+        }
+    }
+
+    static String resolveCloudflarePageUrl(String savedUrl, String presetHost) {
+        String saved = parseCloudflarePageUrl(savedUrl);
+        return saved != null ? saved : parseCloudflarePageUrl(presetHost);
+    }
+
+    private static boolean isDefaultHttpsPort(URI uri) {
+        return uri.getPort() == -1 || uri.getPort() == 443;
     }
 
     static boolean isCloudflareAccessHost(String host) {
         if (host == null) return false;
-        String normalized = host.toLowerCase(java.util.Locale.ROOT);
+        String normalized = host.toLowerCase(Locale.ROOT);
         return CLOUDFLARE_ACCESS_HOST.equals(normalized)
                 || normalized.endsWith("." + CLOUDFLARE_ACCESS_HOST);
     }
 
-    static boolean isCloudflareUrl(String rawUrl) {
-        if (rawUrl == null) return false;
+    static boolean isCloudflareUrl(String rawUrl, String configuredPageUrl) {
+        return cloudflareCookieUrl(rawUrl, configuredPageUrl) != null;
+    }
+
+    // 只从明确设置的 HTTPS 源站读取 Access cookie，局域网、Tailscale 和相似域名不共用。
+    static String cloudflareCookieUrl(String rawUrl, String configuredPageUrl) {
+        if (rawUrl == null || configuredPageUrl == null) return null;
         try {
-            return isCloudflareHost(new URI(rawUrl).getHost());
+            URI request = new URI(rawUrl);
+            URI configured = new URI(configuredPageUrl);
+            String scheme = request.getScheme();
+            String host = configured.getHost();
+            if (host != null && host.equalsIgnoreCase(request.getHost())
+                    && "https".equalsIgnoreCase(configured.getScheme())
+                    && configured.getRawUserInfo() == null && isDefaultHttpsPort(configured)
+                    && ("https".equalsIgnoreCase(scheme) || "wss".equalsIgnoreCase(scheme))
+                    && request.getRawUserInfo() == null && isDefaultHttpsPort(request)) {
+                return "https://" + host + "/";
+            }
         } catch (URISyntaxException ignored) {
-            return false;
+            // 格式不合法的 URL 不参与 Access 登录流程。
         }
+        return null;
     }
 
     static boolean isCloudflareAccessUrl(String rawUrl) {
         if (rawUrl == null) return false;
         try {
-            return isCloudflareAccessHost(new URI(rawUrl).getHost());
+            URI uri = new URI(rawUrl);
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && isDefaultHttpsPort(uri)
+                    && uri.getRawUserInfo() == null
+                    && isCloudflareAccessHost(uri.getHost());
         } catch (URISyntaxException ignored) {
             return false;
         }
     }
 
     static boolean shouldBypassCloudflareMainDocument(
-            String targetUrl, String requestUrl, boolean mainFrame) {
-        if (!mainFrame || !isCloudflareUrl(targetUrl) || !isCloudflareUrl(requestUrl)) {
+            String targetUrl, String requestUrl, boolean mainFrame, String configuredPageUrl) {
+        if (!mainFrame || !isCloudflareUrl(targetUrl, configuredPageUrl)
+                || !isCloudflareUrl(requestUrl, configuredPageUrl)) {
             return false;
         }
         try {
@@ -107,15 +155,15 @@ final class ConnectionEndpoint {
         for (String part : cookieHeader.split(";")) {
             int equals = part.indexOf('=');
             String name = equals >= 0 ? part.substring(0, equals).trim() : part.trim();
-            if ("CF_Authorization".equals(name)) return true;
+            if ("CF_Authorization".equals(name) && equals >= 0
+                    && !part.substring(equals + 1).trim().isEmpty()) return true;
         }
         return false;
     }
 
     static boolean isAllowedContentHost(String host, String currentPageUrl) {
         if (host == null) return false;
-        if (isCloudflareHost(host)
-                || "localhost".equalsIgnoreCase(host)
+        if ("localhost".equalsIgnoreCase(host)
                 || "127.0.0.1".equals(host)) {
             return true;
         }
