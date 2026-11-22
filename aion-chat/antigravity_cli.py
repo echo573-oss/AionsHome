@@ -3,6 +3,8 @@
 import asyncio
 from collections import deque
 import contextlib
+from contextvars import ContextVar
+import heapq
 import io
 import json
 import logging
@@ -29,7 +31,106 @@ PROFILE_SOURCE = Path(__file__).parent / 'prompts' / 'antigravity_companion.md'
 VISION_PROFILE_SOURCE = PROFILE_SOURCE.with_name('antigravity_companion_vision.md')
 CLI_SETTINGS = Path.home() / '.gemini' / 'antigravity-cli' / 'settings.json'
 CHAT_DENIALS = ('write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'execute_url(*)')
-_requests = asyncio.Semaphore(1)
+PRIORITY_INTERACTIVE = 0
+PRIORITY_BACKGROUND = 10
+_AGY_PRIORITY: ContextVar[int] = ContextVar('agy_request_priority', default=PRIORITY_INTERACTIVE)
+
+
+def current_agy_priority() -> int:
+    """Return the current AGY serial queue priority (lower value runs first)."""
+    return _AGY_PRIORITY.get()
+
+
+@contextlib.contextmanager
+def agy_priority_context(priority: int):
+    """Temporarily set AGY serial queue priority within the current async context."""
+    token = _AGY_PRIORITY.set(int(priority))
+    try:
+        yield
+    finally:
+        _AGY_PRIORITY.reset(token)
+
+
+class _PrioritySerialGate:
+    """Strict concurrency=1 gate with priority ordering for queued waiters.
+
+    Keeps agy.exe strictly serial (avoiding trajectory SQLite opener conflicts)
+    while allowing interactive chats to jump ahead of queued background jobs.
+    Waiters of the same priority execute in FIFO order.
+    """
+
+    def __init__(self) -> None:
+        self._locked = False
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+        self._seq = 0
+
+    def _reset_if_loop_closed(self) -> None:
+        if self._owner_loop is not None and self._owner_loop.is_closed():
+            self._locked = False
+            self._waiters.clear()
+            self._owner_loop = None
+
+    @property
+    def locked(self) -> bool:
+        self._reset_if_loop_closed()
+        return self._locked
+
+    @property
+    def pending_count(self) -> int:
+        self._reset_if_loop_closed()
+        return sum(1 for _, _, fut in self._waiters if not fut.done())
+
+    async def acquire(self, priority: int | None = None) -> None:
+        prio = current_agy_priority() if priority is None else int(priority)
+        loop = asyncio.get_running_loop()
+        self._reset_if_loop_closed()
+        if not self._locked:
+            self._locked = True
+            self._owner_loop = loop
+            return
+        fut: asyncio.Future[None] = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (prio, self._seq, fut))
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                # Ownership was handed directly to this waiter before cancellation arrived.
+                self.release()
+            elif not fut.done():
+                fut.cancel()
+            raise
+
+    def release(self) -> None:
+        if not self._locked:
+            return
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self._locked = False
+        self._owner_loop = None
+
+    @contextlib.asynccontextmanager
+    async def hold(self, priority: int | None = None):
+        await self.acquire(priority)
+        try:
+            yield self
+        finally:
+            self.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+_requests = _PrioritySerialGate()
 _catalog_lock = asyncio.Lock()
 _catalog = []
 _catalog_time = 0.0
@@ -727,10 +828,11 @@ class _AgySessionWorker:
         resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
         on_turn_resolved: Callable[[str, list[str], bool, dict], Awaitable[None] | None] | None = None,
         idle_ttl_seconds: float = _DEFAULT_SESSION_IDLE_TTL_SECONDS,
+        priority: int | None = None,
     ) -> AsyncIterator[dict]:
         from generation_control import own_stream
 
-        async with self._get_lock(), _requests:
+        async with self._get_lock(), _requests.hold(priority):
             for attempt in range(2):
                 now = time.monotonic()
                 was_expired = bool(self.session_meta and (now - self.last_used_at > idle_ttl_seconds))
@@ -892,6 +994,7 @@ class _AgySessionPool:
         resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
         on_turn_resolved: Callable[[str, list[str], bool, dict], Awaitable[None] | None] | None = None,
         idle_ttl_seconds: float = _DEFAULT_SESSION_IDLE_TTL_SECONDS,
+        priority: int | None = None,
     ) -> AsyncIterator[dict]:
         command = tuple(build_chat_command(binary, model, timeout, agent=AGENT_NAME, effort=effort))
         cwd = str(workspace)
@@ -921,6 +1024,7 @@ class _AgySessionPool:
             resolve_turn=resolve_turn,
             on_turn_resolved=on_turn_resolved,
             idle_ttl_seconds=idle_ttl_seconds,
+            priority=priority,
         ):
             yield event
 
@@ -954,6 +1058,7 @@ async def stream_chat(
     resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
     on_turn_resolved: Callable[[str, list[str], bool, dict], Awaitable[None] | None] | None = None,
     idle_ttl_seconds: float = _DEFAULT_SESSION_IDLE_TTL_SECONDS,
+    priority: int | None = None,
 ):
     """Stage attachments in the sole read-allowed directory for this turn."""
     from config import antigravity_model_supports_audio
@@ -976,11 +1081,12 @@ async def stream_chat(
                 resolve_turn=resolve_turn,
                 on_turn_resolved=on_turn_resolved,
                 idle_ttl_seconds=idle_ttl_seconds,
+                priority=priority,
             ):
                 yield event
             return
         async for event in _stream_with_start_retry(
-            lambda: _stream_chat(binary, prompt, model, workspace, timeout, effort=effort)):
+            lambda: _stream_chat(binary, prompt, model, workspace, timeout, effort=effort, priority=priority)):
             yield event
         return
     images_directory.mkdir(parents=True, exist_ok=True)
@@ -1011,15 +1117,15 @@ async def stream_chat(
             prompt = '[System Instruction]\n' + attachment_header + '\n\n' + prompt
         async for event in _stream_with_start_retry(
             lambda: _stream_chat(binary, prompt, model, workspace, timeout,
-                                 agent=VISION_AGENT_NAME, attachment_paths=tuple(staged), effort=effort)):
+                                 agent=VISION_AGENT_NAME, attachment_paths=tuple(staged), effort=effort, priority=priority)):
             yield event
 
 
-async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT_NAME, attachment_paths=(), effort=None):
+async def _stream_chat(binary, prompt, model, workspace, timeout, *, agent=AGENT_NAME, attachment_paths=(), effort=None, priority: int | None = None):
     """Yield visible deltas and usage; never recover replies from private databases."""
     from generation_control import own_process, terminate_process_tree
 
-    async with _requests:
+    async with _requests.hold(priority):
         image_manifest = Path(workspace) / '.agents/image-input.json'
         process = None
         stderr_task = None

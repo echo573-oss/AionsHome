@@ -3221,11 +3221,13 @@ class IdleAutonomyManager:
                 monitor_token = _AUTONOMY_WAKE_MONITOR_CONTEXT.set(monitor_context)
                 wake_token = _AUTONOMY_WAKE_INTERNAL.set(True)
                 try:
-                    return await _run_actor_once(
-                        actor,
-                        manual=manual,
-                        idle_minutes=idle_minutes,
-                    )
+                    from antigravity_cli import PRIORITY_BACKGROUND, agy_priority_context
+                    with agy_priority_context(PRIORITY_BACKGROUND):
+                        return await _run_actor_once(
+                            actor,
+                            manual=manual,
+                            idle_minutes=idle_minutes,
+                        )
                 finally:
                     _AUTONOMY_WAKE_INTERNAL.reset(wake_token)
                     _AUTONOMY_WAKE_MONITOR_CONTEXT.reset(monitor_token)

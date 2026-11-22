@@ -1326,7 +1326,9 @@ async def hearttree_visit(actor: str, *, max_rounds: int = MAX_AI_ROUNDS) -> dic
     岚 / Lumi 走这条路：提示它们自己写摘要、自己决定带不带走，
     剩下的默认留在树里。知看不到这些内容。
     """
-    with private_model_call():
+    from antigravity_cli import PRIORITY_BACKGROUND, agy_priority_context
+
+    with private_model_call(), agy_priority_context(PRIORITY_BACKGROUND):
         return await _hearttree_visit(actor, max_rounds=max_rounds)
 
 

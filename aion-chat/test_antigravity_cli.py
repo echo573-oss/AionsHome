@@ -1257,5 +1257,146 @@ class AntigravityPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observed[1][1]['cache_miss_reason'], 'ttl_expired')
 
 
+class AntigravityPriorityQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_priority_serial_gate_preempts_queued_background_and_preserves_fifo(self):
+        gate = agy._PrioritySerialGate()
+        order = []
+        active = 0
+        max_active = 0
+        holder_entered = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def worker(name: str, priority: int, *, wait_gate: bool = False):
+            nonlocal active, max_active
+            async with gate.hold(priority):
+                active += 1
+                max_active = max(max_active, active)
+                order.append(name)
+                if wait_gate:
+                    holder_entered.set()
+                    await release_holder.wait()
+                else:
+                    await asyncio.sleep(0)
+                active -= 1
+
+        holder = asyncio.create_task(worker('holder-bg', agy.PRIORITY_BACKGROUND, wait_gate=True))
+        await holder_entered.wait()
+
+        bg1 = asyncio.create_task(worker('bg-1', agy.PRIORITY_BACKGROUND))
+        await asyncio.sleep(0)
+        bg2 = asyncio.create_task(worker('bg-2', agy.PRIORITY_BACKGROUND))
+        await asyncio.sleep(0)
+        fg1 = asyncio.create_task(worker('fg-1', agy.PRIORITY_INTERACTIVE))
+        await asyncio.sleep(0)
+        fg2 = asyncio.create_task(worker('fg-2', agy.PRIORITY_INTERACTIVE))
+        await asyncio.sleep(0)
+
+        self.assertTrue(gate.locked)
+        self.assertEqual(gate.pending_count, 4)
+
+        release_holder.set()
+        await asyncio.gather(holder, bg1, bg2, fg1, fg2)
+
+        self.assertEqual(max_active, 1)
+        self.assertFalse(gate.locked)
+        self.assertEqual(gate.pending_count, 0)
+        self.assertEqual(order, ['holder-bg', 'fg-1', 'fg-2', 'bg-1', 'bg-2'])
+
+    async def test_priority_serial_gate_handles_cancellation_and_handoff_race(self):
+        gate = agy._PrioritySerialGate()
+        holder_entered = asyncio.Event()
+        release_holder = asyncio.Event()
+        order = []
+        handoff_target = None
+
+        async def holder_fn():
+            async with gate.hold(agy.PRIORITY_BACKGROUND):
+                order.append('holder')
+                holder_entered.set()
+                await release_holder.wait()
+            # Cancel immediately after gate.release() inside __aexit__, before
+            # the event loop resumes handoff_target from `await fut`.
+            handoff_target.cancel()
+
+        async def waiter_fn(name: str, priority: int):
+            async with gate.hold(priority):
+                order.append(name)
+                await asyncio.sleep(0)
+
+        holder = asyncio.create_task(holder_fn())
+        await holder_entered.wait()
+
+        # 1. Cancel a waiter while still pending in the heap.
+        cancelled_pending = asyncio.create_task(waiter_fn('cancelled-pending', agy.PRIORITY_INTERACTIVE))
+        await asyncio.sleep(0)
+        handoff_target = asyncio.create_task(waiter_fn('handoff-cancelled', agy.PRIORITY_INTERACTIVE))
+        await asyncio.sleep(0)
+        survivor = asyncio.create_task(waiter_fn('survivor-bg', agy.PRIORITY_BACKGROUND))
+        await asyncio.sleep(0)
+
+        cancelled_pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await cancelled_pending
+
+        release_holder.set()
+        await holder
+        with self.assertRaises(asyncio.CancelledError):
+            await handoff_target
+
+        await survivor
+        self.assertEqual(order, ['holder', 'survivor-bg'])
+        self.assertFalse(gate.locked)
+        self.assertEqual(gate.pending_count, 0)
+
+    async def test_call_antigravity_cli_and_simple_ai_call_propagate_priority(self):
+        import ai_providers
+
+        seen = []
+
+        async def stream(binary, prompt, model, **kwargs):
+            seen.append(kwargs.get('priority'))
+            yield {'kind': 'text', 'text': 'ok'}
+
+        with patch.dict(ai_providers.MODELS, {
+            'agy-test': {'provider': 'antigravity_cli', 'model': 'gemini-4-argon'},
+        }), patch.object(
+            ai_providers, '_find_antigravity_binary', return_value='agy.exe'
+        ), patch.object(
+            ai_providers, 'get_cli_version', AsyncMock(return_value='1.5.9')
+        ), patch.object(
+            agy, 'discover_models', AsyncMock(return_value=[])
+        ), patch.object(
+            agy, 'stream_chat', stream
+        ):
+            # 1. Interactive default
+            _ = [
+                c async for c in ai_providers.call_antigravity_cli(
+                    [{'role': 'user', 'content': '你好'}], 'gemini-4-argon',
+                )
+            ]
+            # 2. Background context (e.g. idle autonomy / hearttree_visit)
+            with agy.agy_priority_context(agy.PRIORITY_BACKGROUND):
+                _ = [
+                    c async for c in ai_providers.call_antigravity_cli(
+                        [{'role': 'user', 'content': '后台'}], 'gemini-4-argon',
+                    )
+                ]
+            # 3. Background digest via simple_ai_call
+            await ai_providers.simple_ai_call(
+                [{'role': 'user', 'content': '总结'}], 'agy-test', trace_label='memory_digest_summary',
+            )
+            # 4. Interactive English corner via simple_ai_call stays foreground
+            await ai_providers.simple_ai_call(
+                [{'role': 'user', 'content': '练习'}], 'agy-test', trace_label='english_corner_generation',
+            )
+
+        self.assertEqual(seen, [
+            agy.PRIORITY_INTERACTIVE,
+            agy.PRIORITY_BACKGROUND,
+            agy.PRIORITY_BACKGROUND,
+            agy.PRIORITY_INTERACTIVE,
+        ])
+
+
 if __name__ == '__main__':
     unittest.main()

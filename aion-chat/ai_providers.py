@@ -1624,11 +1624,17 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
         unsupported=("temperature", "top_p", "max_tokens", "seed"),
         notes={k: v for k, v in (("reasoning_effort", effort_note),) if v},
     )
+    agy_priority = (
+        int(meta["_agy_priority"])
+        if (meta and meta.get("_agy_priority") is not None)
+        else antigravity_cli.current_agy_priority()
+    )
     stream_kwargs: dict = {
         "timeout": _antigravity_print_timeout(meta),
         "image_paths": image_paths,
         "audio_paths": audio_paths,
         "effort": agy_effort,
+        "priority": agy_priority,
     }
     if not has_media:
         resolve_turn = _build_agy_session_resolver(
@@ -2692,6 +2698,9 @@ def _save_model_raw_response(
 _cleanup_model_raw_responses()
 
 
+_INTERACTIVE_SIMPLE_AI_LABELS = frozenset({"english_corner_generation"})
+
+
 async def simple_ai_call(
     messages: list,
     model_key: str,
@@ -2700,6 +2709,7 @@ async def simple_ai_call(
     trace_label: str = "simple_ai_call",
     include_device_context: bool = False,
     usage: dict | None = None,
+    priority: int | None = None,
 ) -> str:
     """收集 stream_ai 的全部 chunk并留存三天原始响应，返回过滤状态行后的正文。"""
     model_key = resolve_model_key(model_key)
@@ -2707,18 +2717,28 @@ async def simple_ai_call(
     full_text = ""
     raw_chunks = []
     error = ""
+    if priority is not None:
+        prio_ctx = antigravity_cli.agy_priority_context(priority)
+    elif (
+        trace_label not in _INTERACTIVE_SIMPLE_AI_LABELS
+        and antigravity_cli.current_agy_priority() < antigravity_cli.PRIORITY_BACKGROUND
+    ):
+        prio_ctx = antigravity_cli.agy_priority_context(antigravity_cli.PRIORITY_BACKGROUND)
+    else:
+        prio_ctx = nullcontext()
     try:
-        async for chunk in stream_ai(
-            messages,
-            model_key,
-            meta=usage,
-            temperature=temperature,
-            include_device_context=include_device_context,
-        ):
-            raw_chunks.append(chunk)
-            if chunk.startswith(CLI_STATUS_PREFIX):
-                continue
-            full_text += chunk
+        with prio_ctx:
+            async for chunk in stream_ai(
+                messages,
+                model_key,
+                meta=usage,
+                temperature=temperature,
+                include_device_context=include_device_context,
+            ):
+                raw_chunks.append(chunk)
+                if chunk.startswith(CLI_STATUS_PREFIX):
+                    continue
+                full_text += chunk
         return full_text
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
