@@ -977,6 +977,10 @@ class _MultiTurnAgyStdin:
 
     def close(self):
         self.closed = True
+        self.process.stdout.feed_eof()
+
+    async def wait_closed(self):
+        return None
 
 
 class _MultiTurnAgyProcess:
@@ -1255,6 +1259,99 @@ class AntigravityPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observed[0][1]['cache_miss_reason'], 'no_active_session')
             self.assertFalse(observed[1][0])
             self.assertEqual(observed[1][1]['cache_miss_reason'], 'ttl_expired')
+
+    async def test_call_antigravity_cli_populates_raw_tokens_and_skips_session_for_followup_or_anonymous(self):
+        import ai_providers
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        def build_msgs(conv, persona='你是 Lumi'):
+            raw = [
+                context_message(CTX_PERSONA, persona),
+                context_message(CTX_RUNTIME, '时间: 19:30'),
+                context_message(CTX_MEMORY, '记忆1'),
+                context_message(CTX_TRANSCRIPT, '[历史记录说明] 读法'),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        c1 = [
+            {'role': 'user', 'content': '历史消息 - 知：hi\n<meta>发送时间：19:30</meta>', '_timeline_sender': 'user'},
+            {'role': 'user', 'content': '历史消息 - Lumi：在呀\n<meta>发送时间：19:31</meta>', '_timeline_sender': 'connor'},
+            {'role': 'user', 'content': '当前用户消息 - 知：帮我看看\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'user'},
+        ]
+        m1 = build_msgs(c1)
+
+        spawned = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            spawned.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy, 'CHAT_WORKSPACE', Path(directory)
+        ), patch.object(
+            ai_providers, '_find_antigravity_binary', return_value='agy.exe'
+        ), patch.object(
+            ai_providers, 'get_cli_version', AsyncMock(return_value='1.5.9')
+        ), patch.object(
+            agy, 'discover_models', AsyncMock(return_value=[])
+        ), patch(
+            'capabilities.is_capability_enabled', return_value=True
+        ), patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn
+        ):
+            # 1. 第 1 轮正常聊天建好持久化会话
+            meta1 = {'_room_log': {'room_id': 'cr_followup_iso', 'actor': 'connor'}}
+            _ = [
+                c async for c in ai_providers.call_antigravity_cli(m1, 'gemini-4-argon', meta1, effort='low')
+            ]
+            self.assertEqual(meta1['raw']['prompt_tokens'], 1000)
+            self.assertEqual(meta1['raw']['completion_tokens'], 10)
+            self.assertEqual(meta1['raw']['total_tokens'], 1010)
+            self.assertEqual(meta1['raw']['prompt_tokens_details']['cached_tokens'], 0)
+
+            # 2. 工具二次回复（带 _parent_log_id）和匿名后台调用（空 meta）都走一次性进程，不破坏原会话
+            followup_msgs = build_msgs(c1, persona='你是 Lumi（工具二次提示词）')
+            _ = [
+                c async for c in ai_providers.call_antigravity_cli(
+                    followup_msgs,
+                    'gemini-4-argon',
+                    {'_parent_log_id': 'log_src', '_room_log': {'room_id': 'cr_followup_iso', 'actor': 'connor'}},
+                    effort='low',
+                )
+            ]
+            _ = [
+                c async for c in ai_providers.call_antigravity_cli(
+                    build_msgs(c1, persona='自主独白'), 'gemini-4-argon', {}, effort='low',
+                )
+            ]
+
+            # 3. 第 2 轮主聊天仍命中同一会话池 worker（共用进程），并拿到缓存 token
+            c2 = [
+                *c1[:2],
+                {'role': 'user', 'content': '历史消息 - 知：帮我看看\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'user'},
+                {'role': 'user', 'content': '历史消息 - Lumi：第1轮回复\n<meta>发送时间：19:32</meta>', '_timeline_sender': 'connor'},
+                {'role': 'user', 'content': '当前用户消息 - 知：继续\n<meta>发送时间：19:33</meta>', '_timeline_sender': 'user'},
+            ]
+            meta2 = {'_room_log': {'room_id': 'cr_followup_iso', 'actor': 'connor'}}
+            _ = [
+                c async for c in ai_providers.call_antigravity_cli(build_msgs(c2), 'gemini-4-argon', meta2, effort='low')
+            ]
+            self.assertEqual(meta2['raw']['prompt_tokens'], 1000)
+            self.assertEqual(meta2['raw']['prompt_tokens_details']['cached_tokens'], 800)
+
+            await agy.close_antigravity_sessions()
+
+        # proc[0] 为持久化房间会话（承接第 1 轮 + 第 2 轮主聊天），proc[1] 工具二次，proc[2] 匿名后台
+        self.assertEqual(len(spawned), 3)
+        self.assertEqual(len(spawned[0].sent_prompts), 2)
+        self.assertNotIn('[System Instruction]', spawned[0].sent_prompts[1])
+        self.assertEqual(len(spawned[1].sent_prompts), 1)
+        self.assertEqual(len(spawned[2].sent_prompts), 1)
 
 
 class AntigravityPriorityQueueTests(unittest.IsolatedAsyncioTestCase):

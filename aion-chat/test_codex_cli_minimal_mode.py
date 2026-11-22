@@ -887,6 +887,131 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             )
             self.assertEqual(res_overlap(active)[3]["cache_miss_reason"], "overlap_miss")
 
+    def test_persistent_session_gate_blocks_ephemeral_and_tool_followup(self):
+        self.assertTrue(ai_providers._should_use_persistent_cli_session({"_conv_id": "conv_1"}))
+        self.assertTrue(ai_providers._should_use_persistent_cli_session({"conv_id": "conv_legacy"}))
+        self.assertTrue(
+            ai_providers._should_use_persistent_cli_session({"_room_log": {"room_id": "room_1", "actor": "aion"}})
+        )
+        self.assertTrue(ai_providers._should_use_persistent_cli_session({"_room_id": "room_2"}))
+
+        self.assertFalse(ai_providers._should_use_persistent_cli_session(None))
+        self.assertFalse(ai_providers._should_use_persistent_cli_session({}))
+        self.assertFalse(ai_providers._should_use_persistent_cli_session({"_source": "schedule_background"}))
+        self.assertFalse(
+            ai_providers._should_use_persistent_cli_session(
+                {"_conv_id": "conv_1", "_ephemeral_session": True}
+            )
+        )
+        self.assertFalse(
+            ai_providers._should_use_persistent_cli_session(
+                {"_conv_id": "conv_1", "_parent_log_id": "log_parent"}
+            )
+        )
+        self.assertFalse(
+            ai_providers._should_use_persistent_cli_session(
+                {"_room_log": {"room_id": "room_1", "actor": "aion"}, "_parent_log_id": "log_parent"}
+            )
+        )
+
+    def test_slow_dedup_covers_location_and_health_and_preserves_followup_after_pure_tag_turn(self):
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        location_v1 = "【位置信息】\n当前位置状态：在家"
+        location_v2 = "【位置信息】\n当前位置状态：外出中\n当前位置：静安公园"
+        health_v1 = "[用户健康数据]\n心率:72\n体重:52.0kg"
+        health_v2 = "[用户健康数据]\n心率:88\n体重:52.0kg"
+
+        def build_msgs(conv, *, location_text=location_v1, health_text=health_v1, time_str="10:05:00"):
+            raw = [
+                context_message(CTX_PERSONA, "你是岚"),
+                context_message(CTX_RUNTIME, location_text),
+                context_message(CTX_RUNTIME, health_text),
+                context_message(CTX_RUNTIME, f"系统当前的准确时间是 2026年11月22日  {time_str}"),
+                context_message(CTX_MEMORY, "[相关记忆]\n- 记忆：喜欢晴天散步"),
+                context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        c1 = [
+            {"role": "user", "content": "历史消息 - 知：早上好\n<meta>发送时间：10:00</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - 岚：早呀\n<meta>发送时间：10:01</meta>", "_timeline_sender": "assistant"},
+            {"role": "user", "content": "当前用户消息 - 知：帮我查下上海天气\n<meta>发送时间：10:02</meta>", "_timeline_sender": "user"},
+        ]
+        m1 = build_msgs(c1)
+        p1 = ai_providers._build_cli_prompt(m1, include_image_refs=False)
+
+        with patch("capabilities.is_capability_enabled", return_value=True):
+            res1 = ai_providers._build_codex_thread_resolver(
+                m1, full_prompt=p1, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            _, _, reused1, s1 = res1(None)
+            self.assertFalse(reused1)
+            self.assertEqual(s1["full_prompt_chars"], len(p1))
+            self.assertEqual(s1["sent_prompt_chars"], len(p1))
+            self.assertEqual(s1["prompt_saved_chars"], 0)
+            self.assertGreater(s1["context_section_chars"]["instructions"], 0)
+            self.assertGreater(s1["context_section_chars"]["state"], 0)
+
+            env1 = ai_providers._build_session_runtime_environment(reused1, s1)
+            self.assertEqual(env1["prompt_saved_chars"], 0)
+            self.assertEqual(env1["full_prompt_chars"], len(p1))
+
+            # 上一轮主回复只输出了协议标签（无可见正文），随后工具二次回复在干净进程把真正回答写进库
+            active_tag_only = {**s1, "last_reply_text": "[WEATHER:上海]"}
+            c2 = [
+                *c1[:2],
+                {"role": "user", "content": "历史消息 - 知：帮我查下上海天气\n<meta>发送时间：10:02</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：上海今天晴，20°C。\n<meta>发送时间：10:03</meta>", "_timeline_sender": "aion"},
+                {"role": "user", "content": "当前用户消息 - 知：那明天呢\n<meta>发送时间：10:05</meta>", "_timeline_sender": "user"},
+            ]
+            m2 = build_msgs(c2)
+            p2 = ai_providers._build_cli_prompt(m2, include_image_refs=False)
+            res2 = ai_providers._build_codex_thread_resolver(
+                m2, full_prompt=p2, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            delta2, _, reused2, s2 = res2(active_tag_only)
+            self.assertTrue(reused2)
+            self.assertEqual(set(s2["deduped_slots"]), {"location", "health_summary"})
+            self.assertNotIn("当前位置状态：在家", delta2)
+            self.assertNotIn("心率:72", delta2)
+            # 纯协议标签后的二次回复与新问题必须一并保留在 delta2 里
+            self.assertIn("上海今天晴，20°C", delta2)
+            self.assertIn("那明天呢", delta2)
+            self.assertGreater(s2["prompt_saved_chars"], 0)
+            self.assertEqual(s2["sent_prompt_chars"], len(delta2))
+            self.assertEqual(s2["context_section_chars"]["instructions"], 0)
+
+            env2 = ai_providers._build_session_runtime_environment(reused2, s2)
+            self.assertTrue(env2["session_reuse"])
+            self.assertEqual(env2["prompt_saved_chars"], s2["prompt_saved_chars"])
+            self.assertEqual(env2["context_section_chars"], s2["context_section_chars"])
+
+            # 第 3 轮位置与健康均变更 → 必须重新下发
+            c3 = [
+                *c2[:-1],
+                {"role": "user", "content": "历史消息 - 知：那明天呢\n<meta>发送时间：10:05</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：明天多云。\n<meta>发送时间：10:06</meta>", "_timeline_sender": "assistant"},
+                {"role": "user", "content": "当前用户消息 - 知：好的\n<meta>发送时间：10:08</meta>", "_timeline_sender": "user"},
+            ]
+            m3 = build_msgs(c3, location_text=location_v2, health_text=health_v2, time_str="10:08:00")
+            p3 = ai_providers._build_cli_prompt(m3, include_image_refs=False)
+            res3 = ai_providers._build_codex_thread_resolver(
+                m3, full_prompt=p3, full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            delta3, _, reused3, s3 = res3({**s2, "last_reply_text": "明天多云。"})
+            self.assertTrue(reused3)
+            self.assertEqual(s3["deduped_slots"], [])
+            self.assertIn("当前位置：静安公园", delta3)
+            self.assertIn("心率:88", delta3)
+
 
 if __name__ == "__main__":
     unittest.main()

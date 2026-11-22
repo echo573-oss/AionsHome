@@ -1638,7 +1638,7 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
         "effort": agy_effort,
         "priority": agy_priority,
     }
-    if not has_media:
+    if not has_media and _should_use_persistent_cli_session(meta):
         resolve_turn = _build_agy_session_resolver(
             messages,
             full_prompt=prompt,
@@ -1664,10 +1664,16 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
             else:
                 if event["kind"] == "completed" and meta is not None:
                     usage = event.get("usage", {})
-                    meta["prompt_tokens"] = usage.get("input_tokens", 0)
-                    meta["completion_tokens"] = usage.get("output_tokens", 0)
-                    meta["total_tokens"] = usage.get("total_tokens", 0)
+                    prompt_tokens = usage.get("input_tokens", 0)
+                    completion_tokens = usage.get("output_tokens", 0)
+                    total_tokens = usage.get("total_tokens", 0)
+                    meta["prompt_tokens"] = prompt_tokens
+                    meta["completion_tokens"] = completion_tokens
+                    meta["total_tokens"] = total_tokens
                     meta["raw"] = {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
                         "prompt_tokens_details": {"cached_tokens": usage.get("cache_read_tokens", 0)},
                         "completion_tokens_details": {"reasoning_tokens": usage.get("thinking_tokens", 0)},
                     }
@@ -2094,6 +2100,26 @@ def _codex_session_scope_key(meta: dict | None) -> str:
     return "companion_chat"
 
 
+def _should_use_persistent_cli_session(meta: dict | None) -> bool:
+    """仅为主聊天/房间等有明确会话归属的交互调用启用持久化 CLI 会话与缓存复用。"""
+    if not isinstance(meta, dict) or not meta:
+        return False
+    if meta.get("_ephemeral_session") or meta.get("_parent_log_id"):
+        return False
+    if str(meta.get("_conv_id") or meta.get("conv_id") or "").strip():
+        return True
+    room_log = meta.get("_room_log")
+    if isinstance(room_log, dict) and str(room_log.get("room_id") or "").strip():
+        return True
+    if str(meta.get("_room_id") or meta.get("room_id") or "").strip():
+        return True
+    return False
+
+
+def _channel_chars(msgs: list[dict]) -> int:
+    return sum(len(str(m.get("content") or "")) for m in (msgs or ()))
+
+
 _AGY_SESSION_MAX_INCREMENTAL_TURNS = 16
 
 
@@ -2144,6 +2170,10 @@ def _classify_slow_context_slot(message: dict) -> tuple[str | None, str, bool]:
         slot = "schedule"
     elif kind == CTX_RUNTIME and clean_body.startswith("[你近期留在心里的想法]"):
         slot = "recent_thoughts"
+    elif kind == CTX_RUNTIME and clean_body.startswith("【位置信息】"):
+        slot = "location"
+    elif kind == CTX_RUNTIME and clean_body.startswith("[用户健康数据]"):
+        slot = "health_summary"
     elif kind == CTX_MEMORY and clean_body.startswith("[背景记忆]"):
         slot = "background_memory"
     elif kind == CTX_MEMORY and clean_body.startswith("[本窗口前情目录]"):
@@ -2245,6 +2275,12 @@ def _build_session_runtime_environment(reused: bool, next_meta: dict | None) -> 
     if deduped_slots:
         env_updates["deduped_slots"] = deduped_slots
         env_updates["deduped_saved_chars"] = int(meta_dict.get("deduped_saved_chars") or 0)
+    for int_key in ("full_prompt_chars", "sent_prompt_chars", "prompt_saved_chars"):
+        if int_key in meta_dict and meta_dict[int_key] is not None:
+            env_updates[int_key] = int(meta_dict[int_key])
+    section_chars = meta_dict.get("context_section_chars")
+    if isinstance(section_chars, dict) and section_chars:
+        env_updates["context_section_chars"] = dict(section_chars)
     return env_updates
 
 
@@ -2327,16 +2363,27 @@ def _build_cli_session_resolver(
                 else:
                     tail_msgs = real_conv[overlap:]
                     first_tail = tail_msgs[0]
+                    last_reply_raw = str(active_state.get("last_reply_text") or "")
+                    first_tail_text = str(first_tail.get("content") or "")
                     if not (
                         len(tail_msgs) >= 2
                         and first_tail.get("_timeline_sender") not in ("user", "", None)
                         and _codex_reply_matches_thread(
-                            str(active_state.get("last_reply_text") or ""),
-                            str(first_tail.get("content") or ""),
+                            last_reply_raw,
+                            first_tail_text,
                         )
                     ):
                         miss_reason = "reply_mismatch"
                     else:
+                        plain_raw = _normalize_codex_reply_for_match(last_reply_raw)
+                        plain_db = _normalize_codex_reply_for_match(first_tail_text)
+                        # 上一轮只输出了协议标签（无可见正文）时，first_tail 是工具二次回复新落库的消息，
+                        # 热会话此前并未生成过这段正文，续写时必须保留它而不是跳过。
+                        delta_conv = (
+                            list(tail_msgs)
+                            if (not plain_raw and plain_db)
+                            else list(tail_msgs[1:])
+                        )
                         kept_data, kept_state, next_hashes, deduped_slots, saved_chars = (
                             _dedup_incremental_context_messages(
                                 data,
@@ -2345,12 +2392,14 @@ def _build_cli_session_resolver(
                                 enabled=_is_session_context_dedup_enabled(),
                             )
                         )
-                        delta_messages = list(tail_msgs[1:]) + kept_data + kept_state
+                        delta_messages = delta_conv + kept_data + kept_state
                         delta_images = list(_collect_cli_image_paths(delta_messages))
                         if allow_delta_images or not delta_images:
                             delta_prompt = _build_cli_prompt(
                                 delta_messages, include_image_refs=False
                             )
+                            full_chars = len(full_prompt)
+                            sent_chars = len(delta_prompt)
                             next_meta = {
                                 "instructions_sig": instructions_sig,
                                 "conv_fps": conv_fps,
@@ -2359,10 +2408,20 @@ def _build_cli_session_resolver(
                                 "cache_miss_reason": "",
                                 "deduped_slots": deduped_slots,
                                 "deduped_saved_chars": saved_chars,
+                                "full_prompt_chars": full_chars,
+                                "sent_prompt_chars": sent_chars,
+                                "prompt_saved_chars": max(0, full_chars - sent_chars),
+                                "context_section_chars": {
+                                    "instructions": 0,
+                                    "conversation": _channel_chars(delta_conv),
+                                    "data": _channel_chars(kept_data),
+                                    "state": _channel_chars(kept_state),
+                                },
                             }
                             return delta_prompt, delta_images, True, next_meta
                         miss_reason = "delta_images_blocked"
 
+        full_chars = len(full_prompt)
         fresh_meta = {
             "instructions_sig": instructions_sig,
             "conv_fps": conv_fps,
@@ -2371,6 +2430,15 @@ def _build_cli_session_resolver(
             "cache_miss_reason": miss_reason,
             "deduped_slots": [],
             "deduped_saved_chars": 0,
+            "full_prompt_chars": full_chars,
+            "sent_prompt_chars": full_chars,
+            "prompt_saved_chars": 0,
+            "context_section_chars": {
+                "instructions": _channel_chars(instructions) + _channel_chars(transcript_notes),
+                "conversation": _channel_chars(real_conv),
+                "data": _channel_chars(data),
+                "state": _channel_chars(state),
+            },
         }
         return full_prompt, list(full_image_paths), False, fresh_meta
 
@@ -2489,14 +2557,18 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
     try:
         env = _build_codex_chat_environment()
         async with _codex_semaphore():
-            resolve_turn = _build_codex_thread_resolver(
-                messages,
-                full_prompt=prompt,
-                full_image_paths=image_paths,
-                model=model,
-                effort=effort_norm,
-                verbosity=verbosity_norm,
-                reasoning_summary=reasoning_summary_val,
+            resolve_turn = (
+                _build_codex_thread_resolver(
+                    messages,
+                    full_prompt=prompt,
+                    full_image_paths=image_paths,
+                    model=model,
+                    effort=effort_norm,
+                    verbosity=verbosity_norm,
+                    reasoning_summary=reasoning_summary_val,
+                )
+                if _should_use_persistent_cli_session(meta)
+                else None
             )
             stream_kwargs: dict = {
                 "env": env,

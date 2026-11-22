@@ -420,10 +420,12 @@ async def _collect(aiter) -> str:
 
 
 async def _call_actor(actor: str, messages: list[dict]) -> str:
+    # 自主醒来是一次性后台思考，必须隔离持久化 CLI 会话和滑动窗口，避免污染正在进行的主聊天缓存。
+    meta = {"_source": f"autonomy:{actor}", "_ephemeral_session": True}
     if actor == "connor":
         from routes.chatroom import _stream_connor_model
-        return await _collect(_stream_connor_model(messages, _connor_model()))
-    return await _collect(stream_ai(messages, await _aion_model(), {}))
+        return await _collect(_stream_connor_model(messages, _connor_model(), meta))
+    return await _collect(stream_ai(messages, await _aion_model(), meta))
 
 
 async def _actor_context(actor: str, limit: int = 30, *, include_history: bool = True) -> list[dict]:
