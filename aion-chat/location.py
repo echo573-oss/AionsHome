@@ -10,7 +10,7 @@ import httpx, aiosqlite
 from http_pool import acquire_http_client
 
 from config import (
-    DATA_DIR, SETTINGS, get_key, get_sentinel_config,
+    DATA_DIR, SETTINGS, atomic_write_json, get_key, get_sentinel_config,
     load_worldbook, save_chat_status,
 )
 from database import get_db
@@ -59,9 +59,7 @@ def load_location_config() -> dict:
 
 
 def save_location_config(cfg: dict):
-    LOCATION_CONFIG_PATH.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(LOCATION_CONFIG_PATH, cfg)
 
 
 # ── 位置状态 ──────────────────────────────────────
@@ -95,9 +93,7 @@ def load_location_status() -> dict:
 
 
 def save_location_status(data: dict):
-    LOCATION_STATUS_PATH.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(LOCATION_STATUS_PATH, data)
 
 
 def load_amap_usage() -> dict:
@@ -129,9 +125,7 @@ def record_amap_usage(service: str):
         usage = load_amap_usage()
         usage["counts"][service] += 1
         usage["counts"]["total"] += 1
-        AMAP_USAGE_PATH.write_text(
-            json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write_json(AMAP_USAGE_PATH, usage)
     except Exception:
         pass
 

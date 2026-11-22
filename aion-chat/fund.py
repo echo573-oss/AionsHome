@@ -16,7 +16,7 @@ from chinese_calendar import is_workday
 
 from config import (
     DB_PATH, DATA_DIR, DEFAULT_MODEL, SETTINGS,
-    load_worldbook,
+    atomic_write_json, load_worldbook,
 )
 from database import get_db
 from db_connection import connect_db
@@ -42,9 +42,7 @@ def load_fund_config() -> dict:
 
 
 def save_fund_config(data: dict):
-    FUND_CONFIG_PATH.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(FUND_CONFIG_PATH, data)
 
 
 # ── 交易日判断 ────────────────────────────────────
@@ -197,9 +195,7 @@ def fetch_fund_data(holdings: list[dict]) -> dict:
     }
     # 缓存到文件，刷新页面后仍可显示
     try:
-        FUND_CACHE_PATH.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write_json(FUND_CACHE_PATH, result)
     except Exception:
         pass
     return result

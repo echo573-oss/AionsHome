@@ -19,7 +19,7 @@ from mcp.client.stdio import stdio_client, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.shared.session import CONNECTION_CLOSED
 
-from config import DATA_DIR
+from config import DATA_DIR, atomic_write_json
 
 logger = logging.getLogger("mcp_client")
 
@@ -131,16 +131,12 @@ def _load_config() -> dict:
         except Exception:
             pass
     # 首次使用，自动创建默认配置
-    MCP_SERVERS_PATH.write_text(
-        json.dumps(_DEFAULT_CONFIG, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(MCP_SERVERS_PATH, _DEFAULT_CONFIG)
     return json.loads(json.dumps(_DEFAULT_CONFIG))
 
 
 def _save_config(cfg: dict):
-    MCP_SERVERS_PATH.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(MCP_SERVERS_PATH, cfg)
 
 
 _HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
