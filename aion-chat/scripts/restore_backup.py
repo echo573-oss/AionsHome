@@ -42,12 +42,24 @@ from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH  # noqa: E402
 BACKUP_DIR = DATA_DIR / "backups"
 STATE_FILES = (
     "digest_anchor.json",
+    "digest_anchor.json.bak",
     "chat_status.json",
     "chatroom_config.json",
     "worldbook.json",
     "location_config.json",
     "location_status.json",
     "settings.json",
+    "cam_config.json",
+    "mcp_servers.json",
+    "intimacy_state.json",
+    "intimacy_play_pool.json",
+    "river_navigation.json",
+    "coread_door.json",
+    "study.json",
+    "theater_personas.json",
+    "date_theater_config.json",
+    "wallpaper_config.json",
+    "doudizhu_state.json",
 )
 
 
@@ -89,15 +101,19 @@ def backup_current(target_data_dir: Path, stamp: str) -> Path | None:
     out = target_data_dir / f"pre-restore-{stamp}"
     out.mkdir(parents=True, exist_ok=True)
     copied = False
-    for db_name in ("chat.db", "system_logs.db", "system_logs_archive.db"):
+    for db_name in _DB_FILENAMES:
         db = target_data_dir / db_name
-        if db.exists():
-            shutil.copy2(db, out / db_name)
+        if db.exists() and db.is_file():
+            dst = out / db_name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(db, dst)
             copied = True
     for name in STATE_FILES:
         src = target_data_dir / name
-        if src.exists():
-            shutil.copy2(src, out / name)
+        if src.exists() and src.is_file():
+            dst = out / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
             copied = True
     return out if copied else None
 
@@ -137,7 +153,14 @@ def _target_name_for(member: str) -> str:
     return member
 
 
-_DB_FILENAMES = ("chat.db", "system_logs.db", "system_logs_archive.db")
+_DB_FILENAMES = (
+    "chat.db",
+    "system_logs.db",
+    "system_logs_archive.db",
+    "study.db",
+    "external_activity.db",
+    "qq_social/social.db",
+)
 _DEFAULT_SERVER_PORT = 8080
 
 

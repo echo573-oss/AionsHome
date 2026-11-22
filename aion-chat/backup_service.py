@@ -40,17 +40,45 @@ from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH
 # ── 常量 ──────────────────────────────────────────
 
 BACKUP_DIR = DATA_DIR / "backups"
+# 辅助数据库（相对主库所在目录，存在才做 SQLite 在线快照，绝不直接 copy）
+EXTRA_DBS = (
+    "study.db",
+    "external_activity.db",
+    "qq_social/social.db",
+)
 # 快照里除了数据库还要带上这些；附件和锚点必须与 db 同时间点。
 EXTRA_FILES = (
     "digest_anchor.json",
+    "digest_anchor.json.bak",
     "chat_status.json",
     "chatroom_config.json",
     "worldbook.json",
     "location_config.json",
     "location_status.json",
     "settings.json",
+    "cam_config.json",
+    "mcp_servers.json",
+    "intimacy_state.json",
+    "intimacy_play_pool.json",
+    "river_navigation.json",
+    "coread_door.json",
+    "study.json",
+    "theater_personas.json",
+    "date_theater_config.json",
+    "wallpaper_config.json",
+    "doudizhu_state.json",
 )
-EXTRA_DIRS = ("uploads", "chats")
+# 目录按重要度从高到低排列，受 MAX_BUNDLE_BYTES 总预算约束（不纳入可再生缓存目录）。
+EXTRA_DIRS = (
+    "uploads",
+    "chats",
+    "album",
+    "voice_keepsakes",
+    "image_anchors",
+    "books",
+    "themes",
+    "songs",
+)
 # 凭据管理器里的目标名（Windows Credential Manager）
 CRED_TARGET = "AionsHome:chat-backup:webdav"
 # NAS 上的备份存放目录（相对凭据里的基础地址）。
@@ -325,8 +353,23 @@ def create_snapshot(
         db_copy = out_dir / f".tmp-db-{stamp}"
         log_db_copy = out_dir / f".tmp-syslog-{stamp}"
         archive_db_copy = out_dir / f".tmp-syslog-archive-{stamp}"
+        extra_db_copies: list[tuple[str, Path]] = []
         try:
             _snapshot_database(db_path, db_copy)
+
+            for rel_db in EXTRA_DBS:
+                src_extra = db_path.parent / rel_db
+                if not src_extra.exists() or not src_extra.is_file():
+                    continue
+                safe_tag = rel_db.replace("/", "_").replace("\\", "_")
+                tmp_extra = out_dir / f".tmp-extdb-{safe_tag}-{stamp}"
+                try:
+                    _snapshot_database(src_extra, tmp_extra)
+                    extra_db_copies.append((rel_db, tmp_extra))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[backup] 可选数据库 {rel_db} 快照跳过：{exc!r}", flush=True)
+                    if tmp_extra.exists():
+                        tmp_extra.unlink(missing_ok=True)
 
             # 一致性协调：先冲刷待归档 Outbox，并在写锁保护下连续快照 system_logs.db 与 system_logs_archive.db，
             # 防止“已写入归档、未删 Outbox”或“跨快照删除 Outbox”造成的恢复缺口。
@@ -358,6 +401,15 @@ def create_snapshot(
                             "sha256": _sha256_file(log_db_copy),
                         }
                     )
+                for rel_db, tmp_extra in extra_db_copies:
+                    archive.write(tmp_extra, rel_db)
+                    files_meta.append(
+                        {
+                            "name": rel_db,
+                            "size": tmp_extra.stat().st_size,
+                            "sha256": _sha256_file(tmp_extra),
+                        }
+                    )
 
                 for name in EXTRA_FILES:
                     src = DATA_DIR / name
@@ -387,7 +439,7 @@ def create_snapshot(
                 }
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         finally:
-            for tmp_file in (db_copy, log_db_copy, archive_db_copy):
+            for tmp_file in (db_copy, log_db_copy, archive_db_copy, *(p for _, p in extra_db_copies)):
                 if tmp_file.exists():
                     tmp_file.unlink(missing_ok=True)
 

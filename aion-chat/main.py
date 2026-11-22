@@ -319,9 +319,11 @@ async def lifespan(app: FastAPI):
             digest_task.cancel()
             compression_task.cancel()
             toc_idle_task.cancel()
+            backup_task.cancel()
             await asyncio.gather(
                 connor_persona_evolution_task, persona_evolution_task,
                 cr_digest_task, digest_task, compression_task, toc_idle_task,
+                backup_task,
                 return_exceptions=True,
             )
             await window_toc.stop()

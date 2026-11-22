@@ -1084,5 +1084,104 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"live-db-bytes")
 
 
+class ExtendedBackupCoverageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-ext-")
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "chat.db"
+        _make_db(self.db, rows=3)
+        self.backup_dir = self.root / "backups"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_snapshot_and_restore_include_extra_dbs_configs_and_media_dirs(self):
+        # 1) 构造辅助数据库（含 WAL 模式下的嵌套库 qq_social/social.db）
+        study_db = self.root / "study.db"
+        con_study = sqlite3.connect(str(study_db))
+        try:
+            con_study.execute("CREATE TABLE marks (id TEXT PRIMARY KEY, note TEXT)")
+            con_study.execute("INSERT INTO marks VALUES ('k1', '批注一')")
+            con_study.commit()
+        finally:
+            con_study.close()
+
+        social_db = self.root / "qq_social" / "social.db"
+        social_db.parent.mkdir(parents=True, exist_ok=True)
+        con_social = sqlite3.connect(str(social_db))
+        try:
+            con_social.execute("PRAGMA journal_mode=WAL")
+            con_social.execute("CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT)")
+            con_social.execute("INSERT INTO groups VALUES ('g1', '小家测试群')")
+            con_social.commit()
+            # 保持连接未关闭并继续写一条已提交但在 WAL 里的记录，验证在线快照可完整捕获
+            con_social.execute("INSERT INTO groups VALUES ('g2', 'WAL未刷盘群')")
+            con_social.commit()
+
+            # 2) 构造新增配置文件与媒体目录
+            (self.root / "cam_config.json").write_text(
+                json.dumps({"wake_mode": "smart"}), encoding="utf-8"
+            )
+            (self.root / "album").mkdir(parents=True, exist_ok=True)
+            (self.root / "album" / "photo1.jpg").write_bytes(b"album-bytes")
+            (self.root / "voice_keepsakes").mkdir(parents=True, exist_ok=True)
+            (self.root / "voice_keepsakes" / "v1.mp3").write_bytes(b"voice-bytes")
+
+            with patch.object(backup_service, "DATA_DIR", self.root):
+                result = backup_service.create_snapshot(
+                    source_db=self.db, backup_dir=self.backup_dir
+                )
+        finally:
+            con_social.close()
+
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual([p.name for p in self.backup_dir.iterdir() if p.name.startswith(".tmp-")], [])
+
+        with zipfile.ZipFile(result.path) as archive:
+            names = set(archive.namelist())
+            self.assertIn("study.db", names)
+            self.assertIn("qq_social/social.db", names)
+            self.assertIn("files/cam_config.json", names)
+            self.assertIn("album/photo1.jpg", names)
+            self.assertIn("voice_keepsakes/v1.mp3", names)
+
+        manifest = restore_backup.verify_bundle(result.path)
+        self.assertEqual(manifest.get("_problems"), [])
+        manifest_names = {item["name"] for item in manifest["files"]}
+        self.assertIn("study.db", manifest_names)
+        self.assertIn("qq_social/social.db", manifest_names)
+        self.assertIn("files/cam_config.json", manifest_names)
+
+        # 3) 恢复到包含旧库、旧配置与残余 -wal 的目标目录，确认恢复前备份和恢复结果均完整
+        target = self.root / "restore_target"
+        (target / "qq_social").mkdir(parents=True, exist_ok=True)
+        (target / "chat.db").write_bytes(b"old-chat")
+        (target / "study.db").write_bytes(b"old-study")
+        (target / "qq_social" / "social.db").write_bytes(b"old-social")
+        (target / "qq_social" / "social.db-wal").write_bytes(b"stale-wal")
+        (target / "cam_config.json").write_text('{"wake_mode": "old"}', encoding="utf-8")
+
+        code = restore_backup.restore(result.path, target, do_backup_current=True)
+        self.assertEqual(code, 0)
+
+        pre_dirs = list(target.glob("pre-restore-*"))
+        self.assertEqual(len(pre_dirs), 1)
+        self.assertEqual((pre_dirs[0] / "study.db").read_bytes(), b"old-study")
+        self.assertEqual((pre_dirs[0] / "qq_social" / "social.db").read_bytes(), b"old-social")
+        self.assertIn("old", (pre_dirs[0] / "cam_config.json").read_text(encoding="utf-8"))
+
+        self.assertFalse((target / "qq_social" / "social.db-wal").exists())
+        self.assertEqual(json.loads((target / "cam_config.json").read_text(encoding="utf-8"))["wake_mode"], "smart")
+        self.assertEqual((target / "album" / "photo1.jpg").read_bytes(), b"album-bytes")
+        self.assertEqual((target / "voice_keepsakes" / "v1.mp3").read_bytes(), b"voice-bytes")
+
+        con_restored = sqlite3.connect(str(target / "qq_social" / "social.db"))
+        try:
+            groups = {row[0] for row in con_restored.execute("SELECT id FROM groups").fetchall()}
+        finally:
+            con_restored.close()
+        self.assertEqual(groups, {"g1", "g2"})
+
+
 if __name__ == "__main__":
     unittest.main()
