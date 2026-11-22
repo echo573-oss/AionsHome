@@ -1933,6 +1933,7 @@ function handleSync(msg) {
     if (data.conv_id === currentConvId) {
       // 正在流式的 AI 消息 → 用完整内容替换
       if (data.id === streamingAiId) {
+        _cancelPrivateStreamingRender(data.id);
         upsertCurrentMessage(data);
         streamingAiId = null;
         renderMessages();
@@ -2411,6 +2412,70 @@ function updatePrivateStreamingMessage(messageId, display) {
   ).join('');
 }
 
+let _privateStreamRenderRaf = 0;
+let _privateStreamRenderPending = null;
+let _privateStreamRenderUseTimeout = false;
+
+function _stripPrivateStreamingTags(aiContent) {
+  return String(aiContent || '').replace(/\[(?:SVAKOM|ANKNI):[^\]]*(?:\]|$)/gi, '').replace(/\[CAM_CHECK\]/g, '').replace(/\[POI_SEARCH:[^\]]*\]/g, '').replace(/\[MUSIC:[^\]]*\]/g, '').replace(/\[ALARM:[^\]]*\]/g, '').replace(/\[REMINDER:[^\]]*\]/g, '').replace(/\[Monitor:[^\]]*\]/g, '').replace(/\[SCHEDULE_DEL:[^\]]*\]/g, '').replace(/\[SCHEDULE_LIST\]/g, '').replace(/\[NEXT_CHAT:[^\]]*\]/gi, '').replace(/\[TOY:[^\]]*\]/g, '').replace(/\[HEART:[^\]]*\]/g, '').replace(/\[MEMORY:[^\]]*\]/g, '').replace(/\[查看动态:\d+\]/g, '').replace(/\[视频电话\]/g, '').replace(/\[SELFIE:\s*[^\]]*\]/g, '').replace(/\[DRAW:\s*[^\]]*\]/g, '').replace(/\[SONG\][\s\S]*?\[\/SONG\]/gi, '').replace(/<meta>[\s\S]*?<\/meta>/g, '').replace(/\s*<autonomy_state>[\s\S]*$/gi, '').trim();
+}
+
+function _cancelPrivateStreamingRender(msgId) {
+  if (msgId && _privateStreamRenderPending && _privateStreamRenderPending.msgId !== msgId) {
+    return;
+  }
+  if (_privateStreamRenderRaf) {
+    if (_privateStreamRenderUseTimeout) clearTimeout(_privateStreamRenderRaf);
+    else if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(_privateStreamRenderRaf);
+    _privateStreamRenderRaf = 0;
+    _privateStreamRenderUseTimeout = false;
+  }
+  _privateStreamRenderPending = null;
+}
+
+function _applyPrivateStreamingRender(msgId, rawContent) {
+  if (!msgId || streamingAiId !== msgId || serverMessageIds.has(msgId)) return;
+  const display = _stripPrivateStreamingTags(rawContent);
+  const mi = currentMessages.findIndex(m => m.id === msgId);
+  if (mi >= 0) currentMessages[mi].content = display;
+  if (document.getElementById(`m_${msgId}`)) {
+    updatePrivateStreamingMessage(msgId, display);
+  }
+  scrollBottom();
+}
+
+function _schedulePrivateStreamingRender(msgId, rawContent) {
+  if (!msgId) return;
+  _privateStreamRenderPending = { msgId, rawContent };
+  if (_privateStreamRenderRaf) return;
+  const run = () => {
+    _privateStreamRenderRaf = 0;
+    _privateStreamRenderUseTimeout = false;
+    const pending = _privateStreamRenderPending;
+    _privateStreamRenderPending = null;
+    if (pending) {
+      _applyPrivateStreamingRender(pending.msgId, pending.rawContent);
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    _privateStreamRenderUseTimeout = false;
+    _privateStreamRenderRaf = requestAnimationFrame(run);
+  } else {
+    _privateStreamRenderUseTimeout = true;
+    _privateStreamRenderRaf = setTimeout(run, 16);
+  }
+}
+
+function _flushPrivateStreamingRender(msgId, rawContent) {
+  const pending = _privateStreamRenderPending;
+  _cancelPrivateStreamingRender();
+  if (msgId !== undefined && rawContent !== undefined) {
+    _applyPrivateStreamingRender(msgId, rawContent);
+  } else if (pending) {
+    _applyPrivateStreamingRender(pending.msgId, pending.rawContent);
+  }
+}
+
 function renderMessages() {
   const el = $("messages");
   const restoreEditors = window.AIMessageEditor?.preserve(el);
@@ -2528,11 +2593,24 @@ function renderMessages() {
   else scrollBottom();
 }
 
+let _scrollBottomRaf = 0;
+
 function scrollBottom() {
   if (_suppressScrollBottom) return;
   const el = $("messages");
-  if (el.querySelector('.ai-text-editing')) return;
-  requestAnimationFrame(() => el.scrollTop = el.scrollHeight);
+  if (!el || el.querySelector('.ai-text-editing')) return;
+  if (_scrollBottomRaf) return;
+  if (typeof requestAnimationFrame !== 'function') {
+    el.scrollTop = el.scrollHeight;
+    return;
+  }
+  _scrollBottomRaf = requestAnimationFrame(() => {
+    _scrollBottomRaf = 0;
+    if (_suppressScrollBottom) return;
+    const target = $("messages");
+    if (!target || target.querySelector('.ai-text-editing')) return;
+    target.scrollTop = target.scrollHeight;
+  });
 }
 
 function renderDebugBar(msgId) {
@@ -3827,7 +3905,7 @@ const privateNativeMessages = window.NativeMessageSync?.create({
       window.AionOfflineChat?.live('private:' + msg.conv_id, conversations.find(c => c.id === msg.conv_id)?.title, msg);
       upsertCurrentMessage(msg, { replaceTempUser: true });
       serverMessageIds.add(msg.id);
-      if (streamingAiId === msg.id) { streamingAiId = null; _stopTypingAnim(); }
+      if (streamingAiId === msg.id) { _cancelPrivateStreamingRender(msg.id); streamingAiId = null; _stopTypingAnim(); }
     }
     renderMessages();
   },
@@ -4039,6 +4117,7 @@ async function send() {
       }
     }
   } finally {
+    _cancelPrivateStreamingRender();
     if (_chatControl.isCurrent(generation)) {
       sending = false;
       streamingAiId = null;
@@ -4063,6 +4142,7 @@ async function _processSSEStream(res) {
     let aiFinalAlreadyReceived = false;
     let buf = "";
 
+    try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -4075,7 +4155,7 @@ async function _processSSEStream(res) {
           const data = JSON.parse(line.slice(6));
           if (!_chatControl.accepts(data, generation)) continue;
           if (data.type === 'start') aiMsgId = data.id;
-          if (privateStreamAlreadyFinal(data, aiMsgId)) { aiFinalAlreadyReceived = true; continue; }
+          if (privateStreamAlreadyFinal(data, aiMsgId)) { _cancelPrivateStreamingRender(aiMsgId); aiFinalAlreadyReceived = true; continue; }
           if (data.type === "tts_cancel") { cancelTTSMessage(data.data?.msg_id); continue; }
           if (data.type === "start") {
             aiMsgId = data.id;
@@ -4092,24 +4172,24 @@ async function _processSSEStream(res) {
           } else if (data.type === "cli_status") {
             _updateTypingStatus(aiMsgId, data.text, data.kitchen_lookup);
           } else if (data.type === "stream_reset") {
+            _cancelPrivateStreamingRender(aiMsgId);
             aiContent = "";
             const mi = currentMessages.findIndex(m => m.id === aiMsgId);
             if (mi >= 0) currentMessages[mi].content = "...";
             renderMessages();
             _startTypingAnim(aiMsgId);
-          } else if (data.type === "chunk" || data.type === "replace") {
+          } else if (data.type === "chunk") {
             if (aiFinalAlreadyReceived || serverMessageIds.has(aiMsgId)) continue;
             _stopTypingAnim();
-            aiContent = data.type === "replace" ? data.content : aiContent + data.content;
-            const display = aiContent.replace(/\[(?:SVAKOM|ANKNI):[^\]]*(?:\]|$)/gi, '').replace(/\[CAM_CHECK\]/g, '').replace(/\[POI_SEARCH:[^\]]*\]/g, '').replace(/\[MUSIC:[^\]]*\]/g, '').replace(/\[ALARM:[^\]]*\]/g, '').replace(/\[REMINDER:[^\]]*\]/g, '').replace(/\[Monitor:[^\]]*\]/g, '').replace(/\[SCHEDULE_DEL:[^\]]*\]/g, '').replace(/\[SCHEDULE_LIST\]/g, '').replace(/\[NEXT_CHAT:[^\]]*\]/gi, '').replace(/\[TOY:[^\]]*\]/g, '').replace(/\[HEART:[^\]]*\]/g, '').replace(/\[MEMORY:[^\]]*\]/g, '').replace(/\[查看动态:\d+\]/g, '').replace(/\[视频电话\]/g, '').replace(/\[SELFIE:\s*[^\]]*\]/g, '').replace(/\[DRAW:\s*[^\]]*\]/g, '').replace(/\[SONG\][\s\S]*?\[\/SONG\]/gi, '').replace(/<meta>[\s\S]*?<\/meta>/g, '').replace(/\s*<autonomy_state>[\s\S]*$/gi, '').trim();
-            const mi = currentMessages.findIndex(m => m.id === aiMsgId);
-            if (mi >= 0) currentMessages[mi].content = display;
-            const container = document.getElementById(`m_${aiMsgId}`);
-            if (container) {
-              updatePrivateStreamingMessage(aiMsgId, display);
-            }
-            scrollBottom();
+            aiContent += data.content;
+            _schedulePrivateStreamingRender(aiMsgId, aiContent);
+          } else if (data.type === "replace") {
+            if (aiFinalAlreadyReceived || serverMessageIds.has(aiMsgId)) continue;
+            _stopTypingAnim();
+            aiContent = data.content;
+            _flushPrivateStreamingRender(aiMsgId, aiContent);
           } else if (data.type === "stream_error") {
+            _cancelPrivateStreamingRender(aiMsgId);
             handleRealtimeStreamError(aiMsgId, data.content, $("modelSelect")?.value, data.message);
           } else if (data.type === "debug" && aiMsgId) {
             msgDebugData[aiMsgId] = data;
@@ -4144,10 +4224,14 @@ async function _processSSEStream(res) {
         } catch {}
       }
     }
+    _flushPrivateStreamingRender();
     if (aiMsgId) finishTTSForMsg(aiMsgId);
     if (aiMsgId && !aiFinalAlreadyReceived) playRecv();
     if ((voiceInCall || (typeof videoCall !== 'undefined' && videoCall.active)) && !ttsEnabled) {
       notifyVoiceAiSpeaking(false);
+    }
+    } finally {
+      _cancelPrivateStreamingRender(aiMsgId);
     }
 }
 
@@ -4272,7 +4356,7 @@ async function saveEdit(id) {
             aiMsgId = data.id;
             currentMessages = currentMessages.filter(m => m.id !== tempAiId);
           }
-          if (privateStreamAlreadyFinal(data, aiMsgId)) continue;
+          if (privateStreamAlreadyFinal(data, aiMsgId)) { _cancelPrivateStreamingRender(aiMsgId); continue; }
           if (data.type === 'start') {
             _stopTypingAnim();
             // 替换临时思考占位为真正的 AI 消息
@@ -4286,23 +4370,22 @@ async function saveEdit(id) {
           } else if (data.type === 'cli_status') {
             _updateTypingStatus(aiMsgId, data.text, data.kitchen_lookup);
           } else if (data.type === 'stream_reset') {
+            _cancelPrivateStreamingRender(aiMsgId);
             aiContent = '';
             const mi = currentMessages.findIndex(m => m.id === aiMsgId);
             if (mi >= 0) currentMessages[mi].content = '...';
             renderMessages();
             _startTypingAnim(aiMsgId);
-          } else if (data.type === 'chunk' || data.type === 'replace') {
+          } else if (data.type === 'chunk') {
             _stopTypingAnim();
-            aiContent = data.type === 'replace' ? data.content : aiContent + data.content;
-            const display = aiContent.replace(/\[(?:SVAKOM|ANKNI):[^\]]*(?:\]|$)/gi, '').replace(/\[CAM_CHECK\]/g, '').replace(/\[POI_SEARCH:[^\]]*\]/g, '').replace(/\[MUSIC:[^\]]*\]/g, '').replace(/\[ALARM:[^\]]*\]/g, '').replace(/\[REMINDER:[^\]]*\]/g, '').replace(/\[Monitor:[^\]]*\]/g, '').replace(/\[SCHEDULE_DEL:[^\]]*\]/g, '').replace(/\[SCHEDULE_LIST\]/g, '').replace(/\[NEXT_CHAT:[^\]]*\]/gi, '').replace(/\[TOY:[^\]]*\]/g, '').replace(/\[HEART:[^\]]*\]/g, '').replace(/\[MEMORY:[^\]]*\]/g, '').replace(/\[查看动态:\d+\]/g, '').replace(/\[视频电话\]/g, '').replace(/\[SELFIE:\s*[^\]]*\]/g, '').replace(/\[DRAW:\s*[^\]]*\]/g, '').replace(/\[SONG\][\s\S]*?\[\/SONG\]/gi, '').replace(/<meta>[\s\S]*?<\/meta>/g, '').replace(/\s*<autonomy_state>[\s\S]*$/gi, '').trim();
-            const mi = currentMessages.findIndex(m => m.id === aiMsgId);
-            if (mi >= 0) currentMessages[mi].content = display;
-            const container = document.getElementById(`m_${aiMsgId}`);
-            if (container) {
-              updatePrivateStreamingMessage(aiMsgId, display);
-            }
-            scrollBottom();
+            aiContent += data.content;
+            _schedulePrivateStreamingRender(aiMsgId, aiContent);
+          } else if (data.type === 'replace') {
+            _stopTypingAnim();
+            aiContent = data.content;
+            _flushPrivateStreamingRender(aiMsgId, aiContent);
           } else if (data.type === 'stream_error') {
+            _cancelPrivateStreamingRender(aiMsgId);
             handleRealtimeStreamError(aiMsgId, data.content, $("modelSelect")?.value, data.message);
           } else if (data.type === 'debug' && aiMsgId) {
             msgDebugData[aiMsgId] = data;
@@ -4337,6 +4420,7 @@ async function saveEdit(id) {
         } catch {}
       }
     }
+    _flushPrivateStreamingRender();
     if (aiMsgId) finishTTSForMsg(aiMsgId);
     if ((voiceInCall || (typeof videoCall !== 'undefined' && videoCall.active)) && !ttsEnabled) {
       notifyVoiceAiSpeaking(false);
@@ -4359,6 +4443,7 @@ async function saveEdit(id) {
       renderMessages();
     }
   } finally {
+    _cancelPrivateStreamingRender();
     if (_chatControl.isCurrent(generation)) {
       sending = false;
       streamingAiId = null;
@@ -4410,7 +4495,7 @@ async function regenerateMsg(aiMsgId) {
           const d = JSON.parse(line.slice(6));
           if (!_chatControl.accepts(d, generation)) continue;
           if (d.type === 'start') newId = d.id;
-          if (privateStreamAlreadyFinal(d, newId)) continue;
+          if (privateStreamAlreadyFinal(d, newId)) { _cancelPrivateStreamingRender(newId); continue; }
           if (d.type === "tts_cancel") { cancelTTSMessage(d.data?.msg_id); continue; }
           if (d.type === "start") {
             newId = d.id;
@@ -4421,20 +4506,22 @@ async function regenerateMsg(aiMsgId) {
           } else if (d.type === "cli_status") {
             _updateTypingStatus(newId, d.text, d.kitchen_lookup);
           } else if (d.type === "stream_reset") {
+            _cancelPrivateStreamingRender(newId);
             aiContent = "";
             const mi = currentMessages.findIndex(m => m.id === newId);
             if (mi >= 0) currentMessages[mi].content = "...";
             renderMessages();
             _startTypingAnim(newId);
-          } else if (d.type === "chunk" || d.type === "replace") {
+          } else if (d.type === "chunk") {
             _stopTypingAnim();
-            aiContent = d.type === "replace" ? d.content : aiContent + d.content;
-            const display = aiContent.replace(/\[(?:SVAKOM|ANKNI):[^\]]*(?:\]|$)/gi, '').replace(/\[CAM_CHECK\]/g, '').replace(/\[POI_SEARCH:[^\]]*\]/g, '').replace(/\[MUSIC:[^\]]*\]/g, '').replace(/\[ALARM:[^\]]*\]/g, '').replace(/\[REMINDER:[^\]]*\]/g, '').replace(/\[Monitor:[^\]]*\]/g, '').replace(/\[SCHEDULE_DEL:[^\]]*\]/g, '').replace(/\[SCHEDULE_LIST\]/g, '').replace(/\[NEXT_CHAT:[^\]]*\]/gi, '').replace(/\[TOY:[^\]]*\]/g, '').replace(/\[HEART:[^\]]*\]/g, '').replace(/\[MEMORY:[^\]]*\]/g, '').replace(/\[查看动态:\d+\]/g, '').replace(/\[视频电话\]/g, '').replace(/\[SELFIE:\s*[^\]]*\]/g, '').replace(/\[DRAW:\s*[^\]]*\]/g, '').replace(/\[SONG\][\s\S]*?\[\/SONG\]/gi, '').replace(/<meta>[\s\S]*?<\/meta>/g, '').replace(/\s*<autonomy_state>[\s\S]*$/gi, '').trim();
-            const mi = currentMessages.findIndex(m => m.id === newId);
-            if (mi >= 0) currentMessages[mi].content = display;
-            updatePrivateStreamingMessage(newId, display);
-            scrollBottom();
+            aiContent += d.content;
+            _schedulePrivateStreamingRender(newId, aiContent);
+          } else if (d.type === "replace") {
+            _stopTypingAnim();
+            aiContent = d.content;
+            _flushPrivateStreamingRender(newId, aiContent);
           } else if (d.type === "stream_error") {
+            _cancelPrivateStreamingRender(newId);
             handleRealtimeStreamError(newId, d.content, $("modelSelect")?.value, d.message);
           } else if (d.type === "debug" && newId) {
             msgDebugData[newId] = d;
@@ -4469,6 +4556,7 @@ async function regenerateMsg(aiMsgId) {
         } catch {}
       }
     }
+    _flushPrivateStreamingRender();
     // TTS 由服务端流式推送，标记该消息 TTS 分段完成
     if (newId) finishTTSForMsg(newId);
     if ((voiceInCall || (typeof videoCall !== 'undefined' && videoCall.active)) && !ttsEnabled) {
@@ -4483,6 +4571,7 @@ async function regenerateMsg(aiMsgId) {
       addErrorToSystemLog(`重新生成失败: ${err.message || err}`, $("modelSelect")?.value);
     }
   } finally {
+    _cancelPrivateStreamingRender();
     if (_chatControl.isCurrent(generation)) {
       sending = false;
       _abortController = null;
