@@ -617,7 +617,7 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
     dropped_chunks = 0  # 解析失败被丢弃的流式分片计数
     url = "https://api.siliconflow.cn/v1/chat/completions"
     headers = {"Authorization": f"Bearer {get_key('siliconflow')}", "Content-Type": "application/json"}
-    api_messages = build_multimodal_messages(messages)
+    api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
     await record_sent_messages(api_messages)
     payload = {"model": model, "messages": api_messages, "stream": True,
                "stream_options": {"include_usage": True}}
@@ -734,7 +734,7 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
     provider_name = "vertex" if "aiplatform.googleapis.com" in url else "gemini"
     model_match = re.search(r"/models/([^/:?]+)", url)
     model_id = model_match.group(1) if model_match else "unknown"
-    contents = build_gemini_contents(messages, include_audio=include_audio)
+    contents = await asyncio.to_thread(build_gemini_contents, messages, include_audio=include_audio)
     payload = {"contents": contents, "safetySettings": GEMINI_SAFETY_SETTINGS}
     system_parts = [
         {"text": m["content"]} for m in messages
@@ -825,7 +825,7 @@ async def call_aipro(messages: list, model: str, meta: dict | None = None, tempe
     dropped_chunks = 0  # 解析失败被丢弃的流式分片计数
     url = "https://shufulei.net/v1/chat/completions"	
     headers = {"Authorization": f"Bearer {get_key('aipro')}", "Content-Type": "application/json"}
-    api_messages = build_multimodal_messages(messages)
+    api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
     await record_sent_messages(api_messages)
     payload = {"model": model, "messages": api_messages, "stream": True}
     if temperature is not None:
