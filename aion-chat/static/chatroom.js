@@ -2162,24 +2162,44 @@ function crBuildTokenHtml(u) {
   const parts = [];
   if (raw) {
     if ('promptTokenCount' in raw) {
-      parts.push(`<span class="tok-label">输入:</span><span class="tok-value">${raw.promptTokenCount || 0}</span>`);
+      const input = Number(raw.promptTokenCount || 0) || 0;
+      const cached = Number(raw.cachedContentTokenCount || 0) || 0;
+      parts.push(`<span class="tok-label">输入:</span><span class="tok-value">${input}</span>`);
       if (raw.thoughtsTokenCount) parts.push(`<span class="tok-label">思考:</span><span class="tok-value tok-thinking">${raw.thoughtsTokenCount}</span>`);
-      if (raw.cachedContentTokenCount) parts.push(`<span class="tok-label">缓存:</span><span class="tok-value tok-cached">${raw.cachedContentTokenCount}</span>`);
+      if (cached) {
+        const hitText = input > 0 ? ` (${Math.round(cached * 100 / input)}%)` : '';
+        parts.push(`<span class="tok-label">缓存:</span><span class="tok-value tok-cached">${cached}${hitText}</span>`);
+      }
       parts.push(`<span class="tok-label">输出:</span><span class="tok-value">${raw.candidatesTokenCount || 0}</span>`);
       if (raw.toolUsePromptTokenCount) parts.push(`<span class="tok-label">工具:</span><span class="tok-value">${raw.toolUsePromptTokenCount}</span>`);
       parts.push(`<span class="tok-label">总计:</span><span class="tok-value">${raw.totalTokenCount || 0}</span>`);
-    } else if ('prompt_tokens' in raw) {
-      parts.push(`<span class="tok-label">输入:</span><span class="tok-value">${raw.prompt_tokens || 0}</span>`);
-      if (raw.prompt_tokens_details?.cached_tokens) parts.push(`<span class="tok-label">缓存:</span><span class="tok-value tok-cached">${raw.prompt_tokens_details.cached_tokens}</span>`);
-      parts.push(`<span class="tok-label">输出:</span><span class="tok-value">${raw.completion_tokens || 0}</span>`);
-      if (raw.completion_tokens_details?.reasoning_tokens) parts.push(`<span class="tok-label">推理:</span><span class="tok-value tok-thinking">${raw.completion_tokens_details.reasoning_tokens}</span>`);
-      parts.push(`<span class="tok-label">总计:</span><span class="tok-value">${raw.total_tokens || 0}</span>`);
-    } else if ('input_tokens' in raw || 'output_tokens' in raw) {
-      const input = raw.input_tokens || 0;
-      const output = raw.output_tokens || 0;
+    } else if (
+      'prompt_tokens' in raw || 'input_tokens' in raw
+      || raw.prompt_tokens_details || raw.completion_tokens_details
+      || 'cached_input_tokens' in raw
+    ) {
+      const input = Number(raw.prompt_tokens ?? raw.input_tokens ?? u.prompt_tokens ?? 0) || 0;
+      const output = Number(raw.completion_tokens ?? raw.output_tokens ?? u.completion_tokens ?? 0) || 0;
+      const cached = Number(
+        raw.prompt_tokens_details?.cached_tokens
+        ?? raw.cached_input_tokens
+        ?? raw.cache_read_input_tokens
+        ?? raw.cache_read_tokens
+        ?? 0
+      ) || 0;
+      const reasoning = Number(
+        raw.completion_tokens_details?.reasoning_tokens
+        ?? raw.reasoning_output_tokens
+        ?? 0
+      ) || 0;
       parts.push(`<span class="tok-label">输入:</span><span class="tok-value">${input}</span>`);
+      if (cached) {
+        const hitText = input > 0 ? ` (${Math.round(cached * 100 / input)}%)` : '';
+        parts.push(`<span class="tok-label">缓存:</span><span class="tok-value tok-cached">${cached}${hitText}</span>`);
+      }
       parts.push(`<span class="tok-label">输出:</span><span class="tok-value">${output}</span>`);
-      parts.push(`<span class="tok-label">总计:</span><span class="tok-value">${raw.total_tokens || input + output}</span>`);
+      if (reasoning) parts.push(`<span class="tok-label">推理:</span><span class="tok-value tok-thinking">${reasoning}</span>`);
+      parts.push(`<span class="tok-label">总计:</span><span class="tok-value">${raw.total_tokens || u.total_tokens || input + output}</span>`);
     }
   }
   if (parts.length === 0) {
@@ -2641,6 +2661,99 @@ function crBuildAmbientLogEntry(d, detailId) {
   </div>`;
 }
 
+const _CR_CACHE_MISS_LABELS = {
+  no_active_session: '首次',
+  ttl_expired: '空闲过期',
+  instructions_changed: '指令变更',
+  overlap_miss: '历史变化',
+  reply_mismatch: '回复变动',
+  turn_limit: '轮次上限',
+  delta_images_blocked: '含图重建',
+};
+
+const _CR_CACHE_SLOT_LABELS = {
+  schedule: '日程',
+  recent_thoughts: '近期想法',
+  location: '位置信息',
+  health_summary: '健康数据',
+  background_memory: '背景记忆',
+  window_toc: '前情目录',
+  post_sentinel: '近期生活与待办',
+  external_memories: '外部回忆',
+};
+
+function _crFormatCacheChars(chars) {
+  const n = Number(chars) || 0;
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k 字` : `${n} 字`;
+}
+
+function _crExtractEntryTokenCache(d) {
+  const u = d?.usage;
+  if (!u || typeof u !== 'object') return { input: 0, cached: 0 };
+  const raw = u.raw && typeof u.raw === 'object' ? u.raw : {};
+  if ('promptTokenCount' in raw) {
+    return {
+      input: Number(raw.promptTokenCount || 0) || 0,
+      cached: Number(raw.cachedContentTokenCount || 0) || 0,
+    };
+  }
+  const input = Number(raw.prompt_tokens ?? raw.input_tokens ?? u.prompt_tokens ?? 0) || 0;
+  const cached = Number(
+    raw.prompt_tokens_details?.cached_tokens
+    ?? raw.cached_input_tokens
+    ?? raw.cache_read_input_tokens
+    ?? raw.cache_read_tokens
+    ?? 0
+  ) || 0;
+  return { input, cached };
+}
+
+function crBuildCacheStatusHtml(d) {
+  const env = d?.runtime_info?.environment;
+  if (!env || typeof env !== 'object' || typeof env.session_reuse !== 'boolean') return '';
+  if (env.session_reuse) {
+    const turn = Number(env.thread_turn) || 1;
+    const savedChars = Number(env.prompt_saved_chars ?? env.deduped_saved_chars ?? 0) || 0;
+    const slots = Array.isArray(env.deduped_slots) ? env.deduped_slots : [];
+    const slotNames = slots.map(s => {
+      const base = String(s || '').replace(/#\d+$/, '');
+      return _CR_CACHE_SLOT_LABELS[base] || base;
+    }).filter(Boolean);
+    const title = slotNames.length ? `已去重慢变块: ${slotNames.join('、')}` : '已复用热会话增量续写';
+    const savedText = savedChars > 0 ? ` · 省 ${_crFormatCacheChars(savedChars)}` : '';
+    return ` <span class="cr-syslog-mem" title="${_crSysEsc(title)}">⚡ 复用 #${turn}${_crSysEsc(savedText)}</span>`;
+  }
+  const rawReason = String(env.cache_miss_reason || '').trim();
+  const reasonLabel = _CR_CACHE_MISS_LABELS[rawReason] || rawReason || '新会话';
+  const title = rawReason ? `新建原因: ${rawReason}` : '新建 CLI 会话';
+  return ` <span class="cr-syslog-mem none" title="${_crSysEsc(title)}">🔄 新建会话 (${_crSysEsc(reasonLabel)})</span>`;
+}
+
+function crBuildCacheSummaryBannerHtml(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  let tracked = 0;
+  let reused = 0;
+  let savedChars = 0;
+  let totalIn = 0;
+  let totalCached = 0;
+  for (const d of list) {
+    const env = d?.runtime_info?.environment;
+    if (!env || typeof env !== 'object' || typeof env.session_reuse !== 'boolean') continue;
+    tracked += 1;
+    if (env.session_reuse) reused += 1;
+    savedChars += Number(env.prompt_saved_chars ?? env.deduped_saved_chars ?? 0) || 0;
+    const tok = _crExtractEntryTokenCache(d);
+    totalIn += tok.input;
+    totalCached += tok.cached;
+  }
+  if (!tracked) return '';
+  const reusePct = Math.round((reused * 100) / tracked);
+  const parts = [`⚡ 上下文复用 ${reused}/${tracked} (${reusePct}%)`];
+  if (totalIn > 0) parts.push(`缓存命中率 ${Math.round((totalCached * 100) / totalIn)}%`);
+  if (savedChars > 0) parts.push(`累计省 ${_crFormatCacheChars(savedChars)}`);
+  return `<div class="syslog-cache-summary cr-syslog-cache-summary" style="padding:6px 10px;border-bottom:1px solid var(--border);font-size:11px;color:var(--text2);background:var(--surface2, rgba(128,128,128,0.06));">${_crSysEsc(parts.join(' · '))}</div>`;
+}
+
 function crRenderSystemLogList() {
   const el = document.getElementById('crSysLogList');
   const countEl = document.getElementById('crSysLogCount');
@@ -2668,12 +2781,14 @@ function crRenderSystemLogList() {
   }
 
   const expanded = new Set([...el.querySelectorAll('.cr-syslog-detail.show')].map(node => node.id));
-  el.innerHTML = visibleLogs.map(d => {
+  const summaryHtml = crBuildCacheSummaryBannerHtml(visibleLogs);
+  el.innerHTML = summaryHtml + visibleLogs.map(d => {
     const detailId = 'crsd_' + d._id;
     if (d.log_kind === 'ambient_voice') {
       return crBuildAmbientLogEntry(d, detailId);
     }
     const tokenText = crBuildTokenHtml(d.usage);
+    const cacheText = crBuildCacheStatusHtml(d);
     const isError = !!d.has_error && !(api && typeof api.isMutedError === 'function' && api.isMutedError(d));
     const mems = Array.isArray(d.recalled_memories) ? d.recalled_memories : [];
     const memText = mems.length ? `🧠 召回 ${mems.length} 条记忆` : '🧠 无相关记忆';
@@ -2690,7 +2805,7 @@ function crRenderSystemLogList() {
       <span class="cr-syslog-model">📦 ${esc(crLogTitle(d))}</span>
       ${d.source ? `<span class="cr-syslog-mem">${esc(d.source)}</span>` : ''}
       ${d.status ? `<span class="cr-syslog-mem">${esc(crSystemLogStatus(d.status))}${d.duration_seconds != null ? ` · ${d.duration_seconds} 秒` : ''}</span>` : ''}
-      <span class="cr-syslog-tokens">${tokenText}</span>
+      <span class="cr-syslog-tokens">${tokenText}</span>${cacheText}
       <span class="${memCls}">${memText}</span>
       ${hasDetail ? `<button class="cr-syslog-detail-toggle" onclick="crToggleSysLogDetail('${detailId}')">详情 ▾</button>` : ''}
       ${hasDetail ? `<button class="cr-syslog-copy-btn" onclick="crCopySystemLogEntry('${d._id}')">复制全文</button>` : ''}

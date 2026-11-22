@@ -786,3 +786,96 @@ test('SysLogArchive builds filter queries, exports, renders legacy unknown field
   assert.equal(exportFetchCalled, true);
   assert.match(exportPane.innerHTML, /localhost:8080/);
 });
+
+test('private & chatroom render cache reuse badges, AGY/Codex cache hit percentages, and summary banner', () => {
+  const sysLogList = { innerHTML: '' };
+  const sysLogCount = { textContent: '' };
+  const priv = {
+    systemLogs: [],
+    sysLogHasUnreadError: false,
+    Date, Math, console,
+    escHtml: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    api: async () => [],
+    localStorage: { getItem: () => null, setItem: () => {} },
+    $: id => ({ sysLogList, sysLogCount }[id] || null),
+    document: { getElementById: () => null },
+  };
+  vm.createContext(priv);
+  vm.runInContext(source.slice(source.indexOf('// ── 系统日志 ──'), source.indexOf('// ── 星标消息 ──')), priv);
+
+  priv.addSystemLog({
+    log_id: 'priv_codex_miss',
+    model: 'gpt-5.6-sol',
+    status: 'success',
+    started_at: 100,
+    usage: { prompt_tokens: 10000, completion_tokens: 100, total_tokens: 10100, raw: { input_tokens: 10000, cached_input_tokens: 0 } },
+    runtime_info: { provider: 'codex_cli', environment: { session_reuse: false, thread_turn: 1, cache_miss_reason: 'ttl_expired' } },
+  });
+  priv.addSystemLog({
+    log_id: 'priv_codex_hit',
+    model: 'gpt-5.6-sol',
+    status: 'success',
+    started_at: 200,
+    usage: { prompt_tokens: 20000, completion_tokens: 150, total_tokens: 20150, raw: { input_tokens: 20000, cached_input_tokens: 18000, reasoning_output_tokens: 40 } },
+    runtime_info: { provider: 'codex_cli', environment: { session_reuse: true, thread_turn: 2, deduped_slots: ['schedule', 'location'], prompt_saved_chars: 12100 } },
+    prompt_messages: [{ role: 'user', content: 'hi' }],
+  });
+  priv.renderSystemLogList();
+
+  assert.match(sysLogCount.textContent, /^主私聊 · 共 2 条/);
+  assert.match(sysLogList.innerHTML, /class="syslog-cache-summary"[^>]*>⚡ 上下文复用 1\/2 \(50%\) · 缓存命中率 60% · 累计省 12\.1k 字/);
+  assert.match(sysLogList.innerHTML, /⚡ 复用 #2 · 省 12\.1k 字/);
+  assert.match(sysLogList.innerHTML, /已去重慢变块: 日程、位置信息/);
+  assert.match(sysLogList.innerHTML, /🔄 新建会话 \(空闲过期\)/);
+  assert.match(sysLogList.innerHTML, /18000 \(90%\)/);
+  assert.match(sysLogList.innerHTML, /推理:<\/span><span class="tok-value tok-thinking">40/);
+  assert.match(sysLogList.innerHTML, /class="syslog-detail-toggle"/);
+  assert.match(sysLogList.innerHTML, /class="syslog-copy-btn"/);
+
+  const roomSource = fs.readFileSync(`${__dirname}/static/chatroom.js`, 'utf8');
+  const crList = { innerHTML: '', querySelectorAll: () => [] };
+  const crCount = {};
+  const room = {
+    crSystemLogs: [], crMsgDebugData: {}, crLogLoadVersion: 0, crSysLogHasUnreadError: false,
+    currentRoom: { id: 'group' }, crName: () => 'Lumi',
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    Date, Math, console,
+    document: { getElementById: id => ({ crSysLogList: crList, crSysLogCount: crCount })[id] },
+    fetch: async () => ({ ok: true, json: async () => [] }),
+    toast() {},
+  };
+  vm.createContext(room);
+  vm.runInContext(roomSource.slice(roomSource.indexOf('function crHandleDebug('), roomSource.indexOf('async function fetchChatroomModels()')), room);
+
+  // 既有 AGY 日志仅含 prompt_tokens_details，也能正确展示缓存命中率与汇总
+  room.crAddSystemLog({
+    log_id: 'cr_agy_legacy_raw',
+    room_id: 'group',
+    model: 'gemini-4-argon',
+    status: 'success',
+    started_at: 300,
+    usage: { prompt_tokens: 10000, completion_tokens: 80, total_tokens: 10080, raw: { prompt_tokens_details: { cached_tokens: 8000 } } },
+    runtime_info: { provider: 'antigravity_cli', environment: { session_reuse: true, thread_turn: 3, deduped_slots: ['health_summary'], prompt_saved_chars: 950 } },
+    prompt_messages: [{ role: 'user', content: 'hi' }],
+  });
+  room.crAddSystemLog({
+    log_id: 'cr_agy_new_raw',
+    room_id: 'group',
+    model: 'gemini-4-argon',
+    status: 'success',
+    started_at: 400,
+    usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020, raw: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 12 } } },
+    runtime_info: { provider: 'antigravity_cli', environment: { session_reuse: false, thread_turn: 1, cache_miss_reason: 'no_active_session' } },
+  });
+  room.crRenderSystemLogList();
+
+  assert.match(crCount.textContent, /^当前聊天室 · 2 条/);
+  assert.match(crList.innerHTML, /cr-syslog-cache-summary[^>]*>⚡ 上下文复用 1\/2 \(50%\) · 缓存命中率 73% · 累计省 950 字/);
+  assert.match(crList.innerHTML, /⚡ 复用 #3 · 省 950 字/);
+  assert.match(crList.innerHTML, /健康数据/);
+  assert.match(crList.innerHTML, /🔄 新建会话 \(首次\)/);
+  assert.match(crList.innerHTML, /8000 \(80%\)/);
+  assert.match(crList.innerHTML, /推理:<\/span><span class="tok-value tok-thinking">12/);
+  assert.match(crList.innerHTML, /class="cr-syslog-detail-toggle"/);
+  assert.match(crList.innerHTML, /class="cr-syslog-copy-btn"/);
+});

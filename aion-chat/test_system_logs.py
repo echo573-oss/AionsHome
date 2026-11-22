@@ -1361,6 +1361,86 @@ class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r[0] for r in rem_after], ["after_snapshot"])
         arc.drain_outbox(log_db_path=l_path, archive_db_path=a_path)
 
+    async def test_cache_stats_endpoint_summarizes_reuse_misses_dedup_and_token_hit_rates(self):
+        # 私聊样本：1 次首次建连 + 1 次 TTL 过期 + 2 次 Codex 增量复用（含慢变去重）
+        system_logs.save_log({
+            "log_id": "cs_priv_1",
+            "started_at": 100.0,
+            "model": "gpt-5.6-sol",
+            "source": "routes.chat.stream",
+            "status": "success",
+            "usage": {"prompt_tokens": 9000, "completion_tokens": 120, "total_tokens": 9120, "raw": {"input_tokens": 9000, "cached_input_tokens": 0}},
+            "runtime_info": {"provider": "codex_cli", "environment": {"session_reuse": False, "thread_turn": 1, "cache_miss_reason": "no_active_session", "prompt_saved_chars": 0}},
+        })
+        system_logs.save_log({
+            "log_id": "cs_priv_2",
+            "started_at": 200.0,
+            "model": "gpt-5.6-sol",
+            "source": "routes.chat.stream",
+            "status": "success",
+            "usage": {"prompt_tokens": 20000, "completion_tokens": 180, "total_tokens": 20180, "raw": {"input_tokens": 20000, "cached_input_tokens": 18000}},
+            "runtime_info": {"provider": "codex_cli", "environment": {"session_reuse": True, "thread_turn": 2, "deduped_slots": ["schedule", "location"], "deduped_saved_chars": 1200, "prompt_saved_chars": 11500}},
+        })
+        system_logs.save_log({
+            "log_id": "cs_priv_3",
+            "started_at": 300.0,
+            "model": "gpt-5.6-sol",
+            "source": "routes.chat.stream",
+            "status": "success",
+            "usage": {"prompt_tokens": 10000, "completion_tokens": 90, "total_tokens": 10090, "raw": {"input_tokens": 10000, "cached_input_tokens": 0}},
+            "runtime_info": {"provider": "codex_cli", "environment": {"session_reuse": False, "thread_turn": 1, "cache_miss_reason": "ttl_expired", "prompt_saved_chars": 0}},
+        })
+        # 非会话跟踪的哨兵日志应被忽略，不计入 tracked_calls
+        system_logs.save_log({
+            "log_id": "cs_priv_sentinel",
+            "started_at": 350.0,
+            "model": "gpt-5.6-luna",
+            "source": "post_sentinel._call_model",
+            "status": "success",
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 50, "total_tokens": 5050},
+        })
+        # 聊天室样本（AGY 仅含 prompt_tokens_details 的历史结构与新结构）
+        system_logs.save_log({
+            "log_id": "cs_room_1",
+            "room_id": "room_stats_1",
+            "started_at": 400.0,
+            "model": "gemini-4-argon",
+            "source": "routes.chatroom._stream_connor_model",
+            "status": "success",
+            "usage": {"prompt_tokens": 10000, "completion_tokens": 100, "total_tokens": 10100, "raw": {"prompt_tokens_details": {"cached_tokens": 8000}}},
+            "runtime_info": {"provider": "antigravity_cli", "environment": {"session_reuse": True, "thread_turn": 3, "deduped_slots": ["background_memory", "location"], "deduped_saved_chars": 2400, "prompt_saved_chars": 9800}},
+        })
+
+        app = FastAPI()
+        app.include_router(system_logs.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            priv_stats = (await client.get("/api/system-logs/cache-stats", params={"scope": "private"})).json()
+            room_stats = (await client.get("/api/system-logs/cache-stats", params={"room_id": "room_stats_1"})).json()
+            empty_stats = (await client.get("/api/system-logs/cache-stats", params={"room_id": "room_none"})).json()
+
+        self.assertEqual(priv_stats["tracked_calls"], 3)
+        self.assertEqual(priv_stats["reused_calls"], 1)
+        self.assertEqual(priv_stats["missed_calls"], 2)
+        self.assertEqual(priv_stats["reuse_rate"], 33.3)
+        self.assertEqual(priv_stats["miss_reasons"], {"no_active_session": 1, "ttl_expired": 1})
+        self.assertEqual(priv_stats["deduped_slot_counts"], {"schedule": 1, "location": 1})
+        self.assertEqual(priv_stats["total_deduped_saved_chars"], 1200)
+        self.assertEqual(priv_stats["total_prompt_saved_chars"], 11500)
+        self.assertEqual(priv_stats["total_input_tokens"], 39000)
+        self.assertEqual(priv_stats["total_cached_tokens"], 18000)
+        self.assertEqual(priv_stats["token_cache_hit_rate"], 46.2)
+        self.assertEqual(priv_stats["by_provider"]["codex_cli"]["tracked_calls"], 3)
+
+        self.assertEqual(room_stats["tracked_calls"], 1)
+        self.assertEqual(room_stats["reused_calls"], 1)
+        self.assertEqual(room_stats["reuse_rate"], 100.0)
+        self.assertEqual(room_stats["token_cache_hit_rate"], 80.0)
+        self.assertEqual(room_stats["by_provider"]["antigravity_cli"]["token_cache_hit_rate"], 80.0)
+
+        self.assertEqual(empty_stats["tracked_calls"], 0)
+        self.assertIsNone(empty_stats["reuse_rate"])
+        self.assertIsNone(empty_stats["token_cache_hit_rate"])
+
 
 if __name__ == "__main__":
     unittest.main()

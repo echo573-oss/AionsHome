@@ -940,6 +940,130 @@ def _normalize_scope(scope: str | None) -> str | None:
     return value
 
 
+def _safe_nonneg_int(value) -> int:
+    try:
+        parsed = int(value or 0)
+        return parsed if parsed > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _extract_entry_token_counts(entry: dict) -> tuple[int, int]:
+    usage = entry.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0
+    raw = usage.get("raw") if isinstance(usage.get("raw"), dict) else {}
+    input_tokens = _safe_nonneg_int(
+        usage.get("prompt_tokens")
+        or usage.get("input_tokens")
+        or raw.get("prompt_tokens")
+        or raw.get("input_tokens")
+        or raw.get("promptTokenCount")
+        or 0
+    )
+    prompt_details = raw.get("prompt_tokens_details")
+    details_cached = prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else 0
+    cached_tokens = _safe_nonneg_int(
+        details_cached
+        or raw.get("cached_input_tokens")
+        or raw.get("cache_read_tokens")
+        or raw.get("cache_read_input_tokens")
+        or raw.get("cachedContentTokenCount")
+        or 0
+    )
+    return input_tokens, cached_tokens
+
+
+def summarize_cache_stats(entries: list[dict] | None) -> dict:
+    """汇总日志条目中的 CLI 会话复用率、未命中原因、慢变去重节省与缓存 token 命中率。"""
+    tracked_calls = 0
+    reused_calls = 0
+    missed_calls = 0
+    miss_reasons: dict[str, int] = {}
+    deduped_slot_counts: dict[str, int] = {}
+    total_deduped_saved_chars = 0
+    total_prompt_saved_chars = 0
+    total_input_tokens = 0
+    total_cached_tokens = 0
+    provider_acc: dict[str, dict[str, int]] = {}
+
+    for entry in entries or ():
+        if not isinstance(entry, dict):
+            continue
+        runtime_info = entry.get("runtime_info")
+        if not isinstance(runtime_info, dict):
+            continue
+        env = runtime_info.get("environment")
+        if not isinstance(env, dict) or not isinstance(env.get("session_reuse"), bool):
+            continue
+
+        reused = bool(env["session_reuse"])
+        provider = str(runtime_info.get("provider") or entry.get("provider") or "unknown")
+        in_tok, cached_tok = _extract_entry_token_counts(entry)
+
+        tracked_calls += 1
+        total_input_tokens += in_tok
+        total_cached_tokens += cached_tok
+
+        p_bucket = provider_acc.setdefault(
+            provider,
+            {"tracked_calls": 0, "reused_calls": 0, "input_tokens": 0, "cached_tokens": 0},
+        )
+        p_bucket["tracked_calls"] += 1
+        p_bucket["input_tokens"] += in_tok
+        p_bucket["cached_tokens"] += cached_tok
+
+        if reused:
+            reused_calls += 1
+            p_bucket["reused_calls"] += 1
+        else:
+            missed_calls += 1
+            reason = str(env.get("cache_miss_reason") or "").strip() or "unknown"
+            miss_reasons[reason] = miss_reasons.get(reason, 0) + 1
+
+        slots = env.get("deduped_slots")
+        if isinstance(slots, list):
+            for slot in slots:
+                slot_key = str(slot or "").strip()
+                if slot_key:
+                    deduped_slot_counts[slot_key] = deduped_slot_counts.get(slot_key, 0) + 1
+
+        total_deduped_saved_chars += _safe_nonneg_int(env.get("deduped_saved_chars"))
+        total_prompt_saved_chars += _safe_nonneg_int(env.get("prompt_saved_chars"))
+
+    by_provider = {
+        prov: {
+            "tracked_calls": acc["tracked_calls"],
+            "reused_calls": acc["reused_calls"],
+            "reuse_rate": round(acc["reused_calls"] * 100.0 / acc["tracked_calls"], 1) if acc["tracked_calls"] else None,
+            "token_cache_hit_rate": round(acc["cached_tokens"] * 100.0 / acc["input_tokens"], 1) if acc["input_tokens"] else None,
+        }
+        for prov, acc in sorted(provider_acc.items())
+    }
+
+    return {
+        "tracked_calls": tracked_calls,
+        "reused_calls": reused_calls,
+        "missed_calls": missed_calls,
+        "reuse_rate": round(reused_calls * 100.0 / tracked_calls, 1) if tracked_calls else None,
+        "miss_reasons": miss_reasons,
+        "deduped_slot_counts": deduped_slot_counts,
+        "total_deduped_saved_chars": total_deduped_saved_chars,
+        "total_prompt_saved_chars": total_prompt_saved_chars,
+        "total_input_tokens": total_input_tokens,
+        "total_cached_tokens": total_cached_tokens,
+        "token_cache_hit_rate": round(total_cached_tokens * 100.0 / total_input_tokens, 1) if total_input_tokens else None,
+        "by_provider": by_provider,
+    }
+
+
+@router.get("/api/system-logs/cache-stats")
+def get_cache_stats(room_id: str | None = None, scope: str | None = None):
+    """返回当前分组最近 LIMIT 条系统日志中的会话复用与缓存命中统计。"""
+    entries = list_logs(room_id=room_id, scope=scope)
+    return summarize_cache_stats(entries)
+
+
 @router.get("/api/system-logs")
 def list_logs(room_id: str | None = None, scope: str | None = None):
     """按房间或范围返回最近 LIMIT 条系统日志：
