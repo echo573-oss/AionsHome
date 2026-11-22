@@ -366,7 +366,7 @@ app.include_router(repair_router)
 # Android app additionally uses /api/client-assets to share verified objects
 # between LAN, Tailscale, and Cloudflare origins.
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.middleware.gzip import GZipMiddleware
+from media_transport import MediaAwareGZipMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -395,7 +395,7 @@ class NoCacheStaticMiddleware(BaseHTTPMiddleware):
         return response
 
 app.add_middleware(NoCacheStaticMiddleware)
-app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
+app.add_middleware(MediaAwareGZipMiddleware, minimum_size=1000, compresslevel=5)
 app.add_middleware(SecurityAccessMiddleware, service=security_access_service)
 
 # 静态文件

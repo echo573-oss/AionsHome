@@ -885,13 +885,16 @@ async def tts_audio(msg_id: str):
     if not safe_id:
         return Response(status_code=404)
     cache_path = TTS_CACHE_DIR / f"{safe_id}.mp3"
-    if safe_id.endswith('_expressive'):
+    is_expressive = safe_id.endswith('_expressive')
+    if is_expressive:
         saved_path = EXPRESSIVE_VOICE_DIR / f"{safe_id}.mp3"
         if saved_path.exists():
             cache_path = saved_path
     if not cache_path.exists():
         return Response(status_code=404)
-    return FileResponse(cache_path, media_type="audio/mpeg", filename=f"{safe_id}.mp3")
+    # 主动语音是私有录音，代理既不共享缓存，也不要改写 Range 正文。
+    headers = {"Cache-Control": "private, no-store, no-transform"} if is_expressive else None
+    return FileResponse(cache_path, media_type="audio/mpeg", filename=f"{safe_id}.mp3", headers=headers)
 
 @router.head("/api/theater/tts/audio/{msg_id}")
 @router.get("/api/theater/tts/audio/{msg_id}")
