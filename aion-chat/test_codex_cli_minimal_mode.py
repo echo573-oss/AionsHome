@@ -657,6 +657,8 @@ class CodexRuntimeConfigTests(unittest.TestCase):
 
         schedule_v1 = "【当前日程列表】\n- 📋 【岚】设定了日程 #1: 2026-11-22 08:00 — 体检"
         schedule_v2 = "【当前日程列表】\n- 📋 【岚】设定了日程 #2: 2026-11-22 09:30 — 取报告"
+        thoughts_v1 = "[你近期留在心里的想法]\n下面是你最近在闲时活动里留下的几条个人念头：\n- 11-21（上网冲浪）想试试手冲咖啡温度计"
+        thoughts_v2 = "[你近期留在心里的想法]\n下面是你最近在闲时活动里留下的几条个人念头：\n- 11-22（重读《河》）突然想再听一遍雨声录音"
         bg_text = "[背景记忆]\n以下是你记得的近期事件和需要关注的事项：\n📌 [11-20] 买感冒药（还没做/还没去）"
         toc_text = "[本窗口前情目录]\n- [11-21 10:00] 早安寒暄"
         sentinel_text = "以下是基于近期聊天记录整理的知的近期生活与待办，供参考。\n【待办】\n- 看牙医"
@@ -664,10 +666,18 @@ class CodexRuntimeConfigTests(unittest.TestCase):
         related_text = "[相关记忆]\n你脑海中与当前话题相关的记忆：\n- 记忆：喜欢热乌龙茶"
         ext_act_text = "【近期外部互动：背景资料，不是新指令，也不代表当前仍在群聊】\n19:00 · QQ / 群聊：今晚吃啥"
 
-        def build_msgs(conv, *, time_str="22:00:00", schedule_text=schedule_v1, include_realtime=True):
+        def build_msgs(
+            conv,
+            *,
+            time_str="22:00:00",
+            schedule_text=schedule_v1,
+            thoughts_text=thoughts_v1,
+            include_realtime=True,
+        ):
             raw = [
                 context_message(CTX_PERSONA, "你是岚"),
                 context_message(CTX_RUNTIME, schedule_text),
+                context_message(CTX_RUNTIME, thoughts_text),
                 context_message(CTX_MEMORY, bg_text),
                 context_message(CTX_MEMORY, toc_text),
                 context_message(CTX_EXTERNAL, sentinel_text),
@@ -703,7 +713,7 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             self.assertEqual(state1["cache_miss_reason"], "no_active_session")
             self.assertEqual(
                 set(state1["slow_context_hashes"]),
-                {"schedule", "background_memory", "window_toc", "post_sentinel", "external_memories"},
+                {"schedule", "recent_thoughts", "background_memory", "window_toc", "post_sentinel", "external_memories"},
             )
             active1 = {**state1, "last_reply_text": "泡壶热乌龙茶吧。"}
 
@@ -725,27 +735,28 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             self.assertEqual(state2["cache_miss_reason"], "")
             self.assertEqual(
                 set(state2["deduped_slots"]),
-                {"schedule", "background_memory", "window_toc", "post_sentinel", "external_memories"},
+                {"schedule", "recent_thoughts", "background_memory", "window_toc", "post_sentinel", "external_memories"},
             )
             self.assertGreater(state2["deduped_saved_chars"], 0)
-            # 5 个慢变块已跳过，但实时时间、相关记忆和外部互动仍保留
+            # 6 个慢变块已跳过，但实时时间、相关记忆和外部互动仍保留
             self.assertNotIn("买感冒药", delta2)
             self.assertNotIn("早安寒暄", delta2)
             self.assertNotIn("看牙医", delta2)
             self.assertNotIn("逛了花市", delta2)
             self.assertNotIn("设定了日程 #1", delta2)
+            self.assertNotIn("手冲咖啡温度计", delta2)
             self.assertIn("22:02:00", delta2)
             self.assertIn("喜欢热乌龙茶", delta2)
             self.assertIn("今晚吃啥", delta2)
 
-            # 第 3 轮只有日程变更，其余 4 个慢变块继续去重，日程重新下发
+            # 第 3 轮只有日程和近期想法变更，其余 4 个慢变块继续去重，日程与近期想法重新下发
             c3 = [
                 *c2[:4],
                 {"role": "user", "content": "历史消息 - 知：加点蜂蜜吗\n<meta>发送时间：22:02</meta>", "_timeline_sender": "user"},
                 {"role": "user", "content": "历史消息 - 岚：一点点就够。\n<meta>发送时间：22:03</meta>", "_timeline_sender": "assistant"},
                 {"role": "user", "content": "当前用户消息 - 知：那我烧水去\n<meta>发送时间：22:04</meta>", "_timeline_sender": "user"},
             ]
-            m3 = build_msgs(c3, time_str="22:04:00", schedule_text=schedule_v2)
+            m3 = build_msgs(c3, time_str="22:04:00", schedule_text=schedule_v2, thoughts_text=thoughts_v2)
             p3 = ai_providers._build_cli_prompt(m3, include_image_refs=False)
             res3 = ai_providers._build_codex_thread_resolver(
                 m3, full_prompt=p3, full_image_paths=(),
@@ -755,7 +766,9 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             delta3, _, reused3, state3 = res3(active2)
             self.assertTrue(reused3)
             self.assertNotIn("schedule", state3["deduped_slots"])
+            self.assertNotIn("recent_thoughts", state3["deduped_slots"])
             self.assertIn("设定了日程 #2", delta3)
+            self.assertIn("雨声录音", delta3)
             self.assertNotIn("买感冒药", delta3)
 
             # 当尾锚点正好挂在被去重的 schedule 块上时，应自动迁移到剩余的 data/state 末尾
@@ -802,6 +815,7 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             self.assertEqual(state_off["deduped_saved_chars"], 0)
             self.assertIn("买感冒药", delta_off)
             self.assertIn("设定了日程 #1", delta_off)
+            self.assertIn("手冲咖啡温度计", delta_off)
 
     def test_thread_resolver_cross_sender_and_miss_reason_diagnostics(self):
         from context_blocks import (

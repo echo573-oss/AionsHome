@@ -2134,6 +2134,8 @@ def _classify_slow_context_slot(message: dict) -> tuple[str | None, str, bool]:
     slot: str | None = None
     if kind == CTX_RUNTIME and clean_body.startswith("【当前日程列表】"):
         slot = "schedule"
+    elif kind == CTX_RUNTIME and clean_body.startswith("[你近期留在心里的想法]"):
+        slot = "recent_thoughts"
     elif kind == CTX_MEMORY and clean_body.startswith("[背景记忆]"):
         slot = "background_memory"
     elif kind == CTX_MEMORY and clean_body.startswith("[本窗口前情目录]"):
