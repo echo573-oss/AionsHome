@@ -807,6 +807,132 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
             row = await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_item["id"],))).fetchone()
         self.assertEqual("done", row[0])
 
+    async def test_expired_thoughts_stay_visible_until_ai_reviews_and_can_renew_or_dispose(self):
+        t_keep = await recent_thoughts.save_recent_thought("aion", "我想记住那家巷口旧书店的名字。", source_action="web_roam")
+        t_upd = await recent_thoughts.save_recent_thought("aion", "下次逛超市记得看一眼有没有青柠味气泡水。", source_action="home_dynamics")
+        t_del = await recent_thoughts.save_recent_thought("aion", "前阵子随手记的一条过期促销信息。", source_action="web_roam")
+        t_priv = await recent_thoughts.save_recent_thought("aion", "只属于我自己的那点悄悄话和反思。", source_action="diary_browse")
+        t_card = await recent_thoughts.save_recent_thought("aion", "每次下雨天都喜欢一起听爵士乐煮热红酒。", source_action="room_visit")
+        t_omit = await recent_thoughts.save_recent_thought("aion", "过阵子想问问对方那本推理小说看完没有。", source_action="river_browse")
+        t_fresh = await recent_thoughts.save_recent_thought("aion", "今天新冒出来的一条还没满期的念头。", source_action="web_roam")
+
+        now = time.time()
+        old_created = now - 15 * 86400
+        expired_at = now - 600
+        before_expiry_review = now - 3600  # 1 小时前，但早于 expires_at（到期后尚未问过）
+        expired_ids = [t_keep["id"], t_upd["id"], t_del["id"], t_priv["id"], t_card["id"], t_omit["id"]]
+        async with aiosqlite.connect(self.db_path) as db:
+            for tid in expired_ids:
+                await db.execute(
+                    "UPDATE recent_thoughts SET created_at=?, updated_at=?, expires_at=?, last_reviewed_at=? WHERE id=?",
+                    (old_created, old_created, expired_at, before_expiry_review, tid),
+                )
+            await db.commit()
+
+        # 满 14 天不再静默变 faded：活跃列表与聊天注入仍照常显示，且标出 needs_expiry_review=True
+        active = await recent_thoughts.list_active_recent_thoughts("aion", limit=20)
+        active_map = {item["id"]: item for item in active}
+        self.assertEqual(set(active_map), {*expired_ids, t_fresh["id"]})
+        for tid in expired_ids:
+            self.assertEqual("active", active_map[tid]["status"])
+            self.assertTrue(active_map[tid]["needs_expiry_review"])
+        self.assertFalse(active_map[t_fresh["id"]]["needs_expiry_review"])
+
+        # 聊天注入窗口最多 5 条，若全是到期条目也会照常注入
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("UPDATE recent_thoughts SET updated_at=? WHERE id=?", (old_created - 10, t_fresh["id"]))
+            await db.commit()
+        chat_prompt = await recent_thoughts.take_recent_thoughts_for_chat("aion", limit=5)
+        self.assertIn("巷口旧书店", chat_prompt)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("UPDATE recent_thoughts SET updated_at=? WHERE id=?", (now, t_fresh["id"]))
+            await db.commit()
+
+        # 无新聊天、且 1 小时前（早于到期时刻）刚查过，也必须立刻进入待确认清单
+        due = await recent_thoughts.list_thoughts_needing_fallback_review("aion")
+        self.assertEqual(set(expired_ids), {item["id"] for item in due})
+
+        # prepare_thought_review 必须把到期条目排在最前面并标记
+        prep = await recent_thoughts.prepare_thought_review("aion", limit=6)
+        self.assertIsNotNone(prep)
+        self.assertEqual(set(prep["ids"]), set(expired_ids))
+        self.assertEqual(set(prep["expired_ids"]), set(expired_ids))
+        self.assertNotIn(t_fresh["id"], prep["ids"])
+        self.assertIn("[已满14天·请确认去留]", prep["prompt"])
+        self.assertIn('"private_note"', prep["prompt"])
+        self.assertIn('"memory_card"', prep["prompt"])
+
+        fake_create_note = AsyncMock(return_value={"id": "rn_priv_exp", "status": "private"})
+        keep_updated_before = active_map[t_keep["id"]]["updated_at"]
+        with patch.object(rooms, "create_room_note", new=fake_create_note):
+            stats = await recent_thoughts.apply_thought_reviews(
+                "aion",
+                [
+                    {"id": t_keep["id"], "action": "keep", "reason": "还想留着"},
+                    {"id": t_upd["id"], "action": "update", "updated_content": "顺便看看有没有青柠或白桃味气泡水。"},
+                    {"id": t_del["id"], "action": "delete", "reason": "促销早结束了"},
+                    {"id": t_priv["id"], "action": "promote", "promote_target": "private_note", "promoted_title": "悄悄话"},
+                    {"id": t_card["id"], "action": "promote", "promote_target": "memory_card", "keywords": ["雨天", "爵士乐"]},
+                ],
+                reviewed_ids=prep["ids"],
+                now=now,
+            )
+
+        self.assertEqual(stats, {
+            "kept": 1, "updated": 1, "done": 0, "faded": 1, "promoted_cards": 1, "promoted_private": 1,
+        })
+        fake_create_note.assert_awaited_once()
+        self.assertEqual("private", fake_create_note.await_args.kwargs["status"])
+
+        after_active = {item["id"]: item for item in await recent_thoughts.list_active_recent_thoughts("aion", limit=20)}
+        self.assertEqual(set(after_active), {t_keep["id"], t_upd["id"], t_omit["id"], t_fresh["id"]})
+
+        # 1) keep：再续 14 天，updated_at 保持不动
+        self.assertFalse(after_active[t_keep["id"]]["needs_expiry_review"])
+        self.assertAlmostEqual(now + recent_thoughts.LIFETIME_SECONDS, after_active[t_keep["id"]]["expires_at"], delta=5)
+        self.assertAlmostEqual(keep_updated_before, after_active[t_keep["id"]]["updated_at"], places=3)
+
+        # 2) update：改写内容并重新计时 14 天
+        self.assertFalse(after_active[t_upd["id"]]["needs_expiry_review"])
+        self.assertIn("白桃味气泡水", after_active[t_upd["id"]]["content"])
+        self.assertAlmostEqual(now + recent_thoughts.LIFETIME_SECONDS, after_active[t_upd["id"]]["expires_at"], delta=5)
+
+        # 3) delete 别称映射到 faded；5) memory_card 写入长期卡
+        async with aiosqlite.connect(self.db_path) as db:
+            del_status = (await (await db.execute("SELECT status FROM recent_thoughts WHERE id=?", (t_del["id"],))).fetchone())[0]
+        self.assertEqual("faded", del_status)
+        cards = await recent_thoughts.list_long_term_thought_cards("aion")
+        self.assertEqual(1, len(cards))
+        self.assertIn("爵士乐煮热红酒", cards[0]["content"])
+
+        # 6) 模型省略的 t_omit 绝不能偷偷续期，且 4 小时内受冷却保护，过冷却后再提醒
+        self.assertTrue(after_active[t_omit["id"]]["needs_expiry_review"])
+        self.assertAlmostEqual(expired_at, after_active[t_omit["id"]]["expires_at"], places=3)
+        self.assertEqual([], await recent_thoughts.list_thoughts_needing_fallback_review("aion"))
+
+        cooldown_passed = time.time() - 5 * 3600
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("UPDATE recent_thoughts SET last_reviewed_at=? WHERE id=?", (cooldown_passed, t_omit["id"]))
+            await db.commit()
+        due_again = await recent_thoughts.list_thoughts_needing_fallback_review("aion")
+        self.assertEqual([t_omit["id"]], [item["id"] for item in due_again])
+
+        # autonomy 兜底整理能带上 14 天确认提醒并把 t_omit 续期
+        captured_prompts = []
+
+        async def fake_call_actor(_actor, msgs):
+            captured_prompts.append(msgs[-1]["content"])
+            return f'{{"thought_reviews":[{{"id":"{t_omit["id"]}","action":"keep","reason":"还没问呢"}}]}}'
+
+        with patch.object(autonomy, "_actor_context", new=AsyncMock(return_value=[{"role": "user", "content": "日常"}])), \
+             patch.object(autonomy, "_call_actor", side_effect=fake_call_actor):
+            fb_stats = await autonomy._maybe_fallback_review_thoughts("aion")
+        self.assertEqual(1, fb_stats["kept"])
+        self.assertIn("放满 14 天", captured_prompts[0])
+        self.assertIn("[已满14天·请确认去留]", captured_prompts[0])
+        final_active = {item["id"]: item for item in await recent_thoughts.list_active_recent_thoughts("aion", limit=20)}
+        self.assertFalse(final_active[t_omit["id"]]["needs_expiry_review"])
+
 
 class DiaryBrowseTests(unittest.IsolatedAsyncioTestCase):
     async def test_home_dynamics_can_choose_silence(self):

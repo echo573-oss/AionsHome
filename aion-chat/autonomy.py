@@ -2811,13 +2811,20 @@ async def _maybe_fallback_review_thoughts(actor: str) -> dict | None:
     review_ctx = await prepare_thought_review(actor, limit=10)
     if not review_ctx:
         return None
+    has_expired = bool(review_ctx.get("expired_ids"))
+    lead = (
+        "有近期想法已经放满 14 天等待你确认去留，请结合上面你自己的最近对话记录，"
+        "明确决定每条接下来怎么处置（标有 [已满14天·请确认去留] 的条目请勿省略）：\n"
+        if has_expired
+        else "距离上次整理已经隔了一段时间，请对照上面你自己的最近对话记录，"
+             "判断一下你心里的几条近期想法接下来分别怎么处置：\n"
+    )
     messages = await _actor_context(actor, limit=30)
     messages.append({
         "role": "user",
         "content": (
             "[闲时顺手整理近期想法]\n"
-            "距离上次整理已经隔了一段时间，请对照上面你自己的最近对话记录，"
-            "判断一下你心里的几条近期想法接下来分别怎么处置：\n"
+            f"{lead}"
             f"{review_ctx['prompt']}\n\n"
             '严格只输出 JSON：{"thought_reviews":[...]}'
         ),

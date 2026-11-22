@@ -132,21 +132,30 @@ async def _broadcast_long_term_card(actor: str, event_type: str, item: dict) -> 
         pass
 
 
-def _short_thought_dict(row) -> dict:
+def _short_thought_dict(row, *, now: float | None = None) -> dict:
     item = dict(row)
+    ref_now = time.time() if now is None else float(now)
+    status = item.get("status") or "active"
+    expires_at = item.get("expires_at")
+    needs_expiry_review = bool(
+        status in ACTIVE_STATUSES
+        and expires_at is not None
+        and float(expires_at) <= ref_now
+    )
     return {
         "id": item["id"],
         "actor": item["actor"],
         "content": item["content"],
         "source_action": item.get("source_action") or "",
         "source_ref": item.get("source_ref") or "",
-        "status": item.get("status") or "active",
+        "status": status,
         "shown_count": int(item.get("shown_count") or 0),
         "last_presented_at": item.get("last_presented_at"),
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at") or item.get("created_at"),
         "last_reviewed_at": item.get("last_reviewed_at"),
-        "expires_at": item.get("expires_at"),
+        "expires_at": expires_at,
+        "needs_expiry_review": needs_expiry_review,
         "promoted_target": item.get("promoted_target") or "",
         "promoted_ref_id": item.get("promoted_ref_id") or "",
         "review_note": item.get("review_note") or "",
@@ -278,12 +287,8 @@ async def _recover_stale_promoting_thoughts(
 
 
 async def _expire_stale_thoughts(db, now: float) -> None:
+    # 满 14 天不再静默淡出，改为交由 AI 自主确认去留；此处仅回收卡在 promoting 中间态的条目。
     await _recover_stale_promoting_thoughts(db, now)
-    await db.execute(
-        "UPDATE recent_thoughts SET status='faded' "
-        "WHERE status IN ('active','resting') AND expires_at<=?",
-        (now,),
-    )
 
 
 async def list_recent_thoughts(actor: str, limit: int = 30) -> list[dict]:
@@ -301,7 +306,7 @@ async def list_recent_thoughts(actor: str, limit: int = 30) -> list[dict]:
             "COALESCE(updated_at, created_at) DESC, created_at DESC LIMIT ?",
             (actor, max(1, min(80, int(limit)))),
         )
-        return [_short_thought_dict(row) for row in await cursor.fetchall()]
+        return [_short_thought_dict(row, now=now) for row in await cursor.fetchall()]
 
 
 async def list_active_recent_thoughts(actor: str, limit: int = 12) -> list[dict]:
@@ -315,11 +320,11 @@ async def list_active_recent_thoughts(actor: str, limit: int = 12) -> list[dict]
         await db.commit()
         cursor = await db.execute(
             "SELECT * FROM recent_thoughts "
-            "WHERE actor=? AND status IN ('active','resting') AND expires_at>? "
+            "WHERE actor=? AND status IN ('active','resting') "
             "ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC LIMIT ?",
-            (actor, now, max(1, min(30, int(limit)))),
+            (actor, max(1, min(50, int(limit)))),
         )
-        return [_short_thought_dict(row) for row in await cursor.fetchall()]
+        return [_short_thought_dict(row, now=now) for row in await cursor.fetchall()]
 
 
 async def archive_recent_thought(actor: str, thought_id: str) -> bool:
@@ -1027,28 +1032,45 @@ async def promote_recent_thought(
 
 async def prepare_thought_review(actor: str, *, limit: int = 10) -> dict | None:
     """Build piggyback prompt section for 5-way re-evaluation of active thoughts."""
-    items = await list_active_recent_thoughts(actor, limit=limit)
-    if not items:
+    cap = max(1, int(limit or 10))
+    all_items = await list_active_recent_thoughts(actor, limit=max(30, cap))
+    if not all_items:
         return None
+    # 已满 14 天待确认的条目优先排入清单，避免被近期新增条目挤出窗口
+    ordered = sorted(all_items, key=lambda item: 0 if item.get("needs_expiry_review") else 1)
+    items = ordered[:cap]
+    expired_ids = [item["id"] for item in items if item.get("needs_expiry_review")]
+
     card_name = "岚的想法" if actor == "aion" else "Lumi的想法"
     lines = []
     for item in items:
         ts = float(item.get("updated_at") or item.get("created_at") or time.time())
         date = time.strftime("%m-%d %H:%M", time.localtime(ts))
-        lines.append(f"- id={item['id']} | {date} | {item['content']}")
+        tag = "[已满14天·请确认去留] " if item.get("needs_expiry_review") else ""
+        lines.append(f"- id={item['id']} | {date} | {tag}{item['content']}")
+    expiry_notice = (
+        "其中标有 `[已满14天·请确认去留]` 的条目已经放满 14 天，请务必在 `thought_reviews` 中为每一条给出明确决定（不要省略）：\n"
+        if expired_ids else ""
+    )
     prompt = (
         "\n【近期想法去向重判（可选附带字段 thought_reviews）】\n"
-        "下面是你目前还留在心里的近期想法。请结合刚刚这些对话，决定每条接下来怎么处理（只对需要处理的输出，也可全用 keep 或省略）：\n"
+        "下面是你目前还留在心里的近期想法。请结合刚刚这些对话，决定每条接下来怎么处理（未满 14 天的条目只对需要处理的输出，也可全用 keep 或省略）：\n"
+        + expiry_notice
         + "\n".join(lines)
         + "\n请只在唯一的总 JSON 根对象里新增可选数组字段 \"thought_reviews\"（不要单独输出第二个 JSON 对象），数组中每项格式：\n"
-        '{"id":"thought_...","action":"keep|update|done|fade|promote","updated_content":"","promote_target":"memory_card|private_note","promoted_content":"","promoted_title":"","reason":""}\n'
-        "- keep：只聊了个开头、还没展开，或对话未涉及仍想留着，继续保留。\n"
-        "- update：聊后长出新想法或推进到新阶段，在 updated_content 写更新后的版本继续留在近期想法。\n"
+        '{"id":"thought_...","action":"keep|update|done|fade|promote","updated_content":"","promote_target":"private_note|memory_card","promoted_content":"","promoted_title":"","reason":""}\n'
+        "- keep：继续放在近期想法里（确认保留，并自动再续 14 天）。\n"
+        "- update：修改后继续放在近期想法里（在 updated_content 写更新后的版本，并重新计时 14 天）。\n"
         "- done：已经在对话里聊透消化，划掉结束。\n"
-        "- fade：暂时没兴趣或已过时，自然淡出。\n"
-        f"- promote：确实沉淀出长期价值，结束原短期条目并二选一放入 promote_target：\"memory_card\"（面向未来聊天按话题召回的「{card_name}」卡片）或 \"private_note\"（写进自己房间的私密私人页，不进聊天记忆）；可在 promoted_content 填提炼后的正文（private_note 可配 promoted_title）。"
+        "- fade：不想再留着或已过时，直接删除淡出。\n"
+        f"- promote：确实沉淀出长期价值或想单独收好，结束原短期条目并二选一放入 promote_target：\"private_note\"（挪进自己房间的私密私人页，不进聊天记忆，可配 promoted_title）或 \"memory_card\"（转成面向未来聊天按话题召回的「{card_name}」长期想法卡片）；可在 promoted_content 填整理后的正文。"
     )
-    return {"actor": actor, "ids": [item["id"] for item in items], "prompt": prompt}
+    return {
+        "actor": actor,
+        "ids": [item["id"] for item in items],
+        "expired_ids": expired_ids,
+        "prompt": prompt,
+    }
 
 
 async def apply_thought_reviews(
@@ -1063,7 +1085,9 @@ async def apply_thought_reviews(
     if actor not in ACTORS:
         return stats
     now = float(now if now is not None else time.time())
-    valid_ids = {item["id"] for item in await list_active_recent_thoughts(actor, limit=30)}
+    active_items = await list_active_recent_thoughts(actor, limit=50)
+    active_by_id = {item["id"]: item for item in active_items}
+    valid_ids = set(active_by_id)
     touched_ids: set[str] = set()
     changed_list = False
 
@@ -1074,13 +1098,24 @@ async def apply_thought_reviews(
         if not tid or tid not in valid_ids or tid in touched_ids:
             continue
         action = str(entry.get("action") or "keep").strip().lower()
-        if action not in REVIEW_ACTIONS:
+        if action in ("delete", "remove", "discard"):
+            action = "fade"
+        elif action not in REVIEW_ACTIONS:
             action = "keep"
         reason = str(entry.get("reason") or "").strip()[:200]
         try:
             if action == "keep":
+                async with get_db() as db:
+                    await db.execute(
+                        "UPDATE recent_thoughts SET expires_at=?, last_reviewed_at=?, review_note=? "
+                        "WHERE id=? AND actor=? AND status IN ('active','resting')",
+                        (now + LIFETIME_SECONDS, now, reason, tid, actor),
+                    )
+                    await db.commit()
                 touched_ids.add(tid)
                 stats["kept"] += 1
+                if active_by_id[tid].get("needs_expiry_review"):
+                    changed_list = True
                 continue
 
             if action == "update":
@@ -1171,9 +1206,19 @@ async def list_thoughts_needing_fallback_review(
     if actor not in ACTORS:
         return []
     now = time.time()
-    items = await list_active_recent_thoughts(actor, limit=12)
+    items = await list_active_recent_thoughts(actor, limit=30)
     if not items:
         return []
+
+    expired_due = []
+    for item in items:
+        if not item.get("needs_expiry_review"):
+            continue
+        exp_ts = float(item.get("expires_at") or 0.0)
+        last_rev = item.get("last_reviewed_at")
+        # 到期后尚未问过（last_reviewed_at 为空或早于到期时间），或上次问完已过冷却期仍未处理
+        if last_rev is None or float(last_rev) < exp_ts or (now - float(last_rev) >= min_recheck_seconds):
+            expired_due.append(item)
 
     due_candidates = []
     oldest_check = now
@@ -1182,35 +1227,46 @@ async def list_thoughts_needing_fallback_review(
         if now - last_check >= min_recheck_seconds:
             due_candidates.append(item)
             oldest_check = min(oldest_check, last_check)
-    if not due_candidates:
-        return []
 
-    has_recent_chat = False
-    try:
-        async with get_db() as db:
-            if actor == "aion":
-                row = await (await db.execute(
-                    "SELECT MAX(created_at) FROM messages WHERE created_at > ?",
-                    (oldest_check,),
-                )).fetchone()
-                if row and row[0]:
-                    has_recent_chat = True
-            if not has_recent_chat:
-                row = await (await db.execute(
-                    "SELECT MAX(created_at) FROM chatroom_messages WHERE created_at > ?",
-                    (oldest_check,),
-                )).fetchone()
-                if row and row[0]:
-                    has_recent_chat = True
-    except aiosqlite.Error:
+    regular_due = []
+    if due_candidates:
         has_recent_chat = False
+        try:
+            async with get_db() as db:
+                if actor == "aion":
+                    row = await (await db.execute(
+                        "SELECT MAX(created_at) FROM messages WHERE created_at > ?",
+                        (oldest_check,),
+                    )).fetchone()
+                    if row and row[0]:
+                        has_recent_chat = True
+                if not has_recent_chat:
+                    row = await (await db.execute(
+                        "SELECT MAX(created_at) FROM chatroom_messages WHERE created_at > ?",
+                        (oldest_check,),
+                    )).fetchone()
+                    if row and row[0]:
+                        has_recent_chat = True
+        except aiosqlite.Error:
+            has_recent_chat = False
 
-    if has_recent_chat:
-        return due_candidates
-    return [
-        item for item in due_candidates
-        if now - float(item.get("updated_at") or item.get("created_at") or 0.0) >= stale_age_seconds
-    ]
+        if has_recent_chat:
+            regular_due = due_candidates
+        else:
+            regular_due = [
+                item for item in due_candidates
+                if now - float(item.get("updated_at") or item.get("created_at") or 0.0) >= stale_age_seconds
+            ]
+
+    combined = []
+    seen_ids: set[str] = set()
+    for item in (*expired_due, *regular_due):
+        tid = item["id"]
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        combined.append(item)
+    return combined
 
 
 async def take_recent_thoughts_context(actor: str = "aion", limit: int = 5) -> str:
