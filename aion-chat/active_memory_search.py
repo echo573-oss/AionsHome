@@ -14,7 +14,7 @@ from typing import Literal, Sequence
 import aiosqlite
 
 from database import get_db
-from memory import _json_list, _memory_time_payload, _unpack_embedding, cosine_similarity, get_embedding
+from memory import _json_list, _memory_time_payload, _unpack_embedding, batch_cosine_matrix, cosine_similarity, get_embedding
 
 
 MAX_REQUESTS = 5
@@ -388,18 +388,12 @@ async def search_actor_memories(
     embeddings = await asyncio.gather(
         *(get_embedding(request.query, timeout=4) for request in limited), return_exceptions=True
     )
-    vector_scores: dict[tuple[str, int], float] = {}
-    for row in rows:
-        blob = row.get("embedding")
-        if not blob:
-            continue
-        try:
-            memory_vector = _unpack_embedding(blob)
-        except Exception:
-            continue
-        for index, query_vector in enumerate(embeddings):
-            if isinstance(query_vector, list) and query_vector:
-                vector_scores[(str(row.get("id")), index)] = cosine_similarity(query_vector, memory_vector)
+    valid_queries = [q if (isinstance(q, list) and q) else None for q in embeddings]
+    matrix_scores = batch_cosine_matrix(valid_queries, [row.get("embedding") for row in rows])
+    vector_scores: dict[tuple[str, int], float] = {
+        (str(rows[row_idx].get("id")), q_idx): score
+        for (row_idx, q_idx), score in matrix_scores.items()
+    }
 
     results = rank_memory_rows(rows, limited, actor=actor, vector_scores=vector_scores, now=now)
     if not results or not any(item.direct or "语义相似" in item.hit_reasons for item in results):

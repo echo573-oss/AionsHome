@@ -8,6 +8,11 @@ from datetime import datetime, timedelta
 
 import aiosqlite, httpx
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
 from http_pool import acquire_http_client
 
 from config import get_key, get_sentinel_config, get_embedding_config, load_worldbook, load_digest_anchor, save_digest_anchor, DEFAULT_MODEL
@@ -363,14 +368,121 @@ def _unpack_embedding(blob: bytes) -> list[float]:
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
-    if len(a) != len(b):
+    if not a or not b or len(a) != len(b):
         return 0.0
+    if _np is not None:
+        va = _np.asarray(a, dtype=_np.float64)
+        vb = _np.asarray(b, dtype=_np.float64)
+        denom = float(_np.linalg.norm(va) * _np.linalg.norm(vb))
+        if denom == 0.0 or not math.isfinite(denom):
+            return 0.0
+        val = float(_np.dot(va, vb) / denom)
+        return val if math.isfinite(val) else 0.0
     dot = sum(x * y for x, y in zip(a, b))
     norm_a = math.sqrt(sum(x * x for x in a))
     norm_b = math.sqrt(sum(x * x for x in b))
     if norm_a == 0 or norm_b == 0:
         return 0.0
     return dot / (norm_a * norm_b)
+
+
+def _valid_float32_blobs(blobs, expected_bytes: int) -> tuple[list[int], list[bytes]]:
+    valid_indices: list[int] = []
+    valid_blobs: list[bytes] = []
+    for idx, blob in enumerate(blobs):
+        if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) == expected_bytes:
+            valid_indices.append(idx)
+            valid_blobs.append(bytes(blob) if isinstance(blob, memoryview) else blob)
+    return valid_indices, valid_blobs
+
+
+def batch_cosine_similarities(query_vec, blobs) -> list[float]:
+    """批量计算单个查询向量与一组打包 float32 embedding blob 的余弦相似度。"""
+    out = [0.0] * len(blobs)
+    if not query_vec or not blobs:
+        return out
+    if _np is not None:
+        q_arr = _np.asarray(query_vec, dtype=_np.float32)
+        if q_arr.ndim != 1 or q_arr.size == 0:
+            return out
+        q_norm = float(_np.linalg.norm(q_arr))
+        if q_norm == 0.0 or not math.isfinite(q_norm):
+            return out
+        q_unit = q_arr / q_norm
+        valid_indices, valid_blobs = _valid_float32_blobs(blobs, q_arr.size * 4)
+        if not valid_indices:
+            return out
+        mat = _np.frombuffer(b"".join(valid_blobs), dtype=_np.float32).reshape(len(valid_indices), q_arr.size)
+        norms = _np.linalg.norm(mat, axis=1)
+        dots = mat @ q_unit
+        nonzero = _np.isfinite(norms) & (norms > 0)
+        sims = _np.zeros(len(valid_indices), dtype=_np.float32)
+        sims[nonzero] = dots[nonzero] / norms[nonzero]
+        for pos, row_idx in enumerate(valid_indices):
+            val = float(sims[pos])
+            out[row_idx] = val if math.isfinite(val) else 0.0
+        return out
+
+    expected_bytes = len(query_vec) * 4
+    for idx, blob in enumerate(blobs):
+        if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != expected_bytes:
+            continue
+        try:
+            mem_vec = _unpack_embedding(blob)
+            out[idx] = cosine_similarity(query_vec, mem_vec)
+        except Exception:
+            continue
+    return out
+
+
+def batch_cosine_matrix(query_vecs, blobs) -> dict[tuple[int, int], float]:
+    """批量计算多个查询向量与一组打包 embedding blob 的余弦相似度映射 {(row_idx, query_idx): score}。"""
+    scores: dict[tuple[int, int], float] = {}
+    if not query_vecs or not blobs:
+        return scores
+
+    groups: dict[int, list[tuple[int, list[float] | tuple[float, ...]]]] = {}
+    for q_idx, q_vec in enumerate(query_vecs):
+        if isinstance(q_vec, (list, tuple)) and len(q_vec) > 0:
+            groups.setdefault(len(q_vec), []).append((q_idx, q_vec))
+
+    for dim, group in groups.items():
+        if _np is None:
+            for q_idx, q_vec in group:
+                sims = batch_cosine_similarities(q_vec, blobs)
+                expected_bytes = dim * 4
+                for row_idx, blob in enumerate(blobs):
+                    if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) == expected_bytes:
+                        scores[(row_idx, q_idx)] = sims[row_idx]
+            continue
+
+        valid_indices, valid_blobs = _valid_float32_blobs(blobs, dim * 4)
+        if not valid_indices:
+            continue
+
+        q_units = []
+        for _q_idx, q_vec in group:
+            q_arr = _np.asarray(q_vec, dtype=_np.float32)
+            q_norm = float(_np.linalg.norm(q_arr)) if q_arr.ndim == 1 and q_arr.size == dim else 0.0
+            if q_norm > 0.0 and math.isfinite(q_norm):
+                q_units.append(q_arr / q_norm)
+            else:
+                q_units.append(_np.zeros(dim, dtype=_np.float32))
+        q_mat = _np.stack(q_units, axis=0)  # (Q, D)
+
+        mat = _np.frombuffer(b"".join(valid_blobs), dtype=_np.float32).reshape(len(valid_indices), dim)
+        norms = _np.linalg.norm(mat, axis=1)
+        nonzero = _np.isfinite(norms) & (norms > 0)
+        mat_unit = _np.zeros_like(mat)
+        mat_unit[nonzero] = mat[nonzero] / norms[nonzero, None]
+
+        sim_mat = mat_unit @ q_mat.T  # (N, Q)
+        for row_pos, row_idx in enumerate(valid_indices):
+            for col_pos, (q_idx, _) in enumerate(group):
+                val = float(sim_mat[row_pos, col_pos])
+                scores[(row_idx, q_idx)] = val if math.isfinite(val) else 0.0
+
+    return scores
 
 
 _embedding_clients: dict[str | None, httpx.AsyncClient] = {}
@@ -797,11 +909,11 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
         )
         rows = await cur.fetchall()
     corpus_size, kw_df = _build_keyword_df(rows)
+    vec_sims = batch_cosine_similarities(query_vec, [row["embedding"] for row in rows])
     all_scored = []
-    for row in rows:
+    for row_idx, row in enumerate(rows):
         row_keys = set(row.keys())
-        mem_vec = _unpack_embedding(row["embedding"])
-        vec_sim = cosine_similarity(query_vec, mem_vec)
+        vec_sim = vec_sims[row_idx]
         kw_score = _keyword_match_score(
             query_keywords,
             row["keywords"],
@@ -1106,12 +1218,11 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
                 )
                 rows = await cur.fetchall()
             scored = []
-            for row in rows:
-                if row["id"] in surfaced_ids:
-                    continue
+            candidate_rows = [row for row in rows if row["id"] not in surfaced_ids]
+            sims = batch_cosine_similarities(topic_vec, [row["embedding"] for row in candidate_rows])
+            for row_idx, row in enumerate(candidate_rows):
                 row_keys = set(row.keys())
-                mem_vec = _unpack_embedding(row["embedding"])
-                sim = cosine_similarity(topic_vec, mem_vec)
+                sim = sims[row_idx]
                 if sim >= 0.50:
                     scored.append({
                         "id": row["id"],

@@ -15,7 +15,7 @@ from config import DATA_DIR, DEFAULT_MODEL, MODELS, load_worldbook, load_codex_c
 from database import get_db
 from model_json import extract_digest_json_object, extract_json_object
 from memory import (
-    get_embedding, cosine_similarity, _pack_embedding, _unpack_embedding, _keyword_match_score,
+    get_embedding, cosine_similarity, batch_cosine_similarities, _pack_embedding, _unpack_embedding, _keyword_match_score,
     _memory_time_payload, _format_raw_evidence_block, _table_columns,
     _select_lineage_source_rows, _resolve_lineage_source_groups, _evidence_filter_keywords,
     clean_timeline_query_text, dedupe_memories, any_memory_overlap,
@@ -571,13 +571,13 @@ async def recall_chatroom_memories(
 
     corpus_size, kw_df = _build_keyword_df(rows)
     exclude_en = _MAIN_SELF_EN_TOKENS if scope == "aion" else _CHATROOM_SELF_EN_TOKENS
+    vec_sims = batch_cosine_similarities(query_emb, [row["embedding"] for row in rows])
     scored = []
-    for row in rows:
+    for row_idx, row in enumerate(rows):
         mem = dict(row)
         for k, v in _chatroom_row_opt_fields(row).items():
             mem.setdefault(k, v)
-        mem_emb = _unpack_embedding(mem["embedding"])
-        vec_sim = cosine_similarity(query_emb, mem_emb)
+        vec_sim = vec_sims[row_idx]
         kw_score = _keyword_match_score(
             query_keywords or [],
             mem.get("keywords", ""),
@@ -683,11 +683,10 @@ async def build_surfacing_chatroom_memories(
                 )
                 rows = await cur.fetchall()
             scored = []
-            for row in rows:
-                if row["id"] in surfaced_ids:
-                    continue
-                mem_vec = _unpack_embedding(row["embedding"])
-                sim = cosine_similarity(topic_vec, mem_vec)
+            candidate_rows = [row for row in rows if row["id"] not in surfaced_ids]
+            sims = batch_cosine_similarities(topic_vec, [row["embedding"] for row in candidate_rows])
+            for row_idx, row in enumerate(candidate_rows):
+                sim = sims[row_idx]
                 if sim >= 0.50:
                     scored.append({
                         "id": row["id"],

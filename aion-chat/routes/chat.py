@@ -4943,12 +4943,17 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         surfacing_topic = "" if recall_query else topic
 
         # 4. 召回背景与相关记忆
-        surfaced, surfaced_ids = await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
+        async def _do_surfacing():
+            return await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
 
-        if recall_query:
-            matched_mems, debug_top6 = await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
-        else:
-            matched_mems, debug_top6 = [], []
+        async def _do_recall():
+            if recall_query:
+                return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
+            return [], []
+
+        (surfaced, surfaced_ids), (matched_mems, debug_top6) = await asyncio.gather(
+            _do_surfacing(), _do_recall()
+        )
 
         if recall_query:
             recalled = select_recalled_memories(
