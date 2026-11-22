@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from ai_providers import CLI_STATUS_PREFIX, stream_ai
 from chatroom import build_aion_group_context, build_connor_group_context, get_chatroom_names, load_chatroom_config, stream_connor_cli
-from config import DATA_DIR, DEFAULT_MODEL, SETTINGS
+from config import DATA_DIR, DEFAULT_MODEL, SETTINGS, atomic_write_json
 from database import get_db
 from tts import TTSStreamer
 from ws import manager
@@ -79,8 +79,7 @@ def _new_deck() -> list[str]:
 
 
 def _save_state(state: dict):
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(STATE_PATH, state)
 
 
 def _load_state() -> Optional[dict]:

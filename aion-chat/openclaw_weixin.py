@@ -101,9 +101,10 @@ def load_sync_buf(account_id: str, openclaw_home: str | Path | None = None) -> s
 
 
 def save_sync_buf(account_id: str, get_updates_buf: str, openclaw_home: str | Path | None = None) -> None:
+    from config import atomic_write_json
+
     path = _accounts_dir(openclaw_home) / f"{account_id}.sync.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"get_updates_buf": get_updates_buf}, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(path, {"get_updates_buf": get_updates_buf}, indent=None)
 
 
 def select_account_for_recipient(

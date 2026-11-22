@@ -5,7 +5,7 @@
 
 import json, uuid, time, random, logging
 from pathlib import Path
-from config import DATA_DIR
+from config import DATA_DIR, atomic_write_json
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ def _load_personas_file() -> dict:
 
 
 def _save_personas_file(data: dict):
-    PERSONAS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(PERSONAS_PATH, data)
 
 
 def list_personas() -> dict:

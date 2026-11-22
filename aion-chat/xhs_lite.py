@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from config import BASE_DIR, DATA_DIR, load_worldbook
+from config import BASE_DIR, DATA_DIR, atomic_write_json, load_worldbook
 
 
 CONFIG_PATH = DATA_DIR / "xhs_lite_config.json"
@@ -74,7 +74,7 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
                 actors[actor].update(actor_update)
         elif key in DEFAULT_CONFIG:
             cfg[key] = value
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(CONFIG_PATH, cfg)
     return load_config()
 
 

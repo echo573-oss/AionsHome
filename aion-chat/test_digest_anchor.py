@@ -73,5 +73,64 @@ class DigestAnchorTests(unittest.TestCase):
         self.assertFalse((self.root / "digest_anchor.json.bak.tmp").exists())
 
 
+class AtomicWriteJsonTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = _temp_dir()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_atomic_write_roundtrip_and_no_leftover_tmp(self):
+        target = self.root / "nested" / "cfg.json"
+        config.atomic_write_json(target, {"a": 1, "中文": "测试"})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"a": 1, "中文": "测试"})
+        config.atomic_write_json(target, {"a": 2})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"a": 2})
+        leftovers = [p.name for p in target.parent.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_atomic_write_preserves_original_on_error_and_cleans_tmp(self):
+        target = self.root / "cfg.json"
+        config.atomic_write_json(target, {"ok": True})
+
+        with self.assertRaises(TypeError):
+            config.atomic_write_json(target, {"bad": object()})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [])
+
+        with patch("config.os.replace", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                config.atomic_write_json(target, {"ok": False})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_config_save_helpers_write_atomically_without_tmp_files(self):
+        settings_path = self.root / "settings.json"
+        worldbook_path = self.root / "worldbook.json"
+        status_path = self.root / "chat_status.json"
+        index_path = self.root / "chats" / "_index.json"
+        cam_path = self.root / "cam_config.json"
+
+        with patch.multiple(
+            config,
+            SETTINGS_PATH=settings_path,
+            WORLDBOOK_PATH=worldbook_path,
+            CHAT_STATUS_PATH=status_path,
+            INDEX_PATH=index_path,
+            CAM_CONFIG_PATH=cam_path,
+        ):
+            config.save_settings({"model": "sol"})
+            config.save_worldbook({"ai_name": "岚"})
+            config.save_chat_status("在客厅")
+            config.save_file_index({"c1": {"title": "t1"}})
+            config.save_cam_config({"monitor_enabled": False})
+
+        self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8"))["model"], "sol")
+        self.assertEqual(json.loads(worldbook_path.read_text(encoding="utf-8"))["ai_name"], "岚")
+        self.assertEqual(json.loads(status_path.read_text(encoding="utf-8"))["status"], "在客厅")
+        self.assertEqual(json.loads(index_path.read_text(encoding="utf-8"))["c1"]["title"], "t1")
+        self.assertFalse(json.loads(cam_path.read_text(encoding="utf-8"))["monitor_enabled"])
+        self.assertEqual(list(self.root.rglob("*.tmp")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

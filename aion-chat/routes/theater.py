@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from config import DEFAULT_MODEL, DATA_DIR, SETTINGS, THEATER_TTS_CACHE_DIR, THEATER_TTS_SEGMENT_DELETE_DELAY_SECONDS, load_worldbook
+from config import DEFAULT_MODEL, DATA_DIR, SETTINGS, THEATER_TTS_CACHE_DIR, THEATER_TTS_SEGMENT_DELETE_DELAY_SECONDS, atomic_write_json, load_worldbook
 from database import get_db
 from ws import manager
 import theater_studio
@@ -378,7 +378,7 @@ def _load_personas() -> list:
 
 
 def _save_personas(data: list):
-    PERSONAS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(PERSONAS_PATH, data)
 
 
 # ── Pydantic 模型 ──

@@ -3,7 +3,7 @@ import re
 import time
 from pathlib import Path
 
-from config import DATA_DIR, DEFAULT_MODEL, PUBLIC_DIR, load_worldbook
+from config import DATA_DIR, DEFAULT_MODEL, PUBLIC_DIR, atomic_write_json, load_worldbook
 
 
 DATE_ASSET_DIR_NAME = "去约会小剧场素材"
@@ -134,7 +134,7 @@ def save_date_config(data: dict) -> dict:
     if not cfg.get("partner_name"):
         cfg["partner_name"] = "AI"
     cfg = normalize_persona_presets(cfg)
-    DATE_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(DATE_CONFIG_PATH, cfg)
     return cfg
 
 

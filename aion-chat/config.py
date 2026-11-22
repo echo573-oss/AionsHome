@@ -2,7 +2,7 @@
 全局配置：路径、常量、settings / worldbook / chat_status 读写
 """
 
-import atexit, json, os, re, shutil, sys, tempfile, time
+import atexit, json, os, re, shutil, sys, tempfile, threading, time
 from pathlib import Path
 
 # ── 路径 ─────────────────────────────────────────
@@ -81,6 +81,34 @@ CAM_CONFIG_PATH = DATA_DIR / "cam_config.json"
 DIGEST_ANCHOR_PATH = DATA_DIR / "digest_anchor.json"
 INDEX_PATH = CHATS_DIR / "_index.json"
 
+
+def atomic_write_json(
+    path: Path | str,
+    data,
+    *,
+    indent: int | None = 2,
+    default=None,
+) -> None:
+    """以同目录唯一临时文件 + fsync + os.replace 原子写入 JSON，避免断电或强杀留下半截文件。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=indent, default=default)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 # ── Settings ─────────────────────────────────────
 def load_settings():
     if SETTINGS_PATH.exists():
@@ -102,8 +130,7 @@ def load_settings():
     return keys
 
 def save_settings(data: dict):
-    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    atomic_write_json(SETTINGS_PATH, data)
 
 SETTINGS = load_settings()
 
@@ -253,7 +280,7 @@ def load_worldbook():
     return defaults
 
 def save_worldbook(data: dict):
-    WORLDBOOK_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    atomic_write_json(WORLDBOOK_PATH, data)
 
 
 # ── Local Codex Custom Instructions ──────────────
@@ -369,7 +396,7 @@ def load_chat_status() -> dict:
 
 def save_chat_status(status: str):
     data = {"status": status, "updated_at": time.time()}
-    CHAT_STATUS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    atomic_write_json(CHAT_STATUS_PATH, data)
 
 # ── Digest Anchor ────────────────────────────────
 # 锚点文件被写坏过一次：读取失败若当成「从未总结过」，整张 messages 表会重新
@@ -430,7 +457,7 @@ def load_file_index():
     return {}
 
 def save_file_index(idx):
-    INDEX_PATH.write_text(json.dumps(idx, ensure_ascii=False, indent=2), encoding='utf-8')
+    atomic_write_json(INDEX_PATH, idx)
 
 def sanitize_filename(name):
     return re.sub(r'[\\/:*?"<>|\n\r]', '_', name).strip().rstrip('.')
@@ -767,8 +794,7 @@ def load_cam_config() -> dict:
     return dict(DEFAULT_CAM_CFG)
 
 def save_cam_config(cfg: dict):
-    with open(CAM_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    atomic_write_json(CAM_CONFIG_PATH, cfg)
 
 # ── 允许上传的文件类型 ────────────────────────────
 ALLOWED_TYPES = {'image/jpeg', 'image/png', 'image/gif', 'image/webp',

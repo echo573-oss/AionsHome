@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from config import DATA_DIR, UPLOADS_DIR
+from config import DATA_DIR, UPLOADS_DIR, atomic_write_json
 
 
 PHONE_SCREEN_DIR = DATA_DIR / "phone_screens"
@@ -62,7 +62,7 @@ def save_phone_screen_b64(
         "source": source,
         "reason": reason,
     }
-    PHONE_SCREEN_META.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(PHONE_SCREEN_META, meta)
     cleanup_old_phone_screens()
     return meta
 
@@ -82,7 +82,7 @@ def record_phone_screen_skip(reason: str, *, app: str = "", locked: bool = False
         "locked": bool(locked),
         "skip_reason": reason,
     }
-    PHONE_SCREEN_META.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(PHONE_SCREEN_META, meta)
     return meta
 
 

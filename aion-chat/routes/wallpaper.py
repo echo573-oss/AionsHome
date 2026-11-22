@@ -5,7 +5,7 @@
 import json, os
 from pathlib import Path
 from fastapi import APIRouter, UploadFile, File
-from config import PUBLIC_DIR, DATA_DIR
+from config import PUBLIC_DIR, DATA_DIR, atomic_write_json
 
 router = APIRouter(prefix="/api/wallpaper", tags=["wallpaper"])
 
@@ -25,8 +25,7 @@ def _load_config() -> dict:
 
 
 def _save_config(cfg: dict):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    atomic_write_json(CONFIG_PATH, cfg)
 
 
 @router.get("/files")
