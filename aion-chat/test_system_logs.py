@@ -1441,6 +1441,51 @@ class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(empty_stats["reuse_rate"])
         self.assertIsNone(empty_stats["token_cache_hit_rate"])
 
+    async def test_room_prune_targets_only_written_room_handles_ties_legacy_empty_and_outbox(self):
+        # 1. 构造含 20 个不同房间的旧数据 + 同一时间戳并发日志 + 遗留空字符串 room=''
+        with system_logs._connect() as db:
+            for r_idx in range(20):
+                room_name = f"other_room_{r_idx}"
+                for i in range(system_logs.LIMIT):
+                    lid = f"{room_name}_{i}"
+                    payload = json.dumps({"log_id": lid, "room_id": room_name, "started_at": 100.0 + i})
+                    db.execute("INSERT INTO logs (id, started, payload, room) VALUES (?, ?, ?, ?)", (lid, 100.0 + i, payload, room_name))
+            # 私聊放入 LIMIT 条 + 1 条旧库 legacy room=''，且含同 started=500.0 多条
+            for i in range(system_logs.LIMIT):
+                lid = f"priv_{i}"
+                started = 500.0 if i < 3 else 1000.0 + i
+                payload = json.dumps({"log_id": lid, "started_at": started})
+                room_val = "" if i == 0 else None
+                db.execute("INSERT INTO logs (id, started, payload, room) VALUES (?, ?, ?, ?)", (lid, started, payload, room_val))
+
+        # 插入一条新私聊日志，触发只针对私聊组的裁剪
+        system_logs.save_log({"log_id": "priv_new", "started_at": 5000.0, "status": "success"})
+
+        with system_logs._connect() as db:
+            priv_rows = db.execute("SELECT id, room FROM logs WHERE room IS NULL OR room = '' ORDER BY started DESC").fetchall()
+            other_total = db.execute("SELECT COUNT(*) FROM logs WHERE room IS NOT NULL AND room != ''").fetchone()[0]
+            outbox_count = db.execute("SELECT COUNT(*) FROM log_archive_outbox WHERE log_id = 'priv_new'").fetchone()[0]
+            plan_priv = " ".join(
+                str(row) for row in db.execute(
+                    "EXPLAIN QUERY PLAN DELETE FROM logs WHERE room IS NULL AND rowid NOT IN ("
+                    "SELECT rowid FROM logs WHERE room IS NULL ORDER BY started DESC, rowid DESC LIMIT ?)"
+                , (system_logs.LIMIT,)).fetchall()
+            )
+            plan_room = " ".join(
+                str(row) for row in db.execute(
+                    "EXPLAIN QUERY PLAN DELETE FROM logs WHERE room = ? AND rowid NOT IN ("
+                    "SELECT rowid FROM logs WHERE room = ? ORDER BY started DESC, rowid DESC LIMIT ?)"
+                , ("other_room_0", "other_room_0", system_logs.LIMIT)).fetchall()
+            )
+
+        self.assertEqual(len(priv_rows), system_logs.LIMIT)
+        self.assertFalse(any(r[1] == "" for r in priv_rows))
+        self.assertFalse(any(r[0] == "priv_0" for r in priv_rows))
+        self.assertEqual(other_total, 20 * system_logs.LIMIT)
+        self.assertEqual(outbox_count, 1)
+        self.assertIn("idx_logs_room_started", plan_priv)
+        self.assertIn("idx_logs_room_started", plan_room)
+
 
 if __name__ == "__main__":
     unittest.main()

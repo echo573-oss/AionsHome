@@ -2210,6 +2210,46 @@ def _collect_slow_context_hashes(messages: list[dict]) -> dict[str, str]:
     return hashes
 
 
+_REVOCABLE_STATE_SLOTS: dict[str, tuple[str, str]] = {
+    "location": (
+        "location_context",
+        "【位置信息】\n当前暂无可用位置状态（先前位置信息已失效或暂不可用，请勿再把之前的地点当成现状）。",
+    ),
+    "health_summary": (
+        "health_context",
+        "[用户健康数据]\n当前暂无可用健康数据（先前健康摘要已失效或暂不可用，请勿再把之前的数值当成现状）。",
+    ),
+}
+
+
+def _is_revocable_slot_capability_enabled(slot: str) -> bool:
+    spec = _REVOCABLE_STATE_SLOTS.get(slot)
+    if not spec:
+        return True
+    cap_name = spec[0]
+    try:
+        from capabilities import is_capability_enabled
+
+        return bool(is_capability_enabled(cap_name))
+    except Exception:
+        return True
+
+
+def _base_slot_set(hashes: dict[str, str] | None) -> set[str]:
+    if not isinstance(hashes, dict):
+        return set()
+    return {str(key).split("#", 1)[0] for key in hashes if key}
+
+
+def _dropped_revocable_slots(
+    prev_hashes: dict[str, str] | None,
+    next_hashes: dict[str, str] | None,
+) -> list[str]:
+    prev_slots = _base_slot_set(prev_hashes)
+    next_slots = _base_slot_set(next_hashes)
+    return [slot for slot in _REVOCABLE_STATE_SLOTS if slot in prev_slots and slot not in next_slots]
+
+
 def _dedup_incremental_context_messages(
     data: list[dict],
     state: list[dict],
@@ -2243,6 +2283,12 @@ def _dedup_incremental_context_messages(
 
     kept_data = _filter_bucket(data)
     kept_state = _filter_bucket(state)
+
+    for slot in _dropped_revocable_slots(prev_map, next_hashes):
+        _, notice_text = _REVOCABLE_STATE_SLOTS[slot]
+        revoked_msg = context_message(CTX_RUNTIME, notice_text)
+        if revoked_msg is not None:
+            kept_state.append(revoked_msg)
 
     if dropped_anchor:
         target_list = kept_state if kept_state else (kept_data if kept_data else None)
@@ -2378,49 +2424,58 @@ def _build_cli_session_resolver(
                     else:
                         plain_raw = _normalize_codex_reply_for_match(last_reply_raw)
                         plain_db = _normalize_codex_reply_for_match(first_tail_text)
-                        # 上一轮只输出了协议标签（无可见正文）时，first_tail 是工具二次回复新落库的消息，
-                        # 热会话此前并未生成过这段正文，续写时必须保留它而不是跳过。
-                        delta_conv = (
-                            list(tail_msgs)
-                            if (not plain_raw and plain_db)
-                            else list(tail_msgs[1:])
+                        revoked_slots = _dropped_revocable_slots(
+                            active_state.get("slow_context_hashes"),
+                            fresh_slow_hashes,
                         )
-                        kept_data, kept_state, next_hashes, deduped_slots, saved_chars = (
-                            _dedup_incremental_context_messages(
-                                data,
-                                state,
-                                active_state.get("slow_context_hashes"),
-                                enabled=_is_session_context_dedup_enabled(),
+                        if any(not _is_revocable_slot_capability_enabled(slot) for slot in revoked_slots):
+                            # 对应能力被主动关闭时，重开干净会话以清除历史中的旧实时状态；
+                            # 仅暂时无数据时保留热会话并在增量末尾注入撤回通知。
+                            miss_reason = "state_revoked"
+                        else:
+                            # 上一轮只输出了协议标签（无可见正文）时，first_tail 是工具二次回复新落库的消息，
+                            # 热会话此前并未生成过这段正文，续写时必须保留它而不是跳过。
+                            delta_conv = (
+                                list(tail_msgs)
+                                if (not plain_raw and plain_db)
+                                else list(tail_msgs[1:])
                             )
-                        )
-                        delta_messages = delta_conv + kept_data + kept_state
-                        delta_images = list(_collect_cli_image_paths(delta_messages))
-                        if allow_delta_images or not delta_images:
-                            delta_prompt = _build_cli_prompt(
-                                delta_messages, include_image_refs=False
+                            kept_data, kept_state, next_hashes, deduped_slots, saved_chars = (
+                                _dedup_incremental_context_messages(
+                                    data,
+                                    state,
+                                    active_state.get("slow_context_hashes"),
+                                    enabled=_is_session_context_dedup_enabled(),
+                                )
                             )
-                            full_chars = len(full_prompt)
-                            sent_chars = len(delta_prompt)
-                            next_meta = {
-                                "instructions_sig": instructions_sig,
-                                "conv_fps": conv_fps,
-                                "turn_count": prev_turns + 1,
-                                "slow_context_hashes": next_hashes,
-                                "cache_miss_reason": "",
-                                "deduped_slots": deduped_slots,
-                                "deduped_saved_chars": saved_chars,
-                                "full_prompt_chars": full_chars,
-                                "sent_prompt_chars": sent_chars,
-                                "prompt_saved_chars": max(0, full_chars - sent_chars),
-                                "context_section_chars": {
-                                    "instructions": 0,
-                                    "conversation": _channel_chars(delta_conv),
-                                    "data": _channel_chars(kept_data),
-                                    "state": _channel_chars(kept_state),
-                                },
-                            }
-                            return delta_prompt, delta_images, True, next_meta
-                        miss_reason = "delta_images_blocked"
+                            delta_messages = delta_conv + kept_data + kept_state
+                            delta_images = list(_collect_cli_image_paths(delta_messages))
+                            if allow_delta_images or not delta_images:
+                                delta_prompt = _build_cli_prompt(
+                                    delta_messages, include_image_refs=False
+                                )
+                                full_chars = len(full_prompt)
+                                sent_chars = len(delta_prompt)
+                                next_meta = {
+                                    "instructions_sig": instructions_sig,
+                                    "conv_fps": conv_fps,
+                                    "turn_count": prev_turns + 1,
+                                    "slow_context_hashes": next_hashes,
+                                    "cache_miss_reason": "",
+                                    "deduped_slots": deduped_slots,
+                                    "deduped_saved_chars": saved_chars,
+                                    "full_prompt_chars": full_chars,
+                                    "sent_prompt_chars": sent_chars,
+                                    "prompt_saved_chars": max(0, full_chars - sent_chars),
+                                    "context_section_chars": {
+                                        "instructions": 0,
+                                        "conversation": _channel_chars(delta_conv),
+                                        "data": _channel_chars(kept_data),
+                                        "state": _channel_chars(kept_state),
+                                    },
+                                }
+                                return delta_prompt, delta_images, True, next_meta
+                            miss_reason = "delta_images_blocked"
 
         full_chars = len(full_prompt)
         fresh_meta = {

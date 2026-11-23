@@ -1012,6 +1012,59 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             self.assertIn("当前位置：静安公园", delta3)
             self.assertIn("心率:88", delta3)
 
+            # 第 4 轮能力仍开，但设备暂时无位置/健康数据 -> 仍复用热会话并在增量里通知旧状态已失效（下一轮不重复发）
+            c4 = [
+                *c3[:-1],
+                {"role": "user", "content": "历史消息 - 知：好的\n<meta>发送时间：10:08</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：嗯嗯\n<meta>发送时间：10:09</meta>", "_timeline_sender": "assistant"},
+                {"role": "user", "content": "当前用户消息 - 知：现在呢\n<meta>发送时间：10:12</meta>", "_timeline_sender": "user"},
+            ]
+            m4 = apply_prompt_cache_layout([
+                context_message(CTX_PERSONA, "你是岚"),
+                context_message(CTX_RUNTIME, "系统当前的准确时间是 2026年11月22日  10:12:00"),
+                context_message(CTX_MEMORY, "[相关记忆]\n- 记忆：喜欢晴天散步"),
+                context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"),
+                *c4,
+            ], enabled=True, stabilize_window=False)
+            res4 = ai_providers._build_codex_thread_resolver(
+                m4, full_prompt=ai_providers._build_cli_prompt(m4, include_image_refs=False), full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            delta4, _, reused4, s4 = res4({**s3, "last_reply_text": "嗯嗯"})
+            self.assertTrue(reused4)
+            self.assertIn("当前暂无可用位置状态", delta4)
+            self.assertIn("当前暂无可用健康数据", delta4)
+            self.assertNotIn("location", s4["slow_context_hashes"])
+            self.assertNotIn("health_summary", s4["slow_context_hashes"])
+
+            # 第 5 轮持续缺数据：已通知过失效，不应重复刷撤销提示
+            c5 = [
+                *c4[:-1],
+                {"role": "user", "content": "历史消息 - 知：现在呢\n<meta>发送时间：10:12</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - 岚：还不知道哦\n<meta>发送时间：10:13</meta>", "_timeline_sender": "assistant"},
+                {"role": "user", "content": "当前用户消息 - 知：好吧\n<meta>发送时间：10:14</meta>", "_timeline_sender": "user"},
+            ]
+            m5 = apply_prompt_cache_layout([
+                context_message(CTX_PERSONA, "你是岚"),
+                context_message(CTX_RUNTIME, "系统当前的准确时间是 2026年11月22日  10:14:00"),
+                context_message(CTX_MEMORY, "[相关记忆]\n- 记忆：喜欢晴天散步"),
+                context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"),
+                *c5,
+            ], enabled=True, stabilize_window=False)
+            res5 = ai_providers._build_codex_thread_resolver(
+                m5, full_prompt=ai_providers._build_cli_prompt(m5, include_image_refs=False), full_image_paths=(),
+                model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
+            )
+            delta5, _, reused5, _s5 = res5({**s4, "last_reply_text": "还不知道哦"})
+            self.assertTrue(reused5)
+            self.assertNotIn("当前暂无可用位置状态", delta5)
+
+        # 若主动关闭 location_context 能力开关：不可再用旧热会话残留位置历史，必须新建会话 state_revoked
+        with patch("capabilities.is_capability_enabled", side_effect=lambda name: name != "location_context"):
+            _, _, reused_revoked, meta_revoked = res4({**s3, "last_reply_text": "嗯嗯"})
+            self.assertFalse(reused_revoked)
+            self.assertEqual(meta_revoked["cache_miss_reason"], "state_revoked")
+
 
 if __name__ == "__main__":
     unittest.main()

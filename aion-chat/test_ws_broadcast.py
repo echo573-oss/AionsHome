@@ -3,7 +3,7 @@
 import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from ws import ConnectionManager
 
@@ -122,6 +122,90 @@ class WebSocketBroadcastIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(phone_ws, mgr.tts_clients)
         self.assertNotIn(phone_ws, mgr.client_ids)
         self.assertNotIn(phone_ws, mgr.pet_clients)
+        self.assertGreaterEqual(phone_ws.close.await_count, 1)
+
+    async def test_eviction_closes_socket_with_bounded_timeout_and_stops_ping_pong_loop(self):
+        import main
+        from fastapi import WebSocketDisconnect
+
+        async def hang_forever(*_args, **_kwargs):
+            await asyncio.Future()
+
+        mgr = ConnectionManager()
+        mgr._send_timeout = 0.05
+        mgr._close_timeout = 0.05
+
+        stalled_ws = AsyncMock()
+        healthy_ws = AsyncMock()
+        stalled_ws.send_text.side_effect = hang_forever
+        stalled_ws.close.side_effect = hang_forever  # close 本身也卡死时须有超时上限
+        healthy_delivered = asyncio.Event()
+
+        async def fast_send(_m: str):
+            healthy_delivered.set()
+
+        healthy_ws.send_text.side_effect = fast_send
+
+        await mgr.connect(stalled_ws)
+        await mgr.connect(healthy_ws)
+
+        await asyncio.wait_for(mgr.broadcast({"type": "ping_check", "data": {}}), timeout=0.4)
+        await asyncio.wait_for(healthy_delivered.wait(), timeout=0.1)
+        # 重复逐出幂等，且 close() 只发起一次并被后台任务有界超时收尾
+        mgr.evict(stalled_ws)
+        self.assertEqual(stalled_ws.close.call_count, 1)
+        await asyncio.sleep(0.08)
+        self.assertEqual(stalled_ws.close.call_count, 1)
+        self.assertNotIn(stalled_ws, mgr._closing)
+
+        # 验证 websocket_endpoint：一旦连接先在发送/广播路径被逐出，再收到 ping 绝不回 pong 且退出循环
+        evicted_ws = AsyncMock()
+        evicted_ws.send_text.side_effect = hang_forever
+        ep_mgr = ConnectionManager()
+        ep_mgr._send_timeout = 0.04
+        ep_mgr._close_timeout = 0.04
+
+        ready = asyncio.Event()
+
+        async def fake_receive_after_evict():
+            ready.set()
+            await asyncio.sleep(0.08)
+            return json.dumps({"type": "ping"})
+
+        evicted_ws.receive_text.side_effect = fake_receive_after_evict
+        with patch.object(main, "manager", ep_mgr):
+            ep_task = asyncio.create_task(main.websocket_endpoint(evicted_ws))
+            await asyncio.wait_for(ready.wait(), timeout=1.0)
+            ep_mgr.register_client_id(evicted_ws, "c_evict")
+            ok_send = await ep_mgr.send_to_client("c_evict", {"type": "unit_ping", "data": {}})
+            self.assertFalse(ok_send)
+            self.assertNotIn(evicted_ws, ep_mgr.active)
+            evicted_ws.send_text.reset_mock()
+            await asyncio.wait_for(ep_task, timeout=1.0)
+        self.assertNotIn(evicted_ws, ep_mgr.active)
+        self.assertEqual(evicted_ws.send_text.call_count, 0)
+        self.assertGreaterEqual(evicted_ws.close.call_count, 1)
+
+        # 以及 pong 发送自身卡死时也主动逐出并退出循环
+        pong_hang_ws = AsyncMock()
+        pong_hang_ws.send_text.side_effect = hang_forever
+        pong_mgr = ConnectionManager()
+        pong_mgr._send_timeout = 0.04
+        pong_mgr._close_timeout = 0.04
+        ping_sent = asyncio.Event()
+
+        async def fake_receive_pong_hang():
+            if not ping_sent.is_set():
+                ping_sent.set()
+                return json.dumps({"type": "ping"})
+            await asyncio.sleep(0.1)
+            raise WebSocketDisconnect(code=1000)
+
+        pong_hang_ws.receive_text.side_effect = fake_receive_pong_hang
+        with patch.object(main, "manager", pong_mgr):
+            await asyncio.wait_for(main.websocket_endpoint(pong_hang_ws), timeout=0.5)
+        self.assertNotIn(pong_hang_ws, pong_mgr.active)
+        self.assertEqual(pong_hang_ws.close.call_count, 1)
 
 
 if __name__ == "__main__":

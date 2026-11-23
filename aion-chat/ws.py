@@ -11,6 +11,7 @@ from config import load_worldbook
 
 log = logging.getLogger("ws")
 WS_SEND_TIMEOUT_SECONDS = 5.0
+WS_CLOSE_TIMEOUT_SECONDS = 2.0
 
 
 def _offer_wechat_mode_event(event: dict) -> bool:
@@ -98,6 +99,12 @@ class ConnectionManager:
         self._aion_last_active: str = "private"        # Aion 侧：用户最后在 Aion 私聊 or 群聊
         self._connor_last_active: str | None = None    # Connor 侧：用户最后在 Connor 私聊 or 群聊的 room_id
         self._send_timeout: float = WS_SEND_TIMEOUT_SECONDS
+        self._close_timeout: float = WS_CLOSE_TIMEOUT_SECONDS
+        self._closing: set[WebSocket] = set()
+        self._close_tasks: set[asyncio.Task] = set()
+
+    def is_connected(self, ws: WebSocket) -> bool:
+        return ws in self.active
 
     async def _send_with_timeout(self, ws: WebSocket, text: str) -> None:
         await asyncio.wait_for(ws.send_text(text), timeout=self._send_timeout)
@@ -108,18 +115,57 @@ class ConnectionManager:
         log.info("WS connected, total=%d", len(self.active))
 
     def disconnect(self, ws: WebSocket):
+        removed = False
         if ws in self.active:
             self.active.remove(ws)
-        self.tts_clients.pop(ws, None)
-        self._tts_message_clients = {
-            msg_id: owner for msg_id, owner in self._tts_message_clients.items() if owner is not ws
-        }
+            removed = True
+        if self.tts_clients.pop(ws, None) is not None:
+            removed = True
+        for msg_id, owner in list(self._tts_message_clients.items()):
+            if owner is ws:
+                self._tts_message_clients.pop(msg_id, None)
+                removed = True
         for generation, owner in list(self._tts_generation_clients.items()):
             if owner is ws:
                 del self._tts_generation_clients[generation]
-        self.client_ids.pop(ws, None)
-        self.pet_clients.pop(ws, None)
-        log.info("WS disconnected, total=%d", len(self.active))
+                removed = True
+        if self.client_ids.pop(ws, None) is not None:
+            removed = True
+        if self.pet_clients.pop(ws, None) is not None:
+            removed = True
+        if removed:
+            log.info("WS disconnected, total=%d", len(self.active))
+
+    async def _close_evicted(self, ws: WebSocket, *, code: int = 1011, reason: str = "send timeout") -> None:
+        try:
+            close_fn = getattr(ws, "close", None)
+            if close_fn is None:
+                return
+            try:
+                coro = close_fn(code=code, reason=reason)
+            except TypeError:
+                coro = close_fn()
+            if asyncio.iscoroutine(coro) or asyncio.isfuture(coro):
+                await asyncio.wait_for(coro, timeout=self._close_timeout)
+        except Exception:
+            pass
+        finally:
+            self._closing.discard(ws)
+
+    def evict(self, ws: WebSocket, *, code: int = 1011, reason: str = "send timeout") -> asyncio.Task | None:
+        """幂等注销并异步关闭底层连接，避免假在线且不拖慢其他健康客户端。"""
+        self.disconnect(ws)
+        if ws in self._closing:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        self._closing.add(ws)
+        task = loop.create_task(self._close_evicted(ws, code=code, reason=reason))
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
+        return task
 
     def register_client_id(self, ws: WebSocket, client_id: str):
         self.client_ids[ws] = client_id
@@ -164,10 +210,12 @@ class ConnectionManager:
                 return True
             except Exception as e:
                 log.warning("WS send_to_client failed: %s", e)
-                self.disconnect(ws)
+                self.evict(ws, reason="send_to_client failed")
                 return False
 
         results = await asyncio.gather(*(_deliver(ws) for ws in targets))
+        if any(not ok for ok in results):
+            await asyncio.sleep(0)
         return any(results)
 
     async def send_to_last_sender(self, data: dict):
@@ -263,7 +311,8 @@ class ConnectionManager:
                 return payload
             except Exception as e:
                 log.warning("WS send_tts_event failed: %s", e)
-                self.disconnect(ws)
+                self.evict(ws, reason="send_tts_event failed")
+                await asyncio.sleep(0)
         if data.get("type") == "tts_done":
             self._tts_message_clients.pop(msg_id, None)
         log.debug("TTS event dropped because no playable client is active: %s", data.get("type"))
@@ -318,12 +367,14 @@ class ConnectionManager:
                 return True
             except Exception as e:
                 log.warning("WS send failed: %s", e)
-                self.disconnect(ws)
+                self.evict(ws, reason="broadcast send failed")
                 return False
 
         results = await asyncio.gather(*(_deliver(ws) for ws in targets)) if targets else []
         sent = sum(1 for ok in results if ok)
         failed = len(results) - sent
+        if failed:
+            await asyncio.sleep(0)
         log.info("broadcast type=%s sent=%d failed=%d total_clients=%d",
                  msg_type, sent, failed, len(self.active))
         start_message(data, self, autoplay=expressive_autoplay)

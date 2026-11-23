@@ -3,7 +3,7 @@ Aion Chat — 入口文件
 FastAPI app 创建、lifespan、静态文件挂载、路由注册
 """
 
-import asyncio, json, logging
+import asyncio, inspect, json, logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 import sys
@@ -187,9 +187,74 @@ async def _auto_digest_loop():
             print(f"[auto_digest] ❌ 异常: {e}")
 
 
+class LifespanShutdownManager:
+    """隔离 lifespan 停机步骤：先取消/等待后台任务，再逐一停止生产者，最后释放共享依赖。"""
+
+    def __init__(self, logger: logging.Logger | None = None):
+        self._logger = logger or logging.getLogger("lifespan")
+        self._tasks: list[tuple[str, asyncio.Task]] = []
+        self._producers: list[tuple[str, object, float]] = []
+        self._dependencies: list[tuple[str, object, float]] = []
+
+    def register_task(self, name: str, task: asyncio.Task) -> asyncio.Task:
+        self._tasks.append((name, task))
+        return task
+
+    def register_producer(self, name: str, fn, *, timeout: float = 10.0) -> None:
+        self._producers.append((name, fn, timeout))
+
+    def register_dependency(self, name: str, fn, *, timeout: float = 10.0) -> None:
+        self._dependencies.append((name, fn, timeout))
+
+    async def _run_step(self, name: str, fn, timeout: float) -> bool:
+        try:
+            res = fn()
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=timeout)
+            return True
+        except (Exception, asyncio.CancelledError):
+            self._logger.exception("Lifespan shutdown step failed: %s", name)
+            return False
+
+    async def run(self, *, task_timeout: float = 5.0) -> list[str]:
+        failed: list[str] = []
+        # 1. 先取消并等待所有后台协程任务
+        for name, task in self._tasks:
+            try:
+                task.cancel()
+            except (Exception, asyncio.CancelledError):
+                self._logger.exception("Lifespan task cancel failed: %s", name)
+                failed.append(f"task:{name}")
+        if self._tasks:
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(*(t for _, t in self._tasks), return_exceptions=True),
+                    timeout=task_timeout,
+                )
+                for (name, _), outcome in zip(self._tasks, results):
+                    if isinstance(outcome, Exception) and not isinstance(outcome, asyncio.CancelledError):
+                        self._logger.warning("Lifespan task %s exited with %s", name, type(outcome).__name__)
+            except asyncio.TimeoutError:
+                self._logger.warning("Timed out waiting for lifespan background tasks")
+                failed.append("tasks:timeout")
+
+        # 2. 按逆序逐个停止生产者，单项异常绝不跳过后续停止
+        for name, fn, timeout in reversed(self._producers):
+            if not await self._run_step(name, fn, timeout):
+                failed.append(name)
+
+        # 3. 最后逐个关闭共享池/会话/客户端依赖
+        for name, fn, timeout in self._dependencies:
+            if not await self._run_step(name, fn, timeout):
+                failed.append(name)
+        return failed
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    shutdown = LifespanShutdownManager()
     await init_db()
+    shutdown.register_dependency("archive_worker", lambda: asyncio.to_thread(stop_archive_worker, 5.0), timeout=7.0)
     try:
         archive_init = await asyncio.to_thread(init_and_migrate_archive)
         if archive_init.get("newly_migrated") or archive_init.get("total_archived"):
@@ -201,159 +266,148 @@ async def lifespan(app: FastAPI):
             )
     except Exception:
         logging.getLogger(__name__).exception("System log archive initialization skipped")
-    from image_anchors import migrate_anchor_images
-    await migrate_anchor_images()
-    from expressive_voice import archive_legacy_audio
-    await asyncio.to_thread(archive_legacy_audio)
-    try:
-        await post_sentinel.start()
-    except Exception:
-        logging.getLogger(__name__).exception("Post-sentinel startup skipped")
-    await kitchen_sentinel.start()
-    try:
-        await life_diary.start()
-    except Exception:
-        logging.getLogger(__name__).exception("Life diary startup skipped")
-    imported_music_requests = await init_music_station()
-    if imported_music_requests:
-        print(f"[music_station] 已补入 {imported_music_requests} 条历史点歌记录")
-    await restore_active_windows()
-    migrated_legacy_capsules = await migrate_legacy_daily_capsules()
-    if migrated_legacy_capsules["main"] or migrated_legacy_capsules["chatroom"]:
-        print(
-            "[memory_compression] 旧版日常已登记为单日胶囊："
-            f"主记忆 {migrated_legacy_capsules['main']} 条，"
-            f"聊天室 {migrated_legacy_capsules['chatroom']} 条"
-        )
-    loop = asyncio.get_event_loop()
-    cam.set_event_loop(loop)
-    cam_cfg = load_cam_config()
-    if cam_cfg.get("monitor_enabled"):
-        if cam_cfg.get("active_source") == "esp32":
-            cam.open_esp32()
-        elif cam_cfg.get("active_source") == "phone":
-            # Android camera arming is intentionally not restored after a
-            # process restart; monitoring may run and report capture failure.
-            cam.running = False
-        else:
-            cam.open_camera(cam_cfg["camera_index"])
-        cam.start_monitoring()
-    # 语音模块初始化
-    voice.set_event_loop(loop)
-    voice.set_ws_manager(manager)
-    # 日程/闹铃模块初始化
-    schedule_mgr.set_event_loop(loop)
-    schedule_mgr.start()
-    # PC 活动采集
-    pc_tracker.set_event_loop(loop)
-    try:
-        pc_tracker.start()
-    except Exception as e:
-        print(f"[PCActivity] ❌ 启动异常: {e}")
-    try:
-        pc_display_tracker.start()
-    except Exception as e:
-        print(f"[PCDisplay] ❌ 启动异常: {e}")
-    # 基金监控定时任务
-    fund_scheduler.set_event_loop(loop)
-    fund_scheduler.start()
-    # 自动记忆总结定时任务
-    digest_task = asyncio.create_task(_auto_digest_loop())
-    cr_digest_task = asyncio.create_task(_connor_1v1_auto_digest_loop())
-    compression_task = asyncio.create_task(auto_calendar_compression_loop())
-    toc_idle_task = asyncio.create_task(window_toc.idle_loop())
-    persona_evolution_task = asyncio.create_task(main_ai_persona_evolution_loop())
-    connor_persona_evolution_task = asyncio.create_task(connor_persona_evolution_loop())
-    # 聊天数据每日自动备份（凌晨 3 点；NAS 同步失败不影响服务）
-    backup_task = asyncio.create_task(backup_service.backup_loop())
-    idle_autonomy_mgr.start()
-    board_patrol_mgr.start()
-    ha_event_listener.start()
-    wechat_mode_dispatcher.start()
-    openclaw_weixin_runtime.start()
-    if qq_social_autostart_enabled():
-        qq_social_task = asyncio.create_task(supervise_qq_social())
-    else:
-        # 用户暂时不用 QQ 群聊：不拉起也不保活 QQ worker。
-        # 需要时在「QQ 群聊」页点连接，仍会按需启动。
-        qq_social_task = asyncio.create_task(asyncio.sleep(0))
-        print("[qq_social] 自动启动已关闭（设置项 qq_social_autostart）")
-    security_access_service.start(manager.broadcast)
-    try:
-        from billiards.service import get_service as billiards_service
-        await billiards_service().start()
-    except Exception as exc:
-        print(f"[billiards] recovery skipped: {type(exc).__name__}")
-    try:
-        from spicy_board.sidecar import ensure as ensure_spicy_board
-        result = await asyncio.to_thread(ensure_spicy_board)
-        if not result.get("ok"):
-            print(f"[spicy_board] sidecar not ready: {result.get('error')}")
-    except Exception as exc:
-        print(f"[spicy_board] sidecar skipped: {type(exc).__name__}")
-    try:
-        yield
-    finally:
-        qq_social_task.cancel()
-        await asyncio.gather(qq_social_task, return_exceptions=True)
+
+    def _register_session_dependencies():
+        async def _close_codex():
+            from codex_app_server import close_codex_sessions
+            await close_codex_sessions()
+
+        async def _close_agy():
+            from antigravity_cli import close_antigravity_sessions
+            await close_antigravity_sessions()
+
+        async def _close_http():
+            from http_pool import close_all_http_clients
+            await close_all_http_clients()
+
+        shutdown.register_dependency("codex_sessions", _close_codex)
+        shutdown.register_dependency("antigravity_sessions", _close_agy)
+        shutdown.register_dependency("embedding_client", close_embedding_client)
+        shutdown.register_dependency("http_clients", _close_http)
+
+    _register_session_dependencies()
+
+    async def _stop_sentinel_dispatch():
         from sentinel_dispatch import stop as stop_sentinel_dispatch
         await stop_sentinel_dispatch()
-        await kitchen_sentinel.stop()
-        await post_sentinel.stop()
-        await life_diary.stop()
+
+    async def _stop_billiards():
+        from billiards.service import get_service as billiards_service
+        await billiards_service().stop()
+
+    try:
+        from image_anchors import migrate_anchor_images
+        await migrate_anchor_images()
+        from expressive_voice import archive_legacy_audio
+        await asyncio.to_thread(archive_legacy_audio)
+        shutdown.register_producer("sentinel_dispatch", _stop_sentinel_dispatch)
+        shutdown.register_producer("window_toc", window_toc.stop)
+
+        shutdown.register_producer("post_sentinel", post_sentinel.stop)
+        try:
+            await post_sentinel.start()
+        except Exception:
+            logging.getLogger(__name__).exception("Post-sentinel startup skipped")
+        shutdown.register_producer("kitchen_sentinel", kitchen_sentinel.stop)
+        await kitchen_sentinel.start()
+        shutdown.register_producer("life_diary", life_diary.stop)
+        try:
+            await life_diary.start()
+        except Exception:
+            logging.getLogger(__name__).exception("Life diary startup skipped")
+        imported_music_requests = await init_music_station()
+        if imported_music_requests:
+            print(f"[music_station] 已补入 {imported_music_requests} 条历史点歌记录")
+        await restore_active_windows()
+        migrated_legacy_capsules = await migrate_legacy_daily_capsules()
+        if migrated_legacy_capsules["main"] or migrated_legacy_capsules["chatroom"]:
+            print(
+                "[memory_compression] 旧版日常已登记为单日胶囊："
+                f"主记忆 {migrated_legacy_capsules['main']} 条，"
+                f"聊天室 {migrated_legacy_capsules['chatroom']} 条"
+            )
+        loop = asyncio.get_event_loop()
+        cam.set_event_loop(loop)
+        cam_cfg = load_cam_config()
+        shutdown.register_producer("camera", cam.close_camera)
+        if cam_cfg.get("monitor_enabled"):
+            if cam_cfg.get("active_source") == "esp32":
+                cam.open_esp32()
+            elif cam_cfg.get("active_source") == "phone":
+                # Android camera arming is intentionally not restored after a
+                # process restart; monitoring may run and report capture failure.
+                cam.running = False
+            else:
+                cam.open_camera(cam_cfg["camera_index"])
+            cam.start_monitoring()
+        # 语音模块初始化
+        voice.set_event_loop(loop)
+        voice.set_ws_manager(manager)
+        shutdown.register_producer("voice", voice.stop)
+        # 日程/闹铃模块初始化
+        schedule_mgr.set_event_loop(loop)
+        schedule_mgr.start()
+        shutdown.register_producer("schedule_mgr", schedule_mgr.stop)
+        # PC 活动采集
+        pc_tracker.set_event_loop(loop)
+        try:
+            pc_tracker.start()
+            shutdown.register_producer("pc_tracker", pc_tracker.stop)
+        except Exception as e:
+            print(f"[PCActivity] ❌ 启动异常: {e}")
+        try:
+            pc_display_tracker.start()
+            shutdown.register_producer("pc_display_tracker", pc_display_tracker.stop)
+        except Exception as e:
+            print(f"[PCDisplay] ❌ 启动异常: {e}")
+        # 基金监控定时任务
+        fund_scheduler.set_event_loop(loop)
+        fund_scheduler.start()
+        shutdown.register_producer("fund_scheduler", fund_scheduler.stop)
+        # 自动记忆总结定时任务
+        shutdown.register_task("digest_task", asyncio.create_task(_auto_digest_loop()))
+        shutdown.register_task("cr_digest_task", asyncio.create_task(_connor_1v1_auto_digest_loop()))
+        shutdown.register_task("compression_task", asyncio.create_task(auto_calendar_compression_loop()))
+        shutdown.register_task("toc_idle_task", asyncio.create_task(window_toc.idle_loop()))
+        shutdown.register_task("persona_evolution_task", asyncio.create_task(main_ai_persona_evolution_loop()))
+        shutdown.register_task("connor_persona_evolution_task", asyncio.create_task(connor_persona_evolution_loop()))
+        # 聊天数据每日自动备份（凌晨 3 点；NAS 同步失败不影响服务）
+        shutdown.register_task("backup_task", asyncio.create_task(backup_service.backup_loop()))
+        idle_autonomy_mgr.start()
+        shutdown.register_producer("idle_autonomy", idle_autonomy_mgr.stop)
+        board_patrol_mgr.start()
+        shutdown.register_producer("board_patrol", board_patrol_mgr.stop)
+        ha_event_listener.start()
+        shutdown.register_producer("ha_event_listener", ha_event_listener.stop)
+        wechat_mode_dispatcher.start()
+        shutdown.register_producer("wechat_mode_dispatcher", wechat_mode_dispatcher.stop)
+        openclaw_weixin_runtime.start()
+        shutdown.register_producer("openclaw_weixin_runtime", openclaw_weixin_runtime.stop)
+        if qq_social_autostart_enabled():
+            shutdown.register_task("qq_social_task", asyncio.create_task(supervise_qq_social()))
+        else:
+            # 用户暂时不用 QQ 群聊：不拉起也不保活 QQ worker。
+            # 需要时在「QQ 群聊」页点连接，仍会按需启动。
+            shutdown.register_task("qq_social_task", asyncio.create_task(asyncio.sleep(0)))
+            print("[qq_social] 自动启动已关闭（设置项 qq_social_autostart）")
+        security_access_service.start(manager.broadcast)
+        shutdown.register_producer("security_access", security_access_service.stop)
         try:
             from billiards.service import get_service as billiards_service
-            await billiards_service().stop()
-        except Exception:
-            pass
+            await billiards_service().start()
+            shutdown.register_producer("billiards", _stop_billiards)
+        except Exception as exc:
+            print(f"[billiards] recovery skipped: {type(exc).__name__}")
         try:
-            await security_access_service.stop()
-            await openclaw_weixin_runtime.stop()
-            await wechat_mode_dispatcher.stop()
-            await ha_event_listener.stop()
-            idle_autonomy_mgr.stop()
-            await board_patrol_mgr.stop()
-            connor_persona_evolution_task.cancel()
-            persona_evolution_task.cancel()
-            cr_digest_task.cancel()
-            digest_task.cancel()
-            compression_task.cancel()
-            toc_idle_task.cancel()
-            backup_task.cancel()
-            await asyncio.gather(
-                connor_persona_evolution_task, persona_evolution_task,
-                cr_digest_task, digest_task, compression_task, toc_idle_task,
-                backup_task,
-                return_exceptions=True,
-            )
-            await window_toc.stop()
-            fund_scheduler.stop()
-            pc_display_tracker.stop()
-            pc_tracker.stop()
-            schedule_mgr.stop()
-            voice.stop()
-            cam.close_camera()
-        finally:
-            try:
-                await asyncio.to_thread(stop_archive_worker, 5.0)
-            except Exception:
-                pass
-            try:
-                from codex_app_server import close_codex_sessions
-                await close_codex_sessions()
-            except Exception:
-                pass
-            try:
-                from antigravity_cli import close_antigravity_sessions
-                await close_antigravity_sessions()
-            except Exception:
-                pass
-            await close_embedding_client()
-            try:
-                from http_pool import close_all_http_clients
-                await close_all_http_clients()
-            except Exception:
-                pass
+            from spicy_board.sidecar import ensure as ensure_spicy_board
+            result = await asyncio.to_thread(ensure_spicy_board)
+            if not result.get("ok"):
+                print(f"[spicy_board] sidecar not ready: {result.get('error')}")
+        except Exception as exc:
+            print(f"[spicy_board] sidecar skipped: {type(exc).__name__}")
+        yield
+    finally:
+        await shutdown.run()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -789,33 +843,45 @@ async def manifest():
 async def websocket_endpoint(ws: WebSocket):
     await manager.connect(ws)
     try:
-        while True:
+        while manager.is_connected(ws):
             text = await ws.receive_text()
+            if not manager.is_connected(ws):
+                break
             try:
                 msg = json.loads(text)
-                if msg.get("type") == "ping":
-                    await ws.send_text(json.dumps({"type": "pong"}))
-                elif msg.get("type") == "tts_state":
-                    try:
-                        active_at = float(msg.get("active_at")) if msg.get("active_at") is not None else None
-                    except (TypeError, ValueError):
-                        active_at = None
-                    manager.set_tts_state(
-                        ws,
-                        msg.get("enabled", False),
-                        msg.get("voice", ""),
-                        can_play=msg.get("can_play", True),
-                        active_at=active_at,
-                    )
-                elif msg.get("type") == "register_client":
-                    manager.register_client_id(ws, msg.get("client_id", ""))
-                elif msg.get("type") == "pet_state":
-                    manager.set_pet_state(ws, msg.get("enabled", False))
-                elif msg.get("type") == "step_diag":
-                    # 手机回传的步数传感器诊断 → 转发给所有浏览器客户端
-                    await manager.broadcast(msg, exclude=ws)
-            except (json.JSONDecodeError, Exception):
-                pass
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            msg_type = msg.get("type")
+            if msg_type == "ping":
+                if not manager.is_connected(ws):
+                    break
+                try:
+                    await manager._send_with_timeout(ws, json.dumps({"type": "pong"}))
+                except Exception as exc:
+                    logging.getLogger("ws").warning("WS pong failed: %s", exc)
+                    manager.evict(ws, reason="pong failed")
+                    break
+            elif msg_type == "tts_state":
+                try:
+                    active_at = float(msg.get("active_at")) if msg.get("active_at") is not None else None
+                except (TypeError, ValueError):
+                    active_at = None
+                manager.set_tts_state(
+                    ws,
+                    msg.get("enabled", False),
+                    msg.get("voice", ""),
+                    can_play=msg.get("can_play", True),
+                    active_at=active_at,
+                )
+            elif msg_type == "register_client":
+                manager.register_client_id(ws, msg.get("client_id", ""))
+            elif msg_type == "pet_state":
+                manager.set_pet_state(ws, msg.get("enabled", False))
+            elif msg_type == "step_diag":
+                # 手机回传的步数传感器诊断 → 转发给所有浏览器客户端
+                await manager.broadcast(msg, exclude=ws)
     except WebSocketDisconnect:
         pass
     except Exception as e:

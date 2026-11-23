@@ -899,35 +899,51 @@ def _ensure_room_column(db):
     独立列 + 索引后裁剪只扫小字段，开销可以忽略。
     """
     columns = {row[1] for row in db.execute("PRAGMA table_info(logs)")}
-    if "room" in columns:
-        return
-    db.execute("ALTER TABLE logs ADD COLUMN room TEXT")
-    db.execute("UPDATE logs SET room = json_extract(payload, '$.room_id')")
+    if "room" not in columns:
+        db.execute("ALTER TABLE logs ADD COLUMN room TEXT")
+        db.execute("UPDATE logs SET room = NULLIF(json_extract(payload, '$.room_id'), '')")
     db.execute("CREATE INDEX IF NOT EXISTS idx_logs_room_started ON logs(room, started DESC)")
+
+
+def _normalize_room_key(room_id) -> str | None:
+    raw = str(room_id or "").strip()
+    return raw or None
+
+
+def _prune_room_logs(db, room: str | None, limit: int = LIMIT) -> None:
+    """仅按 (room, started DESC) 索引裁剪本次写入所属的房间分组，避免全表扫描。"""
+    if room is None:
+        if db.execute("SELECT 1 FROM logs WHERE room = '' LIMIT 1").fetchone():
+            db.execute("UPDATE logs SET room = NULL WHERE room = ''")
+        db.execute(
+            "DELETE FROM logs WHERE room IS NULL AND rowid NOT IN ("
+            "  SELECT rowid FROM logs WHERE room IS NULL ORDER BY started DESC, rowid DESC LIMIT ?"
+            ")",
+            (limit,),
+        )
+    else:
+        db.execute(
+            "DELETE FROM logs WHERE room = ? AND rowid NOT IN ("
+            "  SELECT rowid FROM logs WHERE room = ? ORDER BY started DESC, rowid DESC LIMIT ?"
+            ")",
+            (room, room, limit),
+        )
 
 
 def save_log(entry):
     if isinstance(entry, dict):
         _consume_entry_redaction_hints(entry)
         sanitize_entry_for_storage(entry)
-    room = entry.get("room_id") or None
+    room = _normalize_room_key(entry.get("room_id"))
     payload_json = json.dumps(entry, ensure_ascii=False, default=str)
     with _connect() as db:
         db.execute(
             "INSERT OR REPLACE INTO logs (id, started, payload, room) VALUES (?, ?, ?, ?)",
             (entry["log_id"], entry["started_at"], payload_json, room),
         )
-        # 在同一 SQLite 事务内先持久化 Outbox，再执行 100 条热缓存淘汰，防止崩溃丢归档
+        # 在同一 SQLite 事务内先持久化 Outbox，再仅裁剪本次写入所属房间的 100 条热缓存
         enqueue_outbox_task(db, entry["log_id"], payload_json, op="upsert")
-        # 按 room 分组裁剪：私聊（room 为空）一组，每个聊天室房间各一组，
-        # 每组各自保留最近 LIMIT 条，互不挤占；仅裁剪热缓存表 logs，不影响 Outbox 与长期归档。
-        db.execute(
-            "DELETE FROM logs WHERE id NOT IN ("
-            "  SELECT id FROM ("
-            "    SELECT id, ROW_NUMBER() OVER ("
-            "      PARTITION BY room ORDER BY started DESC"
-            "    ) AS rn FROM logs"
-            "  ) WHERE rn <= ?)", (LIMIT,))
+        _prune_room_logs(db, room, LIMIT)
     notify_outbox_worker(log_db_path=LOG_DB_PATH, archive_db_path=resolve_archive_db_path())
 
 
