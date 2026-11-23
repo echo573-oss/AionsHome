@@ -879,3 +879,116 @@ test('private & chatroom render cache reuse badges, AGY/Codex cache hit percenta
   assert.match(crList.innerHTML, /class="cr-syslog-detail-toggle"/);
   assert.match(crList.innerHTML, /class="cr-syslog-copy-btn"/);
 });
+
+test('private system log modal skips DOM rebuild while hidden, batches rAF renders when open, and shows state_revoked label', async () => {
+  const storage = new Map();
+  const btnClasses = new Set();
+  const modalClasses = new Set();
+  const sysLogBtn = {
+    classList: {
+      contains: c => btnClasses.has(c),
+      add: c => btnClasses.add(c),
+      remove: c => btnClasses.delete(c),
+    },
+  };
+  const sysLogModal = {
+    classList: {
+      contains: c => modalClasses.has(c),
+      add: c => modalClasses.add(c),
+      remove: c => modalClasses.delete(c),
+    },
+  };
+  let htmlValue = '';
+  let htmlWrites = 0;
+  const sysLogList = {
+    get innerHTML() {
+      return htmlValue;
+    },
+    set innerHTML(v) {
+      htmlWrites += 1;
+      htmlValue = String(v);
+    },
+  };
+  const sysLogCount = { textContent: '' };
+  let serverLogs = [
+    { log_id: 'srv_revoked', model: 'codex', status: 'success', has_error: false, started_at: 200, runtime_info: { provider: 'codex_cli', environment: { session_reuse: false, thread_turn: 1, cache_miss_reason: 'state_revoked' } } },
+  ];
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  const cancelledRafIds = [];
+
+  const context = {
+    systemLogs: [],
+    sysLogHasUnreadError: false,
+    Date,
+    Math,
+    console,
+    escHtml: String,
+    api: async () => serverLogs.map(entry => ({ ...entry })),
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    $: id => ({ sysLogBtn, sysLogModal, sysLogList, sysLogCount }[id] || null),
+    document: { getElementById: () => null },
+    requestAnimationFrame: cb => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame: id => {
+      cancelledRafIds.push(id);
+      rafQueue.delete(id);
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(source.slice(source.indexOf('// ── 系统日志 ──'), source.indexOf('// ── 星标消息 ──')), context);
+
+  // Hidden modal: loadSystemLogs and addSystemLog update data and unread state without touching innerHTML.
+  await context.loadSystemLogs();
+  context.addSystemLog({ log_id: 'hidden_err', model: 'codex', status: 'error', has_error: true, error_text: 'hidden fail', started_at: 201 });
+  assert.equal(htmlWrites, 0);
+  assert.equal(context.systemLogs.length, 2);
+  assert.equal(context.sysLogHasUnreadError, true);
+  assert.equal(btnClasses.has('syslog-btn-flash'), true);
+  assert.equal(rafQueue.size, 0);
+
+  // Opening the modal immediately renders accumulated logs including the state_revoked badge.
+  const loadPromise = context.openSystemLog();
+  assert.equal(modalClasses.has('show'), true);
+  assert.equal(htmlWrites, 1);
+  assert.match(htmlValue, /hidden fail/);
+  assert.match(htmlValue, /状态已撤回/);
+  assert.equal(context.sysLogHasUnreadError, false);
+  assert.equal(btnClasses.has('syslog-btn-flash'), false);
+
+  await loadPromise;
+  // Async load resolves while modal is still open -> schedules one rAF, not synchronous innerHTML yet.
+  assert.equal(htmlWrites, 1);
+  assert.equal(rafQueue.size, 1);
+  const firstFrameCb = [...rafQueue.values()][0];
+  rafQueue.clear();
+  firstFrameCb();
+  assert.equal(htmlWrites, 2);
+
+  // Rapid updates while open coalesce into a single rAF render with all 5 items.
+  for (let i = 1; i <= 5; i += 1) {
+    context.addSystemLog({ log_id: `burst_${i}`, model: `burst_model_${i}`, status: 'success', has_error: false, started_at: 300 + i });
+  }
+  assert.equal(htmlWrites, 2);
+  assert.equal(rafQueue.size, 1);
+  const burstCb = [...rafQueue.values()][0];
+  rafQueue.clear();
+  burstCb();
+  assert.equal(htmlWrites, 3);
+  assert.match(sysLogCount.textContent, /^主私聊 · 共 6 条/);
+  for (let i = 1; i <= 5; i += 1) {
+    assert.match(htmlValue, new RegExp(`burst_model_${i}`));
+  }
+
+  // Closing cancels any pending rAF so nothing renders after close.
+  context.addSystemLog({ log_id: 'pending_then_close', model: 'codex', status: 'success', has_error: false, started_at: 400 });
+  assert.equal(rafQueue.size, 1);
+  context.closeSystemLog();
+  assert.equal(modalClasses.has('show'), false);
+  assert.equal(rafQueue.size, 0);
+  assert.equal(cancelledRafIds.length >= 1, true);
+  assert.equal(htmlWrites, 3);
+});

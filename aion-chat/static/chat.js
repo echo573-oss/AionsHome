@@ -2680,11 +2680,19 @@ function renderSystemLogFilters() {
 function setSystemLogFilter(filterId) {
   const api = _getSysLogFilterApi();
   sysLogFilter = api ? api.normalizeFilter(filterId) : 'all';
-  renderSystemLogList();
+  _cancelScheduledSystemLogRender();
+  if (_isSystemLogModalOpen()) {
+    sysLogRenderDirty = false;
+    renderSystemLogList();
+  } else {
+    sysLogRenderDirty = true;
+  }
 }
 let sysLogLoadVersion = 0;
 let sysLogLocalLoaded = false;
 let sysLogReadErrorKeys = null;
+let sysLogRenderDirty = false;
+let sysLogRenderRaf = 0;
 const SYS_LOG_READ_ERRORS_KEY = 'aion_system_log_read_errors_v1';
 const SYS_LOG_READ_ERRORS_LIMIT = 300;
 
@@ -2740,6 +2748,34 @@ function _markSystemLogErrorsRead(entries) {
 
 function _isSystemLogModalOpen() {
   return !!$("sysLogModal")?.classList?.contains('show');
+}
+
+function _cancelScheduledSystemLogRender() {
+  if (sysLogRenderRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(sysLogRenderRaf);
+  }
+  sysLogRenderRaf = 0;
+}
+
+function _scheduleSystemLogRender() {
+  if (!_isSystemLogModalOpen()) {
+    sysLogRenderDirty = true;
+    _cancelScheduledSystemLogRender();
+    return;
+  }
+  if (typeof requestAnimationFrame !== 'function') {
+    sysLogRenderDirty = false;
+    renderSystemLogList();
+    return;
+  }
+  sysLogRenderDirty = true;
+  if (sysLogRenderRaf) return;
+  sysLogRenderRaf = requestAnimationFrame(() => {
+    sysLogRenderRaf = 0;
+    if (!_isSystemLogModalOpen()) return;
+    sysLogRenderDirty = false;
+    renderSystemLogList();
+  });
 }
 
 function _syncSystemLogUnreadState() {
@@ -2839,7 +2875,7 @@ async function loadSystemLogs({ markRead = false } = {}) {
     }
     saveLocalSystemLogs();
     _syncSystemLogUnreadState();
-    renderSystemLogList();
+    _scheduleSystemLogRender();
   } catch (e) {
     console.warn('读取系统日志失败:', e);
   }
@@ -2853,7 +2889,7 @@ function addSystemLog(d) {
     _markSystemLogErrorsRead([item]);
   }
   _syncSystemLogUnreadState();
-  renderSystemLogList();
+  _scheduleSystemLogRender();
 }
 
 // 添加前端网络错误到系统日志
@@ -3317,6 +3353,7 @@ const _SYS_CACHE_MISS_LABELS = {
   reply_mismatch: '回复变动',
   turn_limit: '轮次上限',
   delta_images_blocked: '含图重建',
+  state_revoked: '状态已撤回',
 };
 
 const _SYS_CACHE_SLOT_LABELS = {
@@ -3406,6 +3443,8 @@ function renderSystemLogList() {
   const el = $("sysLogList");
   const countEl = $("sysLogCount");
   if (!el) return;
+  _cancelScheduledSystemLogRender();
+  sysLogRenderDirty = false;
   const api = typeof SysLogFilter !== 'undefined' ? SysLogFilter : null;
   const activeFilter = api && typeof sysLogFilter !== 'undefined' ? api.normalizeFilter(sysLogFilter) : 'all';
   if (typeof renderSystemLogFilters === 'function') renderSystemLogFilters();
@@ -3476,12 +3515,15 @@ function openSystemLog() {
   if (typeof SysLogArchive !== 'undefined' && typeof SysLogArchive.onOpen === 'function') {
     SysLogArchive.onOpen('private');
   }
-  renderSystemLogList();
   $("sysLogModal")?.classList?.add("show");
+  _cancelScheduledSystemLogRender();
+  sysLogRenderDirty = false;
+  renderSystemLogList();
   return loadSystemLogs({ markRead: true });
 }
 function closeSystemLog() {
   $("sysLogModal")?.classList?.remove("show");
+  _cancelScheduledSystemLogRender();
 }
 async function clearSystemLog() {
   try {
@@ -3494,7 +3536,13 @@ async function clearSystemLog() {
   systemLogs = [];
   saveLocalSystemLogs();
   _syncSystemLogUnreadState();
-  renderSystemLogList();
+  _cancelScheduledSystemLogRender();
+  if (_isSystemLogModalOpen()) {
+    sysLogRenderDirty = false;
+    renderSystemLogList();
+  } else {
+    sysLogRenderDirty = true;
+  }
 }
 
 function clearSystemLogErrorMarks() {
@@ -3507,7 +3555,13 @@ function clearSystemLogErrorMarks() {
   const muted = filterApi.muteErrors(systemLogs);
   _markSystemLogErrorsRead(systemLogs);
   _syncSystemLogUnreadState();
-  renderSystemLogList();
+  _cancelScheduledSystemLogRender();
+  if (_isSystemLogModalOpen()) {
+    sysLogRenderDirty = false;
+    renderSystemLogList();
+  } else {
+    sysLogRenderDirty = true;
+  }
   showToast(muted > 0 ? `已清除 ${muted} 条报错的红色标记` : '当前没有需要清除的报错');
 }
 
