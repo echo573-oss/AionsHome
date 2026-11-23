@@ -26,6 +26,10 @@ public class LocationPushServiceGuardTest {
                 source.indexOf("private void postLocationToServer(Location loc)"),
                 source.indexOf("private synchronized void startRingSyncThread()"));
         assertTrue(postMethod.contains("Looper.getMainLooper()"));
+        assertTrue(postMethod.contains("\"sampled_at\""));
+        assertTrue(postMethod.contains("\"sent_at\""));
+        assertTrue(postMethod.contains("\"step_sampled_at\""));
+        assertTrue(source.contains("new StepCounterTracker("));
 
         String syncCase = source.substring(
                 source.indexOf("case \"request_location_sync\":"),

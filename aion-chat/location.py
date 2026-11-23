@@ -2,7 +2,7 @@
 高德地图定位模块：坐标转换、距离计算、高德 API 调用、状态机管理、哨兵联动
 """
 
-import json, time, math, asyncio, re
+import json, time, math, asyncio, re, threading
 from pathlib import Path
 
 import httpx, aiosqlite
@@ -22,6 +22,9 @@ LOCATION_CONFIG_PATH = DATA_DIR / "location_config.json"
 LOCATION_STATUS_PATH = DATA_DIR / "location_status.json"
 AMAP_USAGE_PATH = DATA_DIR / "amap_usage.json"
 WEATHER_CACHE_SECONDS = 60 * 60
+WEATHER_RETRY_BACKOFF_SECONDS = 60
+_HEARTBEAT_SEQ = 0
+_STATUS_COMMIT_LOCK = threading.Lock()
 
 # ── 默认配置 ──────────────────────────────────────
 DEFAULT_LOCATION_CONFIG = {
@@ -73,10 +76,16 @@ DEFAULT_LOCATION_STATUS = {
     "weather": {},             # 实况天气
     "forecast": [],            # 天气预报
     "weather_fetched_at": 0,   # 本地成功获取天气的时间
+    "weather_adcode": "",      # 当前天气数据实际对应的城市 adcode
+    "weather_failed_at": 0,    # 最近一次天气请求失败的时间（用于短退避重试）
     "nearby_pois": {},         # {类型名: [poi...]}
     "updated_at": 0,
     "state_changed_at": 0,
     "distance_from_home": 0,
+    "heartbeat_seq": 0,
+    "location_sampled_at": 0,
+    "step_updated_at": 0,
+    "step_seq": 0,
 }
 
 
@@ -419,32 +428,165 @@ def _format_stale_age(age_seconds: float) -> str:
     return f"约{int(age // 86400)}天"
 
 
+def _next_heartbeat_seq() -> int:
+    global _HEARTBEAT_SEQ
+    with _STATUS_COMMIT_LOCK:
+        _HEARTBEAT_SEQ += 1
+        return _HEARTBEAT_SEQ
+
+
+def _normalize_epoch_seconds(ts: float | None) -> float | None:
+    if ts is None:
+        return None
+    try:
+        val = float(ts)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(val) or math.isinf(val) or val <= 0:
+        return None
+    if val > 1e11:
+        val /= 1000.0
+    return val
+
+
+def _effective_weather_adcode(status: dict) -> str:
+    weather_adcode = str(status.get("weather_adcode") or "").strip()
+    if weather_adcode:
+        return weather_adcode
+    if status.get("weather") or status.get("forecast"):
+        return str(status.get("adcode") or "").strip()
+    return ""
+
+
+def _weather_matches_location(status: dict) -> bool:
+    if not (status.get("weather") or status.get("forecast")):
+        return False
+    cur_adcode = str(status.get("adcode") or "").strip()
+    w_adcode = _effective_weather_adcode(status)
+    if cur_adcode and w_adcode and cur_adcode != w_adcode:
+        return False
+    return True
+
+
+def _is_location_snapshot_stale(
+    latest_status: dict,
+    *,
+    req_seq: int,
+    received_at: float,
+    sample_ts: float | None,
+) -> bool:
+    stored_seq = int(latest_status.get("heartbeat_seq") or 0)
+    stored_sample_ts = _normalize_epoch_seconds(latest_status.get("location_sampled_at")) or 0.0
+    stored_updated_at = float(latest_status.get("updated_at") or 0)
+    if sample_ts is not None and stored_sample_ts > 0:
+        if sample_ts < stored_sample_ts:
+            return True
+        if sample_ts == stored_sample_ts and stored_seq > req_seq:
+            return True
+        return False
+    if stored_seq > req_seq:
+        return True
+    if stored_seq == 0 and stored_updated_at > received_at:
+        return True
+    return False
+
+
 def _apply_steps_to_status(
     target_status: dict,
     old_status: dict,
     steps: int | None,
     step_logical_date: str | None,
     now: float,
+    *,
+    step_ts: float | None = None,
+    req_seq: int = 0,
+    allow_overwrite: bool = False,
 ) -> None:
-    """写入步数并按凌晨 5:00 逻辑日清理跨天残留步数。"""
+    """写入步数并按凌晨 5:00 逻辑日及采样顺序合并步数，避免旧样本倒退或跨日残留。"""
     current_logical_date = _step_logical_date(now)
-    if steps is not None:
-        target_status["steps"] = steps
-        target_status["step_logical_date"] = (
-            str(step_logical_date or "").strip() or current_logical_date
-        )
-        return
     old_step_date = str(old_status.get("step_logical_date") or "").strip() or (
         _step_logical_date(float(old_status["updated_at"]))
         if old_status.get("updated_at")
         else ""
     )
-    if "steps" in old_status and old_step_date == current_logical_date:
-        target_status["steps"] = old_status["steps"]
+    old_steps = old_status.get("steps")
+    old_step_ts = float(old_status.get("step_updated_at") or old_status.get("updated_at") or 0)
+    old_step_seq = int(old_status.get("step_seq") or old_status.get("heartbeat_seq") or 0)
+
+    if steps is not None:
+        incoming_date = str(step_logical_date or "").strip() or current_logical_date
+        eff_step_ts = float(step_ts if step_ts is not None else now)
+        if not allow_overwrite and old_steps is not None and old_step_date == current_logical_date:
+            if incoming_date < old_step_date:
+                target_status["steps"] = old_steps
+                target_status["step_logical_date"] = old_step_date
+                target_status["step_updated_at"] = old_step_ts
+                target_status["step_seq"] = old_step_seq
+                return
+            if incoming_date == old_step_date:
+                is_older_sample = eff_step_ts < old_step_ts or (
+                    eff_step_ts == old_step_ts and req_seq and old_step_seq and req_seq < old_step_seq
+                )
+                if is_older_sample or (steps < int(old_steps) and eff_step_ts <= old_step_ts):
+                    target_status["steps"] = old_steps
+                    target_status["step_logical_date"] = old_step_date
+                    target_status["step_updated_at"] = old_step_ts
+                    target_status["step_seq"] = old_step_seq
+                    return
+        target_status["steps"] = steps
+        target_status["step_logical_date"] = incoming_date
+        target_status["step_updated_at"] = eff_step_ts
+        target_status["step_seq"] = req_seq or old_step_seq
+        return
+
+    if old_steps is not None and old_step_date == current_logical_date:
+        target_status["steps"] = old_steps
         target_status["step_logical_date"] = old_step_date
+        target_status["step_updated_at"] = old_step_ts
+        target_status["step_seq"] = old_step_seq
     else:
         target_status.pop("steps", None)
         target_status.pop("step_logical_date", None)
+        target_status.pop("step_updated_at", None)
+        target_status.pop("step_seq", None)
+
+
+def _merge_steps_into_latest_status(
+    latest_status: dict,
+    steps: int | None,
+    step_logical_date: str | None,
+    now: float,
+    *,
+    step_ts: float,
+    req_seq: int,
+) -> bool:
+    """仅当较晚到达的心跳携带了更新的有效步数时，合并步数但不覆盖位置状态。"""
+    if steps is None:
+        return False
+    stored_seq = int(latest_status.get("heartbeat_seq") or 0)
+    if req_seq < stored_seq:
+        return False
+    prev_steps = latest_status.get("steps")
+    prev_date = latest_status.get("step_logical_date")
+    prev_ts = latest_status.get("step_updated_at")
+    updated = dict(latest_status)
+    _apply_steps_to_status(
+        updated,
+        latest_status,
+        steps,
+        step_logical_date,
+        now,
+        step_ts=step_ts,
+        req_seq=req_seq,
+    )
+    if (
+        updated.get("steps") == prev_steps
+        and updated.get("step_logical_date") == prev_date
+        and updated.get("step_updated_at") == prev_ts
+    ):
+        return False
+    save_location_status(updated)
+    return True
 
 
 # ── 位置信息格式化（供 prompt 注入） ───────────────
@@ -479,7 +621,7 @@ def format_location_for_prompt() -> str:
         lines.append(f"距离家：{d_str}")
 
     w = status.get("weather", {})
-    if w:
+    if w and _weather_matches_location(status):
         weather_ts = float(status.get("weather_fetched_at") or updated_at or 0)
         weather_date = time.strftime("%Y-%m-%d", time.localtime(weather_ts)) if weather_ts > 0 else ""
         weather_age = max(0.0, now - weather_ts) if weather_ts > 0 else float("inf")
@@ -578,6 +720,9 @@ async def process_heartbeat(
     force_full: bool = False,
     steps: int | None = None,
     step_logical_date: str | None = None,
+    sampled_at: float | None = None,
+    sent_at: float | None = None,
+    step_sampled_at: float | None = None,
 ) -> dict:
     """
     处理一次定位心跳。
@@ -587,6 +732,14 @@ async def process_heartbeat(
     """
     cfg = load_location_config()
     amap_key = cfg.get("amap_key", "")
+    received_at = time.time()
+    req_seq = _next_heartbeat_seq()
+    sample_ts = None if force_full else _normalize_epoch_seconds(sampled_at)
+    step_ts = (
+        _normalize_epoch_seconds(step_sampled_at)
+        or _normalize_epoch_seconds(sent_at)
+        or received_at
+    )
 
     # 坐标转换（即使没有 API Key 也先做，以便保存坐标）
     if not is_gcj02:
@@ -596,32 +749,73 @@ async def process_heartbeat(
 
     if not amap_key:
         # 没有高德 Key 时，只保存坐标（set-home 用）
-        old_status = load_location_status()
-        old_snapshot = dict(old_status)
-        now = time.time()
-        old_status["lng"] = round(gcj_lng, 6)
-        old_status["lat"] = round(gcj_lat, 6)
-        old_status["accuracy"] = accuracy
-        old_status["updated_at"] = now
-        _apply_steps_to_status(old_status, old_snapshot, steps, step_logical_date, now)
-        save_location_status(old_status)
+        with _STATUS_COMMIT_LOCK:
+            old_status = load_location_status()
+            if _is_location_snapshot_stale(old_status, req_seq=req_seq, received_at=received_at, sample_ts=sample_ts):
+                _merge_steps_into_latest_status(
+                    old_status, steps, step_logical_date, received_at, step_ts=step_ts, req_seq=req_seq,
+                )
+                return {"stale": True, "skipped": True, "reason": "stale_heartbeat", "state": old_status.get("state", "unknown")}
+            old_snapshot = dict(old_status)
+            old_status["lng"] = round(gcj_lng, 6)
+            old_status["lat"] = round(gcj_lat, 6)
+            old_status["accuracy"] = accuracy
+            old_status["updated_at"] = received_at
+            old_status["heartbeat_seq"] = req_seq
+            if sample_ts is not None:
+                old_status["location_sampled_at"] = sample_ts
+            _apply_steps_to_status(
+                old_status, old_snapshot, steps, step_logical_date, received_at,
+                step_ts=step_ts, req_seq=req_seq, allow_overwrite=force_full,
+            )
+            save_location_status(old_status)
         return {"state": old_status.get("state", "unknown"), "error": "高德 API Key 未配置，仅保存坐标"}
 
     # 静默时段：只更新坐标，不调 API、不触发哨兵
     if is_location_quiet_hours():
-        old_status = load_location_status()
-        old_snapshot = dict(old_status)
-        now = time.time()
-        old_status["lng"] = round(gcj_lng, 6)
-        old_status["lat"] = round(gcj_lat, 6)
-        old_status["accuracy"] = accuracy
-        old_status["updated_at"] = now
-        _apply_steps_to_status(old_status, old_snapshot, steps, step_logical_date, now)
-        save_location_status(old_status)
+        with _STATUS_COMMIT_LOCK:
+            old_status = load_location_status()
+            if _is_location_snapshot_stale(old_status, req_seq=req_seq, received_at=received_at, sample_ts=sample_ts):
+                _merge_steps_into_latest_status(
+                    old_status, steps, step_logical_date, received_at, step_ts=step_ts, req_seq=req_seq,
+                )
+                return {"stale": True, "skipped": True, "reason": "stale_heartbeat", "state": old_status.get("state", "unknown")}
+            old_snapshot = dict(old_status)
+            old_status["lng"] = round(gcj_lng, 6)
+            old_status["lat"] = round(gcj_lat, 6)
+            old_status["accuracy"] = accuracy
+            old_status["updated_at"] = received_at
+            old_status["heartbeat_seq"] = req_seq
+            if sample_ts is not None:
+                old_status["location_sampled_at"] = sample_ts
+            _apply_steps_to_status(
+                old_status, old_snapshot, steps, step_logical_date, received_at,
+                step_ts=step_ts, req_seq=req_seq, allow_overwrite=force_full,
+            )
+            save_location_status(old_status)
         print("[Location] 当前处于静默时段，仅保存坐标")
         return {"skipped": True, "reason": "quiet_hours", "state": old_status.get("state", "unknown")}
 
     old_status = load_location_status()
+    if _is_location_snapshot_stale(old_status, req_seq=req_seq, received_at=received_at, sample_ts=sample_ts):
+        with _STATUS_COMMIT_LOCK:
+            latest = load_location_status()
+            if _is_location_snapshot_stale(latest, req_seq=req_seq, received_at=received_at, sample_ts=sample_ts):
+                _merge_steps_into_latest_status(
+                    latest, steps, step_logical_date, received_at, step_ts=step_ts, req_seq=req_seq,
+                )
+                return {
+                    "stale": True,
+                    "skipped": True,
+                    "reason": "stale_heartbeat",
+                    "state": latest.get("state", "unknown"),
+                    "old_state": latest.get("state", "unknown"),
+                    "state_changed": False,
+                    "address": latest.get("address", ""),
+                    "distance_from_home": latest.get("distance_from_home", -1),
+                }
+            old_status = latest
+
     old_state = old_status.get("state", "unknown")
 
     # ── 1. 计算与家的距离 → 判断状态 ──
@@ -656,36 +850,66 @@ async def process_heartbeat(
 
     significant_move = moved_distance >= movement_threshold
 
-    # ── 3. 天气过期检查（按本地成功请求时间缓存 1 小时） ──
-    now = time.time()
+    # ── 3. 天气过期 / 跨城市 / 失败退避检查 ──
+    now = received_at
     weather_fetched_at = float(old_status.get("weather_fetched_at", 0) or 0)
+    weather_failed_at = float(old_status.get("weather_failed_at", 0) or 0)
+    prev_weather_adcode = _effective_weather_adcode(old_status)
     weather_stale = (
         weather_fetched_at <= 0
         or now - weather_fetched_at >= WEATHER_CACHE_SECONDS
     )
+    weather_retry_ready = (
+        force_full
+        or weather_failed_at <= 0
+        or (now - weather_failed_at >= WEATHER_RETRY_BACKOFF_SECONDS)
+    )
 
     # ── 4. 三级处理逻辑 ──
-    #   级别1（轻量）: 没有显著移动 → 只存坐标（天气缓存过期时仅刷新天气）
-    #   级别2（刷新）: 显著移动     → 刷新地址，天气仍遵守缓存，不自动搜索 POI
+    #   级别1（轻量）: 没有显著移动 → 只存坐标（天气缓存过期或跨城缺天气时仅刷新天气）
+    #   级别2（刷新）: 显著移动     → 刷新地址，天气按城市校验+缓存，不自动搜索 POI
     #   级别3（全量）: 状态变化     → 刷新 + 哨兵通知；手动 force_full 才刷新 POI
     need_full_api = state_changed or significant_move or force_full
 
     if need_full_api:
-        # ── 刷新级/全量级：刷新地址；天气按缓存；POI 仅手动全量刷新 ──
+        # ── 刷新级/全量级：刷新地址；天气校验城市归属；POI 仅手动全量刷新 ──
         geo_info = await amap_regeo(gcj_lng, gcj_lat, amap_key)
         address = geo_info["address"] if geo_info else ""
         adcode = geo_info["adcode"] if geo_info else old_status.get("adcode", "")
 
-        weather_data = {
-            "live": old_status.get("weather", {}),
-            "forecast": old_status.get("forecast", []),
-        }
         adcode_changed = bool(adcode and adcode != old_status.get("adcode", ""))
-        if adcode and (weather_stale or adcode_changed):
+        weather_city_mismatch = bool(adcode and prev_weather_adcode and prev_weather_adcode != adcode)
+        weather_missing = bool(adcode and not (old_status.get("weather") or old_status.get("forecast")))
+        weather_adcode = prev_weather_adcode
+
+        if weather_city_mismatch:
+            # 进入新城市后，绝不继续沿用旧城市天气作为当前城市缓存
+            weather_data = {"live": {}, "forecast": []}
+            weather_fetched_at = 0
+            weather_adcode = ""
+        else:
+            weather_data = {
+                "live": old_status.get("weather", {}),
+                "forecast": old_status.get("forecast", []),
+            }
+
+        should_fetch_weather = bool(
+            adcode and (
+                adcode_changed
+                or (weather_city_mismatch and weather_retry_ready)
+                or (weather_missing and weather_retry_ready)
+                or (weather_stale and weather_retry_ready)
+            )
+        )
+        if should_fetch_weather:
             fresh_weather = await amap_weather(adcode, amap_key)
             if fresh_weather.get("live") or fresh_weather.get("forecast"):
                 weather_data = fresh_weather
                 weather_fetched_at = now
+                weather_adcode = adcode
+                weather_failed_at = 0
+            else:
+                weather_failed_at = now
 
         nearby_pois = old_status.get("nearby_pois", {})
         if force_full and new_state == "outside":
@@ -704,44 +928,103 @@ async def process_heartbeat(
         # ── 轻量级：复用上次数据 ──
         address = old_status.get("address", "")
         adcode = old_status.get("adcode", "")
-        weather_data = {"live": old_status.get("weather", {}), "forecast": old_status.get("forecast", [])}
+        weather_city_mismatch = bool(adcode and prev_weather_adcode and prev_weather_adcode != adcode)
+        weather_missing = bool(adcode and not (old_status.get("weather") or old_status.get("forecast")))
+        weather_adcode = prev_weather_adcode
+        if weather_city_mismatch:
+            weather_data = {"live": {}, "forecast": []}
+            weather_fetched_at = 0
+            weather_adcode = ""
+        else:
+            weather_data = {"live": old_status.get("weather", {}), "forecast": old_status.get("forecast", [])}
         nearby_pois = old_status.get("nearby_pois", {})
         api_lng = last_api_lng
         api_lat = last_api_lat
 
-        # 天气过期时单独刷新天气（不触发地理编码/POI）
-        if weather_stale and adcode and amap_key:
+        # 跨城市前次天气失败（按短退避重试）、或同城天气过期时单独刷新天气
+        should_fetch_weather = bool(
+            adcode and amap_key and weather_retry_ready and (
+                weather_city_mismatch or weather_missing or weather_stale
+            )
+        )
+        if should_fetch_weather:
             fresh_weather = await amap_weather(adcode, amap_key)
             if fresh_weather.get("live") or fresh_weather.get("forecast"):
                 weather_data = fresh_weather
                 weather_fetched_at = now
-                print(f"[Location] 轻量处理: 天气已过期，刷新天气数据")
+                weather_adcode = adcode
+                weather_failed_at = 0
+                print(f"[Location] 轻量处理: 刷新天气数据")
             else:
-                print(f"[Location] 轻量处理: 天气刷新失败，继续使用缓存")
+                weather_failed_at = now
+                print(f"[Location] 轻量处理: 天气刷新失败，已记录退避等待下次重试")
         else:
             print(f"[Location] 轻量处理: moved={moved_distance:.0f}m, 复用缓存数据")
 
-    new_status = {
-        "state": new_state,
-        "lng": round(gcj_lng, 6),
-        "lat": round(gcj_lat, 6),
-        "accuracy": accuracy,
-        "address": address,
-        "adcode": adcode,
-        "weather": weather_data.get("live", {}),
-        "forecast": weather_data.get("forecast", []),
-        "weather_fetched_at": weather_fetched_at,
-        "nearby_pois": nearby_pois,
-        "updated_at": now,
-        "state_changed_at": old_status.get("state_changed_at", now) if not state_changed else now,
-        "distance_from_home": round(distance_home, 1) if distance_home >= 0 else -1,
-        "last_api_lng": api_lng,
-        "last_api_lat": api_lat,
-    }
-    _apply_steps_to_status(new_status, old_status, steps, step_logical_date, now)
-    save_location_status(new_status)
+    # ── 5. 提交临界区：仅允许未过时的最新快照落盘并触发广播/哨兵 ──
+    with _STATUS_COMMIT_LOCK:
+        latest_status = load_location_status()
+        if _is_location_snapshot_stale(
+            latest_status, req_seq=req_seq, received_at=received_at, sample_ts=sample_ts,
+        ):
+            _merge_steps_into_latest_status(
+                latest_status, steps, step_logical_date, received_at, step_ts=step_ts, req_seq=req_seq,
+            )
+            print(f"[Location] 拒绝过时心跳快照: req_seq={req_seq}, latest_seq={latest_status.get('heartbeat_seq')}")
+            return {
+                "stale": True,
+                "skipped": True,
+                "reason": "stale_heartbeat",
+                "state": latest_status.get("state", "unknown"),
+                "old_state": latest_status.get("state", "unknown"),
+                "state_changed": False,
+                "address": latest_status.get("address", ""),
+                "distance_from_home": latest_status.get("distance_from_home", -1),
+            }
 
-    # WebSocket 广播（轻量级也广播坐标更新）
+        latest_state = latest_status.get("state", "unknown")
+        state_changed = (
+            latest_state != new_state
+            and latest_state != "unknown"
+            and new_state != "unknown"
+        )
+        state_changed_at = (
+            now if state_changed else latest_status.get("state_changed_at", now)
+        )
+        new_status = {
+            "state": new_state,
+            "lng": round(gcj_lng, 6),
+            "lat": round(gcj_lat, 6),
+            "accuracy": accuracy,
+            "address": address,
+            "adcode": adcode,
+            "weather": weather_data.get("live", {}),
+            "forecast": weather_data.get("forecast", []),
+            "weather_fetched_at": weather_fetched_at,
+            "weather_adcode": weather_adcode,
+            "weather_failed_at": weather_failed_at,
+            "nearby_pois": nearby_pois,
+            "updated_at": now,
+            "state_changed_at": state_changed_at,
+            "distance_from_home": round(distance_home, 1) if distance_home >= 0 else -1,
+            "last_api_lng": api_lng,
+            "last_api_lat": api_lat,
+            "heartbeat_seq": req_seq,
+            "location_sampled_at": sample_ts if sample_ts is not None else float(latest_status.get("location_sampled_at") or 0),
+        }
+        _apply_steps_to_status(
+            new_status,
+            latest_status,
+            steps,
+            step_logical_date,
+            now,
+            step_ts=step_ts,
+            req_seq=req_seq,
+            allow_overwrite=force_full,
+        )
+        save_location_status(new_status)
+
+    # WebSocket 广播（只有胜出的最新快照才广播）
     await manager.broadcast({
         "type": "location_update",
         "data": {
@@ -760,7 +1043,7 @@ async def process_heartbeat(
 
     result = {
         "state": new_state,
-        "old_state": old_state,
+        "old_state": latest_state,
         "state_changed": state_changed,
         "address": address,
         "distance_from_home": new_status["distance_from_home"],
@@ -771,7 +1054,7 @@ async def process_heartbeat(
 
     # 全量级：状态变化 → 通知哨兵 + 更新 chat_status
     if state_changed and not skip_sentinel:
-        await _on_state_change(old_state, new_state, new_status, cfg)
+        await _on_state_change(latest_state, new_state, new_status, cfg)
     # 刷新级：显著移动但未变状态 → 只更新 chat_status（不叫哨兵）
     elif need_full_api and new_state == "outside":
         await _update_chat_status_location(new_status)
@@ -795,7 +1078,7 @@ async def _update_chat_status_location(status: dict):
     # 天气行
     w = status.get("weather", {})
     weather_line = ""
-    if w:
+    if w and _weather_matches_location(status):
         weather_line = f"[天气] {w.get('weather', '')} {w.get('temperature', '')}°C"
         if w.get("humidity"):
             weather_line += f" 湿度{w['humidity']}%"

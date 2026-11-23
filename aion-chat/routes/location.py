@@ -32,6 +32,9 @@ class HeartbeatBody(BaseModel):
     steps: Optional[int] = None  # 今日步数（Android 步数传感器，可选）
     step_diag: Optional[str] = None  # 步数传感器诊断信息
     step_logical_date: Optional[str] = None  # 步数逻辑日期（凌晨5点重置）
+    sampled_at: Optional[float] = None       # 位置样本采样时间戳（秒或毫秒）
+    sent_at: Optional[float] = None          # 发送时间戳
+    step_sampled_at: Optional[float] = None  # 步数采样时间戳
 
 @router.post("/api/location/heartbeat")
 async def location_heartbeat(body: HeartbeatBody):
@@ -53,6 +56,9 @@ async def location_heartbeat(body: HeartbeatBody):
         body.is_gcj02,
         steps=body.steps,
         step_logical_date=body.step_logical_date,
+        sampled_at=body.sampled_at,
+        sent_at=body.sent_at,
+        step_sampled_at=body.step_sampled_at,
     )
     return {"ok": True, **result}
 

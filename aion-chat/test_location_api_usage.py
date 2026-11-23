@@ -397,6 +397,172 @@ class LocationPromptFreshnessTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(512, saved_with_steps["steps"])
                 self.assertEqual("2026-11-23", saved_with_steps["step_logical_date"])
 
+    async def test_slow_heartbeat_cannot_overwrite_newer_location_or_steps(self):
+        import asyncio
+        today = time.strftime("%Y-%m-%d", time.localtime())
+        base_now = time.time()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "location_config.json"
+            status_path = Path(tmp) / "location_status.json"
+            config_path.write_text(json.dumps(self._cfg()), encoding="utf-8")
+            status_path.write_text(
+                json.dumps({
+                    **location.DEFAULT_LOCATION_STATUS,
+                    "state": "at_home",
+                    "lng": 120.0,
+                    "lat": 30.0,
+                    "last_api_lng": 120.0,
+                    "last_api_lat": 30.0,
+                    "adcode": "330106",
+                    "updated_at": base_now - 600,
+                }),
+                encoding="utf-8",
+            )
+
+            slow_entered = asyncio.Event()
+            release_slow = asyncio.Event()
+            regeo_calls = 0
+
+            async def fake_regeo(lng, lat, key):
+                nonlocal regeo_calls
+                regeo_calls += 1
+                if regeo_calls == 1:
+                    slow_entered.set()
+                    await release_slow.wait()
+                    return {"address": "旧地点", "adcode": "330106"}
+                return {"address": "新地点", "adcode": "330108"}
+
+            broadcast = AsyncMock()
+            on_change = AsyncMock()
+
+            with (
+                patch.object(location, "LOCATION_CONFIG_PATH", config_path),
+                patch.object(location, "LOCATION_STATUS_PATH", status_path),
+                patch.object(location, "amap_regeo", side_effect=fake_regeo),
+                patch.object(location, "amap_weather", new=AsyncMock(return_value={"live": {"weather": "晴", "temperature": "20"}, "forecast": []})),
+                patch.object(location, "_on_state_change", new=on_change),
+                patch.object(location.manager, "broadcast", new=broadcast),
+            ):
+                # 请求 1（较早、较慢、10 步、采样较旧）卡在地理编码
+                t1 = asyncio.create_task(
+                    location.process_heartbeat(
+                        120.05, 30.05, is_gcj02=True, steps=10, step_logical_date=today,
+                        sampled_at=base_now - 120, sent_at=base_now - 60,
+                    )
+                )
+                await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
+
+                # 请求 2（更新、更快、20 步）先完成落盘与广播
+                r2 = await location.process_heartbeat(
+                    120.20, 30.20, is_gcj02=True, steps=20, step_logical_date=today,
+                    sampled_at=base_now - 20, sent_at=base_now - 20,
+                )
+                self.assertFalse(r2.get("stale"))
+
+                # 放行慢请求 1，必须被拒绝，不得倒写 10 步或触发重复广播/哨兵
+                release_slow.set()
+                r1 = await asyncio.wait_for(t1, timeout=2.0)
+                self.assertTrue(r1.get("stale"))
+
+                saved = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual(20, saved["steps"])
+                self.assertEqual("新地点", saved["address"])
+                self.assertEqual(1, broadcast.await_count)
+                self.assertEqual(1, on_change.await_count)
+
+                # 随后到达一个携带 9 分钟前兜底位置缓存、但带了更新步数(35 步)的心跳：位置拒写、步数按序合并
+                r3 = await location.process_heartbeat(
+                    120.02, 30.02, is_gcj02=True, steps=35, step_logical_date=today,
+                    sampled_at=base_now - 540, sent_at=base_now - 5, step_sampled_at=base_now - 5,
+                )
+                self.assertTrue(r3.get("stale"))
+                saved_after_cache = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual("新地点", saved_after_cache["address"])
+                self.assertEqual(35, saved_after_cache["steps"])
+                self.assertEqual(1, broadcast.await_count)
+
+                # 兼容旧客户端：不传 sampled_at 时按接收顺序 heartbeat_seq 拒绝慢请求覆盖
+                regeo_calls = 0
+                slow_entered = asyncio.Event()
+                release_slow = asyncio.Event()
+                legacy_slow = asyncio.create_task(
+                    location.process_heartbeat(120.08, 30.08, is_gcj02=True, steps=18)
+                )
+                await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
+                legacy_fast = await location.process_heartbeat(120.25, 30.25, is_gcj02=True, steps=42)
+                self.assertFalse(legacy_fast.get("stale"))
+                release_slow.set()
+                legacy_slow_res = await asyncio.wait_for(legacy_slow, timeout=2.0)
+                self.assertTrue(legacy_slow_res.get("stale"))
+                saved_legacy = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual(42, saved_legacy["steps"])
+                self.assertEqual("新地点", saved_legacy["address"])
+                self.assertEqual(2, broadcast.await_count)
+
+    async def test_cross_city_weather_failure_drops_old_city_weather_and_retries_after_backoff(self):
+        base_now = time.mktime((2026, 11, 23, 14, 0, 0, 0, 0, -1))
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "location_config.json"
+            status_path = Path(tmp) / "location_status.json"
+            config_path.write_text(json.dumps(self._cfg()), encoding="utf-8")
+            status_path.write_text(
+                json.dumps({
+                    **location.DEFAULT_LOCATION_STATUS,
+                    "state": "outside",
+                    "lng": 120.1,
+                    "lat": 30.1,
+                    "last_api_lng": 120.1,
+                    "last_api_lat": 30.1,
+                    "address": "A市中心",
+                    "adcode": "330100",
+                    "weather": {"weather": "晴", "temperature": "25"},
+                    "forecast": [{"date": "2026-11-23"}],
+                    "weather_fetched_at": base_now - 120,
+                    "weather_adcode": "330100",
+                    "updated_at": base_now - 120,
+                }),
+                encoding="utf-8",
+            )
+
+            weather_mock = AsyncMock(side_effect=[
+                {"live": {}, "forecast": []},  # 到达 B 市时查天气失败
+                {"live": {"weather": "小雨", "temperature": "11"}, "forecast": []},  # 退避过后轻量心跳重试成功
+            ])
+
+            with (
+                patch.object(location, "LOCATION_CONFIG_PATH", config_path),
+                patch.object(location, "LOCATION_STATUS_PATH", status_path),
+                patch.object(location, "amap_regeo", new=AsyncMock(return_value={"address": "B市车站", "adcode": "310100"})),
+                patch.object(location, "amap_weather", new=weather_mock),
+                patch.object(location.manager, "broadcast", new=AsyncMock()),
+                patch.object(location, "save_chat_status"),
+                patch.object(location.time, "time", return_value=base_now),
+            ):
+                # 1. 从 A 市显著移动到 B 市，B 市天气查询失败 -> 不得把 A 市 25°C 当成 B 市天气保存或展示
+                await location.process_heartbeat(121.4, 31.2, is_gcj02=True, skip_sentinel=True)
+                saved_b_fail = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual("310100", saved_b_fail["adcode"])
+                self.assertEqual("", saved_b_fail["weather_adcode"])
+                self.assertEqual({}, saved_b_fail["weather"])
+                self.assertNotIn("25°C", location.format_location_for_prompt())
+                self.assertEqual(1, weather_mock.await_count)
+
+                # 2. 短退避窗口内再次轻量心跳：先不打爆接口
+                with patch.object(location.time, "time", return_value=base_now + 10):
+                    await location.process_heartbeat(121.4001, 31.2001, is_gcj02=True, skip_sentinel=True)
+                self.assertEqual(1, weather_mock.await_count)
+
+                # 3. 退避时间一到（远早于 1 小时缓存），即使仍是轻量心跳也立即重查 B 市天气并恢复
+                with patch.object(location.time, "time", return_value=base_now + location.WEATHER_RETRY_BACKOFF_SECONDS + 5):
+                    await location.process_heartbeat(121.4001, 31.2001, is_gcj02=True, skip_sentinel=True)
+                self.assertEqual(2, weather_mock.await_count)
+                saved_b_ok = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual("310100", saved_b_ok["weather_adcode"])
+                self.assertEqual("小雨", saved_b_ok["weather"]["weather"])
+                with patch.object(location.time, "time", return_value=base_now + 70):
+                    self.assertIn("天气：小雨 11°C", location.format_location_for_prompt())
+
 
 if __name__ == "__main__":
     unittest.main()

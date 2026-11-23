@@ -273,17 +273,16 @@ public class AionPushService extends Service {
     private SensorManager sensorManager;
     private Sensor stepSensor;
     private volatile float latestStepCounter = -1;  // 传感器最新值（开机累计）
-    private volatile int serverStepRestore = -1;    // 服务端恢复的步数（重装 APK 后使用）
-    private volatile boolean stepRestorePending = false; // 正在从服务端恢复步数
+    private volatile StepCounterTracker stepTracker;
     private Handler mainHandler;  // 主线程 Handler，传感器回调需要 Looper
     private BackgroundTtsPlayer backgroundTtsPlayer;
     private SharedPreferences.OnSharedPreferenceChangeListener backgroundTtsSettingsListener;
     private double backgroundTtsActiveAt;
     private boolean backgroundTtsClosing;
-    private static final String PREF_STEP_DAY_START = "step_day_start_counter";
-    private static final String PREF_STEP_REBOOT_OFFSET = "step_reboot_offset";
-    private static final String PREF_STEP_LAST_KNOWN = "step_last_known_counter";
-    private static final String PREF_STEP_RESET_DATE = "step_reset_logical_date";
+    static final String PREF_STEP_DAY_START = "step_day_start_counter";
+    static final String PREF_STEP_REBOOT_OFFSET = "step_reboot_offset";
+    static final String PREF_STEP_LAST_KNOWN = "step_last_known_counter";
+    static final String PREF_STEP_RESET_DATE = "step_reset_logical_date";
     private static final int STEP_RESET_HOUR = 5;  // 凌晨 5 点重置
 
     // ══════════════════════════════════════════════════════════
@@ -1124,23 +1123,32 @@ public class AionPushService extends Service {
         String apiUrl = httpBase + "/api/location/heartbeat";
 
         try {
+            long nowMs = System.currentTimeMillis();
             JSONObject body = new JSONObject();
             body.put("lng", loc.getLongitude());
             body.put("lat", loc.getLatitude());
             body.put("accuracy", loc.getAccuracy());
             body.put("is_gcj02", false);  // Android 原生 GPS 输出 WGS84
+            body.put("sent_at", nowMs / 1000.0);
+            if (loc.getTime() > 0L) {
+                body.put("sampled_at", loc.getTime() / 1000.0);
+            }
 
-            // 搭载步数数据
-            int steps = getTodaySteps();
+            // 搭载步数数据（原子读取当前逻辑日与步数；恢复在途返回 -1，不上报假零）
+            String logicalDate = getLogicalDate();
+            int steps = getTodayStepsForDate(logicalDate, nowMs);
             if (steps >= 0) {
                 body.put("steps", steps);
-                body.put("step_logical_date", getLogicalDate());
+                body.put("step_logical_date", logicalDate);
+                body.put("step_sampled_at", nowMs / 1000.0);
             }
             // 传感器诊断信息一并上报，方便服务端排查
             boolean hasPerm = ContextCompat.checkSelfPermission(this,
                     Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED;
+            StepCounterTracker tracker = getStepTracker();
             String stepDiag = "steps=" + steps
                     + " sensorVal=" + latestStepCounter
+                    + " restorePending=" + tracker.isRestorePending()
                     + " sensorObj=" + (stepSensor != null)
                     + " perm=" + hasPerm;
             body.put("step_diag", stepDiag);
@@ -4395,6 +4403,39 @@ public class AionPushService extends Service {
         return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.getTime());
     }
 
+    private synchronized StepCounterTracker getStepTracker() {
+        if (stepTracker == null) {
+            final SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
+            stepTracker = new StepCounterTracker(new StepCounterTracker.Store() {
+                @Override
+                public float getFloat(String key, float defaultValue) {
+                    return prefs.getFloat(key, defaultValue);
+                }
+
+                @Override
+                public String getString(String key, String defaultValue) {
+                    return prefs.getString(key, defaultValue);
+                }
+
+                @Override
+                public void commitBaseline(float dayStart, float rebootOffset, float lastKnown, String resetDate) {
+                    prefs.edit()
+                            .putFloat(PREF_STEP_DAY_START, dayStart)
+                            .putFloat(PREF_STEP_REBOOT_OFFSET, rebootOffset)
+                            .putFloat(PREF_STEP_LAST_KNOWN, lastKnown)
+                            .putString(PREF_STEP_RESET_DATE, resetDate)
+                            .apply();
+                }
+
+                @Override
+                public void updateLastKnown(float lastKnown) {
+                    prefs.edit().putFloat(PREF_STEP_LAST_KNOWN, lastKnown).apply();
+                }
+            });
+        }
+        return stepTracker;
+    }
+
     private void initStepCounter() {
         if (sensorManager == null) {
             sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
@@ -4410,9 +4451,8 @@ public class AionPushService extends Service {
             return;
         }
         // 重装 APK 后 SharedPreferences 丢失，尝试从服务端恢复步数基线
-        SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
-        if (prefs.getFloat(PREF_STEP_DAY_START, -1) < 0) {
-            stepRestorePending = true;
+        String logicalDate = getLogicalDate();
+        if (getStepTracker().beginRestoreIfNeeded(logicalDate, System.currentTimeMillis())) {
             restoreStepStateFromServer();
         }
         // 传感器回调必须在有 Looper 的线程上注册，用主线程 Handler
@@ -4425,11 +4465,15 @@ public class AionPushService extends Service {
      * 从服务端恢复步数状态（重装 APK 后 SharedPreferences 丢失时调用）
      */
     private void restoreStepStateFromServer() {
+        StepCounterTracker tracker = getStepTracker();
         if (serverUrl == null) {
-            stepRestorePending = false;
+            tracker.failServerRestore(getLogicalDate(), System.currentTimeMillis());
             return;
         }
         new Thread(() -> {
+            int restoredSteps = -1;
+            String restoredDate = "";
+            boolean requestOk = false;
             try {
                 String httpBase = serverUrl.replace("ws://", "http://")
                         .replace("wss://", "https://")
@@ -4437,21 +4481,32 @@ public class AionPushService extends Service {
                 String apiUrl = httpBase + "/api/location/step-state";
                 Request req = new Request.Builder().url(apiUrl).get().build();
                 try (Response resp = client.newCall(req).execute()) {
-                    String body = resp.body() != null ? resp.body().string() : "";
-                    JSONObject json = new JSONObject(body);
-                    int steps = json.optInt("steps", -1);
-                    String date = json.optString("logical_date", "");
-                    if (steps > 0 && date.equals(getLogicalDate())) {
-                        serverStepRestore = steps;
-                        Log.i(TAG, "\uD83D\uDC63 Restored step state from server: " + steps + " steps for " + date);
+                    if (resp.isSuccessful()) {
+                        String body = resp.body() != null ? resp.body().string() : "";
+                        JSONObject json = new JSONObject(body);
+                        restoredSteps = json.optInt("steps", -1);
+                        restoredDate = json.optString("logical_date", "");
+                        requestOk = true;
+                        String today = getLogicalDate();
+                        if (restoredSteps > 0 && restoredDate.equals(today)) {
+                            Log.i(TAG, "\uD83D\uDC63 Restored step state from server: " + restoredSteps + " steps for " + restoredDate);
+                        } else {
+                            Log.i(TAG, "\uD83D\uDC63 No matching step state on server (steps=" + restoredSteps + " date=" + restoredDate + " today=" + today + ")");
+                        }
                     } else {
-                        Log.i(TAG, "\uD83D\uDC63 No matching step state on server (steps=" + steps + " date=" + date + " today=" + getLogicalDate() + ")");
+                        Log.w(TAG, "\uD83D\uDC63 Failed to restore step state HTTP " + resp.code());
                     }
                 }
             } catch (Exception e) {
                 Log.w(TAG, "\uD83D\uDC63 Failed to restore step state: " + e.getMessage());
             } finally {
-                stepRestorePending = false;
+                long nowMs = System.currentTimeMillis();
+                String today = getLogicalDate();
+                if (requestOk) {
+                    tracker.completeServerRestore(restoredSteps, restoredDate, today, nowMs);
+                } else {
+                    tracker.failServerRestore(today, nowMs);
+                }
             }
         }).start();
     }
@@ -4462,57 +4517,7 @@ public class AionPushService extends Service {
             if (event.sensor.getType() != Sensor.TYPE_STEP_COUNTER) return;
             float currentCounter = event.values[0];
             latestStepCounter = currentCounter;
-
-            SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
-            String savedDate = prefs.getString(PREF_STEP_RESET_DATE, "");
-            String logicalDate = getLogicalDate();
-
-            float dayStart = prefs.getFloat(PREF_STEP_DAY_START, -1);
-            float lastKnown = prefs.getFloat(PREF_STEP_LAST_KNOWN, -1);
-            float rebootOffset = prefs.getFloat(PREF_STEP_REBOOT_OFFSET, 0);
-
-            // 首次启动或跨逻辑日 → 重置
-            if (!logicalDate.equals(savedDate) || dayStart < 0) {
-                // 等待服务端恢复完成（重装 APK 场景）
-                if (dayStart < 0 && stepRestorePending) {
-                    Log.d(TAG, "\uD83D\uDC63 Waiting for server step restore...");
-                    return;
-                }
-                // 重装 APK 后从服务端恢复的步数作为 rebootOffset
-                float restoreOffset = 0;
-                if (dayStart < 0 && serverStepRestore > 0) {
-                    restoreOffset = serverStepRestore;
-                    serverStepRestore = -1;
-                    Log.i(TAG, "\uD83D\uDC63 Using server-restored steps as offset: " + (int) restoreOffset);
-                }
-                Log.i(TAG, "\uD83D\uDC63 Step reset for logical day " + logicalDate
-                        + " (was " + savedDate + ") restoreOffset=" + (int) restoreOffset);
-                prefs.edit()
-                        .putFloat(PREF_STEP_DAY_START, currentCounter)
-                        .putFloat(PREF_STEP_REBOOT_OFFSET, restoreOffset)
-                        .putFloat(PREF_STEP_LAST_KNOWN, currentCounter)
-                        .putString(PREF_STEP_RESET_DATE, logicalDate)
-                        .apply();
-                return;
-            }
-
-            // 重启检测：传感器值小于上次记录值 → 手机重启了
-            if (lastKnown >= 0 && currentCounter < lastKnown) {
-                float rescued = lastKnown - dayStart;
-                rebootOffset += rescued;
-                dayStart = 0;  // TYPE_STEP_COUNTER 重启后从 0 开始
-                Log.i(TAG, "\uD83D\uDC63 Reboot detected! rescued=" + (int) rescued
-                        + " newOffset=" + (int) rebootOffset);
-                prefs.edit()
-                        .putFloat(PREF_STEP_DAY_START, dayStart)
-                        .putFloat(PREF_STEP_REBOOT_OFFSET, rebootOffset)
-                        .putFloat(PREF_STEP_LAST_KNOWN, currentCounter)
-                        .apply();
-                return;
-            }
-
-            // 正常更新 lastKnown
-            prefs.edit().putFloat(PREF_STEP_LAST_KNOWN, currentCounter).apply();
+            getStepTracker().onSensorReading(currentCounter, getLogicalDate(), System.currentTimeMillis());
         }
 
         @Override
@@ -4520,30 +4525,14 @@ public class AionPushService extends Service {
     };
 
     /**
-     * 获取今日步数。返回 -1 表示传感器不可用。
+     * 获取今日步数。返回 -1 表示传感器不可用或恢复基线尚在途中。
      */
     private int getTodaySteps() {
+        return getTodayStepsForDate(getLogicalDate(), System.currentTimeMillis());
+    }
+
+    private int getTodayStepsForDate(String logicalDate, long nowMs) {
         if (latestStepCounter < 0) return -1;
-
-        SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
-        String savedDate = prefs.getString(PREF_STEP_RESET_DATE, "");
-        String logicalDate = getLogicalDate();
-
-        // 跨日但传感器回调还没触发重置，先算旧日步数返回 0 也行
-        // 但更安全的做法是在这里也做重置
-        if (!logicalDate.equals(savedDate)) {
-            prefs.edit()
-                    .putFloat(PREF_STEP_DAY_START, latestStepCounter)
-                    .putFloat(PREF_STEP_REBOOT_OFFSET, 0)
-                    .putFloat(PREF_STEP_LAST_KNOWN, latestStepCounter)
-                    .putString(PREF_STEP_RESET_DATE, logicalDate)
-                    .apply();
-            return 0;
-        }
-
-        float dayStart = prefs.getFloat(PREF_STEP_DAY_START, latestStepCounter);
-        float rebootOffset = prefs.getFloat(PREF_STEP_REBOOT_OFFSET, 0);
-        int steps = (int) ((latestStepCounter - dayStart) + rebootOffset);
-        return Math.max(steps, 0);
+        return getStepTracker().getTodaySteps(logicalDate, nowMs);
     }
 }
