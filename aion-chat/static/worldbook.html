@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>世界书</title>
 <link rel="stylesheet" href="/static/common.css?v=20260514-077017">
+<link rel="stylesheet" href="/static/persona-evolution-panel.css?v=20261123-12d3fe">
 <link rel="manifest" href="/manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#ff8359">
@@ -70,82 +71,6 @@ body { background: var(--bg); }
 }
 .wb-system-title { color:var(--text); font-size:14px; font-weight:700; }
 .wb-system-sub { color:var(--text3); font-size:12px; margin-top:2px; }
-.wb-evolution-panel {
-  display:flex; flex-direction:column; gap:8px; border:1px solid var(--border); border-radius:8px;
-  background:var(--surface); padding:10px; margin-bottom:10px;
-}
-.wb-evolution-head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
-.wb-evolution-controls { display:flex; align-items:center; gap:8px; flex-shrink:0; flex-wrap:wrap; justify-content:flex-end; }
-.wb-small-btn {
-  min-height:32px; border:1px solid var(--border); border-radius:7px; background:var(--surface2);
-  color:var(--text); padding:0 10px; font-size:13px; cursor:pointer;
-}
-.wb-small-btn:hover { border-color:var(--text2); }
-.wb-small-btn:disabled { opacity:.6; cursor:wait; }
-.wb-date-input {
-  width:136px; min-height:32px; box-sizing:border-box; border:1px solid var(--border); border-radius:7px;
-  background:var(--surface2); color:var(--text); padding:0 8px; font-size:13px; font-family:inherit;
-}
-.wb-date-input:focus { border-color:var(--accent); outline:none; }
-.wb-evolution-compact { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; }
-.wb-evolution-latest {
-  flex:1; min-width:0; color:var(--text2); font-size:12px; line-height:1.45;
-  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-}
-.wb-evolution-modal {
-  position:fixed; inset:0; z-index:80; display:none; align-items:center; justify-content:center;
-  padding:14px; background:rgba(0, 0, 0, .42);
-}
-.wb-evolution-modal.show { display:flex; }
-.wb-evolution-dialog {
-  width:min(760px, 100%); height:82vh; height:82dvh; max-height:720px; display:flex; flex-direction:column;
-  border:1px solid var(--border); border-radius:8px; background:var(--surface); overflow:hidden;
-}
-.wb-evolution-dialog-head {
-  display:flex; align-items:center; justify-content:space-between; gap:12px;
-  padding:12px; border-bottom:1px solid var(--border); flex-shrink:0;
-}
-.wb-evolution-close {
-  width:32px; height:32px; border:1px solid var(--border); border-radius:7px;
-  background:var(--surface2); color:var(--text); font-size:20px; line-height:1; cursor:pointer;
-}
-.wb-evolution-dialog-body {
-  flex:1 1 auto; min-height:0; height:0; display:flex; flex-direction:column; gap:8px;
-  padding:10px; overflow:hidden;
-}
-.wb-evolution-empty { padding:16px 10px; color:var(--text3); font-size:13px; text-align:center; }
-.wb-evolution-run-list {
-  flex:0 0 auto; max-height:104px; display:flex; flex-direction:column; gap:6px;
-  overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch;
-}
-.wb-evolution-run-tab {
-  border:1px solid var(--border); border-radius:7px; background:var(--surface2);
-  display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 9px;
-  color:var(--text3); font-size:12px; text-align:left; cursor:pointer;
-}
-.wb-evolution-run-tab.active { border-color:var(--accent); background:var(--surface); }
-.wb-evolution-run-row { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:6px; }
-.wb-evolution-run-delete {
-  width:34px; min-height:34px; border:1px solid var(--border); border-radius:7px;
-  background:var(--surface2); color:var(--danger); font-size:12px; cursor:pointer;
-}
-.wb-evolution-run-delete:hover { border-color:var(--danger); }
-.wb-evolution-detail {
-  flex:1 1 auto; min-height:0; height:0; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch;
-  border:1px solid var(--border); border-radius:7px; background:var(--surface2); padding:9px;
-}
-.wb-evolution-detail.collapsed {
-  flex:0 0 auto; height:auto; min-height:42px; overflow:hidden; display:flex; align-items:center;
-  color:var(--text3); font-size:12px;
-}
-.wb-evolution-status { color:var(--accent); font-weight:700; }
-.wb-evolution-summary { margin-top:5px; color:var(--text); font-size:12px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
-.wb-evolution-note { margin-top:5px; color:var(--text2); font-size:12px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
-.wb-evolution-patches { margin-top:8px; display:flex; flex-direction:column; gap:8px; }
-.wb-evolution-change-group { display:flex; flex-direction:column; gap:5px; }
-.wb-evolution-change-title { color:var(--text); font-size:12px; font-weight:700; }
-.wb-evolution-change { color:var(--text2); font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
-.wb-evolution-change b { color:var(--text); }
 .wb-preview {
   width:100%; min-height:320px; box-sizing:border-box; border:1px solid var(--border); border-radius:8px;
   background:var(--surface2); color:var(--text); padding:10px; font-size:13px; line-height:1.65;
@@ -170,12 +95,6 @@ body[data-theme="dark"] .wb-fixed-head { background:rgba(5, 9, 35, .96); }
   .wb-section-grid { grid-template-columns:1fr; }
   .wb-tabs { grid-template-columns:repeat(2, minmax(0, 1fr)); }
   .wb-section.wide { grid-column:auto; }
-  .wb-evolution-head { align-items:flex-start; flex-direction:column; }
-  .wb-evolution-controls { width:100%; justify-content:space-between; }
-  .wb-date-input { flex:1; min-width:128px; }
-  .wb-evolution-compact { align-items:stretch; flex-direction:column; }
-  .wb-evolution-latest { white-space:normal; }
-  .wb-evolution-dialog { height:calc(100vh - 28px); height:calc(100dvh - 28px); max-height:none; }
 }
 </style>
 </head>
@@ -207,26 +126,7 @@ body[data-theme="dark"] .wb-fixed-head { background:rgba(5, 9, 35, .96); }
 
   <div class="page-content wb-shell">
     <section class="wb-panel active" id="panelAi">
-      <div class="wb-evolution-panel">
-        <div class="wb-evolution-head">
-          <div>
-            <div class="wb-system-title" id="wbEvolutionTitle">AI 自动进化</div>
-            <div class="wb-system-sub">北京时间 05:00 复盘；没有点评会跳过</div>
-          </div>
-          <div class="wb-evolution-controls">
-            <input class="wb-date-input" type="date" id="wbEvolutionDate" title="手动复盘日期">
-            <button class="wb-small-btn" type="button" id="wbEvolutionTestBtn" onclick="runPersonaEvolutionTest()">立即复盘</button>
-            <label class="toggle-switch" title="启用每日复盘">
-              <input type="checkbox" id="wbPersonaEvolutionEnabled">
-              <span class="toggle-slider"></span>
-            </label>
-          </div>
-        </div>
-        <div class="wb-evolution-compact">
-          <div class="wb-evolution-latest" id="wbEvolutionLatest">最近复盘：暂无记录</div>
-          <button class="wb-small-btn" type="button" id="wbEvolutionHistoryBtn" onclick="openPersonaEvolutionHistory()">查看记录</button>
-        </div>
-      </div>
+      <div id="wbPersonaEvolutionRoot"></div>
       <div class="wb-section-grid" id="aiSections"></div>
     </section>
 
@@ -265,21 +165,11 @@ body[data-theme="dark"] .wb-fixed-head { background:rgba(5, 9, 35, .96); }
   </div>
 </div>
 
-<div class="wb-evolution-modal" id="wbEvolutionModal" aria-hidden="true" onclick="onEvolutionModalBackdrop(event)">
-  <div class="wb-evolution-dialog" role="dialog" aria-modal="true" aria-labelledby="wbEvolutionHistoryTitle">
-    <div class="wb-evolution-dialog-head">
-      <div>
-        <div class="wb-system-title" id="wbEvolutionHistoryTitle">自动进化记录</div>
-        <div class="wb-system-sub">仅保留最近 72 小时</div>
-      </div>
-      <button class="wb-evolution-close" type="button" onclick="closePersonaEvolutionHistory()" title="关闭">×</button>
-    </div>
-    <div class="wb-evolution-dialog-body" id="wbEvolutionRuns"></div>
-  </div>
-</div>
+<div id="wbPersonaEvolutionModal"></div>
 
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/common.js?v=20261121-2fb237"></script>
+<script src="/static/persona-evolution-panel.js?v=20261123-8c0722"></script>
 <script>
 connectCommonWS();
 
@@ -584,13 +474,14 @@ function currentUserName() {
   return ($("wbUserName")?.value || "").trim() || "用户";
 }
 
+let wbEvolutionPanel = null;
+
 function syncNameLabels() {
   const aiName = currentAiName();
   const userName = currentUserName();
   $("tabAiLabel").textContent = `${aiName} 人设`;
   $("tabUserLabel").textContent = `${userName} 信息`;
-  $("wbEvolutionTitle").textContent = `${aiName} 自动进化`;
-  $("wbEvolutionHistoryTitle").textContent = `${aiName} 自动进化记录`;
+  wbEvolutionPanel?.setActorName();
   document.title = `世界书 - ${aiName}`;
 }
 
@@ -621,373 +512,32 @@ function syncPreview() {
   worldbookPreviewDirty = false;
 }
 
-let personaEvolutionRuns = [];
-let selectedEvolutionRunIndex = -1;
-
-const EVOLUTION_ACTOR_UI = {
-  ai: {
-    endpoint: "main-ai",
-    latestId: "wbEvolutionLatest",
-    dateId: "wbEvolutionDate",
-    toggleId: "wbPersonaEvolutionEnabled",
-    testBtnId: "wbEvolutionTestBtn",
-    historyTitle: () => `${currentAiName()} 自动进化记录`
-  }
-};
-
-function evolutionUi(actor = "ai") {
-  return EVOLUTION_ACTOR_UI[actor] || EVOLUTION_ACTOR_UI.ai;
-}
-
-function getEvolutionRuns(actor = "ai") {
-  return personaEvolutionRuns;
-}
-
-function setEvolutionRuns(actor, runs) {
-  personaEvolutionRuns = runs;
-}
-
-function getSelectedEvolutionIndex(actor = "ai") {
-  return selectedEvolutionRunIndex;
-}
-
-function setSelectedEvolutionIndex(actor, index) {
-  selectedEvolutionRunIndex = index;
-}
-
-function evolutionStatusLabel(status) {
-  return {
-    applied: "已自动改写",
-    draft: "待确认",
-    reviewed: "已复盘",
-    skipped: "已跳过",
-    failed: "失败",
-    duplicate: "已执行"
-  }[status] || status || "未知";
-}
-
-function formatRunTime(ts) {
-  if (!ts) return "";
-  try {
-    return new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false });
-  } catch {
-    return "";
-  }
-}
-
-function evolutionActionLabel(action) {
-  return {
-    added: "新增",
-    modified: "修改",
-    cleared: "删除"
-  }[action] || action || "修改";
-}
-
-function evolutionDiffsOf(entry) {
-  if (Array.isArray(entry?.diffs) && entry.diffs.length) return entry.diffs;
-  if (Array.isArray(entry?.patches)) return entry.patches;
-  return [];
-}
-
-function renderEvolutionDiffs(diffs = [], run = {}) {
-  if (!diffs.length) return "";
-  const groups = [
-    { key: "added", title: "新增了什么" },
-    { key: "modified", title: "修改了什么" },
-    { key: "cleared", title: "删除了什么" }
-  ];
-  const grouped = groups.map(group => {
-    const items = diffs.filter(diff => normalizeEvolutionAction(diff, run) === group.key);
-    if (!items.length) return "";
-    return `<div class="wb-evolution-change-group">
-      <div class="wb-evolution-change-title">${group.title}</div>
-      ${items.map(diff => renderEvolutionChange(diff, run)).join("")}
-    </div>`;
-  }).filter(Boolean).join("");
-  return grouped ? `<div class="wb-evolution-patches">${grouped}</div>` : "";
-}
-
-function fullDiffText(run, diff, side) {
-  const key = diff?.section || diff?.target || "";
-  const sections = side === "before" ? run?.before_sections : run?.after_sections;
-  const full = key && sections && typeof sections[key] === "string" ? sections[key] : "";
-  if (full) return full;
-  return side === "before" ? (diff?.before_preview || "") : (diff?.after_preview || "");
-}
-
-function normalizeEvolutionAction(diff, run = {}) {
-  const action = diff?.action || "";
-  if (["added", "modified", "cleared"].includes(action)) return action;
-  const before = fullDiffText(run, diff, "before").trim();
-  const after = fullDiffText(run, diff, "after").trim();
-  if (!before && after) return "added";
-  if (before && !after) return "cleared";
-  return "modified";
-}
-
-function compactEvolutionText(text, limit = 140) {
-  const clean = (text || "").replace(/\s+/g, " ").trim();
-  return clean.length > limit ? `${clean.slice(0, limit)}...` : clean;
-}
-
-function renderEvolutionChange(diff, run = {}) {
-  const action = normalizeEvolutionAction(diff, run);
-  const section = diff?.label || diff?.section || diff?.target || "未命名部分";
-  const reason = compactEvolutionText(diff?.reason || "");
-  return `<div class="wb-evolution-change">
-    <b>${escHtml(section)}</b>${reason ? `：${escHtml(reason)}` : ""}
-  </div>`;
-}
-
-function renderEvolutionLatest(entry, actor = "ai") {
-  const el = $(evolutionUi(actor).latestId);
-  if (!el) return;
-  if (!entry) {
-    el.textContent = "最近复盘：暂无记录";
-    return;
-  }
-  const diffs = evolutionDiffsOf(entry);
-  const changed = diffs.length ? ` · 已改 ${diffs.length} 个部分` : "";
-  const when = entry.window_label || formatRunTime(entry.created_at);
-  const timeText = when ? ` · ${when}` : "";
-  el.textContent = `最近复盘：${evolutionStatusLabel(entry.status)} · 点评 ${entry.feedback_count || 0} 条${changed}${timeText}`;
-}
-
-function renderEvolutionResult(result, actor = "ai") {
-  renderEvolutionLatest(result, actor);
-}
-
-function renderEvolutionRuns(runs = [], actor = "ai") {
-  const el = $("wbEvolutionRuns");
-  if (!runs.length) {
-    el.innerHTML = `<div class="wb-evolution-empty">近 72 小时暂无复盘记录</div>`;
-    return;
-  }
-  let selectedIndex = getSelectedEvolutionIndex(actor);
-  if (selectedIndex >= runs.length) {
-    selectedIndex = -1;
-    setSelectedEvolutionIndex(actor, -1);
-  }
-  const selected = selectedIndex >= 0 ? runs[selectedIndex] : null;
-  const tabs = runs.map((run, index) => {
-    const diffs = evolutionDiffsOf(run);
-    const active = index === selectedIndex;
-    return `<div class="wb-evolution-run-row">
-      <button class="wb-evolution-run-tab ${active ? "active" : ""}" type="button" onclick="selectEvolutionRun(${index}, '${actor}')">
-        <span>${escHtml(run.window_label || formatRunTime(run.created_at))}</span>
-        <span class="wb-evolution-status">${active ? "收起" : "查看"} · ${escHtml(evolutionStatusLabel(run.status))} · ${run.feedback_count || 0} 条${diffs.length ? ` · 改 ${diffs.length}` : ""}</span>
-      </button>
-      <button class="wb-evolution-run-delete" type="button" title="删除记录" onclick="deleteEvolutionRun(event, ${index}, '${actor}')">删</button>
-    </div>`;
-  }).join("");
-  const detailHtml = selected
-    ? renderEvolutionRunDetail(selected)
-    : `<div class="wb-evolution-note">选择一条记录查看详情。</div>`;
-  el.innerHTML = `
-    <div class="wb-evolution-run-list">${tabs}</div>
-    <div class="wb-evolution-detail ${selected ? "" : "collapsed"}">${detailHtml}</div>
-  `;
-}
-
-function renderEvolutionRunDetail(run) {
-  const diffs = evolutionDiffsOf(run);
-  const details = [
-    run?.summary ? `<div class="wb-evolution-summary">${escHtml(run.summary)}</div>` : "",
-    run?.user_message ? `<div class="wb-evolution-note">${escHtml(run.user_message)}</div>` : "",
-    run?.error ? `<div class="wb-evolution-note">${escHtml(run.error)}</div>` : "",
-    renderEvolutionDiffs(diffs, run)
-  ].filter(Boolean).join("");
-  return details || `<div class="wb-evolution-note">本轮没有可显示的详细内容。</div>`;
-}
-
-function selectEvolutionRun(index, actor = "ai") {
-  const current = getSelectedEvolutionIndex(actor);
-  setSelectedEvolutionIndex(actor, current === index ? -1 : index);
-  renderEvolutionRuns(getEvolutionRuns(actor), actor);
-}
-
-async function deleteEvolutionRun(event, index, actor = "ai") {
-  event.stopPropagation();
-  const run = getEvolutionRuns(actor)[index];
-  if (!run?.id) return;
-  if (!confirm("删除这条复盘记录？")) return;
-  try {
-    const result = await api("DELETE", `/api/persona-evolution/${evolutionUi(actor).endpoint}/runs/${encodeURIComponent(run.id)}`);
-    if (result?.ok === false) throw new Error(result.message || "删除失败");
-    setSelectedEvolutionIndex(actor, -1);
-    showToast("记录已删除");
-    await loadPersonaEvolutionRuns(actor);
-  } catch (e) {
-    console.error(e);
-    showToast("删除失败");
-  }
-}
-
-async function loadPersonaEvolutionRuns(actor = "ai") {
-  try {
-    const data = await api("GET", `/api/persona-evolution/${evolutionUi(actor).endpoint}/runs?limit=50`);
-    const runs = data.runs || [];
-    setEvolutionRuns(actor, runs);
-    renderEvolutionLatest(runs[0] || null, actor);
-    if (activeEvolutionActor === actor) renderEvolutionRuns(runs, actor);
-  } catch (e) {
-    console.warn("加载自动进化记录失败", e);
-  }
-}
-
-async function openPersonaEvolutionHistory(actor = "ai") {
-  activeEvolutionActor = actor;
-  setSelectedEvolutionIndex(actor, -1);
-  $("wbEvolutionHistoryTitle").textContent = evolutionUi(actor).historyTitle();
-  await loadPersonaEvolutionRuns(actor);
-  const modal = $("wbEvolutionModal");
-  modal.classList.add("show");
-  modal.setAttribute("aria-hidden", "false");
-  $("wbEvolutionRuns").scrollTop = 0;
-  const detail = document.querySelector(".wb-evolution-detail");
-  if (detail) detail.scrollTop = 0;
-}
-
-function closePersonaEvolutionHistory() {
-  const modal = $("wbEvolutionModal");
-  modal.classList.remove("show");
-  modal.setAttribute("aria-hidden", "true");
-}
-
-function onEvolutionModalBackdrop(event) {
-  if (event.target?.id === "wbEvolutionModal") closePersonaEvolutionHistory();
+function ensureWorldbookEvolutionPanel() {
+  if (wbEvolutionPanel || !window.PersonaEvolutionPanel) return wbEvolutionPanel;
+  wbEvolutionPanel = window.PersonaEvolutionPanel.mount({
+    rootEl: $("wbPersonaEvolutionRoot"),
+    modalEl: $("wbPersonaEvolutionModal"),
+    actorSlug: "main-ai",
+    getActorName: currentAiName,
+    notify: showToast,
+    onAfterRollback: async (res) => {
+      if (res?.restored_sections) {
+        fillSections("ai", AI_SECTIONS, normalizeAiSections({ ai_persona_sections: res.restored_sections }));
+        schedulePreviewSync();
+      }
+    }
+  });
+  return wbEvolutionPanel;
 }
 
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape") closePersonaEvolutionHistory();
+  if (event.key === "Escape") wbEvolutionPanel?.closeModal();
 });
-
-function beijingDateInfo(date = new Date()) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    hourCycle: "h23"
-  }).formatToParts(date).reduce((acc, part) => {
-    acc[part.type] = part.value;
-    return acc;
-  }, {});
-  return {
-    date: `${parts.year}-${parts.month}-${parts.day}`,
-    hour: Number(parts.hour || 0)
-  };
-}
-
-function addDaysToBeijingDate(dateText, days) {
-  const base = new Date(`${dateText}T00:00:00+08:00`);
-  base.setUTCDate(base.getUTCDate() + days);
-  return beijingDateInfo(base).date;
-}
-
-function currentReviewDateString() {
-  const now = beijingDateInfo();
-  return now.hour < 5 ? addDaysToBeijingDate(now.date, -1) : now.date;
-}
-
-function setupEvolutionDateInput(id = "wbEvolutionDate") {
-  const input = $(id);
-  if (!input) return;
-  const current = currentReviewDateString();
-  input.max = current;
-  if (!input.value) input.value = current;
-}
-
-let personaEvolutionConfigSaving = false;
-function isEvolutionConfigSaving(actor = "ai") {
-  return personaEvolutionConfigSaving;
-}
-
-function setEvolutionConfigSaving(actor, saving) {
-  personaEvolutionConfigSaving = saving;
-}
-
-async function persistPersonaEvolutionEnabled(enabled, actor = "ai") {
-  const endpoint = evolutionUi(actor).endpoint;
-  const res = await fetch(`/api/persona-evolution/${endpoint}/config`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled }),
-    keepalive: true
-  });
-  if (res.status === 404 && actor === "ai") {
-    const currentRes = await fetch("/api/worldbook", { cache: "no-store" });
-    const current = await currentRes.json();
-    current.persona_evolution_enabled = enabled;
-    const body = JSON.stringify(current);
-    const saveOpts = {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body
-    };
-    if (body.length < 60000) saveOpts.keepalive = true;
-    const saveRes = await fetch("/api/worldbook", saveOpts);
-    const saveData = await saveRes.json().catch(() => ({}));
-    if (!saveRes.ok || saveData?.ok === false || saveData?.detail) {
-      throw new Error(saveData.message || saveData.detail || "保存失败");
-    }
-    return saveData;
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data?.ok === false || data?.detail) {
-    throw new Error(data.message || data.detail || "保存失败");
-  }
-  return data;
-}
-
-async function savePersonaEvolutionToggle(actor = "ai") {
-  if (isEvolutionConfigSaving(actor)) return;
-  const input = $(evolutionUi(actor).toggleId);
-  const enabled = !!input.checked;
-  setEvolutionConfigSaving(actor, true);
-  input.disabled = true;
-  try {
-    await persistPersonaEvolutionEnabled(enabled, actor);
-    showToast(enabled ? "每日复盘已开启" : "每日复盘已关闭");
-  } catch (e) {
-    console.error(e);
-    input.checked = !enabled;
-    showToast(e.message || "开关保存失败");
-  } finally {
-    input.disabled = false;
-    setEvolutionConfigSaving(actor, false);
-  }
-}
-
-async function runPersonaEvolutionTest(actor = "ai") {
-  const ui = evolutionUi(actor);
-  const btn = $(ui.testBtnId);
-  const reviewDate = $(ui.dateId)?.value || currentReviewDateString();
-  btn.disabled = true;
-  btn.textContent = "复盘中";
-  try {
-    const result = await api("POST", `/api/persona-evolution/${ui.endpoint}/run-test`, { date: reviewDate });
-    if (result?.detail) throw new Error(result.detail);
-    setSelectedEvolutionIndex(actor, -1);
-    renderEvolutionResult(result, actor);
-    await loadPersonaEvolutionRuns(actor);
-    if (result?.ok === false) showToast("复盘失败");
-    else showToast("复盘已完成");
-  } catch (e) {
-    console.error(e);
-    renderEvolutionResult({ status: "failed", message: "测试复盘失败", error: e.message || String(e) }, actor);
-    showToast("复盘失败");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "立即复盘";
-  }
-}
 
 async function init() {
   renderSections("ai", "aiSections", AI_SECTIONS);
   renderSections("user", "userSections", USER_SECTIONS);
-  setupEvolutionDateInput("wbEvolutionDate");
+  ensureWorldbookEvolutionPanel();
   const creativeTextarea = $("wbCreativeRules");
   creativeTextarea.addEventListener("input", () => {
     scheduleWorldbookTextareaResize(creativeTextarea);
@@ -996,7 +546,6 @@ async function init() {
   creativeTextarea.closest(".wb-section")?.addEventListener("toggle", () => resizeWorldbookTextarea(creativeTextarea));
   window.addEventListener("resize", handleWorldbookViewportResize, { passive: true });
   $("wbSystemPromptEnabled").addEventListener("change", schedulePreviewSync);
-  $("wbPersonaEvolutionEnabled").addEventListener("change", () => savePersonaEvolutionToggle("ai"));
   $("wbAiName").addEventListener("input", schedulePreviewSync);
   $("wbUserName").addEventListener("input", schedulePreviewSync);
 
@@ -1004,7 +553,6 @@ async function init() {
   $("wbAiName").value = wb.ai_name || "";
   $("wbUserName").value = wb.user_name || "";
   $("wbSystemPromptEnabled").checked = wb.system_prompt_enabled !== false;
-  $("wbPersonaEvolutionEnabled").checked = !!wb.persona_evolution_enabled;
 
   const aiSections = normalizeAiSections(wb);
   const userSections = normalizeUserSections(wb);
@@ -1014,7 +562,7 @@ async function init() {
   creativeTextarea.value = wb.creative_rules || wb.system_prompt || "";
   resizeWorldbookTextarea(creativeTextarea);
   syncPreview();
-  await loadPersonaEvolutionRuns("ai");
+  await wbEvolutionPanel?.load();
 }
 
 async function saveWorldBook() {
@@ -1036,7 +584,8 @@ async function saveWorldBook() {
       user_persona_sections: collectSections("user", USER_SECTIONS),
       creative_rules: creativeRules,
       persona_section_locks: sectionLocks(),
-      persona_evolution_enabled: $("wbPersonaEvolutionEnabled").checked
+      persona_evolution_enabled: wbEvolutionPanel ? wbEvolutionPanel.getFormalEnabled() : false,
+      persona_micro_anchor_enabled: wbEvolutionPanel ? wbEvolutionPanel.getMicroAnchorEnabled() : undefined
     };
     await api("PUT", "/api/worldbook", wb);
     showToast("世界书已保存");

@@ -3542,6 +3542,7 @@ class ConfigUpdate(BaseModel):
     connor_persona: Optional[str] = None
     connor_persona_sections: Optional[Dict[str, str]] = None
     connor_persona_evolution_enabled: Optional[bool] = None
+    connor_persona_micro_anchor_enabled: Optional[bool] = None
     connor_persona_extra: Optional[str] = None
     connor_persona_extra_enabled: Optional[bool] = None
     tts_enabled: Optional[bool] = None
@@ -3570,6 +3571,7 @@ def _apply_config_update(cfg: dict, body: ConfigUpdate, *, include_models: bool 
     allowed = {
         "connor_url", "connor_poll_interval", "connor_poll_timeout", "connor_name",
         "connor_persona", "connor_persona_sections", "connor_persona_evolution_enabled",
+        "connor_persona_micro_anchor_enabled",
         "connor_persona_extra", "connor_persona_extra_enabled", "tts_enabled",
         "tts_aion_voice", "tts_connor_voice",
         "ambient_voice_enabled", "ambient_voice_wake_word", "ambient_voice_stop_word",

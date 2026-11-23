@@ -69,6 +69,7 @@ _DEFAULT_CONFIG = {
     "connor_persona": "",
     "connor_persona_sections": {},
     "connor_persona_evolution_enabled": False,
+    "connor_persona_micro_anchor_enabled": False,
     "tts_enabled": False,
     "tts_aion_voice": "",
     "tts_connor_voice": "",

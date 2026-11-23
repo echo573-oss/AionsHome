@@ -2174,6 +2174,7 @@ def _classify_slow_context_slot(message: dict) -> tuple[str | None, str, bool]:
         slot = "location"
     elif kind == CTX_RUNTIME and clean_body.startswith("[用户健康数据]"):
         slot = "health_summary"
+    # 注：[此刻自己的感觉]（180 字随身微锚点）刻意不参与慢变去重，确保热会话每轮末尾都可见。
     elif kind == CTX_MEMORY and clean_body.startswith("[背景记忆]"):
         slot = "background_memory"
     elif kind == CTX_MEMORY and clean_body.startswith("[本窗口前情目录]"):

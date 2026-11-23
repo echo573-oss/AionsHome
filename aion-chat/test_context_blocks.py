@@ -790,6 +790,78 @@ class PromptCacheLayoutTest(unittest.TestCase):
         second_head = [m["content"] for m in second if "_timeline_sender" in m][0]
         self.assertEqual(first_head, second_head)
 
+    def test_micro_anchor_is_pinned_at_state_tail_and_never_deduped(self):
+        messages = [
+            {"role": "system", "content": "人设正文", "_ctx": CTX_PERSONA},
+            context_message(CTX_RUNTIME, "【当前日程列表】\n今天没安排"),
+            context_message(CTX_RUNTIME, "[此刻自己的感觉]\n我和她不用客套，说话直接轻松就好。"),
+            context_message(CTX_RUNTIME, "系统当前的准确时间是 2026年11月23日  12:50:00"),
+            context_message(CTX_MEMORY, "[相关记忆]\n昨天聊了咖啡"),
+            context_builder.render_transcript_note(),
+            {"role": "user", "content": "历史消息 - 知：早", "_timeline_sender": "user"},
+            {"role": "user", "content": "当前用户消息 - 知：好困", "_timeline_sender": "user"},
+        ]
+        reordered = apply_prompt_cache_layout(messages, enabled=True)
+        # 微锚点虽插在日程后、时间前，重排后必须被固定在 state 末尾（与回应锚点在一起）
+        self.assertIn("[此刻自己的感觉]", reordered[-1]["content"])
+        self.assertIn(CACHE_LAYOUT_TAIL_ANCHOR, reordered[-1]["content"])
+
+        prompt = ai_providers._build_cli_prompt(reordered)
+        self.assertLess(prompt.index("[Reference Data]"), prompt.index("[此刻自己的感觉]"))
+        self.assertLess(prompt.index("[此刻自己的感觉]"), prompt.index("【回应锚点】"))
+
+        # 增量去重会去掉未变的 schedule，但绝不会把微锚点去重掉
+        state_msgs = [m for m in reordered if m.get("_ctx") == CTX_RUNTIME]
+        data_msgs = [m for m in reordered if m.get("_ctx") == CTX_MEMORY]
+        prev_hashes = ai_providers._collect_slow_context_hashes(data_msgs + state_msgs)
+        _, kept_state, _, deduped_slots, _ = ai_providers._dedup_incremental_context_messages(
+            data_msgs, state_msgs, prev_hashes, enabled=True,
+        )
+        self.assertIn("schedule", deduped_slots)
+        self.assertTrue(any("[此刻自己的感觉]" in m["content"] for m in kept_state))
+
+    def test_state_orders_time_first_then_facts_then_thoughts_then_micro_anchor(self):
+        messages = [
+            {"role": "system", "content": "人设正文", "_ctx": CTX_PERSONA},
+            context_message(CTX_RUNTIME, "【当前日程列表】\n今天没安排"),
+            context_message(CTX_RUNTIME, "【位置信息】\n当前位置状态：在家"),
+            context_message(CTX_RUNTIME, "【设备当前状态】\n电脑：活跃"),
+            context_message(
+                CTX_RUNTIME,
+                "[你近期留在心里的想法]\n（说明：个人念头）\n- 11-21（读日记）想试试手冲咖啡",
+            ),
+            context_message(CTX_RUNTIME, "[此刻自己的感觉]\n说话直接轻松就好。"),
+            context_message(CTX_RUNTIME, "系统当前的准确时间是 2026年11月23日  13:02:54"),
+            context_message(CTX_MEMORY, "[相关记忆]\n昨天聊了咖啡"),
+            context_builder.render_transcript_note(),
+            {"role": "user", "content": "历史消息 - 知：早", "_timeline_sender": "user"},
+            {"role": "user", "content": "当前用户消息 - 知：中午好", "_timeline_sender": "user"},
+        ]
+        reordered = apply_prompt_cache_layout(messages, enabled=True)
+        prompt = ai_providers._build_cli_prompt(reordered)
+
+        pos_time = prompt.index("系统当前的准确时间是")
+        pos_loc = prompt.index("【位置信息】")
+        pos_dev = prompt.index("【设备当前状态】")
+        pos_thoughts = prompt.index("[你近期留在心里的想法]")
+        pos_anchor = prompt.index("[此刻自己的感觉]")
+        pos_reply_anchor = prompt.index("【回应锚点】")
+        self.assertLess(pos_time, pos_loc)
+        self.assertLess(pos_loc, pos_dev)
+        self.assertLess(pos_dev, pos_thoughts)
+        self.assertLess(pos_thoughts, pos_anchor)
+        self.assertLess(pos_anchor, pos_reply_anchor)
+
+        state_msgs = [m for m in reordered if m.get("_ctx") == CTX_RUNTIME]
+        data_msgs = [m for m in reordered if m.get("_ctx") == CTX_MEMORY]
+        prev_hashes = ai_providers._collect_slow_context_hashes(data_msgs + state_msgs)
+        _, kept_state, _, deduped_slots, _ = ai_providers._dedup_incremental_context_messages(
+            data_msgs, state_msgs, prev_hashes, enabled=True,
+        )
+        self.assertIn("recent_thoughts", deduped_slots)
+        self.assertTrue(any("系统当前的准确时间是" in m["content"] for m in kept_state))
+        self.assertTrue(any("[此刻自己的感觉]" in m["content"] for m in kept_state))
+
 
 if __name__ == "__main__":
     unittest.main()

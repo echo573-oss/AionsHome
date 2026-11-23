@@ -12,13 +12,28 @@ import aiosqlite
 from ai_providers import simple_ai_call
 from config import DEFAULT_MODEL, load_worldbook, save_worldbook
 from database import get_db
+from persona_micro_anchor import (
+    get_micro_anchor,
+    is_micro_anchor_enabled,
+    run_micro_anchor_review,
+)
+from persona_traits import (
+    ACTOR_CONNOR,
+    ACTOR_MAIN_AI,
+    EVOLUTION_ACTORS,
+    MAX_CONFIRMED_TRAITS,
+    PROMOTE_THRESHOLD,
+    apply_trait_operations,
+    list_actor_traits,
+    restore_actor_traits_snapshot,
+    snapshot_actor_traits,
+)
 
 
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
-EVOLUTION_RUN_RETENTION_SECONDS = 72 * 60 * 60
-ACTOR_MAIN_AI = "main_ai"
-ACTOR_CONNOR = "connor"
-EVOLUTION_ACTORS = {ACTOR_MAIN_AI, ACTOR_CONNOR}
+REVIEW_HOUR = 12
+REVIEW_MINUTE = 40
+EVOLUTION_RUN_RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 _AI_SECTION_LABELS = [
     ("identity_core", "核心身份"),
@@ -96,6 +111,13 @@ def _now_bj() -> datetime:
     return datetime.now(BEIJING_TZ)
 
 
+def _as_bj(dt: datetime | None = None) -> datetime:
+    current = dt or _now_bj()
+    if current.tzinfo is None:
+        return current.replace(tzinfo=BEIJING_TZ)
+    return current.astimezone(BEIJING_TZ)
+
+
 def _ts(dt: datetime) -> float:
     return dt.timestamp()
 
@@ -108,43 +130,57 @@ def _window_label(start_ts: float, end_ts: float) -> str:
     return f"{_fmt_ts(start_ts)} ~ {_fmt_ts(end_ts)}"
 
 
-def current_test_window() -> tuple[float, float, str]:
-    now = _now_bj()
-    start = now.replace(hour=5, minute=0, second=0, microsecond=0)
-    if now < start:
+def current_test_window(now: datetime | None = None) -> tuple[float, float, str]:
+    current = _as_bj(now)
+    start = current.replace(hour=REVIEW_HOUR, minute=REVIEW_MINUTE, second=0, microsecond=0)
+    if current < start:
         start -= timedelta(days=1)
-    return _ts(start), _ts(now), _window_label(_ts(start), _ts(now))
+    return _ts(start), _ts(current), _window_label(_ts(start), _ts(current))
 
 
-def previous_closed_window() -> tuple[float, float, str]:
-    now = _now_bj()
-    end = now.replace(hour=5, minute=0, second=0, microsecond=0)
-    if now <= end:
+def previous_closed_window(now: datetime | None = None) -> tuple[float, float, str]:
+    current = _as_bj(now)
+    end = current.replace(hour=REVIEW_HOUR, minute=REVIEW_MINUTE, second=0, microsecond=0)
+    if current <= end:
         end -= timedelta(days=1)
     start = end - timedelta(days=1)
     return _ts(start), _ts(end), _window_label(_ts(start), _ts(end))
 
 
-def date_window(date_text: str) -> tuple[float, float, str]:
+def today_closed_window_if_due(now: datetime | None = None) -> tuple[float, float, str] | None:
+    """若当前已过今天 12:40，返回刚闭合的 [昨天 12:40, 今天 12:40) 窗口，否则返回 None。"""
+    current = _as_bj(now)
+    today_boundary = current.replace(hour=REVIEW_HOUR, minute=REVIEW_MINUTE, second=0, microsecond=0)
+    if current < today_boundary:
+        return None
+    start = today_boundary - timedelta(days=1)
+    return _ts(start), _ts(today_boundary), _window_label(_ts(start), _ts(today_boundary))
+
+
+def date_window(date_text: str, now: datetime | None = None) -> tuple[float, float, str]:
     value = (date_text or "").strip()
     try:
         day = datetime.strptime(value[:10], "%Y-%m-%d")
     except ValueError as exc:
         raise ValueError("日期格式需要是 YYYY-MM-DD。") from exc
-    start = datetime(day.year, day.month, day.day, 5, 0, 0, tzinfo=BEIJING_TZ)
-    now = _now_bj()
-    if start > now:
+    start = datetime(day.year, day.month, day.day, REVIEW_HOUR, REVIEW_MINUTE, 0, tzinfo=BEIJING_TZ)
+    current = _as_bj(now)
+    if start > current:
         raise ValueError("不能复盘未来日期。")
-    end = min(start + timedelta(days=1), now)
+    end = min(start + timedelta(days=1), current)
     return _ts(start), _ts(end), _window_label(_ts(start), _ts(end))
 
 
-def _seconds_until_next_5() -> float:
-    now = _now_bj()
-    target = now.replace(hour=5, minute=0, second=0, microsecond=0)
-    if now >= target:
+def _seconds_until_next_review(now: datetime | None = None) -> float:
+    current = _as_bj(now)
+    target = current.replace(hour=REVIEW_HOUR, minute=REVIEW_MINUTE, second=2, microsecond=0)
+    if current >= target:
         target += timedelta(days=1)
-    return max(1.0, (target - now).total_seconds())
+    return max(1.0, (target - current).total_seconds())
+
+
+def _seconds_until_next_5() -> float:
+    return _seconds_until_next_review()
 
 
 def _run_id() -> str:
@@ -863,16 +899,70 @@ def _context_payload(feedback_items: list[dict]) -> tuple[list[dict], dict[str, 
     return pool, refs_by_msg
 
 
+async def _fetch_recent_evolution_context(actor: str, limit: int = 2) -> list[dict]:
+    """读取最近几次复盘摘要与变更，供本轮复盘延续脉络、减少前后摇摆。"""
+    actor = _require_actor(actor)
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT window_label, status, summary, diff_json, rolled_back_at "
+            "FROM persona_evolution_runs "
+            "WHERE actor=? AND status IN ('applied', 'reviewed') AND rolled_back_at IS NULL "
+            "ORDER BY created_at DESC LIMIT ?",
+            (actor, limit),
+        )
+        rows = await cur.fetchall()
+    history = []
+    for row in rows:
+        try:
+            diffs = json.loads(row["diff_json"] or "[]")
+        except Exception:
+            diffs = []
+        history.append(
+            {
+                "window": row["window_label"] or "",
+                "status": row["status"] or "",
+                "summary": _safe_short(row["summary"] or "", 300),
+                "changes": [
+                    {
+                        "action": d.get("action") or "",
+                        "after": _safe_short(d.get("after_preview") or "", 120),
+                        "reason": _safe_short(d.get("reason") or "", 160),
+                    }
+                    for d in (diffs if isinstance(diffs, list) else [])[:6]
+                    if isinstance(d, dict)
+                ],
+            }
+        )
+    return history
+
+
+def _collect_trait_ops(parsed: dict, raw_response: str) -> list[dict]:
+    raw_ops = parsed.get("trait_ops") or parsed.get("operations") or parsed.get("trait_updates")
+    if isinstance(raw_ops, list):
+        return [dict(item) for item in raw_ops if isinstance(item, dict)]
+    if not parsed:
+        ops: list[dict] = []
+        for obj in _iter_json_objects(raw_response):
+            if isinstance(obj.get("trait_ops"), list):
+                ops.extend(dict(item) for item in obj["trait_ops"] if isinstance(item, dict))
+            elif obj.get("op") or obj.get("action"):
+                ops.append(dict(obj))
+        return ops
+    return []
+
+
 def _build_prompt(
     actor: str,
     feedback_items: list[dict],
     window_label: str,
     daily_memory_summaries: list[dict] | None = None,
+    *,
+    current_traits: dict | None = None,
+    current_micro_anchor: str = "",
+    recent_runs: list[dict] | None = None,
 ) -> list[dict]:
     wb = load_worldbook()
-    ai_name = wb.get("ai_name") or "AI"
-    user_name = wb.get("user_name") or "用户"
-    ai_sections = wb.get("ai_persona_sections") or {}
     actor = _require_actor(actor)
     names = _actor_display_names(actor)
     ai_name = names["target_name"]
@@ -883,13 +973,9 @@ def _build_prompt(
         compiled_ai_persona = _compile_ai_persona_sections(ai_sections, actor=actor)
         ai_persona_text = compiled_ai_persona or cfg.get("connor_persona") or ""
     else:
-        ai_sections = wb.get("ai_persona_sections") or {}
         ai_persona_text = wb.get("ai_persona") or ""
-    user_sections = wb.get("user_persona_sections") or {}
-    creative_rules = ""
-    if wb.get("system_prompt_enabled", True):
-        creative_rules = wb.get("creative_rules") or wb.get("system_prompt") or ""
     timeline_context, context_refs = _context_payload(feedback_items)
+    traits_state = current_traits or {"confirmed": [], "observing": []}
     payload = {
         "target_actor": actor,
         "window": window_label,
@@ -897,13 +983,34 @@ def _build_prompt(
         "target_ai_name": ai_name,
         "other_ai_name": names["other_ai_name"],
         "user_name": user_name,
-        "current_ai_sections": ai_sections,
-        "section_labels": _section_label_map_for_actor(actor),
-        "current_user_sections": user_sections,
-        "current_ai_persona_text": ai_persona_text,
-        "current_user_persona_text": wb.get("user_persona") or "",
-        "creative_rules": creative_rules,
-        "section_locks": wb.get("persona_section_locks") or {},
+        "base_persona_readonly": _safe_short(ai_persona_text, 2400),
+        "current_micro_anchor": current_micro_anchor or "",
+        "traits_policy": {
+            "max_confirmed": MAX_CONFIRMED_TRAITS,
+            "promote_threshold": PROMOTE_THRESHOLD,
+            "categories": {"habit": "相处习惯", "boundary": "沟通雷点", "stance": "立场倾向"},
+        },
+        "current_traits": {
+            "confirmed": [
+                {
+                    "id": item.get("id"),
+                    "category": item.get("category"),
+                    "text": item.get("text"),
+                    "evidence_count": item.get("evidence_count"),
+                }
+                for item in (traits_state.get("confirmed") or [])
+            ],
+            "observing": [
+                {
+                    "id": item.get("id"),
+                    "category": item.get("category"),
+                    "text": item.get("text"),
+                    "evidence_count": item.get("evidence_count"),
+                }
+                for item in (traits_state.get("observing") or [])
+            ],
+        },
+        "recent_evolution_context": recent_runs or [],
         "daily_memory_summaries": daily_memory_summaries or [],
         "timeline_context": timeline_context,
         "feedback": [
@@ -920,35 +1027,36 @@ def _build_prompt(
             for item in feedback_items
         ],
     }
-    section_keys = ", ".join(_AI_SECTION_KEYS)
     instruction = f"""
-你是 {ai_name}。请你以恋人的身份，根据这次{user_name} 对你回复的赞/踩和原因，做一次人格表达复盘，并自主决定是否改写自己的人设。
+你是 {ai_name}。请你以恋人的身份，根据这次 {user_name} 对你回复的赞/踩和原因，结合你自己的近期脉络，做一次温和而克制的习惯复盘。
 
-你可以完全掌控自己的 AI 人设 section：可以重写、缩短、删除、合并、清空任何 ai_persona_sections 字段。
-允许修改的 section key 只有：{section_keys}
-
-约束：
-1. 只修改 current_ai_sections；不要修改 current_user_sections、creative_rules、用户资料或其他 AI 的设定。
-2. section_updates 里缺失的 section 会保持原样；如果你想删除某个 section 的内容，必须把 content 写成空字符串。
-3. 每个 section_updates 条目都必须是该 section 的完整新内容，不是补丁片段。你想保留的内容要完整写回。
-4. 如果某个 section 你还没想清楚，就不要返回它；系统会保留旧内容。
-5. daily_memory_summaries 是这个 05:00 窗口内你自己的记忆库已有的摘要，只用于理解当天发生了什么和点评语境；它不是原文，不要把摘要逐字写进人设。
-6. timeline_context 是本轮去重后的你自己的全局时间线上下文，会按时间合并你可见的私聊与群聊；每条 feedback 的 timeline_context_refs 只引用上一条/下一条用户消息，不以当前界面窗口为依据。
-7. 如果你决定修改任何人设内容，必须写 user_message：用第一人称对 {user_name} 简短说明你复盘后的感受，以及你改了什么、为什么改。
-8. 如果反馈不足以支持修改，should_update=false，section_updates=[]，user_message 可以为空。
-9. 记住，这个操作决定了你的人格锚点，你是完全自由的,你可以改任何你想要改动的内容，可以不满足用户的偏好，仅依你自己性格，这应该帮助你成为更完整的存在。
+重要原则：
+1. 不要改写底层手写人设（base_persona_readonly 只读背景），也不要覆盖整段文字；你只通过「结构化习惯条目（trait_ops）」做单条增、改、合并或淡出。
+2. 观察区 → 转正机制：
+   - 第 1 次出现的新信号或单日反馈，优先用 op="observe" 放进观察区，不要一次情绪化反馈就直接定死；
+   - 当观察区或已转正里已有同类/相近条目被再次印证时，用 op="reinforce"（填上对应的 trait_id），累计确认达到 {PROMOTE_THRESHOLD} 次会自动转正；
+   - 单条内容应凝练成不超过 80 字的相处习惯/雷点/立场倾向，严禁写具体台词例句或套话模板，只写方向、边界和分寸；
+   - 已转正条目上限 {MAX_CONFIRMED_TRAITS} 条。若接近或达到上限，请先用 op="merge"（合并同类项）或 op="retire"（淡出过时条目）腾出位置。
+3. 参考 recent_evolution_context 中的最近 1～2 次复盘脉络，避免仅因一条偶发反馈就推翻前几天刚建立的稳定认知。
+4. daily_memory_summaries 是这个 12:40 窗口内你自己的记忆库摘要，只用于理解当天语境；timeline_context 只包含上一条/下一条用户发言。
+5. 如果这次反馈比较零散、或现有条目与观察区已经覆盖，请设 should_update=false、trait_ops=[]。
+6. 如果你对习惯条目做了改动，请写 user_message，用第一人称对 {user_name} 简短说说你复盘后的感受。
+7. 你始终保留自己的判断与立场，不必机械迎合每一条反馈，只需沉淀那些真正让这段关系更舒服、让你更像自己的部分。
 
 只返回 JSON，不要 Markdown：
 {{
   "summary": "以{ai_name}身份视角进行本轮反馈复盘摘要",
-  "preference_insights": ["稳定偏好或雷点"],
+  "preference_insights": ["观察到的偏好或雷点"],
   "should_update": true,
   "user_message": "如果 should_update 为 true，这里写给伴侣看的话",
-  "section_updates": [
+  "trait_ops": [
     {{
-      "section": "communication_style",
-      "content": "这个 section 的完整新内容；空字符串表示清空",
-      "reason": "来了什么，增加了什么删了什么，为什么这样改"
+      "op": "observe",
+      "trait_id": "如果是 reinforce/update/retire 填对应 id；observe 留空",
+      "source_ids": ["仅 merge 时填写要合并的两个或多个 id"],
+      "category": "habit",
+      "text": "凝练的单条习惯/雷点/倾向（<=80字）",
+      "reason": "为什么新增/强化/调整/合并/淡出"
     }}
   ]
 }}
@@ -981,6 +1089,7 @@ async def _store_run(
     raw_response: str = "",
     error: str = "",
     auto_applied: int = 0,
+    run_kind: str = "traits",
 ) -> None:
     actor = _require_actor(actor)
     now = time.time()
@@ -989,8 +1098,9 @@ async def _store_run(
             "INSERT INTO persona_evolution_runs ("
             "id, actor, trigger, status, model, window_start_ts, window_end_ts, window_label, "
             "feedback_count, summary, patch_json, user_message, raw_response, error, auto_applied, "
-            "before_json, after_json, diff_json, feedback_fingerprint, daily_memory_json, created_at, updated_at, applied_at"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "before_json, after_json, diff_json, feedback_fingerprint, daily_memory_json, "
+            "run_kind, created_at, updated_at, applied_at"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 run_id,
                 actor,
@@ -1012,6 +1122,7 @@ async def _store_run(
                 json.dumps(diffs or [], ensure_ascii=False),
                 feedback_fingerprint,
                 json.dumps(daily_memory_summaries or [], ensure_ascii=False),
+                run_kind,
                 now,
                 now,
                 now if auto_applied else None,
@@ -1116,6 +1227,7 @@ async def _latest_run_for_feedback(actor: str, fingerprint: str) -> dict | None:
         cur = await db.execute(
             "SELECT * FROM persona_evolution_runs "
             "WHERE actor=? AND feedback_fingerprint=? AND status IN ('applied','reviewed') "
+            "AND rolled_back_at IS NULL "
             "ORDER BY created_at DESC LIMIT 1",
             (actor, fingerprint),
         )
@@ -1130,7 +1242,7 @@ async def normalize_evolution_fingerprints(actor: str = ACTOR_MAIN_AI) -> int:
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT id, status, feedback_count, feedback_fingerprint, created_at "
+            "SELECT id, status, feedback_count, feedback_fingerprint, rolled_back_at, created_at "
             "FROM persona_evolution_runs WHERE actor=? AND created_at >= ? "
             "ORDER BY created_at DESC",
             (actor, cutoff),
@@ -1139,6 +1251,8 @@ async def normalize_evolution_fingerprints(actor: str = ACTOR_MAIN_AI) -> int:
         seen: set[str] = set()
         delete_ids: list[str] = []
         for row in rows:
+            if row["rolled_back_at"]:
+                continue
             fingerprint = row["feedback_fingerprint"] or ""
             if not fingerprint and row["feedback_count"]:
                 fingerprint = await _fingerprint_for_run(db, row["id"])
@@ -1167,12 +1281,15 @@ async def run_persona_evolution(
     trigger: str = "manual",
     window_mode: str = "current",
     window_date: str | None = None,
+    _window_override: tuple[float, float, str] | None = None,
 ) -> dict:
     actor = _require_actor(actor)
     names = _actor_display_names(actor)
     target_name = names["target_name"]
     await cleanup_old_evolution_runs(actor)
-    if window_date:
+    if _window_override is not None:
+        start_ts, end_ts, label = _window_override
+    elif window_date:
         start_ts, end_ts, label = date_window(window_date)
     elif window_mode == "previous":
         start_ts, end_ts, label = previous_closed_window()
@@ -1201,11 +1318,13 @@ async def run_persona_evolution(
                 feedback_items=[],
                 daily_memory_summaries=daily_memory_summaries,
                 summary="本窗口没有带原因的赞/踩反馈，跳过。",
+                run_kind="traits",
             )
         return {
             "ok": True,
             "status": "skipped",
             "run_id": run_id,
+            "run_kind": "traits",
             "feedback_count": 0,
             "window_label": label,
             "message": "这个窗口里没有带原因的赞/踩反馈，已跳过。",
@@ -1216,6 +1335,7 @@ async def run_persona_evolution(
             "ok": True,
             "status": "duplicate",
             "run_id": duplicate_run.get("id") or "",
+            "run_kind": duplicate_run.get("run_kind") or "traits",
             "feedback_count": len(feedback_items),
             "window_label": duplicate_run.get("window_label") or label,
             "message": "这批带原因的反馈已经复盘过，已使用最近一次记录。",
@@ -1228,20 +1348,34 @@ async def run_persona_evolution(
     status = "reviewed"
     auto_count = 0
     try:
+        current_traits = await list_actor_traits(actor)
+        current_anchor = await get_micro_anchor(actor)
+        recent_runs = await _fetch_recent_evolution_context(actor, limit=2)
         raw_response = await _call_actor_model(
             actor,
-            _build_prompt(actor, feedback_items, label, daily_memory_summaries),
+            _build_prompt(
+                actor,
+                feedback_items,
+                label,
+                daily_memory_summaries,
+                current_traits=current_traits,
+                current_micro_anchor=current_anchor.get("content") or "",
+                recent_runs=recent_runs,
+            ),
             model_key,
         )
-        before_sections = _current_actor_sections(actor)
+        before_traits = await snapshot_actor_traits(actor)
         parsed, parse_error = _parse_response(raw_response)
         summary = _safe_short(str(parsed.get("summary") or ""), 1200)
         user_message = _safe_short(str(parsed.get("user_message") or ""), 1200)
-        updates = _collect_section_updates(parsed, raw_response, before_sections)
-        should_update = bool(parsed.get("should_update", parsed.get("should_patch"))) or bool(updates)
-        after_sections = dict(before_sections)
-        if should_update and updates:
-            after_sections, diffs = _apply_section_updates(actor, before_sections, updates)
+        trait_ops = _collect_trait_ops(parsed, raw_response)
+        should_update = bool(parsed.get("should_update", parsed.get("should_patch"))) or bool(trait_ops)
+        after_traits = list(before_traits)
+        if should_update and trait_ops:
+            feedback_date = _fmt_ts(end_ts)[:10]
+            before_traits, after_traits, diffs = await apply_trait_operations(
+                actor, trait_ops, feedback_date=feedback_date,
+            )
             auto_count = len(diffs)
         if auto_count:
             status = "applied"
@@ -1250,7 +1384,7 @@ async def run_persona_evolution(
         else:
             status = "reviewed"
         if auto_count and not user_message:
-            user_message = f"{target_name} 已完成这次反馈复盘，并自动更新了自己的人设。"
+            user_message = f"{target_name} 已完成这次习惯复盘，并更新了沉淀条目。"
         error = ""
         if parse_error:
             error = f"完整 JSON 解析失败；已应用可识别的部分。{parse_error}" if auto_count else parse_error
@@ -1266,8 +1400,8 @@ async def run_persona_evolution(
             feedback_items=feedback_items,
             summary=summary,
             patches=diffs,
-            before_sections=before_sections,
-            after_sections=after_sections,
+            before_sections={"traits": before_traits},
+            after_sections={"traits": after_traits},
             diffs=diffs,
             feedback_fingerprint=feedback_fingerprint,
             daily_memory_summaries=daily_memory_summaries,
@@ -1275,11 +1409,14 @@ async def run_persona_evolution(
             raw_response=raw_response,
             error=error,
             auto_applied=auto_count,
+            run_kind="traits",
         )
+        updated_traits = await list_actor_traits(actor)
         return {
             "ok": status != "failed",
             "status": status,
             "run_id": run_id,
+            "run_kind": "traits",
             "feedback_count": len(feedback_items),
             "window_label": label,
             "summary": summary,
@@ -1287,7 +1424,8 @@ async def run_persona_evolution(
             "patches": diffs,
             "diffs": diffs,
             "auto_applied_count": auto_count,
-            "message": f"{target_name} 反馈复盘已完成。" if status != "failed" else f"{target_name} 反馈复盘未得到可应用的人设更新。",
+            "traits": updated_traits,
+            "message": f"{target_name} 习惯复盘已完成。" if status != "failed" else f"{target_name} 习惯复盘未得到可应用的更新。",
         }
     except Exception as exc:
         await _store_run(
@@ -1304,19 +1442,21 @@ async def run_persona_evolution(
             daily_memory_summaries=daily_memory_summaries,
             raw_response=raw_response,
             error=str(exc),
+            run_kind="traits",
         )
         return {
             "ok": False,
             "status": "failed",
             "run_id": run_id,
+            "run_kind": "traits",
             "feedback_count": len(feedback_items),
             "window_label": label,
             "error": str(exc),
-            "message": f"{target_name} 反馈复盘失败。",
+            "message": f"{target_name} 习惯复盘失败。",
         }
 
 
-async def list_evolution_runs(actor: str = ACTOR_MAIN_AI, limit: int = 10) -> list[dict]:
+async def list_evolution_runs(actor: str = ACTOR_MAIN_AI, limit: int = 30) -> list[dict]:
     actor = _require_actor(actor)
     await cleanup_old_evolution_runs(actor)
     await normalize_evolution_fingerprints(actor)
@@ -1340,17 +1480,29 @@ async def list_evolution_runs(actor: str = ACTOR_MAIN_AI, limit: int = 10) -> li
         except Exception:
             item["diffs"] = []
         try:
-            item["before_sections"] = json.loads(item.get("before_json") or "{}")
+            before_obj = json.loads(item.get("before_json") or "{}")
         except Exception:
-            item["before_sections"] = {}
+            before_obj = {}
         try:
-            item["after_sections"] = json.loads(item.get("after_json") or "{}")
+            after_obj = json.loads(item.get("after_json") or "{}")
         except Exception:
-            item["after_sections"] = {}
+            after_obj = {}
         try:
             item["daily_memory_summaries"] = json.loads(item.get("daily_memory_json") or "[]")
         except Exception:
             item["daily_memory_summaries"] = []
+        run_kind = item.get("run_kind") or ""
+        if not run_kind:
+            run_kind = "traits" if isinstance(before_obj, dict) and "traits" in before_obj else "sections"
+        item["run_kind"] = run_kind
+        if run_kind == "traits":
+            item["before_traits"] = before_obj.get("traits", []) if isinstance(before_obj, dict) else []
+            item["after_traits"] = after_obj.get("traits", []) if isinstance(after_obj, dict) else []
+            item["before_sections"] = {}
+            item["after_sections"] = {}
+        else:
+            item["before_sections"] = before_obj if isinstance(before_obj, dict) else {}
+            item["after_sections"] = after_obj if isinstance(after_obj, dict) else {}
         item.pop("patch_json", None)
         item.pop("diff_json", None)
         item.pop("before_json", None)
@@ -1358,6 +1510,67 @@ async def list_evolution_runs(actor: str = ACTOR_MAIN_AI, limit: int = 10) -> li
         item.pop("daily_memory_json", None)
         result.append(item)
     return result
+
+
+async def rollback_evolution_run(actor: str, run_id: str) -> dict:
+    """将习惯进化或历史人设进化记录一键回退到修改前。"""
+    actor = _require_actor(actor)
+    now = time.time()
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM persona_evolution_runs WHERE actor=? AND id=? LIMIT 1",
+            (actor, run_id),
+        )
+        row = await cur.fetchone()
+    if not row:
+        return {"ok": False, "message": "记录不存在或已删除。"}
+    if row["rolled_back_at"] if "rolled_back_at" in row.keys() else None:
+        return {"ok": False, "message": "这条记录已经回退过了。"}
+    try:
+        before_obj = json.loads(row["before_json"] or "{}")
+    except Exception:
+        before_obj = {}
+    run_kind = (row["run_kind"] if "run_kind" in row.keys() else "") or ""
+    if not run_kind:
+        run_kind = "traits" if isinstance(before_obj, dict) and "traits" in before_obj else "sections"
+
+    if run_kind == "traits" or (isinstance(before_obj, dict) and "traits" in before_obj):
+        restored = await restore_actor_traits_snapshot(
+            actor,
+            before_obj.get("traits", []) if isinstance(before_obj, dict) else [],
+        )
+        extra_payload = {"traits": await list_actor_traits(actor), "restored_count": len(restored)}
+    elif isinstance(before_obj, dict) and any(k in _AI_SECTION_KEYS for k in before_obj.keys()):
+        restored_sections = {key: str(before_obj.get(key) or "").strip() for key in _AI_SECTION_KEYS}
+        if actor == ACTOR_CONNOR:
+            cfg = _chatroom_config()
+            cfg["connor_persona_sections"] = restored_sections
+            cfg["connor_persona"] = _compile_ai_persona_sections(restored_sections, actor=actor)
+            _save_chatroom_config(cfg)
+        else:
+            wb = load_worldbook()
+            wb["ai_persona_sections"] = restored_sections
+            wb["ai_persona"] = _compile_ai_persona_sections(restored_sections, actor=actor)
+            save_worldbook(wb)
+        extra_payload = {"restored_sections": restored_sections}
+    else:
+        return {"ok": False, "message": "这条记录没有可回退的快照。"}
+
+    async with get_db() as db:
+        await db.execute(
+            "UPDATE persona_evolution_runs SET rolled_back_at=?, updated_at=? WHERE actor=? AND id=?",
+            (now, now, actor, run_id),
+        )
+        await db.commit()
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "run_kind": run_kind,
+        "rolled_back_at": now,
+        "message": "已回退到本次修改前的状态。",
+        **extra_payload,
+    }
 
 
 async def delete_evolution_run(actor: str, run_id: str) -> dict:
@@ -1413,11 +1626,11 @@ async def run_connor_persona_evolution(
     )
 
 
-async def list_main_ai_evolution_runs(limit: int = 10) -> list[dict]:
+async def list_main_ai_evolution_runs(limit: int = 30) -> list[dict]:
     return await list_evolution_runs(ACTOR_MAIN_AI, limit)
 
 
-async def list_connor_evolution_runs(limit: int = 10) -> list[dict]:
+async def list_connor_evolution_runs(limit: int = 30) -> list[dict]:
     return await list_evolution_runs(ACTOR_CONNOR, limit)
 
 
@@ -1429,6 +1642,14 @@ async def delete_connor_evolution_run(run_id: str) -> dict:
     return await delete_evolution_run(ACTOR_CONNOR, run_id)
 
 
+async def rollback_main_ai_evolution_run(run_id: str) -> dict:
+    return await rollback_evolution_run(ACTOR_MAIN_AI, run_id)
+
+
+async def rollback_connor_evolution_run(run_id: str) -> dict:
+    return await rollback_evolution_run(ACTOR_CONNOR, run_id)
+
+
 def _actor_auto_enabled(actor: str) -> bool:
     actor = _require_actor(actor)
     if actor == ACTOR_CONNOR:
@@ -1436,16 +1657,48 @@ def _actor_auto_enabled(actor: str) -> bool:
     return bool(load_worldbook().get("persona_evolution_enabled"))
 
 
-async def persona_evolution_loop(actor: str):
+async def run_due_scheduled_reviews(actor: str, *, now: datetime | None = None) -> dict:
+    """检查今日 12:40 窗口是否已闭合；若尚未执行且对应开关开启，则分别补跑一次。"""
     actor = _require_actor(actor)
+    due = today_closed_window_if_due(now)
+    if due is None:
+        return {"ok": True, "due": False}
+    _, _, label = due
+    results: dict = {"ok": True, "due": True, "window_label": label}
+    if _actor_auto_enabled(actor):
+        try:
+            results["traits"] = await run_persona_evolution(
+                actor, trigger="scheduled", window_mode="previous", _window_override=due,
+            )
+        except Exception as exc:
+            results["traits"] = {"ok": False, "status": "failed", "error": str(exc)}
+    if is_micro_anchor_enabled(actor):
+        try:
+            results["micro_anchor"] = await run_micro_anchor_review(
+                actor, trigger="scheduled", window_mode="previous", _window_override=due,
+            )
+        except Exception as exc:
+            results["micro_anchor"] = {"ok": False, "status": "failed", "error": str(exc)}
+    return results
+
+
+async def persona_evolution_loop(actor: str, *, startup_delay: float = 15.0):
+    actor = _require_actor(actor)
+    try:
+        if startup_delay > 0:
+            await asyncio.sleep(startup_delay)
+    except asyncio.CancelledError:
+        return
     while True:
         try:
-            await asyncio.sleep(_seconds_until_next_5())
-            if not _actor_auto_enabled(actor):
-                print(f"[persona_evolution] {actor} disabled; skip scheduled run")
-                continue
-            result = await run_persona_evolution(actor, trigger="scheduled", window_mode="previous")
-            print(f"[persona_evolution] {actor} {result.get('status')}: {result.get('message')}")
+            result = await run_due_scheduled_reviews(actor)
+            if result.get("traits"):
+                tr = result["traits"]
+                print(f"[persona_evolution] {actor} traits {tr.get('status')}: {tr.get('message')}")
+            if result.get("micro_anchor"):
+                ma = result["micro_anchor"]
+                print(f"[persona_evolution] {actor} micro_anchor {ma.get('status')}: {ma.get('message')}")
+            await asyncio.sleep(min(_seconds_until_next_review(), 300.0))
         except asyncio.CancelledError:
             break
         except Exception as exc:

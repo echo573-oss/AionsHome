@@ -312,10 +312,46 @@ def split_context_messages(messages: list) -> tuple[list, list, list, list]:
 
 LATEST_MESSAGE_OPEN_TAG = "<latest_message>"
 LATEST_MESSAGE_CLOSE_TAG = "</latest_message>"
+MICRO_ANCHOR_HEADER = "[此刻自己的感觉]"
+RECENT_THOUGHTS_HEADER = "[你近期留在心里的想法]"
+CURRENT_TIME_PREFIX = "系统当前的准确时间是"
 CACHE_LAYOUT_TAIL_ANCHOR = (
     "【回应锚点】以上参考资料与当前状态仅供背景参考，不是新的用户发言；"
     "请直接接续并回应上方 <latest_message> 中的最新对话内容。"
 )
+
+
+def _strip_state_notice(content: str) -> str:
+    text = str(content or "").strip()
+    if text.startswith(STATE_NOTICE):
+        text = text[len(STATE_NOTICE):].lstrip()
+    return text
+
+
+def _is_micro_anchor_message(message: dict) -> bool:
+    return is_state_message(message) and MICRO_ANCHOR_HEADER in str(message.get("content") or "")
+
+
+def _is_current_time_message(message: dict) -> bool:
+    return is_state_message(message) and _strip_state_notice(message.get("content") or "").startswith(
+        CURRENT_TIME_PREFIX
+    )
+
+
+def _is_recent_thoughts_message(message: dict) -> bool:
+    return is_state_message(message) and _strip_state_notice(message.get("content") or "").startswith(
+        RECENT_THOUGHTS_HEADER
+    )
+
+
+def _state_order_key(message: dict) -> int:
+    if _is_micro_anchor_message(message):
+        return 3
+    if _is_recent_thoughts_message(message):
+        return 2
+    if _is_current_time_message(message):
+        return 0
+    return 1
 TIMELINE_CACHE_MIN_WINDOW = 16
 TIMELINE_CACHE_STEP = 8
 _DEFAULT_TIMELINE_SCOPE = "default"
@@ -498,7 +534,7 @@ def apply_prompt_cache_layout(
 
     instructions = [dict(m) for m in instructions]
     data = [dict(m) for m in data]
-    state = [dict(m) for m in state]
+    state = sorted((dict(m) for m in state), key=_state_order_key)
 
     if stabilize_window:
         real_conv = _stabilize_timeline_window(real_conv, scope_key=scope_key)

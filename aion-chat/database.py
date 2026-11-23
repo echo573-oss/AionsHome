@@ -765,6 +765,8 @@ async def init_db():
             ("diff_json", "TEXT DEFAULT '[]'"),
             ("feedback_fingerprint", "TEXT DEFAULT ''"),
             ("daily_memory_json", "TEXT DEFAULT '[]'"),
+            ("run_kind", "TEXT NOT NULL DEFAULT 'sections'"),
+            ("rolled_back_at", "REAL"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE persona_evolution_runs ADD COLUMN {col} {defn}")
@@ -791,6 +793,57 @@ async def init_db():
             )
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_persona_evolution_items_run ON persona_evolution_items(run_id)")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS persona_traits (
+                id TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                text TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'habit',
+                status TEXT NOT NULL DEFAULT 'observing',
+                evidence_count INTEGER NOT NULL DEFAULT 1,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                last_seen_at REAL NOT NULL,
+                confirmed_at REAL,
+                retired_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_persona_traits_actor_status ON persona_traits(actor, status, updated_at DESC)")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS persona_micro_anchors (
+                actor TEXT PRIMARY KEY,
+                content TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT 'manual',
+                last_reason TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS persona_micro_anchor_runs (
+                id TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                trigger TEXT NOT NULL DEFAULT 'manual',
+                status TEXT NOT NULL DEFAULT 'reviewed',
+                model TEXT NOT NULL DEFAULT '',
+                window_start_ts REAL NOT NULL,
+                window_end_ts REAL NOT NULL,
+                window_label TEXT NOT NULL DEFAULT '',
+                summary_count INTEGER NOT NULL DEFAULT 0,
+                feedback_count INTEGER NOT NULL DEFAULT 0,
+                before_content TEXT NOT NULL DEFAULT '',
+                after_content TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                user_message TEXT NOT NULL DEFAULT '',
+                raw_response TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                input_fingerprint TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                rolled_back_at REAL
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_actor_created ON persona_micro_anchor_runs(actor, created_at DESC)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_window ON persona_micro_anchor_runs(actor, window_start_ts, window_end_ts)")
         # ── 聊天室记忆表 ──
         await db.execute("""
             CREATE TABLE IF NOT EXISTS chatroom_memories (

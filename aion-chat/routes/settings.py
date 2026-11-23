@@ -664,6 +664,7 @@ class WorldBookUpdate(BaseModel):
     creative_rules: str = ""
     persona_section_locks: Dict[str, Any] = Field(default_factory=dict)
     persona_evolution_enabled: bool = False
+    persona_micro_anchor_enabled: Optional[bool] = None
 
 @router.get("/api/worldbook")
 async def get_worldbook():
@@ -673,6 +674,8 @@ async def get_worldbook():
 async def update_worldbook(body: WorldBookUpdate):
     current = load_worldbook()
     payload = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+    if payload.get("persona_micro_anchor_enabled") is None:
+        payload.pop("persona_micro_anchor_enabled", None)
     current.update(payload)
     save_worldbook(current)
     return {"ok": True}

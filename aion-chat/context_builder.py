@@ -13,6 +13,7 @@ from config import load_worldbook
 from context_blocks import (
     CTX_ABILITY,
     CTX_EXTERNAL,
+    CTX_PERSONA,
     CTX_RULES,
     CTX_RUNTIME,
     CTX_TRANSCRIPT,
@@ -290,6 +291,24 @@ async def build_context_segments(
         except (aiosqlite.Error, OSError):
             return ""
 
+    async def _load_confirmed_traits() -> str:
+        if whisper_mode or "persona_traits" in excluded or who not in ("aion", "connor"):
+            return ""
+        try:
+            from persona_traits import build_confirmed_traits_prompt
+            return await build_confirmed_traits_prompt(who)
+        except (aiosqlite.Error, OSError):
+            return ""
+
+    async def _load_micro_anchor() -> str:
+        if whisper_mode or "persona_micro_anchor" in excluded or who not in ("aion", "connor"):
+            return ""
+        try:
+            from persona_micro_anchor import build_micro_anchor_prompt
+            return await build_micro_anchor_prompt(who)
+        except (aiosqlite.Error, OSError):
+            return ""
+
     async def _load_profile() -> str:
         if "post_sentinel" in excluded:
             return ""
@@ -310,14 +329,19 @@ async def build_context_segments(
         from external_activity import recent_context as recent_activity_context
         return await recent_activity_context(who)
 
-    abilities, schedules, thoughts_text, profile_context, outside, activity = await asyncio.gather(
+    abilities, schedules, thoughts_text, confirmed_traits_text, micro_anchor_text, profile_context, outside, activity = await asyncio.gather(
         _load_abilities(),
         _load_schedules(),
         _load_thoughts(),
+        _load_confirmed_traits(),
+        _load_micro_anchor(),
         _load_profile(),
         _load_external_memories(),
         _load_external_activity(),
     )
+
+    if confirmed_traits_text:
+        segments.append(ContextSegment(CTX_PERSONA, confirmed_traits_text))
 
     if abilities:
         segments.append(ContextSegment(CTX_ABILITY, format_ability_block(abilities)))
@@ -343,6 +367,9 @@ async def build_context_segments(
 
     if thoughts_text:
         segments.append(ContextSegment(CTX_RUNTIME, thoughts_text))
+
+    if micro_anchor_text:
+        segments.append(ContextSegment(CTX_RUNTIME, micro_anchor_text))
 
     cli_file_text = build_cli_file_storage_text(model_key)
     if cli_file_text:

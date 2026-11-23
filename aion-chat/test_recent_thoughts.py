@@ -132,6 +132,8 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[你近期留在心里的想法]", connor_prompt)
         self.assertIn("橘猫", connor_prompt)
         self.assertIn("不要重复再提", aion_prompt)
+        self.assertLess(aion_prompt.index("不要重复再提"), aion_prompt.index("湖边风声"))
+        self.assertTrue(aion_prompt.splitlines()[-1].endswith("湖边风声。"))
 
     async def test_five_way_thought_review_and_fallback_scheduling(self):
         t_keep = await recent_thoughts.save_recent_thought("aion", "刚才只聊了个开头的电影名字，想再看看。", source_action="web_roam")

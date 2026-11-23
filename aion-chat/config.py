@@ -265,6 +265,7 @@ def _default_worldbook() -> dict:
         "creative_rules": "",
         "persona_section_locks": {},
         "persona_evolution_enabled": False,
+        "persona_micro_anchor_enabled": False,
     }
 
 def load_worldbook():

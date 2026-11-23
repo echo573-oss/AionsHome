@@ -5472,9 +5472,7 @@ const CR_PERSONA_LOCK_LABELS = {
   temporary: '临时',
 };
 let crPersonaRendered = false;
-let crPersonaEvolutionRuns = [];
-let crPersonaSelectedRunIndex = -1;
-let crPersonaEvolutionSaving = false;
+let crEvolutionPanel = null;
 let crPersonaResizeBound = false;
 let crPersonaViewportWidth = window.innerWidth;
 const crPersonaResizeFrames = new WeakMap();
@@ -5530,7 +5528,7 @@ function crSchedulePersonaTextareaResize(el) {
 }
 
 function crResizePersonaTextareas(root = document) {
-  root.querySelectorAll?.('.persona-page-body textarea').forEach(crResizePersonaTextarea);
+  root.querySelectorAll?.('.persona-section textarea, #personaExtraText').forEach(crResizePersonaTextarea);
 }
 
 function crHandlePersonaViewportResize() {
@@ -5642,7 +5640,7 @@ function crRenderPersonaSections() {
     crPersonaResizeBound = true;
   }
   document.getElementById('personaConnorName')?.addEventListener('input', crSyncPersonaNameLabels);
-  document.getElementById('personaEvolutionEnabled')?.addEventListener('change', crSavePersonaEvolutionToggle);
+  crEnsureEvolutionPanel();
   crPersonaRendered = true;
 }
 
@@ -5679,268 +5677,33 @@ function crSyncPersonaNameLabels() {
   const name = crCurrentPersonaName();
   const title = document.getElementById('personaPageTitle');
   if (title) title.textContent = `🎭 ${name} 人设`;
-  const evoTitle = document.getElementById('personaEvolutionTitle');
-  if (evoTitle) evoTitle.textContent = `${name} 自动复盘`;
-  const historyTitle = document.getElementById('personaEvolutionHistoryTitle');
-  if (historyTitle) historyTitle.textContent = `${name} 自动复盘记录`;
+  crEvolutionPanel?.setActorName();
 }
 
-function crBeijingDateInfo(date = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date).reduce((acc, part) => {
-    acc[part.type] = part.value;
-    return acc;
-  }, {});
-  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour || 0) };
-}
-
-function crAddDaysToBeijingDate(dateText, days) {
-  const base = new Date(`${dateText}T00:00:00+08:00`);
-  base.setUTCDate(base.getUTCDate() + days);
-  return crBeijingDateInfo(base).date;
-}
-
-function crCurrentReviewDateString() {
-  const now = crBeijingDateInfo();
-  return now.hour < 5 ? crAddDaysToBeijingDate(now.date, -1) : now.date;
-}
-
-function crSetupPersonaEvolutionDate() {
-  const input = document.getElementById('personaEvolutionDate');
-  if (!input) return;
-  const current = crCurrentReviewDateString();
-  input.max = current;
-  if (!input.value) input.value = current;
-}
-
-async function crPersonaEvolutionApi(path, opts = {}) {
-  const resp = await fetch(`/api/persona-evolution/connor${path}`, {
-    headers: { 'Content-Type': 'application/json' },
-    ...opts,
+function crEnsureEvolutionPanel() {
+  if (crEvolutionPanel || !window.PersonaEvolutionPanel) return crEvolutionPanel;
+  const rootEl = document.getElementById('crPersonaEvolutionRoot');
+  const modalEl = document.getElementById('crPersonaEvolutionModal');
+  if (!rootEl || !modalEl) return null;
+  crEvolutionPanel = window.PersonaEvolutionPanel.mount({
+    rootEl,
+    modalEl,
+    actorSlug: 'connor',
+    getActorName: crCurrentPersonaName,
+    notify: toast,
+    beforeReview: () => crSavePersona({ keepOpen: true, silent: true }),
+    onAfterRollback: async (res) => {
+      if (res?.restored_sections) {
+        crFillPersonaSections(crNormalizePersonaSections({ connor_persona_sections: res.restored_sections }));
+      }
+    },
   });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || data?.ok === false || data?.detail) {
-    throw new Error(data.message || data.detail || '请求失败');
-  }
-  return data;
-}
-
-function crEvolutionStatusLabel(status) {
-  return {
-    applied: '已自动改写',
-    draft: '待确认',
-    reviewed: '已复盘',
-    skipped: '已跳过',
-    failed: '失败',
-    duplicate: '已执行',
-  }[status] || status || '未知';
-}
-
-function crFormatRunTime(ts) {
-  if (!ts) return '';
-  try {
-    return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return '';
-  }
-}
-
-function crEvolutionDiffsOf(entry) {
-  if (Array.isArray(entry?.diffs) && entry.diffs.length) return entry.diffs;
-  if (Array.isArray(entry?.patches)) return entry.patches;
-  return [];
-}
-
-function crNormalizeEvolutionAction(diff, run = {}) {
-  const action = diff?.action || '';
-  if (['added', 'modified', 'cleared'].includes(action)) return action;
-  const key = diff?.section || diff?.target || '';
-  const before = (run?.before_sections?.[key] || diff?.before_preview || '').trim();
-  const after = (run?.after_sections?.[key] || diff?.after_preview || '').trim();
-  if (!before && after) return 'added';
-  if (before && !after) return 'cleared';
-  return 'modified';
-}
-
-function crCompactEvolutionText(text, limit = 140) {
-  const clean = (text || '').replace(/\s+/g, ' ').trim();
-  return clean.length > limit ? `${clean.slice(0, limit)}...` : clean;
-}
-
-function crRenderEvolutionDiffs(diffs = [], run = {}) {
-  if (!diffs.length) return '';
-  const groups = [
-    { key: 'added', title: '新增了什么' },
-    { key: 'modified', title: '修改了什么' },
-    { key: 'cleared', title: '删除了什么' },
-  ];
-  return groups.map(group => {
-    const items = diffs.filter(diff => crNormalizeEvolutionAction(diff, run) === group.key);
-    if (!items.length) return '';
-    return `<div class="persona-evolution-change-group">
-      <div class="persona-evolution-change-title">${group.title}</div>
-      ${items.map(diff => `<div class="persona-evolution-change"><b>${esc(diff.label || diff.section || '未命名部分')}</b>${diff.reason ? `：${esc(crCompactEvolutionText(diff.reason))}` : ''}</div>`).join('')}
-    </div>`;
-  }).filter(Boolean).join('');
-}
-
-function crRenderPersonaEvolutionLatest(entry) {
-  const el = document.getElementById('personaEvolutionLatest');
-  if (!el) return;
-  if (!entry) {
-    el.textContent = '最近复盘：暂无记录';
-    return;
-  }
-  const diffs = crEvolutionDiffsOf(entry);
-  const changed = diffs.length ? ` · 已改 ${diffs.length} 个部分` : '';
-  const when = entry.window_label || crFormatRunTime(entry.created_at);
-  const timeText = when ? ` · ${when}` : '';
-  el.textContent = `最近复盘：${crEvolutionStatusLabel(entry.status)} · 点评 ${entry.feedback_count || 0} 条${changed}${timeText}`;
-}
-
-function crRenderPersonaEvolutionRuns() {
-  const el = document.getElementById('personaEvolutionRuns');
-  if (!el) return;
-  const runs = crPersonaEvolutionRuns;
-  if (!runs.length) {
-    el.innerHTML = `<div class="persona-history-empty">近 72 小时暂无复盘记录</div>`;
-    return;
-  }
-  if (crPersonaSelectedRunIndex >= runs.length) crPersonaSelectedRunIndex = -1;
-  const selected = crPersonaSelectedRunIndex >= 0 ? runs[crPersonaSelectedRunIndex] : null;
-  const rows = runs.map((run, index) => {
-    const diffs = crEvolutionDiffsOf(run);
-    const active = index === crPersonaSelectedRunIndex;
-    return `<div class="persona-history-row">
-      <button class="persona-history-tab ${active ? 'active' : ''}" type="button" onclick="crSelectPersonaEvolutionRun(${index})">
-        <span>${esc(run.window_label || crFormatRunTime(run.created_at))}</span>
-        <span class="persona-history-status">${active ? '收起' : '查看'} · ${esc(crEvolutionStatusLabel(run.status))} · ${run.feedback_count || 0} 条${diffs.length ? ` · 改 ${diffs.length}` : ''}</span>
-      </button>
-      <button class="persona-history-delete" type="button" title="删除记录" onclick="crDeletePersonaEvolutionRun(event, ${index})">删</button>
-    </div>`;
-  }).join('');
-  const detail = selected
-    ? `<div class="persona-history-detail">${[
-        selected.summary ? `<div class="persona-history-note">${esc(selected.summary)}</div>` : '',
-        selected.user_message ? `<div class="persona-history-note">${esc(selected.user_message)}</div>` : '',
-        selected.error ? `<div class="persona-history-note">${esc(selected.error)}</div>` : '',
-        crRenderEvolutionDiffs(crEvolutionDiffsOf(selected), selected),
-      ].filter(Boolean).join('') || '<div class="persona-history-note">本轮没有可显示的详细内容。</div>'}</div>`
-    : `<div class="persona-history-note">选择一条记录查看详情。</div>`;
-  el.innerHTML = rows + detail;
-}
-
-async function crLoadPersonaEvolutionRuns() {
-  try {
-    const data = await crPersonaEvolutionApi('/runs?limit=50');
-    crPersonaEvolutionRuns = data.runs || [];
-    crRenderPersonaEvolutionLatest(crPersonaEvolutionRuns[0] || null);
-    crRenderPersonaEvolutionRuns();
-  } catch (e) {
-    console.warn('加载人设复盘记录失败', e);
-  }
-}
-
-function crSelectPersonaEvolutionRun(index) {
-  crPersonaSelectedRunIndex = crPersonaSelectedRunIndex === index ? -1 : index;
-  crRenderPersonaEvolutionRuns();
-}
-
-async function crDeletePersonaEvolutionRun(event, index) {
-  event.stopPropagation();
-  const run = crPersonaEvolutionRuns[index];
-  if (!run?.id) return;
-  if (!confirm('删除这条复盘记录？')) return;
-  try {
-    await crPersonaEvolutionApi(`/runs/${encodeURIComponent(run.id)}`, { method: 'DELETE' });
-    crPersonaSelectedRunIndex = -1;
-    toast('记录已删除');
-    await crLoadPersonaEvolutionRuns();
-  } catch (e) {
-    console.error(e);
-    toast('删除失败');
-  }
-}
-
-async function crSavePersonaEvolutionToggle() {
-  if (crPersonaEvolutionSaving) return;
-  const input = document.getElementById('personaEvolutionEnabled');
-  if (!input) return;
-  const enabled = !!input.checked;
-  crPersonaEvolutionSaving = true;
-  input.disabled = true;
-  try {
-    await crPersonaEvolutionApi('/config', {
-      method: 'PUT',
-      body: JSON.stringify({ enabled }),
-    });
-    toast(enabled ? '每日复盘已开启' : '每日复盘已关闭');
-  } catch (e) {
-    input.checked = !enabled;
-    console.error(e);
-    toast(e.message || '开关保存失败');
-  } finally {
-    input.disabled = false;
-    crPersonaEvolutionSaving = false;
-  }
-}
-
-async function crRunPersonaEvolutionTest() {
-  const btn = document.getElementById('personaEvolutionTestBtn');
-  const date = document.getElementById('personaEvolutionDate')?.value || crCurrentReviewDateString();
-  if (!btn) return;
-  btn.disabled = true;
-  btn.textContent = '复盘中';
-  try {
-    await crSavePersona({ keepOpen: true, silent: true });
-    const result = await crPersonaEvolutionApi('/run-test', {
-      method: 'POST',
-      body: JSON.stringify({ date }),
-    });
-    crPersonaSelectedRunIndex = -1;
-    crRenderPersonaEvolutionLatest(result);
-    await crLoadPersonaEvolutionRuns();
-    const cfg = await api('/config');
-    crFillPersonaSections(crNormalizePersonaSections(cfg));
-    toast(result?.ok === false ? '复盘失败' : '复盘已完成');
-  } catch (e) {
-    console.error(e);
-    crRenderPersonaEvolutionLatest({ status: 'failed', message: '测试复盘失败', error: e.message || String(e) });
-    toast('复盘失败');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '立即复盘';
-  }
-}
-
-async function crOpenPersonaEvolutionHistory() {
-  crPersonaSelectedRunIndex = -1;
-  crSyncPersonaNameLabels();
-  await crLoadPersonaEvolutionRuns();
-  const modal = document.getElementById('personaEvolutionModal');
-  modal?.classList.add('show');
-  modal?.setAttribute('aria-hidden', 'false');
-}
-
-function crClosePersonaEvolutionHistory() {
-  const modal = document.getElementById('personaEvolutionModal');
-  modal?.classList.remove('show');
-  modal?.setAttribute('aria-hidden', 'true');
-}
-
-function crOnPersonaEvolutionBackdrop(event) {
-  if (event.target?.id === 'personaEvolutionModal') crClosePersonaEvolutionHistory();
+  return crEvolutionPanel;
 }
 
 async function crOpenPersona() {
   crRenderPersonaSections();
-  crSetupPersonaEvolutionDate();
+  crEnsureEvolutionPanel();
   document.getElementById('personaOverlay').classList.add('active');
   closeSidebar();
   try {
@@ -5949,10 +5712,9 @@ async function crOpenPersona() {
     document.getElementById('personaConnorName').value = cfg.connor_name || '第二AI';
     document.getElementById('personaExtraEnabled').checked = !!cfg.connor_persona_extra_enabled;
     document.getElementById('personaExtraText').value = cfg.connor_persona_extra || '';
-    document.getElementById('personaEvolutionEnabled').checked = !!cfg.connor_persona_evolution_enabled;
     crFillPersonaSections(crNormalizePersonaSections(cfg));
     crSyncPersonaNameLabels();
-    await crLoadPersonaEvolutionRuns();
+    if (crEvolutionPanel) await crEvolutionPanel.load();
   } catch(e) {
     console.error(e);
     toast('人设加载失败');
@@ -5961,7 +5723,7 @@ async function crOpenPersona() {
 
 function crClosePersona() {
   document.getElementById('personaOverlay').classList.remove('active');
-  crClosePersonaEvolutionHistory();
+  crEvolutionPanel?.closeModal();
 }
 
 async function crSavePersona(options = {}) {
@@ -5976,7 +5738,8 @@ async function crSavePersona(options = {}) {
       connor_name: name || undefined,
       connor_persona: persona,
       connor_persona_sections: sections,
-      connor_persona_evolution_enabled: !!document.getElementById('personaEvolutionEnabled').checked,
+      connor_persona_evolution_enabled: crEvolutionPanel ? crEvolutionPanel.getFormalEnabled() : undefined,
+      connor_persona_micro_anchor_enabled: crEvolutionPanel ? crEvolutionPanel.getMicroAnchorEnabled() : undefined,
       connor_persona_extra_enabled: extraEnabled,
       connor_persona_extra: extra,
     }),
