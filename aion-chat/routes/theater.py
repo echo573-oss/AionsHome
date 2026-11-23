@@ -16,6 +16,7 @@ from database import get_db
 from ws import manager
 import theater_studio
 import theater_lore
+import theater_presets
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
 from stream_safety import (
     THEATER_STREAM_POLICY,
@@ -275,6 +276,14 @@ def _theater_names(persona: Optional[dict]) -> tuple[str, str]:
     return char_name, user_name
 
 
+async def _table_has_column(db, table: str, column: str) -> bool:
+    try:
+        cur = await db.execute(f"PRAGMA table_info({table})")
+        return any(row[1] == column for row in await cur.fetchall())
+    except Exception:
+        return False
+
+
 async def _conversation_lorebook_ids(conv_id: str) -> list:
     try:
         async with get_db() as db:
@@ -283,6 +292,87 @@ async def _conversation_lorebook_ids(conv_id: str) -> list:
     except Exception:
         return []
     return [str(x) for x in _parse_json_list(row[0] if row else None)]
+
+
+async def _conversation_preset_id(conv_id: str) -> str:
+    try:
+        async with get_db() as db:
+            if not await _table_has_column(db, "theater_conversations", "preset_id"):
+                return ""
+            cur = await db.execute("SELECT preset_id FROM theater_conversations WHERE id=?", (conv_id,))
+            row = await cur.fetchone()
+            return str(row[0] or "").strip() if row else ""
+    except Exception:
+        return ""
+
+
+async def _resolve_active_preset(conv_id: str, model_key: str) -> Optional[dict]:
+    conv_pid = await _conversation_preset_id(conv_id)
+    if conv_pid == theater_presets.PRESET_DISABLED_SENTINEL:
+        return None
+    target_id = conv_pid or theater_presets.get_model_default(model_key)
+    return theater_presets.get_preset(target_id) if target_id else None
+
+
+async def _prepare_theater_request(
+    conv_id: str,
+    persona_id: str,
+    model_key: str,
+    raw_history: list,
+) -> tuple[list, list, Optional[dict]]:
+    """组装对话请求：纯文本出站正则 + 人设/世界书前缀 + 文风预设（动静切分保缓存）。"""
+    from context_blocks import CTX_RULES, context_message
+
+    history = [dict(m) for m in (raw_history or [])]
+    persona = _find_persona(persona_id)
+    char_name, user_name = _theater_names(persona)
+    active_preset = await _resolve_active_preset(conv_id, model_key)
+
+    rules = theater_presets.active_regex_rules(active_preset["id"] if active_preset else "")
+    if rules:
+        history = theater_presets.apply_prompt_regex(
+            history, rules, char_name=char_name, user_name=user_name
+        )
+
+    prefix, lore_hits = await _build_theater_prefix(conv_id, persona_id, history)
+
+    if active_preset:
+        last_user_msg = next(
+            (str(m.get("content") or "") for m in reversed(history) if m.get("role") == "user"),
+            "",
+        )
+        last_char_msg = next(
+            (str(m.get("content") or "") for m in reversed(history) if m.get("role") == "assistant"),
+            "",
+        )
+        last_msg = str(history[-1].get("content") or "") if history else ""
+        compiled = theater_presets.compile_preset(
+            active_preset,
+            char_name=char_name,
+            user_name=user_name,
+            last_user_message=last_user_msg,
+            last_char_message=last_char_msg,
+            last_message=last_msg,
+        )
+        if compiled["static_text"]:
+            static_msg = context_message(CTX_RULES, f"[文风预设]\n{compiled['static_text']}")
+            if static_msg is not None:
+                insert_idx = 1 if (prefix and "[角色设定]" in str(prefix[0].get("content") or "")) else 0
+                prefix.insert(insert_idx, static_msg)
+        if compiled["dynamic_text"]:
+            tail_block = f"[本轮文风与写作指引]\n{compiled['dynamic_text']}"
+            last_user_idx = next(
+                (i for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user"),
+                -1,
+            )
+            if last_user_idx >= 0:
+                existing = str(history[last_user_idx].get("content") or "")
+                history[last_user_idx]["content"] = f"{tail_block}\n\n{existing}" if existing else tail_block
+            else:
+                history.append({"role": "user", "content": tail_block})
+
+    preset_meta = {"id": active_preset["id"], "name": active_preset["name"]} if active_preset else None
+    return prefix + history, lore_hits, preset_meta
 
 
 async def _build_theater_prefix(conv_id: str, persona_id: str, history: list) -> tuple[list, list]:
@@ -401,6 +491,7 @@ class ConvCreate(BaseModel):
     persona_id: str = ""
     model: str = DEFAULT_MODEL
     lorebook_ids: List[str] = []
+    preset_id: str = ""
     with_greeting: bool = True
 
 
@@ -409,6 +500,7 @@ class ConvUpdate(BaseModel):
     persona_id: Optional[str] = None
     model: Optional[str] = None
     lorebook_ids: Optional[List[str]] = None
+    preset_id: Optional[str] = None
 
 
 class MsgCreate(BaseModel):
@@ -505,6 +597,7 @@ async def list_conversations():
         for r in rows:
             d = dict(r)
             d["lorebook_ids"] = _parse_json_list(d.get("lorebook_ids"))
+            d["preset_id"] = str(d.get("preset_id") or "")
             result.append(d)
         return result
 
@@ -515,13 +608,20 @@ async def create_conversation(body: ConvCreate):
     conv_id = f"tc_{int(now * 1000)}"
     async with get_db() as db:
         lorebook_ids = [str(x) for x in body.lorebook_ids][:50]
-        await db.execute(
-            "INSERT INTO theater_conversations (id, title, persona_id, model, created_at, updated_at, lorebook_ids) VALUES (?,?,?,?,?,?,?)",
-            (conv_id, body.title, body.persona_id, body.model, now, now, json.dumps(lorebook_ids)),
-        )
+        if await _table_has_column(db, "theater_conversations", "preset_id"):
+            await db.execute(
+                "INSERT INTO theater_conversations (id, title, persona_id, model, created_at, updated_at, lorebook_ids, preset_id) VALUES (?,?,?,?,?,?,?,?)",
+                (conv_id, body.title, body.persona_id, body.model, now, now, json.dumps(lorebook_ids), body.preset_id),
+            )
+        else:
+            await db.execute(
+                "INSERT INTO theater_conversations (id, title, persona_id, model, created_at, updated_at, lorebook_ids) VALUES (?,?,?,?,?,?,?)",
+                (conv_id, body.title, body.persona_id, body.model, now, now, json.dumps(lorebook_ids)),
+            )
         await db.commit()
     conv = {"id": conv_id, "title": body.title, "persona_id": body.persona_id,
-            "model": body.model, "created_at": now, "updated_at": now, "lorebook_ids": lorebook_ids}
+            "model": body.model, "created_at": now, "updated_at": now,
+            "lorebook_ids": lorebook_ids, "preset_id": body.preset_id}
     _deleted_theater_conversations.discard(conv_id)
     await manager.broadcast({"type": "theater_conv_created", "data": conv})
     if body.with_greeting and body.persona_id:
@@ -544,6 +644,9 @@ async def update_conversation(conv_id: str, body: ConvUpdate):
         if body.lorebook_ids is not None:
             await db.execute("UPDATE theater_conversations SET lorebook_ids=?, updated_at=? WHERE id=?",
                              (json.dumps([str(x) for x in body.lorebook_ids][:50]), time.time(), conv_id))
+        if body.preset_id is not None and await _table_has_column(db, "theater_conversations", "preset_id"):
+            await db.execute("UPDATE theater_conversations SET preset_id=?, updated_at=? WHERE id=?",
+                             (body.preset_id, time.time(), conv_id))
         await db.commit()
     if body.persona_id:
         # 空剧场换上带开场白的角色：自动放上开场白
@@ -747,10 +850,10 @@ async def send_message(conv_id: str, body: MsgCreate):
         msg["attachments"] = []
 
     temperature = body.temperature
-    # 构建 prompt：人设 + 本轮触发的世界书条目 + 上下文
-    prefix, lore_hits = await _build_theater_prefix(conv_id, persona_id, history)
-    if prefix:
-        history = prefix + history
+    # 构建 prompt：人设 + 文风预设 + 本轮触发的世界书条目 + 上下文（含出站纯文本正则）
+    history, lore_hits, _preset_meta = await _prepare_theater_request(
+        conv_id, persona_id, model_key, history
+    )
 
     ai_msg_id = f"tm_{int(time.time() * 1000)}_ai"
     _q: asyncio.Queue = asyncio.Queue()
@@ -923,9 +1026,9 @@ async def regenerate_message(conv_id: str, body: TheaterRegenerateRequest,
         if i != last_user_idx:
             msg["attachments"] = []
 
-    prefix, lore_hits = await _build_theater_prefix(conv_id, persona_id, history)
-    if prefix:
-        history = prefix + history
+    history, lore_hits, _preset_meta = await _prepare_theater_request(
+        conv_id, persona_id, model_key, history
+    )
 
     _q: asyncio.Queue = asyncio.Queue()
     theater_studio.begin_live(ai_msg_id, conv_id)
@@ -1039,3 +1142,6 @@ router.include_router(theater_studio.router)
 
 from routes import theater_lore as _theater_lore_routes  # noqa: E402  世界书 / 角色卡导入
 router.include_router(_theater_lore_routes.router)
+
+from routes import theater_presets as _theater_presets_routes  # noqa: E402  ST 预设 / 纯文本正则
+router.include_router(_theater_presets_routes.router)

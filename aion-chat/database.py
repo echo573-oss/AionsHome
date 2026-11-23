@@ -555,6 +555,11 @@ async def init_db():
             await db.execute("ALTER TABLE theater_conversations ADD COLUMN lorebook_ids TEXT DEFAULT '[]'")
         except:
             pass
+        # 迁移：小剧场选用的文风预设（'' = 跟随模型默认，'__none__' = 明确不使用，或具体 preset_id）
+        try:
+            await db.execute("ALTER TABLE theater_conversations ADD COLUMN preset_id TEXT DEFAULT ''")
+        except:
+            pass
         # ── 小剧场消息表 ──
         await db.execute("""
             CREATE TABLE IF NOT EXISTS theater_messages (

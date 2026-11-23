@@ -475,6 +475,24 @@ async def write_chapter(key, instruction):
             prompt += f"现在从头写{target}。本章尚无正文，从本章计划的第一个场景开始，依次展开至本章结束节点；不得把本章计划当作已经发生的剧情，再接着写下一章。\n"
         from theater_planning import persona_for
         person = await persona_for(c['conv_id'], required=True)
+        try:
+            conv_row = await conversation(c['conv_id'])
+            from routes.theater import _resolve_active_preset, _theater_names
+            import theater_presets
+            active_preset = await _resolve_active_preset(c['conv_id'], conv_row[1])
+            if active_preset:
+                p_char, p_user = _theater_names(person)
+                compiled_preset = theater_presets.compile_preset(
+                    active_preset,
+                    char_name=p_char,
+                    user_name=p_user,
+                    last_user_message=instruction,
+                )
+                if compiled_preset['full_text']:
+                    preset_block = f"【文风预设（仅控制行文风格与节奏，不得违背本章字数范围与章节计划）】\n{compiled_preset['full_text']}\n"
+                    prompt = prompt.replace("【背景参考，不代表剧情已经发生】", f"{preset_block}【背景参考，不代表剧情已经发生】", 1)
+        except Exception:
+            pass
         await change(key, context_characters={
             '角色人设': len(person['persona']), '故事共识': len(book.get('consensus') or ''),
             '人物外貌文字': len(cast), '全书大纲': 0,

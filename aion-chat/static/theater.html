@@ -272,6 +272,7 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 <link rel="stylesheet" href="/static/chat-day-glass.css?v=20261115-c50c4e">
 <link rel="stylesheet" href="/static/theater-studio.css?v=20261121-opening">
 <link rel="stylesheet" href="/static/theater-lore.css?v=20261117-lore1">
+<link rel="stylesheet" href="/static/theater-preset.css?v=20261123-preset1">
 <link rel="stylesheet" href="/static/image-viewer.css?v=20261106-a1dcb4">
 <script src="/static/image-viewer.js?v=20261025-3ccd40"></script>
 </head>
@@ -612,6 +613,7 @@ function handleSync(msg) {
           if (d.title) c.title = d.title;
           if (d.model) c.model = d.model;
           if (d.persona_id !== undefined) c.persona_id = d.persona_id;
+          if (d.preset_id !== undefined) c.preset_id = d.preset_id;
         }
       }
       renderConvList();
@@ -782,7 +784,8 @@ function reasoningDetailsHtml(m) {
 }
 
 function messageBubblesHtml(m) {
-  const raw = (m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
+  const baseRaw = (m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
+  const raw = window.TheaterPreset ? TheaterPreset.formatDisplay(baseRaw, m) : baseRaw;
   const body = escHtml(raw).replace(/\n/g, '<br>');
   const indented = m.role === 'assistant'
     ? body.replace(/<br>(?!\s*(?:<br>|$))/g, '<br><span class="line-indent" aria-hidden="true"></span>')
@@ -814,7 +817,8 @@ function updateStreamingBody(msgId, content) {
   if (wordCount) wordCount.textContent = `${messageWordCount(content)} 字`;
   const body = document.querySelector(`.msg-row[data-id="${msgId}"] .msg-body-bubble`);
   if (!body) return;
-  const display = content.replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
+  const baseDisplay = content.replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
+  const display = window.TheaterPreset ? TheaterPreset.formatDisplay(baseDisplay, msg) : baseDisplay;
   body.innerHTML = escHtml(display).replace(/\n/g, '<br>');
 }
 
@@ -2138,5 +2142,6 @@ document.addEventListener('DOMContentLoaded', () => {
 <script src="/static/theater-export.js?v=20261106-323cb5"></script>
 <script src="/static/theater-studio.js?v=20261121-opening"></script>
 <script src="/static/theater-lore.js?v=20261117-lore1"></script>
+<script src="/static/theater-preset.js?v=20261123-preset1"></script>
 </body>
 </html>
