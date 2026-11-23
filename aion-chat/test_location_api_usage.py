@@ -224,5 +224,179 @@ class LocationConfigPrivacyTest(unittest.TestCase):
         self.assertNotIn("1234567890abcdef", json.dumps(payload))
 
 
+class LocationPromptFreshnessTest(unittest.IsolatedAsyncioTestCase):
+    def _cfg(self):
+        return {
+            **location.DEFAULT_LOCATION_CONFIG,
+            "enabled": True,
+            "amap_key": "test-key",
+            "home_lng": 120.0,
+            "home_lat": 30.0,
+        }
+
+    def test_same_day_fresh_status_keeps_compact_format(self):
+        now = time.mktime((2026, 11, 23, 13, 0, 0, 0, 0, -1))
+        updated_at = now - 15 * 60
+        status = {
+            **location.DEFAULT_LOCATION_STATUS,
+            "state": "at_home",
+            "address": "测试家园",
+            "distance_from_home": 120,
+            "weather": {"weather": "晴", "temperature": "18", "humidity": "40", "winddirection": "东", "windpower": "2"},
+            "weather_fetched_at": now - 20 * 60,
+            "steps": 3456,
+            "step_logical_date": "2026-11-23",
+            "updated_at": updated_at,
+        }
+        with (
+            patch.object(location, "load_location_config", return_value=self._cfg()),
+            patch.object(location, "load_location_status", return_value=status),
+            patch.object(location.time, "time", return_value=now),
+        ):
+            text = location.format_location_for_prompt()
+
+        self.assertIn("天气：晴 18°C 湿度40% 东风2级", text)
+        self.assertIn("今日运动步数：3456 步", text)
+        self.assertIn("位置更新时间：12:45:00", text)
+        self.assertNotIn("仅供参考", text)
+        self.assertNotIn("历史缓存", text)
+
+    def test_same_day_stale_status_marks_age_and_weather_cache_tier(self):
+        now = time.mktime((2026, 11, 23, 15, 0, 0, 0, 0, -1))
+        status_4h = {
+            **location.DEFAULT_LOCATION_STATUS,
+            "state": "at_home",
+            "address": "测试家园",
+            "weather": {"weather": "多云", "temperature": "16"},
+            "weather_fetched_at": now - 4 * 3600,
+            "steps": 1200,
+            "step_logical_date": "2026-11-23",
+            "updated_at": now - 4 * 3600,
+        }
+        with (
+            patch.object(location, "load_location_config", return_value=self._cfg()),
+            patch.object(location, "load_location_status", return_value=status_4h),
+            patch.object(location.time, "time", return_value=now),
+        ):
+            text_4h = location.format_location_for_prompt()
+
+        self.assertIn("天气（历史缓存）：多云 16°C", text_4h)
+        self.assertIn("位置更新时间：11:00:00（距今约4小时，手机可能未及时上报，仅供参考）", text_4h)
+        self.assertIn("今日运动步数：1200 步", text_4h)
+
+        status_7h = {
+            **status_4h,
+            "weather_fetched_at": now - 7 * 3600,
+            "updated_at": now - 7 * 3600,
+        }
+        with (
+            patch.object(location, "load_location_config", return_value=self._cfg()),
+            patch.object(location, "load_location_status", return_value=status_7h),
+            patch.object(location.time, "time", return_value=now),
+        ):
+            text_7h = location.format_location_for_prompt()
+
+        self.assertNotIn("天气", text_7h)
+        self.assertIn("位置更新时间：08:00:00（距今约7小时，手机可能未及时上报，仅供参考）", text_7h)
+
+    def test_cross_day_stale_status_shows_full_date_and_drops_yesterday_weather_and_steps(self):
+        now = time.mktime((2026, 11, 23, 13, 0, 0, 0, 0, -1))
+        yesterday_ts = time.mktime((2026, 11, 22, 20, 1, 26, 0, 0, -1))
+        status = {
+            **location.DEFAULT_LOCATION_STATUS,
+            "state": "at_home",
+            "address": "测试家园",
+            "weather": {"weather": "晴", "temperature": "12"},
+            "weather_fetched_at": yesterday_ts,
+            "steps": 9254,
+            "step_logical_date": "2026-11-22",
+            "updated_at": yesterday_ts,
+        }
+        with (
+            patch.object(location, "load_location_config", return_value=self._cfg()),
+            patch.object(location, "load_location_status", return_value=status),
+            patch.object(location.time, "time", return_value=now),
+        ):
+            text = location.format_location_for_prompt()
+
+        self.assertIn("位置更新时间：2026-11-22 20:01:26（非今日，距今约16小时，手机未及时上报，仅供参考）", text)
+        self.assertNotIn("天气", text)
+        self.assertNotIn("今日运动步数", text)
+
+    def test_step_logical_day_boundary_at_five_am(self):
+        yesterday_ts = time.mktime((2026, 11, 22, 23, 30, 0, 0, 0, -1))
+        status = {
+            **location.DEFAULT_LOCATION_STATUS,
+            "state": "at_home",
+            "steps": 9254,
+            "step_logical_date": "2026-11-22",
+            "updated_at": yesterday_ts,
+        }
+        at_3am = time.mktime((2026, 11, 23, 3, 0, 0, 0, 0, -1))
+        at_6am = time.mktime((2026, 11, 23, 6, 0, 0, 0, 0, -1))
+
+        with (
+            patch.object(location, "load_location_config", return_value=self._cfg()),
+            patch.object(location, "load_location_status", return_value=status),
+            patch.object(location.time, "time", return_value=at_3am),
+        ):
+            self.assertIn("今日运动步数：9254 步", location.format_location_for_prompt())
+
+        with (
+            patch.object(location, "load_location_config", return_value=self._cfg()),
+            patch.object(location, "load_location_status", return_value=status),
+            patch.object(location.time, "time", return_value=at_6am),
+        ):
+            self.assertNotIn("今日运动步数", location.format_location_for_prompt())
+
+    async def test_process_heartbeat_persists_logical_date_and_drops_stale_steps_across_day(self):
+        yesterday_ts = time.mktime((2026, 11, 22, 20, 1, 26, 0, 0, -1))
+        today_noon = time.mktime((2026, 11, 23, 12, 0, 0, 0, 0, -1))
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "location_config.json"
+            status_path = Path(tmp) / "location_status.json"
+            config_path.write_text(json.dumps(self._cfg()), encoding="utf-8")
+            status_path.write_text(
+                json.dumps({
+                    **location.DEFAULT_LOCATION_STATUS,
+                    "state": "at_home",
+                    "lng": 120.0,
+                    "lat": 30.0,
+                    "last_api_lng": 120.0,
+                    "last_api_lat": 30.0,
+                    "adcode": "330106",
+                    "weather": {"weather": "晴"},
+                    "weather_fetched_at": yesterday_ts,
+                    "updated_at": yesterday_ts,
+                    "steps": 9254,
+                    "step_logical_date": "2026-11-22",
+                }),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(location, "LOCATION_CONFIG_PATH", config_path),
+                patch.object(location, "LOCATION_STATUS_PATH", status_path),
+                patch.object(location, "amap_weather", new=AsyncMock(return_value={"live": {"weather": "阴"}, "forecast": []})),
+                patch.object(location.manager, "broadcast", new=AsyncMock()),
+                patch.object(location.time, "time", return_value=today_noon),
+            ):
+                await location.process_heartbeat(120.0, 30.0, is_gcj02=True, skip_sentinel=True, steps=None)
+                saved_dropped = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertNotIn("steps", saved_dropped)
+                self.assertNotIn("step_logical_date", saved_dropped)
+
+                await location.process_heartbeat(
+                    120.0,
+                    30.0,
+                    is_gcj02=True,
+                    skip_sentinel=True,
+                    steps=512,
+                    step_logical_date="2026-11-23",
+                )
+                saved_with_steps = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual(512, saved_with_steps["steps"])
+                self.assertEqual("2026-11-23", saved_with_steps["step_logical_date"])
+
+
 if __name__ == "__main__":
     unittest.main()

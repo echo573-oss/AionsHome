@@ -46,12 +46,14 @@ async def location_heartbeat(body: HeartbeatBody):
     if not cfg.get("enabled") and not body.force:
         return {"ok": False, "error": "定位功能未启用"}
 
-    result = await process_heartbeat(body.lng, body.lat, body.accuracy, body.is_gcj02, steps=body.steps)
-    # 保存步数逻辑日期（用于重装 APK 后恢复）
-    if body.step_logical_date and body.steps is not None:
-        status = load_location_status()
-        status["step_logical_date"] = body.step_logical_date
-        save_location_status(status)
+    result = await process_heartbeat(
+        body.lng,
+        body.lat,
+        body.accuracy,
+        body.is_gcj02,
+        steps=body.steps,
+        step_logical_date=body.step_logical_date,
+    )
     return {"ok": True, **result}
 
 

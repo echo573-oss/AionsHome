@@ -69,6 +69,7 @@ import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import androidx.core.content.ContextCompat;
 import okhttp3.MediaType;
 import okhttp3.RequestBody;
@@ -108,7 +109,12 @@ import java.text.SimpleDateFormat;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Calendar;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -197,11 +203,20 @@ public class AionPushService extends Service {
     // ── 定位上报 ──
     private static final long LOCATION_INTERVAL = 10 * 60_000;          // 统一 10 分钟（服务端做智能过滤，非每次都调 API）
     private static final long LOCATION_INTERVAL_DISABLED = 10 * 60_000; // 功能未启用/静默时段时低频轮询开关状态
+    private static final long LOCATION_RETRY_ON_ERROR_MS = 60_000L;     // 配置检查失败时的短重试间隔
+    private static final int LOCATION_CONFIG_DISABLED = 0;
+    private static final int LOCATION_CONFIG_ENABLED = 1;
+    private static final int LOCATION_CONFIG_ERROR = -1;
     private Thread locationThread;
     private volatile long locationInterval = LOCATION_INTERVAL;
     private LocationManager locationManager;
     private volatile Location lastKnownLocation;
     private volatile boolean locationEnabled = false;  // 服务端定位开关状态
+    private final Object locationSyncSignal = new Object();
+    private volatile boolean locationWakeRequested = false;
+    private volatile long lastLocationPostTime = 0L;
+    private final ExecutorService locationCallbackExecutor = Executors.newSingleThreadExecutor(
+            r -> new Thread(r, "AionLocationCb"));
 
     // ── 戒指心率后台同步 ──
     private static final long RING_SYNC_INTERVAL = 10 * 60_000L;
@@ -515,8 +530,7 @@ public class AionPushService extends Service {
             if (phoneScreenEnabled || mediaProjection != null) {
                 serviceType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
             }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-                    == PackageManager.PERMISSION_GRANTED) {
+            if (hasAnyLocationPermission()) {
                 serviceType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
             }
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
@@ -587,7 +601,11 @@ public class AionPushService extends Service {
         if (runtime != null) runtime.setSyncListener(null);
         wsGeneration.incrementAndGet();
         if (heartbeatThread != null) heartbeatThread.interrupt();
+        synchronized (locationSyncSignal) {
+            locationSyncSignal.notifyAll();
+        }
         if (locationThread != null) locationThread.interrupt();
+        locationCallbackExecutor.shutdownNow();
         if (activityThread != null) activityThread.interrupt();
         if (ringSyncThread != null) ringSyncThread.interrupt();
         if (ringBackgroundSync != null) ringBackgroundSync.close();
@@ -731,33 +749,82 @@ public class AionPushService extends Service {
     //  定位上报线程 — 每隔 N 分钟获取 GPS 坐标并 POST 到服务器
     // ══════════════════════════════════════════════════════════
 
+    private boolean hasFineLocationPermission() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAnyLocationPermission() {
+        return hasFineLocationPermission()
+                || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void wakeLocationThreadIfStale() {
+        if (!shouldRun) return;
+        if (!LocationFixPolicy.shouldWakeForStaleHeartbeat(
+                lastLocationPostTime, System.currentTimeMillis(), locationInterval)) {
+            return;
+        }
+        synchronized (locationSyncSignal) {
+            locationWakeRequested = true;
+            locationSyncSignal.notifyAll();
+        }
+    }
+
+    private boolean waitForLocationCycle(long delayMs) {
+        long deadline = System.currentTimeMillis() + Math.max(0L, delayMs);
+        synchronized (locationSyncSignal) {
+            if (locationWakeRequested && !LocationFixPolicy.shouldWakeForStaleHeartbeat(
+                    lastLocationPostTime, System.currentTimeMillis(), locationInterval)) {
+                locationWakeRequested = false;
+            }
+            while (shouldRun && !locationWakeRequested) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0L) break;
+                try {
+                    locationSyncSignal.wait(remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            locationWakeRequested = false;
+        }
+        return shouldRun;
+    }
+
     private synchronized void startLocationThread() {
         if (locationThread != null && locationThread.isAlive()) return;
 
         locationThread = new Thread(() -> {
             Log.i(TAG, "📍 Location thread started");
-            // 首次等 15 秒让 WS 和 GPS 稳定
-            try { Thread.sleep(15000); } catch (InterruptedException e) { return; }
+            // 首次等 15 秒让 WS 和 GPS 稳定，期间若 WS 就绪或服务停止可提前唤醒
+            if (!waitForLocationCycle(15_000L)) return;
 
             while (shouldRun) {
+                long interval = LOCATION_INTERVAL_DISABLED;
                 try {
                     // 权限可能在服务启动后才授予，重试初始化步数传感器
                     if (latestStepCounter < 0) initStepCounter();
 
                     // 先检查服务端定位功能是否启用
-                    checkLocationEnabled();
-                    if (locationEnabled) {
-                        requestLocationOnce();
-                    } else {
+                    int configState = checkLocationEnabled();
+                    if (configState == LOCATION_CONFIG_ENABLED) {
+                        requestLocationOnce(false);
+                        interval = locationInterval;
+                    } else if (configState == LOCATION_CONFIG_DISABLED) {
                         Log.d(TAG, "📍 server location disabled, idle");
+                        interval = LOCATION_INTERVAL_DISABLED;
+                    } else {
+                        interval = LOCATION_RETRY_ON_ERROR_MS;
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "📍 error: " + e.getMessage());
+                    interval = LOCATION_RETRY_ON_ERROR_MS;
                 }
 
-                long interval = locationEnabled ? locationInterval : LOCATION_INTERVAL_DISABLED;
-                try { Thread.sleep(interval); }
-                catch (InterruptedException e) { break; }
+                if (!waitForLocationCycle(interval)) break;
             }
             Log.i(TAG, "📍 Location thread exiting");
         }, "AionLocation");
@@ -765,12 +832,9 @@ public class AionPushService extends Service {
         locationThread.start();
     }
 
-    private void checkLocationEnabled() {
-        if (serverUrl == null) return;
-        String httpBase = serverUrl
-                .replace("ws://", "http://")
-                .replace("wss://", "https://")
-                .replace("/ws", "");
+    private int checkLocationEnabled() {
+        String httpBase = getHttpBase();
+        if (httpBase == null) return LOCATION_CONFIG_ERROR;
         try {
             Request req = new Request.Builder()
                     .url(httpBase + "/api/location/config")
@@ -779,17 +843,39 @@ public class AionPushService extends Service {
                 if (resp.isSuccessful() && resp.body() != null) {
                     JSONObject cfg = new JSONObject(resp.body().string());
                     // active = enabled && 不在静默时段（服务端计算）
-                    locationEnabled = cfg.optBoolean("active", false);
+                    boolean active = cfg.optBoolean("active", false);
+                    locationEnabled = active;
+                    return active ? LOCATION_CONFIG_ENABLED : LOCATION_CONFIG_DISABLED;
                 }
+                Log.w(TAG, "📍 check config HTTP " + resp.code());
+                return LOCATION_CONFIG_ERROR;
             }
         } catch (Exception e) {
-            Log.d(TAG, "📍 check config failed: " + e.getMessage());
+            Log.w(TAG, "📍 check config failed: " + e.getMessage());
+            return LOCATION_CONFIG_ERROR;
         }
     }
 
-    private void requestLocationOnce() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-                != PackageManager.PERMISSION_GRANTED) {
+    private static LocationFixPolicy.LocationSample toLocationSample(
+            String fallbackProvider,
+            Location loc) {
+        if (loc == null) return null;
+        String provider = loc.getProvider();
+        if (provider == null || provider.isEmpty()) {
+            provider = fallbackProvider;
+        }
+        return new LocationFixPolicy.LocationSample(
+                provider,
+                loc.getLatitude(),
+                loc.getLongitude(),
+                loc.getAccuracy(),
+                loc.getTime());
+    }
+
+    private void requestLocationOnce(boolean forceFresh) {
+        boolean hasFine = hasFineLocationPermission();
+        boolean hasCoarse = hasAnyLocationPermission();
+        if (!hasFine && !hasCoarse) {
             Log.w(TAG, "📍 No location permission");
             return;
         }
@@ -799,60 +885,241 @@ public class AionPushService extends Service {
         }
         if (locationManager == null) return;
 
-        // 优先尝试 GPS，备用 Network
-        Location loc = null;
-        try {
-            loc = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-        } catch (Exception ignored) {}
-        if (loc == null || System.currentTimeMillis() - loc.getTime() > 10 * 60_000) {
+        long nowMs = System.currentTimeMillis();
+        List<LocationFixPolicy.LocationSample> cachedSamples = new ArrayList<>();
+        Map<LocationFixPolicy.LocationSample, Location> cachedLocations = new HashMap<>();
+        String[] cacheProviders = hasFine
+                ? new String[]{
+                        LocationFixPolicy.PROVIDER_GPS,
+                        LocationFixPolicy.PROVIDER_FUSED,
+                        LocationFixPolicy.PROVIDER_NETWORK,
+                        LocationFixPolicy.PROVIDER_PASSIVE
+                }
+                : new String[]{
+                        LocationFixPolicy.PROVIDER_FUSED,
+                        LocationFixPolicy.PROVIDER_NETWORK
+                };
+        for (String provider : cacheProviders) {
+            if (LocationFixPolicy.PROVIDER_FUSED.equals(provider)
+                    && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                continue;
+            }
             try {
-                loc = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                Location cached = locationManager.getLastKnownLocation(provider);
+                LocationFixPolicy.LocationSample sample = toLocationSample(provider, cached);
+                if (LocationFixPolicy.isValidSample(sample)) {
+                    cachedSamples.add(sample);
+                    cachedLocations.put(sample, cached);
+                }
             } catch (Exception ignored) {}
         }
 
-        // 如果缓存的位置太旧（>10分钟），请求一次实时定位
-        if (loc == null || System.currentTimeMillis() - loc.getTime() > 10 * 60_000) {
-            requestFreshLocation();
+        if (!forceFresh) {
+            LocationFixPolicy.LocationSample freshCached = LocationFixPolicy.pickBestCandidate(
+                    cachedSamples, nowMs, LocationFixPolicy.FRESH_CACHE_MAX_AGE_MS);
+            if (freshCached != null) {
+                Location cachedLoc = cachedLocations.get(freshCached);
+                if (cachedLoc != null) {
+                    lastKnownLocation = cachedLoc;
+                    postLocationToServer(cachedLoc);
+                    return;
+                }
+            }
+        }
+
+        Location freshLoc = awaitFreshLocation(hasFine, hasCoarse);
+        if (freshLoc != null) {
+            lastKnownLocation = freshLoc;
+            postLocationToServer(freshLoc);
             return;
         }
 
-        lastKnownLocation = loc;
-        postLocationToServer(loc);
+        if (!forceFresh) {
+            LocationFixPolicy.LocationSample fallbackCached = LocationFixPolicy.pickBestCandidate(
+                    cachedSamples,
+                    System.currentTimeMillis(),
+                    LocationFixPolicy.FALLBACK_CACHE_MAX_AGE_MS);
+            if (fallbackCached != null) {
+                Location fallbackLoc = cachedLocations.get(fallbackCached);
+                if (fallbackLoc != null) {
+                    Log.i(TAG, "📍 fresh fix timed out, using recent cache from "
+                            + fallbackCached.provider);
+                    lastKnownLocation = fallbackLoc;
+                    postLocationToServer(fallbackLoc);
+                    return;
+                }
+            }
+        }
+
+        Log.w(TAG, "📍 no fresh or recent location available (forceFresh=" + forceFresh + ")");
     }
 
-    private void requestFreshLocation() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-                != PackageManager.PERMISSION_GRANTED) return;
-        if (locationManager == null) return;
+    private Location awaitFreshLocation(boolean hasFine, boolean hasCoarse) {
+        if (locationManager == null || (!hasFine && !hasCoarse)) return null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && locationCallbackExecutor.isShutdown()) {
+            return null;
+        }
 
-        // 注意: LocationListener 回调发生在 Looper 线程，这里用主线程 Looper
-        try {
-            String provider = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
-                    ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
-
-            locationManager.requestSingleUpdate(provider, new LocationListener() {
-                @Override
-                public void onLocationChanged(Location location) {
-                    lastKnownLocation = location;
-                    postLocationToServer(location);
+        Set<String> enabledProviders = new HashSet<>();
+        for (String provider : new String[]{
+                LocationFixPolicy.PROVIDER_FUSED,
+                LocationFixPolicy.PROVIDER_NETWORK,
+                LocationFixPolicy.PROVIDER_GPS}) {
+            try {
+                if (locationManager.isProviderEnabled(provider)) {
+                    enabledProviders.add(provider);
                 }
-                @Override public void onStatusChanged(String p, int s, Bundle e) {}
-                @Override public void onProviderEnabled(String p) {}
-                @Override public void onProviderDisabled(String p) {}
-            }, getMainLooper());
-        } catch (Exception e) {
-            Log.e(TAG, "📍 requestSingleUpdate failed: " + e.getMessage());
+            } catch (Exception ignored) {}
+        }
+
+        List<String> providers = LocationFixPolicy.selectFreshProviders(
+                hasFine, hasCoarse, enabledProviders, Build.VERSION.SDK_INT);
+        if (providers.isEmpty()) {
+            Log.w(TAG, "📍 no enabled location providers");
+            return null;
+        }
+
+        final Object lock = new Object();
+        final Set<String> pending = new HashSet<>(providers);
+        final LocationFixPolicy.LocationSample[] bestSample =
+                new LocationFixPolicy.LocationSample[1];
+        final Location[] bestLocation = new Location[1];
+        final long[] firstNonGpsAcceptedAt = new long[1];
+        final List<CancellationSignal> activeSignals = new ArrayList<>();
+        final List<LocationListener> activeListeners = new ArrayList<>();
+
+        try {
+            for (String provider : providers) {
+                final AtomicBoolean completed = new AtomicBoolean(false);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    CancellationSignal signal = new CancellationSignal();
+                    activeSignals.add(signal);
+                    try {
+                        locationManager.getCurrentLocation(
+                                provider,
+                                signal,
+                                locationCallbackExecutor,
+                                location -> {
+                                    if (!completed.compareAndSet(false, true)) return;
+                                    synchronized (lock) {
+                                        pending.remove(provider);
+                                        LocationFixPolicy.LocationSample sample =
+                                                toLocationSample(provider, location);
+                                        if (LocationFixPolicy.isBetterFreshFix(
+                                                sample, bestSample[0])) {
+                                            bestSample[0] = sample;
+                                            bestLocation[0] = location;
+                                        }
+                                        if (LocationFixPolicy.isValidSample(sample)
+                                                && !LocationFixPolicy.PROVIDER_GPS.equals(provider)
+                                                && firstNonGpsAcceptedAt[0] == 0L) {
+                                            firstNonGpsAcceptedAt[0] = System.currentTimeMillis();
+                                        }
+                                        lock.notifyAll();
+                                    }
+                                });
+                    } catch (Exception e) {
+                        Log.w(TAG, "📍 getCurrentLocation failed for " + provider
+                                + ": " + e.getMessage());
+                        if (completed.compareAndSet(false, true)) {
+                            synchronized (lock) {
+                                pending.remove(provider);
+                                lock.notifyAll();
+                            }
+                        }
+                    }
+                } else {
+                    LocationListener listener = new LocationListener() {
+                        @Override
+                        public void onLocationChanged(Location location) {
+                            if (!completed.compareAndSet(false, true)) return;
+                            try {
+                                locationManager.removeUpdates(this);
+                            } catch (Exception ignored) {}
+                            synchronized (lock) {
+                                pending.remove(provider);
+                                LocationFixPolicy.LocationSample sample =
+                                        toLocationSample(provider, location);
+                                if (LocationFixPolicy.isBetterFreshFix(sample, bestSample[0])) {
+                                    bestSample[0] = sample;
+                                    bestLocation[0] = location;
+                                }
+                                if (LocationFixPolicy.isValidSample(sample)
+                                        && !LocationFixPolicy.PROVIDER_GPS.equals(provider)
+                                        && firstNonGpsAcceptedAt[0] == 0L) {
+                                    firstNonGpsAcceptedAt[0] = System.currentTimeMillis();
+                                }
+                                lock.notifyAll();
+                            }
+                        }
+                        @Override public void onStatusChanged(String p, int s, Bundle e) {}
+                        @Override public void onProviderEnabled(String p) {}
+                        @Override public void onProviderDisabled(String p) {}
+                    };
+                    activeListeners.add(listener);
+                    try {
+                        locationManager.requestLocationUpdates(
+                                provider, 0L, 0f, listener, getMainLooper());
+                    } catch (Exception e) {
+                        Log.w(TAG, "📍 requestLocationUpdates failed for " + provider
+                                + ": " + e.getMessage());
+                        if (completed.compareAndSet(false, true)) {
+                            synchronized (lock) {
+                                pending.remove(provider);
+                                lock.notifyAll();
+                            }
+                        }
+                    }
+                }
+            }
+
+            long overallDeadline = System.currentTimeMillis() + LocationFixPolicy.FRESH_FIX_TIMEOUT_MS;
+            synchronized (lock) {
+                while (!pending.isEmpty()) {
+                    boolean gpsStillPending = pending.contains(LocationFixPolicy.PROVIDER_GPS);
+                    if (LocationFixPolicy.shouldAcceptImmediately(bestSample[0], gpsStillPending)) {
+                        break;
+                    }
+                    long now = System.currentTimeMillis();
+                    long effectiveDeadline = overallDeadline;
+                    if (bestSample[0] != null && gpsStillPending && firstNonGpsAcceptedAt[0] > 0L) {
+                        long graceDeadline =
+                                firstNonGpsAcceptedAt[0] + LocationFixPolicy.GPS_GRACE_WINDOW_MS;
+                        effectiveDeadline = Math.min(effectiveDeadline, graceDeadline);
+                    }
+                    long waitMs = effectiveDeadline - now;
+                    if (waitMs <= 0L) {
+                        break;
+                    }
+                    try {
+                        lock.wait(waitMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                return bestLocation[0];
+            }
+        } finally {
+            for (CancellationSignal signal : activeSignals) {
+                try { signal.cancel(); } catch (Exception ignored) {}
+            }
+            for (LocationListener listener : activeListeners) {
+                try { locationManager.removeUpdates(listener); } catch (Exception ignored) {}
+            }
         }
     }
 
     private void postLocationToServer(Location loc) {
-        if (loc == null || serverUrl == null) return;
-
-        // 从 wsUrl 推断 HTTP API 地址
-        String httpBase = serverUrl
-                .replace("ws://", "http://")
-                .replace("wss://", "https://")
-                .replace("/ws", "");
+        if (loc == null) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (!locationCallbackExecutor.isShutdown()) {
+                locationCallbackExecutor.execute(() -> postLocationToServer(loc));
+            }
+            return;
+        }
+        String httpBase = getHttpBase();
+        if (httpBase == null) return;
 
         String apiUrl = httpBase + "/api/location/heartbeat";
 
@@ -886,8 +1153,13 @@ public class AionPushService extends Service {
             // 同步请求（已在后台线程）
             try (Response resp = client.newCall(req).execute()) {
                 String respBody = resp.body() != null ? resp.body().string() : "";
-                Log.i(TAG, "📍 posted loc (" + String.format("%.4f,%.4f", loc.getLongitude(), loc.getLatitude())
-                        + " acc=" + (int) loc.getAccuracy() + "m) → " + resp.code());
+                if (resp.isSuccessful()) {
+                    lastLocationPostTime = System.currentTimeMillis();
+                }
+                Log.i(TAG, "📍 posted loc ("
+                        + String.format(Locale.US, "%.4f,%.4f", loc.getLongitude(), loc.getLatitude())
+                        + " acc=" + (int) loc.getAccuracy()
+                        + "m prov=" + loc.getProvider() + ") → " + resp.code());
             }
         } catch (Exception e) {
             Log.e(TAG, "📍 post failed: " + e.getMessage());
@@ -2193,6 +2465,7 @@ public class AionPushService extends Service {
                     syncAppSupervisionRuntimeConfig();
                     fetchPendingAppSupervisionCommands();
                     WidgetStateSyncClient.sync(AionPushService.this);
+                    wakeLocationThreadIfStale();
                 }
 
                 @Override
@@ -2690,7 +2963,7 @@ public class AionPushService extends Service {
                     new Thread(() -> {
                         try {
                             if (latestStepCounter < 0) initStepCounter();
-                            requestLocationOnce();
+                            requestLocationOnce(true);
                         } catch (Exception e) {
                             Log.e(TAG, "📍 Force sync error: " + e.getMessage());
                         }
@@ -3234,8 +3507,7 @@ public class AionPushService extends Service {
             int serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                     | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
             if (backgroundTtsPlayer.hasPending()) serviceType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-                    == PackageManager.PERMISSION_GRANTED) {
+            if (hasAnyLocationPermission()) {
                 serviceType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
             }
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
@@ -4082,6 +4354,7 @@ public class AionPushService extends Service {
                         new Thread(() -> {
                             postActivityToServer("screen_on");
                         }, "ScreenOn").start();
+                        wakeLocationThreadIfStale();
                         break;
                     case Intent.ACTION_USER_PRESENT:
                         com.aion.chat.supervision.AppSupervisionRuntime userPresentRuntime =

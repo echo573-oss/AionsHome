@@ -398,6 +398,55 @@ async def amap_poi_search(lng: float, lat: float, types: str, key: str, radius: 
     return []
 
 
+STEP_RESET_HOUR = 5
+PROMPT_LOCATION_STALE_SECONDS = 60 * 60
+PROMPT_WEATHER_FRESH_SECONDS = 3 * 60 * 60
+PROMPT_WEATHER_MAX_AGE_SECONDS = 6 * 60 * 60
+
+
+def _step_logical_date(ts: float | None = None) -> str:
+    """按凌晨 5:00 切日的本地逻辑日期，与安卓端 getLogicalDate() 保持一致。"""
+    target = time.time() if ts is None else float(ts)
+    return time.strftime("%Y-%m-%d", time.localtime(target - STEP_RESET_HOUR * 3600))
+
+
+def _format_stale_age(age_seconds: float) -> str:
+    age = max(0.0, float(age_seconds))
+    if age < 3600:
+        return f"约{max(1, int(age // 60))}分钟"
+    if age < 48 * 3600:
+        return f"约{int(age // 3600)}小时"
+    return f"约{int(age // 86400)}天"
+
+
+def _apply_steps_to_status(
+    target_status: dict,
+    old_status: dict,
+    steps: int | None,
+    step_logical_date: str | None,
+    now: float,
+) -> None:
+    """写入步数并按凌晨 5:00 逻辑日清理跨天残留步数。"""
+    current_logical_date = _step_logical_date(now)
+    if steps is not None:
+        target_status["steps"] = steps
+        target_status["step_logical_date"] = (
+            str(step_logical_date or "").strip() or current_logical_date
+        )
+        return
+    old_step_date = str(old_status.get("step_logical_date") or "").strip() or (
+        _step_logical_date(float(old_status["updated_at"]))
+        if old_status.get("updated_at")
+        else ""
+    )
+    if "steps" in old_status and old_step_date == current_logical_date:
+        target_status["steps"] = old_status["steps"]
+        target_status["step_logical_date"] = old_step_date
+    else:
+        target_status.pop("steps", None)
+        target_status.pop("step_logical_date", None)
+
+
 # ── 位置信息格式化（供 prompt 注入） ───────────────
 def format_location_for_prompt() -> str:
     """格式化当前位置状态，供哨兵/Core prompt 使用"""
@@ -408,6 +457,14 @@ def format_location_for_prompt() -> str:
     cfg = load_location_config()
     if not cfg.get("enabled"):
         return ""
+
+    now = time.time()
+    updated_at = float(status.get("updated_at") or 0)
+    today_str = time.strftime("%Y-%m-%d", time.localtime(now))
+    updated_local = time.localtime(updated_at)
+    updated_date = time.strftime("%Y-%m-%d", updated_local)
+    same_day = updated_date == today_str
+    age = max(0.0, now - updated_at)
 
     lines = []
     state_label = {"at_home": "在家", "outside": "外出中"}.get(status["state"], "未知")
@@ -423,18 +480,39 @@ def format_location_for_prompt() -> str:
 
     w = status.get("weather", {})
     if w:
-        weather_text = f"天气：{w.get('weather', '')} {w.get('temperature', '')}°C"
-        if w.get("humidity"):
-            weather_text += f" 湿度{w['humidity']}%"
-        if w.get("winddirection"):
-            weather_text += f" {w['winddirection']}风{w.get('windpower', '')}级"
-        lines.append(weather_text)
+        weather_ts = float(status.get("weather_fetched_at") or updated_at or 0)
+        weather_date = time.strftime("%Y-%m-%d", time.localtime(weather_ts)) if weather_ts > 0 else ""
+        weather_age = max(0.0, now - weather_ts) if weather_ts > 0 else float("inf")
+        if weather_date == today_str and weather_age <= PROMPT_WEATHER_MAX_AGE_SECONDS:
+            weather_prefix = (
+                "天气："
+                if weather_age <= PROMPT_WEATHER_FRESH_SECONDS
+                else "天气（历史缓存）："
+            )
+            weather_text = f"{weather_prefix}{w.get('weather', '')} {w.get('temperature', '')}°C"
+            if w.get("humidity"):
+                weather_text += f" 湿度{w['humidity']}%"
+            if w.get("winddirection"):
+                weather_text += f" {w['winddirection']}风{w.get('windpower', '')}级"
+            lines.append(weather_text)
 
-    if status.get("steps") is not None:
+    step_date = str(status.get("step_logical_date") or "").strip() or _step_logical_date(updated_at)
+    if status.get("steps") is not None and step_date == _step_logical_date(now):
         lines.append(f"今日运动步数：{status['steps']} 步")
 
-    if status.get("updated_at"):
-        lines.append(f"位置更新时间：{time.strftime('%H:%M:%S', time.localtime(status['updated_at']))}")
+    if updated_at:
+        if same_day and age < PROMPT_LOCATION_STALE_SECONDS:
+            lines.append(f"位置更新时间：{time.strftime('%H:%M:%S', updated_local)}")
+        elif same_day:
+            lines.append(
+                f"位置更新时间：{time.strftime('%H:%M:%S', updated_local)}"
+                f"（距今{_format_stale_age(age)}，手机可能未及时上报，仅供参考）"
+            )
+        else:
+            lines.append(
+                f"位置更新时间：{time.strftime('%Y-%m-%d %H:%M:%S', updated_local)}"
+                f"（非今日，距今{_format_stale_age(age)}，手机未及时上报，仅供参考）"
+            )
 
     return "\n".join(lines)
 
@@ -491,7 +569,16 @@ def is_location_quiet_hours() -> bool:
 
 
 # ── 心跳处理核心逻辑 ─────────────────────────────
-async def process_heartbeat(lng: float, lat: float, accuracy: float = 0.0, is_gcj02: bool = False, skip_sentinel: bool = False, force_full: bool = False, steps: int | None = None) -> dict:
+async def process_heartbeat(
+    lng: float,
+    lat: float,
+    accuracy: float = 0.0,
+    is_gcj02: bool = False,
+    skip_sentinel: bool = False,
+    force_full: bool = False,
+    steps: int | None = None,
+    step_logical_date: str | None = None,
+) -> dict:
     """
     处理一次定位心跳。
     lng/lat: 坐标（默认 WGS84，is_gcj02=True 时为 GCJ-02）
@@ -510,24 +597,26 @@ async def process_heartbeat(lng: float, lat: float, accuracy: float = 0.0, is_gc
     if not amap_key:
         # 没有高德 Key 时，只保存坐标（set-home 用）
         old_status = load_location_status()
+        old_snapshot = dict(old_status)
+        now = time.time()
         old_status["lng"] = round(gcj_lng, 6)
         old_status["lat"] = round(gcj_lat, 6)
         old_status["accuracy"] = accuracy
-        old_status["updated_at"] = time.time()
-        if steps is not None:
-            old_status["steps"] = steps
+        old_status["updated_at"] = now
+        _apply_steps_to_status(old_status, old_snapshot, steps, step_logical_date, now)
         save_location_status(old_status)
         return {"state": old_status.get("state", "unknown"), "error": "高德 API Key 未配置，仅保存坐标"}
 
     # 静默时段：只更新坐标，不调 API、不触发哨兵
     if is_location_quiet_hours():
         old_status = load_location_status()
+        old_snapshot = dict(old_status)
+        now = time.time()
         old_status["lng"] = round(gcj_lng, 6)
         old_status["lat"] = round(gcj_lat, 6)
         old_status["accuracy"] = accuracy
-        old_status["updated_at"] = time.time()
-        if steps is not None:
-            old_status["steps"] = steps
+        old_status["updated_at"] = now
+        _apply_steps_to_status(old_status, old_snapshot, steps, step_logical_date, now)
         save_location_status(old_status)
         print("[Location] 当前处于静默时段，仅保存坐标")
         return {"skipped": True, "reason": "quiet_hours", "state": old_status.get("state", "unknown")}
@@ -649,11 +738,7 @@ async def process_heartbeat(lng: float, lat: float, accuracy: float = 0.0, is_gc
         "last_api_lng": api_lng,
         "last_api_lat": api_lat,
     }
-    # 步数：有值时更新，无值时保留上次
-    if steps is not None:
-        new_status["steps"] = steps
-    elif "steps" in old_status:
-        new_status["steps"] = old_status["steps"]
+    _apply_steps_to_status(new_status, old_status, steps, step_logical_date, now)
     save_location_status(new_status)
 
     # WebSocket 广播（轻量级也广播坐标更新）

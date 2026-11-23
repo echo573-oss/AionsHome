@@ -172,7 +172,21 @@ function updateLocPanelStatus(s) {
   $("lpAddr").textContent = s.address || "--";
   if (s.distance_from_home > 0) { const d = s.distance_from_home; $("lpDist").textContent = d >= 1000 ? (d/1000).toFixed(1)+'km' : Math.round(d)+'m'; } else { $("lpDist").textContent = "--"; }
   if (s.weather && s.weather.weather) $("lpWeather").textContent = `${s.weather.weather} ${s.weather.temperature}°C`; else $("lpWeather").textContent = "--";
-  if (s.updated_at) $("lpTime").textContent = new Date(s.updated_at * 1000).toLocaleTimeString(); else $("lpTime").textContent = "--";
+  if (s.updated_at) {
+    const d = new Date(s.updated_at * 1000);
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    const timeStr = d.toLocaleTimeString([], { hour12: false });
+    if (sameDay) {
+      $("lpTime").textContent = timeStr;
+    } else {
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      $("lpTime").textContent = `${mm}-${dd} ${timeStr}`;
+    }
+  } else {
+    $("lpTime").textContent = "--";
+  }
 }
 
 function renderLocPois(pois) {
