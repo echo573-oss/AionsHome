@@ -608,10 +608,18 @@ async def create_conversation(body: ConvCreate):
     conv_id = f"tc_{int(now * 1000)}"
     async with get_db() as db:
         lorebook_ids = [str(x) for x in body.lorebook_ids][:50]
-        if await _table_has_column(db, "theater_conversations", "preset_id"):
+        has_preset_col = await _table_has_column(db, "theater_conversations", "preset_id")
+        requested_preset = str(body.preset_id or "")
+        if not has_preset_col and requested_preset.strip():
+            raise HTTPException(
+                status_code=503,
+                detail="当前数据库尚未完成 preset_id 迁移，暂不支持保存文风预设设置，请重启服务以完成迁移",
+            )
+        saved_preset = requested_preset if has_preset_col else ""
+        if has_preset_col:
             await db.execute(
                 "INSERT INTO theater_conversations (id, title, persona_id, model, created_at, updated_at, lorebook_ids, preset_id) VALUES (?,?,?,?,?,?,?,?)",
-                (conv_id, body.title, body.persona_id, body.model, now, now, json.dumps(lorebook_ids), body.preset_id),
+                (conv_id, body.title, body.persona_id, body.model, now, now, json.dumps(lorebook_ids), saved_preset),
             )
         else:
             await db.execute(
@@ -621,7 +629,7 @@ async def create_conversation(body: ConvCreate):
         await db.commit()
     conv = {"id": conv_id, "title": body.title, "persona_id": body.persona_id,
             "model": body.model, "created_at": now, "updated_at": now,
-            "lorebook_ids": lorebook_ids, "preset_id": body.preset_id}
+            "lorebook_ids": lorebook_ids, "preset_id": saved_preset}
     _deleted_theater_conversations.discard(conv_id)
     await manager.broadcast({"type": "theater_conv_created", "data": conv})
     if body.with_greeting and body.persona_id:
@@ -632,6 +640,11 @@ async def create_conversation(body: ConvCreate):
 @router.put("/conversations/{conv_id}")
 async def update_conversation(conv_id: str, body: ConvUpdate):
     async with get_db() as db:
+        if body.preset_id is not None and not await _table_has_column(db, "theater_conversations", "preset_id"):
+            raise HTTPException(
+                status_code=503,
+                detail="当前数据库尚未完成 preset_id 迁移，暂不支持保存文风预设设置，请重启服务以完成迁移",
+            )
         if body.title is not None:
             await db.execute("UPDATE theater_conversations SET title=?, updated_at=? WHERE id=?",
                              (body.title, time.time(), conv_id))
@@ -644,7 +657,7 @@ async def update_conversation(conv_id: str, body: ConvUpdate):
         if body.lorebook_ids is not None:
             await db.execute("UPDATE theater_conversations SET lorebook_ids=?, updated_at=? WHERE id=?",
                              (json.dumps([str(x) for x in body.lorebook_ids][:50]), time.time(), conv_id))
-        if body.preset_id is not None and await _table_has_column(db, "theater_conversations", "preset_id"):
+        if body.preset_id is not None:
             await db.execute("UPDATE theater_conversations SET preset_id=?, updated_at=? WHERE id=?",
                              (body.preset_id, time.time(), conv_id))
         await db.commit()

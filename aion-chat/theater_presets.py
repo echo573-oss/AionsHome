@@ -38,6 +38,12 @@ MAX_COMPILED_CHARS = 200_000
 MAX_REGEX_RULES = 200
 MAX_REGEX_PATTERN_CHARS = 4096
 MAX_REGEX_TEXT_CHARS = 100_000
+MAX_REGEX_REPLACEMENTS_PER_RULE = 500
+MAX_REGEX_OUTPUT_CHARS = 120_000
+MAX_REGEX_RULE_TIME_MS = 50.0
+MAX_REGEX_ROUND_TIME_MS = 200.0
+MAX_REGEX_QUANTIFIER_REPEAT = 1000
+MAX_REGEX_GROUP_NESTING = 16
 
 PRESET_DISABLED_SENTINEL = "__none__"
 
@@ -862,25 +868,320 @@ def is_unsafe_html_replacement(replace_string: str, *, markdown_only: bool, prom
     return False
 
 
+def _split_js_regex(pattern_str: str) -> tuple[str, str, bool]:
+    raw = str(pattern_str or "")
+    m = re.match(r"^/(.+)/([a-zA-Z]*)$", raw, re.S)
+    if m:
+        flags_s = m.group(2)
+        return m.group(1), flags_s, ("g" in flags_s)
+    return raw, "g", True
+
+
+def _parse_regex_quantifier(pattern: str, pos: int) -> Optional[dict]:
+    if pos >= len(pattern):
+        return None
+    ch = pattern[pos]
+    if ch == "+":
+        end = pos + 1
+        info = {"end": end, "is_var": True, "unbounded": True, "ge_2": True, "ge_10": True, "min_zero": False}
+    elif ch == "*":
+        end = pos + 1
+        info = {"end": end, "is_var": True, "unbounded": True, "ge_2": True, "ge_10": True, "min_zero": True}
+    elif ch == "?":
+        end = pos + 1
+        info = {"end": end, "is_var": False, "unbounded": False, "ge_2": False, "ge_10": False, "min_zero": True}
+    elif ch == "{":
+        m = re.match(r"\{\s*(\d+)\s*(?:,\s*(\d*)\s*)?\}", pattern[pos:])
+        if not m:
+            return None
+        low = int(m.group(1))
+        high_raw = m.group(2)
+        end = pos + len(m.group(0))
+        if high_raw is None:
+            info = {
+                "end": end,
+                "is_var": False,
+                "unbounded": False,
+                "ge_2": low >= 2,
+                "ge_10": low >= 10,
+                "min_zero": low == 0,
+                "max_rep": low,
+            }
+        elif high_raw == "":
+            info = {
+                "end": end,
+                "is_var": True,
+                "unbounded": True,
+                "ge_2": True,
+                "ge_10": True,
+                "min_zero": low == 0,
+                "max_rep": low,
+            }
+        else:
+            high = int(high_raw)
+            info = {
+                "end": end,
+                "is_var": high > low,
+                "unbounded": (high > low) and (high >= 100),
+                "ge_2": high >= 2,
+                "ge_10": high >= 10,
+                "min_zero": low == 0,
+                "max_rep": max(low, high),
+            }
+    else:
+        return None
+
+    if info["end"] < len(pattern) and pattern[info["end"]] == "?":
+        info["end"] += 1
+    return info
+
+
+def check_regex_safety(pattern_str: str) -> Optional[str]:
+    """静态检查正则是否存在回溯炸弹或不支持的高风险结构；安全返回 None，否则返回中文原因。"""
+    raw = str(pattern_str or "")
+    if not raw.strip() or len(raw) > MAX_REGEX_PATTERN_CHARS:
+        return "正则表达式为空或过长"
+    pattern, flags_s, _ = _split_js_regex(raw)
+    if not pattern:
+        return "正则表达式不能为空"
+    ignore_case = "i" in flags_s
+
+    def _new_frame() -> dict:
+        return {
+            "has_var_q": False,
+            "branches": [],
+            "cur_kind": None,  # None | 'literal' | 'complex'
+            "cur_char": "",
+            "branch_atoms": 0,
+            "last_atom": None,
+            "last_was_group": False,
+            "last_group_has_var": False,
+            "last_group_branches": None,
+            "last_q": False,
+            "prev_unbounded_atom": None,
+        }
+
+    def _record_branch_atom(frame: dict, kind: str, ch: str = "") -> None:
+        frame["branch_atoms"] += 1
+        if frame["cur_kind"] is None:
+            frame["cur_kind"] = kind
+            frame["cur_char"] = ch.lower() if (ignore_case and kind == "literal") else ch
+
+    def _finalize_branch(frame: dict) -> None:
+        frame["branches"].append((frame["cur_kind"], frame["cur_char"]))
+        frame["cur_kind"] = None
+        frame["cur_char"] = ""
+        frame["branch_atoms"] = 0
+        frame["last_atom"] = None
+        frame["last_was_group"] = False
+        frame["last_group_has_var"] = False
+        frame["last_group_branches"] = None
+        frame["last_q"] = False
+        frame["prev_unbounded_atom"] = None
+
+    def _is_broad_atom(atom: Optional[tuple[str, str]]) -> bool:
+        return atom is not None and atom[0] in ("dot", "shorthand", "class")
+
+    stack = [_new_frame()]
+    quantifier_count = 0
+    i = 0
+    n = len(pattern)
+
+    while i < n:
+        top = stack[-1]
+        ch = pattern[i]
+
+        if ch == "\\":
+            if i + 1 >= n:
+                break
+            nxt = pattern[i + 1]
+            if nxt in "123456789" or nxt == "k":
+                return "暂不支持含反向引用的正则，避免指数级回溯"
+            if nxt in "dDsSwW":
+                atom = ("shorthand", nxt)
+                _record_branch_atom(top, "complex")
+                step = 2
+            elif nxt in "bBAZzG":
+                atom = ("anchor", nxt)
+                _record_branch_atom(top, "complex")
+                step = 2
+            elif nxt == "x" and i + 3 < n:
+                lit = chr(int(pattern[i + 2 : i + 4], 16)) if re.match(r"^[0-9a-fA-F]{2}$", pattern[i + 2 : i + 4]) else ""
+                atom = ("lit", lit or nxt)
+                _record_branch_atom(top, "literal" if lit else "complex", lit)
+                step = 4 if lit else 2
+            elif nxt in "nrtfv":
+                lit_map = {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v"}
+                atom = ("lit", lit_map[nxt])
+                _record_branch_atom(top, "literal", lit_map[nxt])
+                step = 2
+            elif nxt in "pPc":
+                atom = ("shorthand", nxt)
+                _record_branch_atom(top, "complex")
+                step = 2
+            else:
+                atom = ("lit", nxt)
+                _record_branch_atom(top, "literal", nxt)
+                step = 2
+            top["last_atom"] = atom
+            top["last_was_group"] = False
+            top["last_group_has_var"] = False
+            top["last_group_branches"] = None
+            top["last_q"] = False
+            i += step
+            continue
+
+        if ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n:
+                if pattern[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if pattern[j] == "]":
+                    break
+                j += 1
+            if j >= n:
+                return "字符类 [ 未闭合"
+            cls_body = pattern[i : j + 1]
+            _record_branch_atom(top, "complex")
+            top["last_atom"] = ("class", cls_body)
+            top["last_was_group"] = False
+            top["last_group_has_var"] = False
+            top["last_group_branches"] = None
+            top["last_q"] = False
+            i = j + 1
+            continue
+
+        if ch == "(":
+            if len(stack) >= MAX_REGEX_GROUP_NESTING:
+                return f"正则分组嵌套过深（最多 {MAX_REGEX_GROUP_NESTING} 层）"
+            _record_branch_atom(top, "complex")
+            stack.append(_new_frame())
+            if i + 1 < n and pattern[i + 1] == "?":
+                if pattern[i : i + 4] in ("(?<=", "(?<!"):
+                    i += 4
+                elif pattern[i : i + 3] in ("(?:", "(?=", "(?!"):
+                    i += 3
+                elif pattern[i : i + 3] == "(?P" and i + 3 < n and pattern[i + 3] == "<":
+                    gt = pattern.find(">", i + 4)
+                    i = (gt + 1) if gt != -1 else (i + 2)
+                elif pattern[i : i + 2] == "(?" and i + 2 < n and pattern[i + 2] == "<":
+                    gt = pattern.find(">", i + 3)
+                    i = (gt + 1) if gt != -1 else (i + 2)
+                else:
+                    i += 2
+            else:
+                i += 1
+            continue
+
+        if ch == ")":
+            if len(stack) <= 1:
+                return "存在未配对的右括号 )"
+            closed = stack.pop()
+            _finalize_branch(closed)
+            parent = stack[-1]
+            if closed["has_var_q"]:
+                parent["has_var_q"] = True
+            parent["last_atom"] = ("group", "()")
+            parent["last_was_group"] = True
+            parent["last_group_has_var"] = closed["has_var_q"]
+            parent["last_group_branches"] = closed["branches"]
+            parent["last_q"] = False
+            i += 1
+            continue
+
+        if ch == "|":
+            _finalize_branch(top)
+            i += 1
+            continue
+
+        q_info = _parse_regex_quantifier(pattern, i)
+        if q_info is not None:
+            quantifier_count += 1
+            if quantifier_count > MAX_REGEX_QUANTIFIER_REPEAT:
+                return f"正则量词数量过多（不超过 {MAX_REGEX_QUANTIFIER_REPEAT} 个）"
+            if q_info.get("max_rep", 0) > MAX_REGEX_QUANTIFIER_REPEAT:
+                return f"正则重复次数上限过大（单次不超过 {MAX_REGEX_QUANTIFIER_REPEAT}）"
+            if top["last_q"]:
+                return "暂不支持连续嵌套量词，避免正则回溯卡死"
+            if top["last_atom"] is None:
+                return "量词缺少前置匹配项"
+
+            if q_info["min_zero"] and top["branch_atoms"] == 1:
+                top["cur_kind"] = "complex"
+                top["cur_char"] = ""
+
+            if q_info["is_var"]:
+                top["has_var_q"] = True
+
+            if top["last_was_group"]:
+                if top["last_group_has_var"] and q_info["ge_2"]:
+                    return "暂不支持分组嵌套可变重复（如 (a+)+），避免指数级回溯"
+                branches = top["last_group_branches"] or []
+                if len(branches) >= 2 and (q_info["is_var"] or q_info["ge_10"]):
+                    seen_chars: set[str] = set()
+                    for b_kind, b_char in branches:
+                        if b_kind != "literal" or not b_char or b_char in seen_chars:
+                            return "暂不支持含可重叠分支重复的正则，避免回溯卡顿"
+                        seen_chars.add(b_char)
+
+            if q_info["unbounded"]:
+                cur_atom = top["last_atom"]
+                if _is_broad_atom(cur_atom) and top["prev_unbounded_atom"] == cur_atom:
+                    return "暂不支持相邻同类通配无限重复（如 .*.*），避免回溯卡顿"
+                top["prev_unbounded_atom"] = cur_atom
+            else:
+                top["prev_unbounded_atom"] = None
+
+            top["last_q"] = True
+            i = q_info["end"]
+            continue
+
+        # 其余普通原子或锚点
+        if ch == ".":
+            atom = ("dot", ".")
+            _record_branch_atom(top, "complex")
+        elif ch in "^$":
+            atom = ("anchor", ch)
+            _record_branch_atom(top, "complex")
+        else:
+            atom = ("lit", ch)
+            _record_branch_atom(top, "literal", ch)
+
+        if not top["last_q"]:
+            top["prev_unbounded_atom"] = None
+        else:
+            # 上一个原子已结算，但紧接着出现了非无界的新原子时，如果上一项本身也不是无界则已清零；
+            # 若上一项是无界的，在下一轮读它的相邻项时仍需保留直到遇到下一个原子结束。
+            pass
+
+        top["last_atom"] = atom
+        top["last_was_group"] = False
+        top["last_group_has_var"] = False
+        top["last_group_branches"] = None
+        top["last_q"] = False
+        i += 1
+
+    return None
+
+
 def compile_js_regex(pattern_str: str) -> tuple[Optional[re.Pattern], bool]:
     """把 JS 风格 `/pattern/flags` 或裸正则串编译为 Python 正则，返回 (pattern, is_global)。"""
     raw = str(pattern_str or "")
     if not raw or len(raw) > MAX_REGEX_PATTERN_CHARS:
         return None, False
-    is_global = True
+    pattern, flags_s, is_global = _split_js_regex(raw)
     flags = 0
-    pattern = raw
-    m = re.match(r"^/(.+)/([a-zA-Z]*)$", raw, re.S)
-    if m:
-        pattern = m.group(1)
-        flags_s = m.group(2)
-        is_global = "g" in flags_s
-        if "i" in flags_s:
-            flags |= re.IGNORECASE
-        if "m" in flags_s:
-            flags |= re.MULTILINE
-        if "s" in flags_s:
-            flags |= re.DOTALL
+    if "i" in flags_s:
+        flags |= re.IGNORECASE
+    if "m" in flags_s:
+        flags |= re.MULTILINE
+    if "s" in flags_s:
+        flags |= re.DOTALL
     try:
         return re.compile(pattern, flags), is_global
     except re.error:
@@ -905,6 +1206,9 @@ def normalize_regex_rule(raw: dict) -> tuple[Optional[dict], Optional[str]]:
     find_regex = str(raw.get("find_regex") if raw.get("find_regex") is not None else (raw.get("findRegex") or ""))
     if len(find_regex) > MAX_REGEX_PATTERN_CHARS or not find_regex.strip():
         return None, "正则表达式为空或过长"
+    unsafe_reason = check_regex_safety(find_regex)
+    if unsafe_reason:
+        return None, unsafe_reason
     compiled, _ = compile_js_regex(find_regex)
     if compiled is None:
         return None, "正则表达式语法无法在 Python 中解析"
@@ -960,7 +1264,10 @@ def parse_st_regex_rule(raw: dict, *, scope: str = "global", preset_id: str = ""
     return normalize_regex_rule(merged)
 
 
-_RE_CAP_GROUP = re.compile(r"\$\$|\$&|\$\x60|\$'|\$(\d{1,2})")
+_RE_CAP_GROUP = re.compile(
+    r"\{\{\s*(char|user|match)\s*\}\}|\$\$|\$&|\$\x60|\$'|\$(\d{1,2})",
+    re.I,
+)
 
 
 def _substitute_js_replacement(match: re.Match, template: str, trim_strings: list[str], char_name: str, user_name: str) -> str:
@@ -969,11 +1276,29 @@ def _substitute_js_replacement(match: re.Match, template: str, trim_strings: lis
         if t:
             matched_text = matched_text.replace(t, "")
 
-    out_tpl = template.replace("{{char}}", char_name or "角色").replace("{{user}}", user_name or "你")
-    out_tpl = out_tpl.replace("{{match}}", matched_text)
     full_str = match.string
+    total_groups = len(match.groups())
+    safe_char = char_name or "角色"
+    safe_user = user_name or "你"
+
+    def _trimmed_group(idx: int) -> str:
+        val = match.group(idx)
+        if val is None:
+            return ""
+        for t in trim_strings:
+            if t:
+                val = val.replace(t, "")
+        return val
 
     def _sub_token(tok: re.Match) -> str:
+        macro = tok.group(1)
+        if macro is not None:
+            key = macro.lower()
+            if key == "char":
+                return safe_char
+            if key == "user":
+                return safe_user
+            return matched_text
         s = tok.group(0)
         if s == "$$":
             return "$"
@@ -983,39 +1308,134 @@ def _substitute_js_replacement(match: re.Match, template: str, trim_strings: lis
             return full_str[:match.start()]
         if s == "$'":
             return full_str[match.end():]
-        idx = int(tok.group(1))
-        if idx == 0:
-            return matched_text
-        try:
-            val = match.group(idx)
-        except IndexError:
-            return ""
-        if val is None:
-            return ""
-        for t in trim_strings:
-            if t:
-                val = val.replace(t, "")
-        return val
+        digits = tok.group(2) or ""
+        if len(digits) == 2:
+            n2 = int(digits)
+            if 1 <= n2 <= total_groups:
+                return _trimmed_group(n2)
+            n1 = int(digits[0])
+            if 1 <= n1 <= total_groups:
+                return _trimmed_group(n1) + digits[1]
+            return "$" + digits
+        n1 = int(digits)
+        if 1 <= n1 <= total_groups:
+            return _trimmed_group(n1)
+        return "$" + digits
 
-    return _RE_CAP_GROUP.sub(_sub_token, out_tpl)
+    return _RE_CAP_GROUP.sub(_sub_token, template)
+
+
+def apply_single_regex_with_meta(
+    text: str,
+    rule: dict,
+    *,
+    char_name: str = "",
+    user_name: str = "",
+    time_budget_ms: float = MAX_REGEX_RULE_TIME_MS,
+    max_replacements: int = MAX_REGEX_REPLACEMENTS_PER_RULE,
+    max_output_chars: int = MAX_REGEX_OUTPUT_CHARS,
+) -> dict:
+    if not text:
+        return {"output": text, "matched": False, "skipped": False, "reason": "", "replacements": 0}
+    if len(text) > MAX_REGEX_TEXT_CHARS:
+        return {
+            "output": text,
+            "matched": False,
+            "skipped": True,
+            "reason": f"文本超过单条正则上限（{MAX_REGEX_TEXT_CHARS} 字），已跳过",
+            "replacements": 0,
+        }
+    pattern_str = str(rule.get("find_regex") or "")
+    unsafe_reason = check_regex_safety(pattern_str)
+    if unsafe_reason:
+        return {"output": text, "matched": False, "skipped": True, "reason": unsafe_reason, "replacements": 0}
+    compiled, is_global = compile_js_regex(pattern_str)
+    if compiled is None:
+        return {"output": text, "matched": False, "skipped": False, "reason": "", "replacements": 0}
+
+    template = str(rule.get("replace_string") or "")
+    trim_strings = list(rule.get("trim_strings") or [])
+    budget_sec = float(time_budget_ms) / 1000.0
+    deadline = time.perf_counter() + budget_sec
+    pos = 0
+    out_parts: list[str] = []
+    out_len = 0
+    replacements = 0
+    matched_any = False
+
+    def _skip(reason: str) -> dict:
+        return {
+            "output": text,
+            "matched": matched_any,
+            "skipped": True,
+            "reason": reason,
+            "replacements": replacements,
+        }
+
+    try:
+        while pos <= len(text):
+            if time.perf_counter() > deadline:
+                return _skip("单条正则执行超时，已自动跳过")
+            m = compiled.search(text, pos)
+            if time.perf_counter() > deadline:
+                return _skip("单条正则执行超时，已自动跳过")
+            if m is None:
+                break
+            matched_any = True
+            if replacements >= max_replacements:
+                return _skip(f"单条正则替换次数超过上限（{max_replacements} 次），已自动跳过")
+            if m.start() > pos:
+                gap = text[pos:m.start()]
+                out_len += len(gap)
+                if out_len > max_output_chars:
+                    return _skip(f"正则输出长度超过上限（{max_output_chars} 字），已自动跳过")
+                out_parts.append(gap)
+            rep = _substitute_js_replacement(m, template, trim_strings, char_name, user_name)
+            out_len += len(rep)
+            if out_len > max_output_chars:
+                return _skip(f"正则输出长度超过上限（{max_output_chars} 字），已自动跳过")
+            out_parts.append(rep)
+            replacements += 1
+            if not is_global:
+                pos = m.end()
+                break
+            if m.end() == m.start():
+                if m.end() >= len(text):
+                    pos = m.end()
+                    break
+                ch = text[m.end()]
+                out_len += 1
+                if out_len > max_output_chars:
+                    return _skip(f"正则输出长度超过上限（{max_output_chars} 字），已自动跳过")
+                out_parts.append(ch)
+                pos = m.end() + 1
+            else:
+                pos = m.end()
+        tail = text[pos:]
+        if tail:
+            out_len += len(tail)
+            if out_len > max_output_chars:
+                return _skip(f"正则输出长度超过上限（{max_output_chars} 字），已自动跳过")
+            out_parts.append(tail)
+    except Exception:
+        return {"output": text, "matched": False, "skipped": True, "reason": "正则执行异常，已自动跳过", "replacements": replacements}
+
+    return {
+        "output": "".join(out_parts),
+        "matched": matched_any,
+        "skipped": False,
+        "reason": "",
+        "replacements": replacements,
+    }
 
 
 def apply_single_regex(text: str, rule: dict, *, char_name: str = "", user_name: str = "") -> str:
-    if not text or len(text) > MAX_REGEX_TEXT_CHARS:
-        return text
-    compiled, is_global = compile_js_regex(rule.get("find_regex", ""))
-    if compiled is None:
-        return text
-    template = str(rule.get("replace_string") or "")
-    trim_strings = list(rule.get("trim_strings") or [])
-    try:
-        return compiled.sub(
-            lambda m: _substitute_js_replacement(m, template, trim_strings, char_name, user_name),
-            text,
-            count=0 if is_global else 1,
-        )
-    except Exception:
-        return text
+    return apply_single_regex_with_meta(
+        text,
+        rule,
+        char_name=char_name,
+        user_name=user_name,
+    )["output"]
 
 
 def apply_prompt_regex(
@@ -1024,6 +1444,7 @@ def apply_prompt_regex(
     *,
     char_name: str = "",
     user_name: str = "",
+    round_budget_ms: float = MAX_REGEX_ROUND_TIME_MS,
 ) -> list[dict]:
     """对发往模型的历史消息副本应用出站侧（prompt_only 或双侧）纯文本正则。"""
     active = [
@@ -1034,8 +1455,11 @@ def apply_prompt_regex(
     if not active or not copied:
         return copied
 
+    round_deadline = time.perf_counter() + (float(round_budget_ms) / 1000.0)
     total = len(copied)
     for idx, msg in enumerate(copied):
+        if time.perf_counter() >= round_deadline:
+            break
         role = msg.get("role")
         if role == "user":
             place = 1
@@ -1046,6 +1470,9 @@ def apply_prompt_regex(
         depth = total - 1 - idx
         content = str(msg.get("content") or "")
         for rule in active:
+            remaining_ms = (round_deadline - time.perf_counter()) * 1000.0
+            if remaining_ms <= 0:
+                break
             if place not in (rule.get("placement") or [2]):
                 continue
             min_d = rule.get("min_depth")
@@ -1054,6 +1481,13 @@ def apply_prompt_regex(
                 continue
             if max_d is not None and depth > max_d:
                 continue
-            content = apply_single_regex(content, rule, char_name=char_name, user_name=user_name)
+            res = apply_single_regex_with_meta(
+                content,
+                rule,
+                char_name=char_name,
+                user_name=user_name,
+                time_budget_ms=min(MAX_REGEX_RULE_TIME_MS, remaining_ms),
+            )
+            content = res["output"]
         msg["content"] = content
     return copied

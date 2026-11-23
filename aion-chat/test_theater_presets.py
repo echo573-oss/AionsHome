@@ -459,15 +459,114 @@ class PresetRouteAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("另一套文风", all_text)
 
     async def test_legacy_schema_without_preset_id_column(self):
+        from fastapi import HTTPException
+        import database
+
         conn = sqlite3.connect(self.root / "chat.db")
         conn.executescript("DROP TABLE theater_messages; DROP TABLE theater_conversations;\n" + LEGACY_SCHEMA_NO_PRESET)
         conn.commit()
         conn.close()
 
         conv = await self.route.create_conversation(self.route.ConvCreate(title="legacy", persona_id="", model="m1"))
-        await self.route.update_conversation(conv["id"], self.route.ConvUpdate(preset_id="pr_any"))
+        self.assertEqual(conv["preset_id"], "")
+        listed = await self.route.list_conversations()
+        self.assertEqual(listed[0]["preset_id"], "")
+
+        # 非预设字段更新与发送消息照常可用
+        await self.route.update_conversation(conv["id"], self.route.ConvUpdate(title="legacy-renamed"))
+        listed = await self.route.list_conversations()
+        self.assertEqual(listed[0]["title"], "legacy-renamed")
         events = await self._drain(await self.route.send_message(conv["id"], self.route.MsgCreate(content="hi")))
         self.assertTrue(any(e.get("type") == "start" for e in events))
+
+        # 显式传入 preset_id（包括停用哨兵）在缺列老库上必须明确报错 503，绝不静默丢弃或谎报已保存
+        for bad_preset in ("pr_any", tp.PRESET_DISABLED_SENTINEL):
+            with self.assertRaises(HTTPException) as ctx_create:
+                await self.route.create_conversation(
+                    self.route.ConvCreate(title="bad", persona_id="", model="m1", preset_id=bad_preset)
+                )
+            self.assertEqual(ctx_create.exception.status_code, 503)
+
+            with self.assertRaises(HTTPException) as ctx_update:
+                await self.route.update_conversation(
+                    conv["id"], self.route.ConvUpdate(title="should-not-save", preset_id=bad_preset)
+                )
+            self.assertEqual(ctx_update.exception.status_code, 503)
+
+        listed_after_fail = await self.route.list_conversations()
+        self.assertEqual(len(listed_after_fail), 1)
+        self.assertEqual(listed_after_fail[0]["title"], "legacy-renamed")
+        self.assertEqual(listed_after_fail[0]["preset_id"], "")
+
+        # 执行 init_db() 真实补齐 preset_id 列后，显式预设保存与重读恢复正常
+        await database.init_db()
+        await self.route.update_conversation(conv["id"], self.route.ConvUpdate(preset_id="pr_any"))
+        listed_migrated = await self.route.list_conversations()
+        self.assertEqual(listed_migrated[0]["preset_id"], "pr_any")
+
+    async def test_ecma262_replacement_semantics_and_regex_safety_budgets(self):
+        # 1. ECMA-262 捕获组替换语义矩阵（与前端 JS 原生 String.replace 对齐）
+        cases = [
+            ("12", {"find_regex": "/(12)/g", "replace_string": "$10"}, "120"),
+            ("12", {"find_regex": "/(12)/g", "replace_string": "$01"}, "12"),
+            ("12", {"find_regex": "/(12)/g", "replace_string": "$0"}, "$0"),
+            ("12", {"find_regex": "/(12)/g", "replace_string": "$00"}, "$00"),
+            ("12", {"find_regex": "/(12)/g", "replace_string": "$2"}, "$2"),
+            ("12", {"find_regex": "/(12)/g", "replace_string": "$20"}, "$20"),
+            ("12", {"find_regex": "/(12)(x)?/g", "replace_string": "[$2|$20]"}, "[|0]"),
+            (
+                "abcdefghij",
+                {"find_regex": "/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/g", "replace_string": "$10-$01"},
+                "j-a",
+            ),
+            ("12", {"find_regex": "/(12)/g", "replace_string": "$$10"}, "$10"),
+            ("价格$1", {"find_regex": "/价格(\\$1)/g", "replace_string": "【{{match}}|$1】"}, "【价格$1|$1】"),
+            ("ab", {"find_regex": "/b*/g", "replace_string": "X"}, "XaXX"),
+        ]
+        for text, rule, expected in cases:
+            with self.subTest(text=text, rule=rule):
+                self.assertEqual(tp.apply_single_regex(text, rule), expected)
+
+        # 2. 高风险回溯与不支持语法拦截，正常清洗正则放行
+        for bad_pat in ("/(a+)+/", "/(a|aa)+/", "/([a-z]+)*$/", r"/(a)\1/", "/a{5000}/", "/.*.*/"):
+            self.assertIsNotNone(tp.check_regex_safety(bad_pat), msg=bad_pat)
+            rule, reason = tp.normalize_regex_rule({"name": "bad", "find_regex": bad_pat, "replace_string": "x"})
+            self.assertIsNone(rule)
+            self.assertTrue(reason)
+
+        for good_pat in (r"/<thinking>[\s\S]*?<\/thinking>/gi", "/(foo|bar)+/g", '/“([^”]+)”/g'):
+            self.assertIsNone(tp.check_regex_safety(good_pat), msg=good_pat)
+
+        # 3. 执行预算：替换次数上限、输出长度上限与整轮时间预算超限安全跳过并回退原文
+        many_text = "a" * 600
+        res_rep = tp.apply_single_regex_with_meta(
+            many_text,
+            {"find_regex": "/a/g", "replace_string": "b"},
+            max_replacements=100,
+        )
+        self.assertTrue(res_rep["skipped"])
+        self.assertEqual(res_rep["output"], many_text)
+
+        res_out = tp.apply_single_regex_with_meta(
+            "aaaa",
+            {"find_regex": "/a/g", "replace_string": "X" * 50},
+            max_output_chars=120,
+        )
+        self.assertTrue(res_out["skipped"])
+        self.assertEqual(res_out["output"], "aaaa")
+
+        res_time = tp.apply_single_regex_with_meta(
+            "a" * 50,
+            {"find_regex": "/a/g", "replace_string": "b"},
+            time_budget_ms=-1.0,
+        )
+        self.assertTrue(res_time["skipped"])
+        self.assertEqual(res_time["output"], "a" * 50)
+
+        msgs = [{"role": "user", "content": "你好"}]
+        rules = [{"id": "r_ round", "find_regex": "/你好/g", "replace_string": "嗨", "placement": [1], "prompt_only": True}]
+        out_msgs = tp.apply_prompt_regex(msgs, rules, round_budget_ms=-1.0)
+        self.assertEqual(out_msgs[0]["content"], "你好")
 
     async def test_novel_prose_uses_preset_while_auxiliary_calls_do_not(self):
         import theater_studio as studio

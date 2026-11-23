@@ -550,16 +550,13 @@ async def init_db():
             )
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_theater_conv_updated ON theater_conversations(updated_at DESC)")
-        # 迁移：小剧场挂载的关键词世界书（JSON 数组）
-        try:
+        # 迁移：小剧场挂载的关键词世界书（JSON 数组）及文风预设（'' = 跟随默认，'__none__' = 停用，或 preset_id）
+        cur_tc = await db.execute("PRAGMA table_info(theater_conversations)")
+        tc_cols = {row[1] for row in await cur_tc.fetchall()}
+        if "lorebook_ids" not in tc_cols:
             await db.execute("ALTER TABLE theater_conversations ADD COLUMN lorebook_ids TEXT DEFAULT '[]'")
-        except:
-            pass
-        # 迁移：小剧场选用的文风预设（'' = 跟随模型默认，'__none__' = 明确不使用，或具体 preset_id）
-        try:
+        if "preset_id" not in tc_cols:
             await db.execute("ALTER TABLE theater_conversations ADD COLUMN preset_id TEXT DEFAULT ''")
-        except:
-            pass
         # ── 小剧场消息表 ──
         await db.execute("""
             CREATE TABLE IF NOT EXISTS theater_messages (

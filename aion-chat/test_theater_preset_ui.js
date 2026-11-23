@@ -92,3 +92,79 @@ test('esc helper escapes HTML special characters in preset and rule labels', () 
   assert.doesNotMatch(out, /<script>/);
   assert.equal(out, '&lt;script&gt;alert(&quot;1&quot;)&lt;/script&gt;&amp;&#39;');
 });
+
+test('ECMA-262 capture group replacement matches native JS String.prototype.replace', () => {
+  const { preset } = loadPreset();
+  const nativeCases = [
+    ['12', '/(12)/g', /(12)/g, '$10', '120'],
+    ['12', '/(12)/g', /(12)/g, '$01', '12'],
+    ['12', '/(12)/g', /(12)/g, '$0', '$0'],
+    ['12', '/(12)/g', /(12)/g, '$00', '$00'],
+    ['12', '/(12)/g', /(12)/g, '$2', '$2'],
+    ['12', '/(12)/g', /(12)/g, '$20', '$20'],
+    ['12', '/(12)(x)?/g', /(12)(x)?/g, '[$2|$20]', '[|0]'],
+    ['abcdefghij', '/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/g', /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/g, '$10-$01', 'j-a'],
+    ['12', '/(12)/g', /(12)/g, '$$10', '$10'],
+    ['ab', '/b*/g', /b*/g, 'X', 'XaXX'],
+  ];
+
+  for (const [input, findRegex, nativeRe, replaceStr, expected] of nativeCases) {
+    assert.equal(input.replace(nativeRe, replaceStr), expected);
+    const out = preset.applyRegexRule(input, { find_regex: findRegex, replace_string: replaceStr });
+    assert.equal(out, expected);
+  }
+
+  // {{match}} containing $1 must not be re-interpreted as capture group 1
+  const macroOut = preset.applyRegexRule('价格$1', {
+    find_regex: '/价格(\\$1)/g',
+    replace_string: '【{{match}}|$1】',
+  });
+  assert.equal(macroOut, '【价格$1|$1】');
+});
+
+test('checkRegexSafety and applyRegexRuleWithMeta enforce safety boundaries and execution budgets', () => {
+  const { preset, context } = loadPreset();
+
+  for (const bad of ['/(a+)+/', '/(a|aa)+/', '/([a-z]+)*$/', '/(a)\\1/', '/a{5000}/', '/.*.*/']) {
+    assert.ok(preset.checkRegexSafety(bad), `expected unsafe: ${bad}`);
+  }
+  for (const good of ['/<thinking>[\\s\\S]*?<\\/thinking>/gi', '/(foo|bar)+/g', '/“([^”]+)”/g']) {
+    assert.equal(preset.checkRegexSafety(good), null, `expected safe: ${good}`);
+  }
+
+  const many = 'a'.repeat(600);
+  const repRes = preset.applyRegexRuleWithMeta(
+    many,
+    { find_regex: '/a/g', replace_string: 'b' },
+    {},
+    { maxReplacements: 100 },
+  );
+  assert.equal(repRes.skipped, true);
+  assert.equal(repRes.output, many);
+
+  const outRes = preset.applyRegexRuleWithMeta(
+    'aaaa',
+    { find_regex: '/a/g', replace_string: 'X'.repeat(50) },
+    {},
+    { maxOutputChars: 120 },
+  );
+  assert.equal(outRes.skipped, true);
+  assert.equal(outRes.output, 'aaaa');
+
+  const msg = { id: 'm_skip', role: 'assistant', content: 'a'.repeat(550) };
+  context.currentMessages = [msg];
+  const displayOut = preset.formatDisplay(msg.content, msg, 0, [
+    {
+      id: 'rx_over_budget',
+      name: '超限规则',
+      find_regex: '/a/g',
+      replace_string: 'b',
+      placement: [2],
+      markdown_only: true,
+      prompt_only: false,
+    },
+  ]);
+  assert.equal(displayOut, msg.content);
+  assert.equal(preset._state.lastRegexSkipNotices.length, 1);
+  assert.match(preset._state.lastRegexSkipNotices[0].reason, /上限/);
+});

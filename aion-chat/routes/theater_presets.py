@@ -1,5 +1,6 @@
 """小剧场 · SillyTavern 对话预设管理、中文体检、宏预览与纯文本正则路由（挂在 /api/theater 下）。"""
 
+import asyncio
 import json
 import random
 import time
@@ -339,9 +340,12 @@ async def import_regex_rules(file: UploadFile = File(...)):
 
 @router.post("/regex-rules/test")
 async def test_regex_rule(body: RegexTestRequest):
+    unsafe_reason = tp.check_regex_safety(body.find_regex)
+    if unsafe_reason:
+        return {"output": body.text, "matched": False, "error": unsafe_reason, "skipped": True}
     compiled, _ = tp.compile_js_regex(body.find_regex)
     if compiled is None:
-        return {"output": body.text, "matched": False, "error": "正则表达式格式有误"}
+        return {"output": body.text, "matched": False, "error": "正则表达式格式有误", "skipped": False}
     if tp.is_unsafe_html_replacement(
         body.replace_string,
         markdown_only=body.markdown_only,
@@ -351,20 +355,26 @@ async def test_regex_rule(body: RegexTestRequest):
             "output": body.text,
             "matched": False,
             "error": "替换内容包含 HTML / 样式 / 脚本美化片段（仅支持纯文本与 Markdown 清洗）",
+            "skipped": True,
         }
     rule = {
         "find_regex": body.find_regex,
         "replace_string": body.replace_string,
         "trim_strings": body.trim_strings,
     }
-    matched = bool(compiled.search(body.text[:tp.MAX_REGEX_TEXT_CHARS]))
-    out = tp.apply_single_regex(
+    res = await asyncio.to_thread(
+        tp.apply_single_regex_with_meta,
         body.text,
         rule,
         char_name=body.char_name or "角色",
         user_name=body.user_name or "你",
     )
-    return {"output": out, "matched": matched, "error": ""}
+    return {
+        "output": res["output"],
+        "matched": res["matched"],
+        "error": res["reason"] if res["skipped"] else "",
+        "skipped": res["skipped"],
+    }
 
 
 @router.post("/regex-rules")

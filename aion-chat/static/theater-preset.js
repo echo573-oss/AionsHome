@@ -29,7 +29,23 @@ window.TheaterPreset = (function () {
     search: '',
     regexFilter: 'all',
     regexTestOut: {},
+    lastRegexSkipNotices: [],
   };
+
+  const MAX_REGEX_PATTERN_CHARS = 4096;
+  const MAX_REGEX_TEXT_CHARS = 100000;
+  const MAX_REGEX_REPLACEMENTS_PER_RULE = 500;
+  const MAX_REGEX_OUTPUT_CHARS = 120000;
+  const MAX_REGEX_RULE_TIME_MS = 50;
+  const MAX_REGEX_ROUND_TIME_MS = 200;
+  const MAX_REGEX_QUANTIFIER_REPEAT = 1000;
+  const MAX_REGEX_GROUP_NESTING = 16;
+
+  function nowMs() {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? performance.now()
+      : Date.now();
+  }
 
   let previewTimer = null;
   let previewSeq = 0;
@@ -70,9 +86,306 @@ window.TheaterPreset = (function () {
   /* ══════════════════════════════════════════════════
      展示侧纯文本正则（严格只改页面展示，不碰消息原文）
      ══════════════════════════════════════════════════ */
+  function splitJsRegex(patternStr) {
+    const raw = String(patternStr || '');
+    const m = raw.match(/^\/([\s\S]+)\/([a-zA-Z]*)$/);
+    if (m) return { pattern: m[1], flagsRaw: m[2] };
+    return { pattern: raw, flagsRaw: 'g' };
+  }
+
+  function parseRegexQuantifier(pattern, pos) {
+    if (pos >= pattern.length) return null;
+    const ch = pattern[pos];
+    let info = null;
+    if (ch === '+') {
+      info = { end: pos + 1, isVar: true, unbounded: true, ge2: true, ge10: true, minZero: false, maxRep: 0 };
+    } else if (ch === '*') {
+      info = { end: pos + 1, isVar: true, unbounded: true, ge2: true, ge10: true, minZero: true, maxRep: 0 };
+    } else if (ch === '?') {
+      info = { end: pos + 1, isVar: false, unbounded: false, ge2: false, ge10: false, minZero: true, maxRep: 0 };
+    } else if (ch === '{') {
+      const m = pattern.slice(pos).match(/^\{\s*(\d+)\s*(?:,\s*(\d*)\s*)?\}/);
+      if (!m) return null;
+      const low = Number(m[1]);
+      const highRaw = m[2];
+      const end = pos + m[0].length;
+      if (highRaw === undefined) {
+        info = { end, isVar: false, unbounded: false, ge2: low >= 2, ge10: low >= 10, minZero: low === 0, maxRep: low };
+      } else if (highRaw === '') {
+        info = { end, isVar: true, unbounded: true, ge2: true, ge10: true, minZero: low === 0, maxRep: low };
+      } else {
+        const high = Number(highRaw);
+        info = {
+          end,
+          isVar: high > low,
+          unbounded: high > low && high >= 100,
+          ge2: high >= 2,
+          ge10: high >= 10,
+          minZero: low === 0,
+          maxRep: Math.max(low, high),
+        };
+      }
+    } else {
+      return null;
+    }
+    if (info.end < pattern.length && pattern[info.end] === '?') {
+      info.end += 1;
+    }
+    return info;
+  }
+
+  function checkRegexSafety(patternStr) {
+    const raw = String(patternStr || '');
+    if (!raw.trim() || raw.length > MAX_REGEX_PATTERN_CHARS) {
+      return '正则表达式为空或过长';
+    }
+    const { pattern, flagsRaw } = splitJsRegex(raw);
+    if (!pattern) return '正则表达式不能为空';
+    const ignoreCase = flagsRaw.includes('i');
+
+    const newFrame = () => ({
+      hasVarQ: false,
+      branches: [],
+      curKind: null,
+      curChar: '',
+      branchAtoms: 0,
+      lastAtom: null,
+      lastWasGroup: false,
+      lastGroupHasVar: false,
+      lastGroupBranches: null,
+      lastQ: false,
+      prevUnboundedAtom: null,
+    });
+
+    const recordBranchAtom = (frame, kind, ch = '') => {
+      frame.branchAtoms += 1;
+      if (frame.curKind === null) {
+        frame.curKind = kind;
+        frame.curChar = (ignoreCase && kind === 'literal') ? ch.toLowerCase() : ch;
+      }
+    };
+
+    const finalizeBranch = frame => {
+      frame.branches.push([frame.curKind, frame.curChar]);
+      frame.curKind = null;
+      frame.curChar = '';
+      frame.branchAtoms = 0;
+      frame.lastAtom = null;
+      frame.lastWasGroup = false;
+      frame.lastGroupHasVar = false;
+      frame.lastGroupBranches = null;
+      frame.lastQ = false;
+      frame.prevUnboundedAtom = null;
+    };
+
+    const isBroadAtom = atom => Boolean(atom && (atom[0] === 'dot' || atom[0] === 'shorthand' || atom[0] === 'class'));
+
+    const stack = [newFrame()];
+    let quantifierCount = 0;
+    let i = 0;
+    const n = pattern.length;
+
+    while (i < n) {
+      const top = stack[stack.length - 1];
+      const ch = pattern[i];
+
+      if (ch === '\\') {
+        if (i + 1 >= n) break;
+        const nxt = pattern[i + 1];
+        if ('123456789'.includes(nxt) || nxt === 'k') {
+          return '暂不支持含反向引用的正则，避免指数级回溯';
+        }
+        let atom;
+        let step = 2;
+        if ('dDsSwW'.includes(nxt)) {
+          atom = ['shorthand', nxt];
+          recordBranchAtom(top, 'complex');
+        } else if ('bBAZzG'.includes(nxt)) {
+          atom = ['anchor', nxt];
+          recordBranchAtom(top, 'complex');
+        } else if (nxt === 'x' && i + 3 < n && /^[0-9a-fA-F]{2}$/.test(pattern.slice(i + 2, i + 4))) {
+          const lit = String.fromCharCode(parseInt(pattern.slice(i + 2, i + 4), 16));
+          atom = ['lit', lit];
+          recordBranchAtom(top, 'literal', lit);
+          step = 4;
+        } else if ('nrtfv'.includes(nxt)) {
+          const litMap = { n: '\n', r: '\r', t: '\t', f: '\f', v: '\v' };
+          atom = ['lit', litMap[nxt]];
+          recordBranchAtom(top, 'literal', litMap[nxt]);
+        } else if ('pPc'.includes(nxt)) {
+          atom = ['shorthand', nxt];
+          recordBranchAtom(top, 'complex');
+        } else {
+          atom = ['lit', nxt];
+          recordBranchAtom(top, 'literal', nxt);
+        }
+        top.lastAtom = atom;
+        top.lastWasGroup = false;
+        top.lastGroupHasVar = false;
+        top.lastGroupBranches = null;
+        top.lastQ = false;
+        i += step;
+        continue;
+      }
+
+      if (ch === '[') {
+        let j = i + 1;
+        if (j < n && pattern[j] === '^') j += 1;
+        if (j < n && pattern[j] === ']') j += 1;
+        while (j < n) {
+          if (pattern[j] === '\\' && j + 1 < n) {
+            j += 2;
+            continue;
+          }
+          if (pattern[j] === ']') break;
+          j += 1;
+        }
+        if (j >= n) return '字符类 [ 未闭合';
+        const clsBody = pattern.slice(i, j + 1);
+        recordBranchAtom(top, 'complex');
+        top.lastAtom = ['class', clsBody];
+        top.lastWasGroup = false;
+        top.lastGroupHasVar = false;
+        top.lastGroupBranches = null;
+        top.lastQ = false;
+        i = j + 1;
+        continue;
+      }
+
+      if (ch === '(') {
+        if (stack.length >= MAX_REGEX_GROUP_NESTING) {
+          return `正则分组嵌套过深（最多 ${MAX_REGEX_GROUP_NESTING} 层）`;
+        }
+        recordBranchAtom(top, 'complex');
+        stack.push(newFrame());
+        if (i + 1 < n && pattern[i + 1] === '?') {
+          const p4 = pattern.slice(i, i + 4);
+          const p3 = pattern.slice(i, i + 3);
+          if (p4 === '(?<=' || p4 === '(?<!') {
+            i += 4;
+          } else if (p3 === '(?:' || p3 === '(?=' || p3 === '(?!') {
+            i += 3;
+          } else if (p3 === '(?P' && pattern[i + 3] === '<') {
+            const gt = pattern.indexOf('>', i + 4);
+            i = gt !== -1 ? gt + 1 : i + 2;
+          } else if (pattern[i + 2] === '<') {
+            const gt = pattern.indexOf('>', i + 3);
+            i = gt !== -1 ? gt + 1 : i + 2;
+          } else {
+            i += 2;
+          }
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+
+      if (ch === ')') {
+        if (stack.length <= 1) return '存在未配对的右括号 )';
+        const closed = stack.pop();
+        finalizeBranch(closed);
+        const parent = stack[stack.length - 1];
+        if (closed.hasVarQ) parent.hasVarQ = true;
+        parent.lastAtom = ['group', '()'];
+        parent.lastWasGroup = true;
+        parent.lastGroupHasVar = closed.hasVarQ;
+        parent.lastGroupBranches = closed.branches;
+        parent.lastQ = false;
+        i += 1;
+        continue;
+      }
+
+      if (ch === '|') {
+        finalizeBranch(top);
+        i += 1;
+        continue;
+      }
+
+      const qInfo = parseRegexQuantifier(pattern, i);
+      if (qInfo) {
+        quantifierCount += 1;
+        if (quantifierCount > MAX_REGEX_QUANTIFIER_REPEAT) {
+          return `正则量词数量过多（不超过 ${MAX_REGEX_QUANTIFIER_REPEAT} 个）`;
+        }
+        if (qInfo.maxRep > MAX_REGEX_QUANTIFIER_REPEAT) {
+          return `正则重复次数上限过大（单次不超过 ${MAX_REGEX_QUANTIFIER_REPEAT}）`;
+        }
+        if (top.lastQ) {
+          return '暂不支持连续嵌套量词，避免正则回溯卡死';
+        }
+        if (!top.lastAtom) {
+          return '量词缺少前置匹配项';
+        }
+        if (qInfo.minZero && top.branchAtoms === 1) {
+          top.curKind = 'complex';
+          top.curChar = '';
+        }
+        if (qInfo.isVar) top.hasVarQ = true;
+
+        if (top.lastWasGroup) {
+          if (top.lastGroupHasVar && qInfo.ge2) {
+            return '暂不支持分组嵌套可变重复（如 (a+)+），避免指数级回溯';
+          }
+          const branches = top.lastGroupBranches || [];
+          if (branches.length >= 2 && (qInfo.isVar || qInfo.ge10)) {
+            const seen = new Set();
+            for (const [bKind, bChar] of branches) {
+              if (bKind !== 'literal' || !bChar || seen.has(bChar)) {
+                return '暂不支持含可重叠分支重复的正则，避免回溯卡顿';
+              }
+              seen.add(bChar);
+            }
+          }
+        }
+
+        if (qInfo.unbounded) {
+          const curAtom = top.lastAtom;
+          if (
+            isBroadAtom(curAtom) &&
+            top.prevUnboundedAtom &&
+            top.prevUnboundedAtom[0] === curAtom[0] &&
+            top.prevUnboundedAtom[1] === curAtom[1]
+          ) {
+            return '暂不支持相邻同类通配无限重复（如 .*.*），避免回溯卡顿';
+          }
+          top.prevUnboundedAtom = curAtom;
+        } else {
+          top.prevUnboundedAtom = null;
+        }
+
+        top.lastQ = true;
+        i = qInfo.end;
+        continue;
+      }
+
+      let atom;
+      if (ch === '.') {
+        atom = ['dot', '.'];
+        recordBranchAtom(top, 'complex');
+      } else if (ch === '^' || ch === '$') {
+        atom = ['anchor', ch];
+        recordBranchAtom(top, 'complex');
+      } else {
+        atom = ['lit', ch];
+        recordBranchAtom(top, 'literal', ch);
+      }
+      if (!top.lastQ) {
+        top.prevUnboundedAtom = null;
+      }
+      top.lastAtom = atom;
+      top.lastWasGroup = false;
+      top.lastGroupHasVar = false;
+      top.lastGroupBranches = null;
+      top.lastQ = false;
+      i += 1;
+    }
+
+    return null;
+  }
+
   function compileRegex(patternStr) {
     const raw = String(patternStr || '');
-    if (!raw || raw.length > 4096) return null;
+    if (!raw || raw.length > MAX_REGEX_PATTERN_CHARS) return null;
     try {
       const m = raw.match(/^\/([\s\S]+)\/([a-zA-Z]*)$/);
       if (m) {
@@ -85,40 +398,163 @@ window.TheaterPreset = (function () {
     }
   }
 
-  function applyRegexRule(text, rule, names = {}) {
-    if (!text || text.length > 100000) return text;
-    const re = compileRegex(rule?.find_regex);
-    if (!re) return text;
+  function substituteJsReplacement(matchArr, template, trims, charName, userName) {
+    let matched = matchArr[0] || '';
+    for (const t of trims) matched = matched.split(t).join('');
+    const fullStr = matchArr.input ?? '';
+    const offset = matchArr.index ?? 0;
+    const totalGroups = matchArr.length - 1;
+
+    const trimmedGroup = idx => {
+      let val = matchArr[idx];
+      if (val === undefined || val === null) return '';
+      for (const t of trims) val = val.split(t).join('');
+      return val;
+    };
+
+    return template.replace(/\{\{\s*(char|user|match)\s*\}\}|\$\$|\$&|\$`|\$'|\$(\d{1,2})/gi, (tok, macro, digits) => {
+      if (macro) {
+        const key = macro.toLowerCase();
+        if (key === 'char') return charName;
+        if (key === 'user') return userName;
+        return matched;
+      }
+      if (tok === '$$') return '$';
+      if (tok === '$&') return matched;
+      if (tok === '$`') return typeof fullStr === 'string' ? fullStr.slice(0, offset) : '';
+      if (tok === "$'") return typeof fullStr === 'string' ? fullStr.slice(offset + (matchArr[0] || '').length) : '';
+      if (digits.length === 2) {
+        const n2 = Number(digits);
+        if (n2 >= 1 && n2 <= totalGroups) return trimmedGroup(n2);
+        const n1 = Number(digits[0]);
+        if (n1 >= 1 && n1 <= totalGroups) return trimmedGroup(n1) + digits[1];
+        return '$' + digits;
+      }
+      const n1 = Number(digits);
+      if (n1 >= 1 && n1 <= totalGroups) return trimmedGroup(n1);
+      return '$' + digits;
+    });
+  }
+
+  function applyRegexRuleWithMeta(text, rule, names = {}, limits = {}) {
+    const rawText = String(text ?? '');
+    if (!rawText) {
+      return { output: rawText, matched: false, skipped: false, reason: '', replacements: 0 };
+    }
+    if (rawText.length > MAX_REGEX_TEXT_CHARS) {
+      return {
+        output: rawText,
+        matched: false,
+        skipped: true,
+        reason: `文本超过单条正则上限（${MAX_REGEX_TEXT_CHARS} 字），已跳过`,
+        replacements: 0,
+      };
+    }
+    const patternStr = String(rule?.find_regex || '');
+    const unsafeReason = checkRegexSafety(patternStr);
+    if (unsafeReason) {
+      return { output: rawText, matched: false, skipped: true, reason: unsafeReason, replacements: 0 };
+    }
+    const re = compileRegex(patternStr);
+    if (!re) {
+      return { output: rawText, matched: false, skipped: false, reason: '', replacements: 0 };
+    }
     const trims = Array.isArray(rule.trim_strings) ? rule.trim_strings.filter(Boolean) : [];
     const template = String(rule.replace_string || '');
     const charName = names.charName || '角色';
     const userName = names.userName || '你';
+    const maxReplacements = Number.isFinite(limits.maxReplacements) ? limits.maxReplacements : MAX_REGEX_REPLACEMENTS_PER_RULE;
+    const maxOutputChars = Number.isFinite(limits.maxOutputChars) ? limits.maxOutputChars : MAX_REGEX_OUTPUT_CHARS;
+    const timeBudgetMs = Number.isFinite(limits.timeBudgetMs) ? Math.max(0.5, limits.timeBudgetMs) : MAX_REGEX_RULE_TIME_MS;
+    const deadline = nowMs() + timeBudgetMs;
+
+    let matchedAny = false;
+    let replacements = 0;
+    let pos = 0;
+    let outLen = 0;
+    const outParts = [];
+
+    const skip = reason => ({
+      output: rawText,
+      matched: matchedAny,
+      skipped: true,
+      reason,
+      replacements,
+    });
+
     try {
-      return text.replace(re, (...args) => {
-        let matched = args[0] || '';
-        for (const t of trims) matched = matched.split(t).join('');
-        const fullStr = args[args.length - 1];
-        const offset = args[args.length - 2];
-        const groups = args.slice(1, args.length - 2);
-        let tpl = template
-          .replace(/\{\{\s*char\s*\}\}/gi, charName)
-          .replace(/\{\{\s*user\s*\}\}/gi, userName)
-          .replace(/\{\{\s*match\s*\}\}/gi, matched);
-        return tpl.replace(/\$\$|\$&|\$`|\$'|\$(\d{1,2})/g, tok => {
-          if (tok === '$$') return '$';
-          if (tok === '$&') return matched;
-          if (tok === '$`') return typeof fullStr === 'string' ? fullStr.slice(0, offset) : '';
-          if (tok === "$'") return typeof fullStr === 'string' ? fullStr.slice(offset + (args[0] || '').length) : '';
-          const idx = Number(tok.slice(1));
-          if (idx === 0) return matched;
-          let g = groups[idx - 1] ?? '';
-          for (const t of trims) g = g.split(t).join('');
-          return g;
-        });
-      });
+      re.lastIndex = 0;
+      const isGlobal = Boolean(re.global);
+      const isUnicode = Boolean(re.unicode);
+      while (pos <= rawText.length) {
+        if (nowMs() > deadline) return skip('单条正则执行超时，已自动跳过');
+        const m = re.exec(rawText);
+        if (nowMs() > deadline) return skip('单条正则执行超时，已自动跳过');
+        if (!m) break;
+        matchedAny = true;
+        if (replacements >= maxReplacements) {
+          return skip(`单条正则替换次数超过上限（${maxReplacements} 次），已自动跳过`);
+        }
+        if (m.index > pos) {
+          const gap = rawText.slice(pos, m.index);
+          outLen += gap.length;
+          if (outLen > maxOutputChars) {
+            return skip(`正则输出长度超过上限（${maxOutputChars} 字），已自动跳过`);
+          }
+          outParts.push(gap);
+        }
+        const rep = substituteJsReplacement(m, template, trims, charName, userName);
+        outLen += rep.length;
+        if (outLen > maxOutputChars) {
+          return skip(`正则输出长度超过上限（${maxOutputChars} 字），已自动跳过`);
+        }
+        outParts.push(rep);
+        replacements += 1;
+
+        if (!isGlobal) {
+          pos = m.index + m[0].length;
+          break;
+        }
+        if (m[0].length === 0) {
+          if (m.index >= rawText.length) {
+            pos = m.index;
+            break;
+          }
+          const step = isUnicode && (rawText.codePointAt(m.index) || 0) > 0xffff ? 2 : 1;
+          const ch = rawText.slice(m.index, m.index + step);
+          outLen += ch.length;
+          if (outLen > maxOutputChars) {
+            return skip(`正则输出长度超过上限（${maxOutputChars} 字），已自动跳过`);
+          }
+          outParts.push(ch);
+          pos = m.index + step;
+          re.lastIndex = pos;
+        } else {
+          pos = m.index + m[0].length;
+        }
+      }
+      const tail = rawText.slice(pos);
+      if (tail) {
+        outLen += tail.length;
+        if (outLen > maxOutputChars) {
+          return skip(`正则输出长度超过上限（${maxOutputChars} 字），已自动跳过`);
+        }
+        outParts.push(tail);
+      }
+      return {
+        output: outParts.join(''),
+        matched: matchedAny,
+        skipped: false,
+        reason: '',
+        replacements,
+      };
     } catch (_) {
-      return text;
+      return { output: rawText, matched: false, skipped: true, reason: '正则执行异常，已自动跳过', replacements };
     }
+  }
+
+  function applyRegexRule(text, rule, names = {}) {
+    return applyRegexRuleWithMeta(text, rule, names).output;
   }
 
   function messageDepth(msg, explicitDepth) {
@@ -142,6 +578,8 @@ window.TheaterPreset = (function () {
     const personaName = (typeof personas !== 'undefined' && typeof currentPersonaId !== 'undefined')
       ? (personas.find(p => p.id === currentPersonaId)?.name || '角色')
       : '角色';
+    const roundDeadline = nowMs() + MAX_REGEX_ROUND_TIME_MS;
+    state.lastRegexSkipNotices = [];
 
     for (const rule of rules) {
       if (!rule || rule.disabled) continue;
@@ -152,7 +590,21 @@ window.TheaterPreset = (function () {
       if (!placement.includes(place)) continue;
       if (rule.min_depth != null && depth < rule.min_depth) continue;
       if (rule.max_depth != null && depth > rule.max_depth) continue;
-      out = applyRegexRule(out, rule, { charName: personaName, userName: '你' });
+      const remainingMs = roundDeadline - nowMs();
+      if (remainingMs <= 0) {
+        state.lastRegexSkipNotices.push({ id: rule.id || '', name: rule.name || '未命名正则', reason: '本轮展示正则总耗时达到上限，已跳过后续规则' });
+        break;
+      }
+      const res = applyRegexRuleWithMeta(
+        out,
+        rule,
+        { charName: personaName, userName: '你' },
+        { timeBudgetMs: Math.min(MAX_REGEX_RULE_TIME_MS, remainingMs) },
+      );
+      if (res.skipped) {
+        state.lastRegexSkipNotices.push({ id: rule.id || '', name: rule.name || '未命名正则', reason: res.reason });
+      }
+      out = res.output;
     }
     return out;
   }
@@ -749,7 +1201,9 @@ window.TheaterPreset = (function () {
           prompt_only: getBool('[data-rx="prompt_only"]'),
           text,
         });
-        state.regexTestOut[rid] = res.error ? `错误：${res.error}` : (res.matched ? res.output : `（未命中）${res.output}`);
+        state.regexTestOut[rid] = res.skipped
+          ? `已跳过：${res.error || '超出执行预算'}`
+          : (res.error ? `错误：${res.error}` : (res.matched ? res.output : `（未命中）${res.output}`));
         const outEl = card.querySelector('.regex-test-out');
         if (outEl) outEl.textContent = state.regexTestOut[rid];
         else {
@@ -893,7 +1347,9 @@ window.TheaterPreset = (function () {
     mount,
     formatDisplay,
     compileRegex,
+    checkRegexSafety,
     applyRegexRule,
+    applyRegexRuleWithMeta,
     _esc: esc,
     _state: state,
   };
