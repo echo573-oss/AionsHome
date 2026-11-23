@@ -1,9 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import re
 import time
 import uuid
+from weakref import WeakKeyDictionary
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,9 +25,13 @@ from persona_traits import (
     EVOLUTION_ACTORS,
     MAX_CONFIRMED_TRAITS,
     PROMOTE_THRESHOLD,
+    _fetch_actor_rows,
     apply_trait_operations,
+    apply_trait_operations_in_tx,
+    ensure_persona_traits_table,
     list_actor_traits,
     restore_actor_traits_snapshot,
+    rollback_actor_traits_diff,
     snapshot_actor_traits,
 )
 
@@ -34,6 +40,108 @@ BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 REVIEW_HOUR = 12
 REVIEW_MINUTE = 40
 EVOLUTION_RUN_RETENTION_SECONDS = 30 * 24 * 60 * 60
+SCHEDULED_MAX_RETRY_ATTEMPTS = 3
+SCHEDULED_RETRY_BACKOFF_SECONDS = (300.0, 900.0)
+_INFLIGHT_LOCKS_BY_LOOP: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, list]] = WeakKeyDictionary()
+_TERMINAL_FAILURE_PATTERNS = (
+    "unsupported persona actor",
+    "unknown model",
+    "未配置",
+    "api key",
+    "invalid_api_key",
+    "unauthorized",
+    "forbidden",
+    "permission denied",
+)
+
+
+@asynccontextmanager
+async def acquire_inflight_lock(key: tuple):
+    """按事件循环隔离并自动清理的在途单飞锁。"""
+    loop = asyncio.get_running_loop()
+    bucket = _INFLIGHT_LOCKS_BY_LOOP.get(loop)
+    if bucket is None:
+        bucket = {}
+        _INFLIGHT_LOCKS_BY_LOOP[loop] = bucket
+    entry = bucket.get(key)
+    if entry is None:
+        entry = [asyncio.Lock(), 0]
+        bucket[key] = entry
+    lock = entry[0]
+    entry[1] += 1
+    try:
+        async with lock:
+            yield
+    finally:
+        entry[1] -= 1
+        if entry[1] <= 0 and bucket.get(key) is entry:
+            bucket.pop(key, None)
+
+
+def _is_terminal_failure_error(error: str | None) -> bool:
+    lower = str(error or "").strip().lower()
+    if not lower:
+        return False
+    return any(pat in lower for pat in _TERMINAL_FAILURE_PATTERNS)
+
+
+def _format_retry_wait(seconds: float) -> str:
+    sec = max(1, int(round(seconds)))
+    if sec >= 60:
+        mins = max(1, (sec + 59) // 60)
+        return f"约 {mins} 分钟"
+    return f"{sec} 秒"
+
+
+async def check_scheduled_window_gate(
+    db,
+    *,
+    table: str,
+    actor: str,
+    start_ts: float,
+    end_ts: float,
+    terminal_success_statuses: tuple[str, ...],
+    now: float | None = None,
+) -> tuple[str, dict | None]:
+    """判定定时窗口是否已完成、可立即补跑、退避等待或已达重试上限。"""
+    if table not in ("persona_evolution_runs", "persona_micro_anchor_runs"):
+        raise ValueError(f"Unsupported scheduled table: {table}")
+    db.row_factory = aiosqlite.Row
+    cur = await db.execute(
+        f"SELECT id, status, error, created_at FROM {table} "
+        "WHERE actor=? AND trigger='scheduled' AND window_start_ts=? AND window_end_ts=? "
+        "ORDER BY created_at DESC, rowid DESC",
+        (actor, start_ts, end_ts),
+    )
+    rows = [dict(r) for r in await cur.fetchall()]
+    if not rows:
+        return "ready", None
+    for row in rows:
+        if row.get("status") in terminal_success_statuses:
+            return "done", row
+    failed_rows = [row for row in rows if row.get("status") == "failed"]
+    if not failed_rows:
+        return "ready", None
+    latest = failed_rows[0]
+    failed_count = len(failed_rows)
+    if _is_terminal_failure_error(latest.get("error")) or failed_count >= SCHEDULED_MAX_RETRY_ATTEMPTS:
+        return "exhausted", {
+            **latest,
+            "failed_count": failed_count,
+            "max_retries": SCHEDULED_MAX_RETRY_ATTEMPTS,
+        }
+    backoff_idx = min(max(0, failed_count - 1), len(SCHEDULED_RETRY_BACKOFF_SECONDS) - 1)
+    backoff_sec = SCHEDULED_RETRY_BACKOFF_SECONDS[backoff_idx]
+    cur_now = float(now if now is not None else time.time())
+    elapsed = cur_now - float(latest.get("created_at") or 0)
+    if elapsed < backoff_sec:
+        return "backoff", {
+            **latest,
+            "failed_count": failed_count,
+            "max_retries": SCHEDULED_MAX_RETRY_ATTEMPTS,
+            "retry_after_seconds": max(1.0, backoff_sec - elapsed),
+        }
+    return "ready", None
 
 _AI_SECTION_LABELS = [
     ("identity_core", "核心身份"),
@@ -1067,6 +1175,93 @@ def _build_prompt(
     ]
 
 
+async def _insert_run_rows(
+    db,
+    *,
+    actor: str,
+    run_id: str,
+    trigger: str,
+    status: str,
+    model: str,
+    start_ts: float,
+    end_ts: float,
+    window_label: str,
+    feedback_items: list[dict],
+    summary: str = "",
+    patches: list[dict] | None = None,
+    before_sections: dict | None = None,
+    after_sections: dict | None = None,
+    diffs: list[dict] | None = None,
+    feedback_fingerprint: str = "",
+    daily_memory_summaries: list[dict] | None = None,
+    user_message: str = "",
+    raw_response: str = "",
+    error: str = "",
+    auto_applied: int = 0,
+    run_kind: str = "traits",
+    now: float | None = None,
+) -> None:
+    ts = float(now if now is not None else time.time())
+    await db.execute(
+        "INSERT INTO persona_evolution_runs ("
+        "id, actor, trigger, status, model, window_start_ts, window_end_ts, window_label, "
+        "feedback_count, summary, patch_json, user_message, raw_response, error, auto_applied, "
+        "before_json, after_json, diff_json, feedback_fingerprint, daily_memory_json, "
+        "run_kind, created_at, updated_at, applied_at"
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            run_id,
+            actor,
+            trigger,
+            status,
+            model,
+            start_ts,
+            end_ts,
+            window_label,
+            len(feedback_items),
+            summary,
+            json.dumps(diffs if diffs is not None else (patches or []), ensure_ascii=False),
+            user_message,
+            raw_response,
+            error,
+            1 if auto_applied else 0,
+            json.dumps(before_sections or {}, ensure_ascii=False),
+            json.dumps(after_sections or {}, ensure_ascii=False),
+            json.dumps(diffs or [], ensure_ascii=False),
+            feedback_fingerprint,
+            json.dumps(daily_memory_summaries or [], ensure_ascii=False),
+            run_kind,
+            ts,
+            ts,
+            ts if auto_applied else None,
+        ),
+    )
+    for item in feedback_items:
+        await db.execute(
+            "INSERT INTO persona_evolution_items ("
+            "id, run_id, source, message_id, conv_id, room_id, room_title, speaker, rating, reason, "
+            "message_content, context_json, message_created_at, feedback_updated_at, created_at"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                _item_id(run_id, item["message_id"]),
+                run_id,
+                item["source"],
+                item["message_id"],
+                item.get("conv_id") or "",
+                item.get("room_id") or "",
+                item.get("room_title") or "",
+                item.get("speaker") or "",
+                item.get("rating") or "",
+                item.get("reason") or "",
+                item.get("message_content") or "",
+                json.dumps(item.get("context") or [], ensure_ascii=False),
+                item.get("message_created_at"),
+                item.get("feedback_updated_at"),
+                ts,
+            ),
+        )
+
+
 async def _store_run(
     *,
     actor: str,
@@ -1090,69 +1285,40 @@ async def _store_run(
     error: str = "",
     auto_applied: int = 0,
     run_kind: str = "traits",
+    db=None,
 ) -> None:
     actor = _require_actor(actor)
     now = time.time()
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO persona_evolution_runs ("
-            "id, actor, trigger, status, model, window_start_ts, window_end_ts, window_label, "
-            "feedback_count, summary, patch_json, user_message, raw_response, error, auto_applied, "
-            "before_json, after_json, diff_json, feedback_fingerprint, daily_memory_json, "
-            "run_kind, created_at, updated_at, applied_at"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                run_id,
-                actor,
-                trigger,
-                status,
-                model,
-                start_ts,
-                end_ts,
-                window_label,
-                len(feedback_items),
-                summary,
-                json.dumps(diffs if diffs is not None else (patches or []), ensure_ascii=False),
-                user_message,
-                raw_response,
-                error,
-                1 if auto_applied else 0,
-                json.dumps(before_sections or {}, ensure_ascii=False),
-                json.dumps(after_sections or {}, ensure_ascii=False),
-                json.dumps(diffs or [], ensure_ascii=False),
-                feedback_fingerprint,
-                json.dumps(daily_memory_summaries or [], ensure_ascii=False),
-                run_kind,
-                now,
-                now,
-                now if auto_applied else None,
-            ),
-        )
-        for item in feedback_items:
-            await db.execute(
-                "INSERT INTO persona_evolution_items ("
-                "id, run_id, source, message_id, conv_id, room_id, room_title, speaker, rating, reason, "
-                "message_content, context_json, message_created_at, feedback_updated_at, created_at"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    _item_id(run_id, item["message_id"]),
-                    run_id,
-                    item["source"],
-                    item["message_id"],
-                    item.get("conv_id") or "",
-                    item.get("room_id") or "",
-                    item.get("room_title") or "",
-                    item.get("speaker") or "",
-                    item.get("rating") or "",
-                    item.get("reason") or "",
-                    item.get("message_content") or "",
-                    json.dumps(item.get("context") or [], ensure_ascii=False),
-                    item.get("message_created_at"),
-                    item.get("feedback_updated_at"),
-                    now,
-                ),
-            )
-        await db.commit()
+    kwargs = dict(
+        actor=actor,
+        run_id=run_id,
+        trigger=trigger,
+        status=status,
+        model=model,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        window_label=window_label,
+        feedback_items=feedback_items,
+        summary=summary,
+        patches=patches,
+        before_sections=before_sections,
+        after_sections=after_sections,
+        diffs=diffs,
+        feedback_fingerprint=feedback_fingerprint,
+        daily_memory_summaries=daily_memory_summaries,
+        user_message=user_message,
+        raw_response=raw_response,
+        error=error,
+        auto_applied=auto_applied,
+        run_kind=run_kind,
+        now=now,
+    )
+    if db is not None:
+        await _insert_run_rows(db, **kwargs)
+        return
+    async with get_db() as own_db:
+        await _insert_run_rows(own_db, **kwargs)
+        await own_db.commit()
 
 
 async def cleanup_old_evolution_runs(
@@ -1184,16 +1350,60 @@ async def cleanup_old_evolution_runs(
         return count
 
 
+async def _scheduled_run_gate(actor: str, start_ts: float, end_ts: float, label: str) -> dict | None:
+    actor = _require_actor(actor)
+    async with get_db() as db:
+        decision, info = await check_scheduled_window_gate(
+            db,
+            table="persona_evolution_runs",
+            actor=actor,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            terminal_success_statuses=("applied", "reviewed", "skipped"),
+        )
+    if decision == "ready":
+        return None
+    if decision == "done":
+        return {
+            "ok": True,
+            "status": "duplicate",
+            "run_id": (info or {}).get("id") or "",
+            "message": "该窗口已经执行过。",
+            "window_label": label,
+        }
+    if decision == "backoff":
+        retry_after = float((info or {}).get("retry_after_seconds") or 0)
+        return {
+            "ok": True,
+            "status": "retry_pending",
+            "retry_after_seconds": round(retry_after, 1),
+            "retry_count": int((info or {}).get("failed_count") or 0),
+            "max_retries": SCHEDULED_MAX_RETRY_ATTEMPTS,
+            "window_label": label,
+            "message": f"该窗口上次自动复盘失败，将在 {_format_retry_wait(retry_after)} 后自动重试。",
+        }
+    return {
+        "ok": False,
+        "status": "retry_exhausted",
+        "retry_count": int((info or {}).get("failed_count") or 0),
+        "max_retries": SCHEDULED_MAX_RETRY_ATTEMPTS,
+        "window_label": label,
+        "message": "该窗口自动重试次数已达上限或遇到不可恢复配置错误，可手动点击「立即复盘」。",
+    }
+
+
 async def _scheduled_run_exists(actor: str, start_ts: float, end_ts: float) -> bool:
     actor = _require_actor(actor)
     async with get_db() as db:
-        cur = await db.execute(
-            "SELECT id FROM persona_evolution_runs "
-            "WHERE actor=? AND trigger='scheduled' AND window_start_ts=? AND window_end_ts=? "
-            "LIMIT 1",
-            (actor, start_ts, end_ts),
+        decision, _ = await check_scheduled_window_gate(
+            db,
+            table="persona_evolution_runs",
+            actor=actor,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            terminal_success_statuses=("applied", "reviewed", "skipped"),
         )
-        return bool(await cur.fetchone())
+        return decision in ("done", "exhausted", "backoff")
 
 
 async def _fingerprint_for_run(db, run_id: str) -> str:
@@ -1217,14 +1427,25 @@ async def _fingerprint_for_run(db, run_id: str) -> str:
     )
 
 
-async def _latest_run_for_feedback(actor: str, fingerprint: str) -> dict | None:
+async def _latest_run_for_feedback(actor: str, fingerprint: str, *, db=None) -> dict | None:
     if not fingerprint:
         return None
     actor = _require_actor(actor)
-    await normalize_evolution_fingerprints(actor)
-    async with get_db() as db:
+    if db is not None:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
+            "SELECT * FROM persona_evolution_runs "
+            "WHERE actor=? AND feedback_fingerprint=? AND status IN ('applied','reviewed') "
+            "AND rolled_back_at IS NULL "
+            "ORDER BY created_at DESC LIMIT 1",
+            (actor, fingerprint),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+    await normalize_evolution_fingerprints(actor)
+    async with get_db() as own_db:
+        own_db.row_factory = aiosqlite.Row
+        cur = await own_db.execute(
             "SELECT * FROM persona_evolution_runs "
             "WHERE actor=? AND feedback_fingerprint=? AND status IN ('applied','reviewed') "
             "AND rolled_back_at IS NULL "
@@ -1242,9 +1463,9 @@ async def normalize_evolution_fingerprints(actor: str = ACTOR_MAIN_AI) -> int:
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT id, status, feedback_count, feedback_fingerprint, rolled_back_at, created_at "
+            "SELECT id, status, auto_applied, feedback_count, feedback_fingerprint, rolled_back_at, created_at "
             "FROM persona_evolution_runs WHERE actor=? AND created_at >= ? "
-            "ORDER BY created_at DESC",
+            "ORDER BY created_at DESC, rowid DESC",
             (actor, cutoff),
         )
         rows = await cur.fetchall()
@@ -1264,7 +1485,9 @@ async def normalize_evolution_fingerprints(actor: str = ACTOR_MAIN_AI) -> int:
             if not fingerprint or row["status"] not in ("applied", "reviewed"):
                 continue
             if fingerprint in seen:
-                delete_ids.append(row["id"])
+                # 绝不删掉已经实际应用过变更的 applied 历史记录，以免掩盖重复写入
+                if row["status"] == "reviewed" and not int(row["auto_applied"] or 0):
+                    delete_ids.append(row["id"])
             else:
                 seen.add(fingerprint)
         for run_id in delete_ids:
@@ -1296,15 +1519,17 @@ async def run_persona_evolution(
     else:
         start_ts, end_ts, label = current_test_window()
 
-    if trigger == "scheduled" and await _scheduled_run_exists(actor, start_ts, end_ts):
-        return {"ok": True, "status": "duplicate", "message": "该窗口已经执行过。", "window_label": label}
+    if trigger == "scheduled":
+        gated = await _scheduled_run_gate(actor, start_ts, end_ts, label)
+        if gated is not None:
+            return gated
 
-    run_id = _run_id()
     feedback_items = await fetch_actor_feedback(actor, start_ts, end_ts)
     daily_memory_summaries = await fetch_actor_daily_memory_summaries(actor, start_ts, end_ts)
     model_key = await _actor_model(actor)
     feedback_fingerprint = _evolution_input_fingerprint(feedback_items, daily_memory_summaries)
     if not feedback_items:
+        run_id = _run_id()
         if trigger != "scheduled":
             await _store_run(
                 actor=actor,
@@ -1329,131 +1554,193 @@ async def run_persona_evolution(
             "window_label": label,
             "message": "这个窗口里没有带原因的赞/踩反馈，已跳过。",
         }
-    duplicate_run = await _latest_run_for_feedback(actor, feedback_fingerprint)
-    if duplicate_run:
-        return {
-            "ok": True,
-            "status": "duplicate",
-            "run_id": duplicate_run.get("id") or "",
-            "run_kind": duplicate_run.get("run_kind") or "traits",
-            "feedback_count": len(feedback_items),
-            "window_label": duplicate_run.get("window_label") or label,
-            "message": "这批带原因的反馈已经复盘过，已使用最近一次记录。",
-        }
 
-    raw_response = ""
-    diffs: list[dict] = []
-    summary = ""
-    user_message = ""
-    status = "reviewed"
-    auto_count = 0
-    try:
-        current_traits = await list_actor_traits(actor)
-        current_anchor = await get_micro_anchor(actor)
-        recent_runs = await _fetch_recent_evolution_context(actor, limit=2)
-        raw_response = await _call_actor_model(
-            actor,
-            _build_prompt(
+    # 按 (actor, 指纹) 串行化在途请求，防止手动与定时复盘同时放行重复强化同一个特质
+    async with acquire_inflight_lock(("traits", actor, feedback_fingerprint)):
+        if trigger == "scheduled":
+            gated = await _scheduled_run_gate(actor, start_ts, end_ts, label)
+            if gated is not None:
+                return gated
+
+        duplicate_run = await _latest_run_for_feedback(actor, feedback_fingerprint)
+        if duplicate_run:
+            return {
+                "ok": True,
+                "status": "duplicate",
+                "run_id": duplicate_run.get("id") or "",
+                "run_kind": duplicate_run.get("run_kind") or "traits",
+                "feedback_count": len(feedback_items),
+                "window_label": duplicate_run.get("window_label") or label,
+                "message": "这批带原因的反馈已经复盘过，已使用最近一次记录。",
+            }
+
+        run_id = _run_id()
+        raw_response = ""
+        diffs: list[dict] = []
+        summary = ""
+        user_message = ""
+        status = "reviewed"
+        auto_count = 0
+        try:
+            current_traits = await list_actor_traits(actor)
+            current_anchor = await get_micro_anchor(actor)
+            recent_runs = await _fetch_recent_evolution_context(actor, limit=2)
+            raw_response = await _call_actor_model(
                 actor,
-                feedback_items,
-                label,
-                daily_memory_summaries,
-                current_traits=current_traits,
-                current_micro_anchor=current_anchor.get("content") or "",
-                recent_runs=recent_runs,
-            ),
-            model_key,
-        )
-        before_traits = await snapshot_actor_traits(actor)
-        parsed, parse_error = _parse_response(raw_response)
-        summary = _safe_short(str(parsed.get("summary") or ""), 1200)
-        user_message = _safe_short(str(parsed.get("user_message") or ""), 1200)
-        trait_ops = _collect_trait_ops(parsed, raw_response)
-        should_update = bool(parsed.get("should_update", parsed.get("should_patch"))) or bool(trait_ops)
-        after_traits = list(before_traits)
-        if should_update and trait_ops:
-            feedback_date = _fmt_ts(end_ts)[:10]
-            before_traits, after_traits, diffs = await apply_trait_operations(
-                actor, trait_ops, feedback_date=feedback_date,
+                _build_prompt(
+                    actor,
+                    feedback_items,
+                    label,
+                    daily_memory_summaries,
+                    current_traits=current_traits,
+                    current_micro_anchor=current_anchor.get("content") or "",
+                    recent_runs=recent_runs,
+                ),
+                model_key,
             )
-            auto_count = len(diffs)
-        if auto_count:
-            status = "applied"
-        elif parse_error and not parsed:
-            status = "failed"
-        else:
-            status = "reviewed"
-        if auto_count and not user_message:
-            user_message = f"{target_name} 已完成这次习惯复盘，并更新了沉淀条目。"
-        error = ""
-        if parse_error:
-            error = f"完整 JSON 解析失败；已应用可识别的部分。{parse_error}" if auto_count else parse_error
-        await _store_run(
-            actor=actor,
-            run_id=run_id,
-            trigger=trigger,
-            status=status,
-            model=model_key,
-            start_ts=start_ts,
-            end_ts=end_ts,
-            window_label=label,
-            feedback_items=feedback_items,
-            summary=summary,
-            patches=diffs,
-            before_sections={"traits": before_traits},
-            after_sections={"traits": after_traits},
-            diffs=diffs,
-            feedback_fingerprint=feedback_fingerprint,
-            daily_memory_summaries=daily_memory_summaries,
-            user_message=user_message,
-            raw_response=raw_response,
-            error=error,
-            auto_applied=auto_count,
-            run_kind="traits",
-        )
-        updated_traits = await list_actor_traits(actor)
-        return {
-            "ok": status != "failed",
-            "status": status,
-            "run_id": run_id,
-            "run_kind": "traits",
-            "feedback_count": len(feedback_items),
-            "window_label": label,
-            "summary": summary,
-            "user_message": user_message,
-            "patches": diffs,
-            "diffs": diffs,
-            "auto_applied_count": auto_count,
-            "traits": updated_traits,
-            "message": f"{target_name} 习惯复盘已完成。" if status != "failed" else f"{target_name} 习惯复盘未得到可应用的更新。",
-        }
-    except Exception as exc:
-        await _store_run(
-            actor=actor,
-            run_id=run_id,
-            trigger=trigger,
-            status="failed",
-            model=model_key,
-            start_ts=start_ts,
-            end_ts=end_ts,
-            window_label=label,
-            feedback_items=feedback_items,
-            feedback_fingerprint=feedback_fingerprint,
-            daily_memory_summaries=daily_memory_summaries,
-            raw_response=raw_response,
-            error=str(exc),
-            run_kind="traits",
-        )
-        return {
-            "ok": False,
-            "status": "failed",
-            "run_id": run_id,
-            "run_kind": "traits",
-            "feedback_count": len(feedback_items),
-            "window_label": label,
-            "error": str(exc),
-            "message": f"{target_name} 习惯复盘失败。",
-        }
+            parsed, parse_error = _parse_response(raw_response)
+            summary = _safe_short(str(parsed.get("summary") or ""), 1200)
+            user_message = _safe_short(str(parsed.get("user_message") or ""), 1200)
+            trait_ops = _collect_trait_ops(parsed, raw_response)
+            should_update = bool(parsed.get("should_update", parsed.get("should_patch"))) or bool(trait_ops)
+            feedback_date = _fmt_ts(end_ts)[:10]
+
+            # 模型调用留在事务外；事务内再复核唯一性与窗口，并把特质变更与运行记录一次性提交
+            duplicate_in_tx: dict | None = None
+            scheduled_gate_in_tx: tuple[str, dict | None] = ("ready", None)
+            async with get_db() as db:
+                db.row_factory = aiosqlite.Row
+                await ensure_persona_traits_table(db)
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    duplicate_in_tx = await _latest_run_for_feedback(actor, feedback_fingerprint, db=db)
+                    if not duplicate_in_tx and trigger == "scheduled":
+                        scheduled_gate_in_tx = await check_scheduled_window_gate(
+                            db,
+                            table="persona_evolution_runs",
+                            actor=actor,
+                            start_ts=start_ts,
+                            end_ts=end_ts,
+                            terminal_success_statuses=("applied", "reviewed", "skipped"),
+                        )
+                    if duplicate_in_tx or scheduled_gate_in_tx[0] != "ready":
+                        await db.rollback()
+                    else:
+                        if should_update and trait_ops:
+                            before_traits, after_traits, diffs = await apply_trait_operations_in_tx(
+                                db,
+                                actor,
+                                trait_ops,
+                                feedback_date=feedback_date,
+                            )
+                            auto_count = len(diffs)
+                        else:
+                            before_traits = await _fetch_actor_rows(db, actor, include_retired=False)
+                            after_traits = list(before_traits)
+                        if auto_count:
+                            status = "applied"
+                        elif parse_error and not parsed:
+                            status = "failed"
+                        else:
+                            status = "reviewed"
+                        if auto_count and not user_message:
+                            user_message = f"{target_name} 已完成这次习惯复盘，并更新了沉淀条目。"
+                        error = ""
+                        if parse_error:
+                            error = f"完整 JSON 解析失败；已应用可识别的部分。{parse_error}" if auto_count else parse_error
+                        await _store_run(
+                            actor=actor,
+                            run_id=run_id,
+                            trigger=trigger,
+                            status=status,
+                            model=model_key,
+                            start_ts=start_ts,
+                            end_ts=end_ts,
+                            window_label=label,
+                            feedback_items=feedback_items,
+                            summary=summary,
+                            patches=diffs,
+                            before_sections={"traits": before_traits},
+                            after_sections={"traits": after_traits},
+                            diffs=diffs,
+                            feedback_fingerprint=feedback_fingerprint,
+                            daily_memory_summaries=daily_memory_summaries,
+                            user_message=user_message,
+                            raw_response=raw_response,
+                            error=error,
+                            auto_applied=auto_count,
+                            run_kind="traits",
+                            db=db,
+                        )
+                        await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
+
+            if duplicate_in_tx:
+                return {
+                    "ok": True,
+                    "status": "duplicate",
+                    "run_id": duplicate_in_tx.get("id") or "",
+                    "run_kind": duplicate_in_tx.get("run_kind") or "traits",
+                    "feedback_count": len(feedback_items),
+                    "window_label": duplicate_in_tx.get("window_label") or label,
+                    "message": "这批带原因的反馈已经复盘过，已使用最近一次记录。",
+                }
+            if trigger == "scheduled" and scheduled_gate_in_tx[0] != "ready":
+                return await _scheduled_run_gate(actor, start_ts, end_ts, label) or {
+                    "ok": True,
+                    "status": "duplicate",
+                    "window_label": label,
+                    "message": "该窗口已经执行过。",
+                }
+
+            updated_traits = await list_actor_traits(actor)
+            return {
+                "ok": status != "failed",
+                "status": status,
+                "run_id": run_id,
+                "run_kind": "traits",
+                "feedback_count": len(feedback_items),
+                "window_label": label,
+                "summary": summary,
+                "user_message": user_message,
+                "patches": diffs,
+                "diffs": diffs,
+                "auto_applied_count": auto_count,
+                "traits": updated_traits,
+                "message": f"{target_name} 习惯复盘已完成。" if status != "failed" else f"{target_name} 习惯复盘未得到可应用的更新。",
+            }
+        except Exception as exc:
+            try:
+                await _store_run(
+                    actor=actor,
+                    run_id=run_id,
+                    trigger=trigger,
+                    status="failed",
+                    model=model_key,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    window_label=label,
+                    feedback_items=feedback_items,
+                    feedback_fingerprint=feedback_fingerprint,
+                    daily_memory_summaries=daily_memory_summaries,
+                    raw_response=raw_response,
+                    error=str(exc),
+                    run_kind="traits",
+                )
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "status": "failed",
+                "run_id": run_id,
+                "run_kind": "traits",
+                "feedback_count": len(feedback_items),
+                "window_label": label,
+                "error": str(exc),
+                "message": f"{target_name} 习惯复盘失败。",
+            }
 
 
 async def list_evolution_runs(actor: str = ACTOR_MAIN_AI, limit: int = 30) -> list[dict]:
@@ -1464,7 +1751,7 @@ async def list_evolution_runs(actor: str = ACTOR_MAIN_AI, limit: int = 30) -> li
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
             "SELECT * FROM persona_evolution_runs WHERE actor=? "
-            "ORDER BY created_at DESC LIMIT ?",
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (actor, limit),
         )
         rows = await cur.fetchall()
@@ -1513,64 +1800,107 @@ async def list_evolution_runs(actor: str = ACTOR_MAIN_AI, limit: int = 30) -> li
 
 
 async def rollback_evolution_run(actor: str, run_id: str) -> dict:
-    """将习惯进化或历史人设进化记录一键回退到修改前。"""
+    """将习惯进化或历史人设进化记录一键回退到修改前（习惯回退仅撤销未冲突的受影响条目）。"""
     actor = _require_actor(actor)
     now = time.time()
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await ensure_persona_traits_table(db)
         cur = await db.execute(
             "SELECT * FROM persona_evolution_runs WHERE actor=? AND id=? LIMIT 1",
             (actor, run_id),
         )
         row = await cur.fetchone()
-    if not row:
-        return {"ok": False, "message": "记录不存在或已删除。"}
-    if row["rolled_back_at"] if "rolled_back_at" in row.keys() else None:
-        return {"ok": False, "message": "这条记录已经回退过了。"}
-    try:
-        before_obj = json.loads(row["before_json"] or "{}")
-    except Exception:
-        before_obj = {}
-    run_kind = (row["run_kind"] if "run_kind" in row.keys() else "") or ""
-    if not run_kind:
-        run_kind = "traits" if isinstance(before_obj, dict) and "traits" in before_obj else "sections"
+        if not row:
+            return {"ok": False, "message": "记录不存在或已删除。"}
+        if row["rolled_back_at"] if "rolled_back_at" in row.keys() else None:
+            return {"ok": False, "message": "这条记录已经回退过了。"}
+        try:
+            before_obj = json.loads(row["before_json"] or "{}")
+        except Exception:
+            before_obj = {}
+        try:
+            after_obj = json.loads(row["after_json"] or "{}")
+        except Exception:
+            after_obj = {}
+        run_kind = (row["run_kind"] if "run_kind" in row.keys() else "") or ""
+        if not run_kind:
+            run_kind = "traits" if isinstance(before_obj, dict) and "traits" in before_obj else "sections"
 
-    if run_kind == "traits" or (isinstance(before_obj, dict) and "traits" in before_obj):
-        restored = await restore_actor_traits_snapshot(
-            actor,
-            before_obj.get("traits", []) if isinstance(before_obj, dict) else [],
-        )
-        extra_payload = {"traits": await list_actor_traits(actor), "restored_count": len(restored)}
-    elif isinstance(before_obj, dict) and any(k in _AI_SECTION_KEYS for k in before_obj.keys()):
-        restored_sections = {key: str(before_obj.get(key) or "").strip() for key in _AI_SECTION_KEYS}
-        if actor == ACTOR_CONNOR:
-            cfg = _chatroom_config()
-            cfg["connor_persona_sections"] = restored_sections
-            cfg["connor_persona"] = _compile_ai_persona_sections(restored_sections, actor=actor)
-            _save_chatroom_config(cfg)
-        else:
-            wb = load_worldbook()
-            wb["ai_persona_sections"] = restored_sections
-            wb["ai_persona"] = _compile_ai_persona_sections(restored_sections, actor=actor)
-            save_worldbook(wb)
-        extra_payload = {"restored_sections": restored_sections}
-    else:
+        if run_kind == "traits" or (isinstance(before_obj, dict) and "traits" in before_obj):
+            if row["status"] != "applied":
+                return {"ok": False, "message": "这条记录没有可回退的习惯变更。"}
+            before_traits = before_obj.get("traits") if isinstance(before_obj, dict) else None
+            after_traits = after_obj.get("traits") if isinstance(after_obj, dict) else None
+            if not isinstance(before_traits, list) or not isinstance(after_traits, list):
+                return {"ok": False, "message": "这条旧记录缺少差量快照，为避免误删其他习惯暂不支持直接回退。"}
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                rb = await rollback_actor_traits_diff(
+                    db,
+                    actor,
+                    before_traits,
+                    after_traits,
+                    now=now,
+                )
+                if not rb.get("ok"):
+                    await db.rollback()
+                    return {
+                        "ok": False,
+                        "status": "conflict" if rb.get("conflict") else "error",
+                        "conflict": bool(rb.get("conflict")),
+                        "conflicts": rb.get("conflicts") or [],
+                        "message": rb.get("message") or "无法回退这条习惯复盘记录。",
+                    }
+                upd = await db.execute(
+                    "UPDATE persona_evolution_runs SET rolled_back_at=?, updated_at=? "
+                    "WHERE actor=? AND id=? AND rolled_back_at IS NULL",
+                    (now, now, actor, run_id),
+                )
+                if int(upd.rowcount or 0) != 1:
+                    await db.rollback()
+                    return {"ok": False, "message": "这条记录已经回退过了。"}
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "run_kind": run_kind,
+                "rolled_back_at": now,
+                "message": "已安全回退本次涉及的习惯变更，后来新增的手工习惯已保留。",
+                "traits": await list_actor_traits(actor),
+                "reverted_count": rb.get("reverted_count", 0),
+            }
+
+        if isinstance(before_obj, dict) and any(k in _AI_SECTION_KEYS for k in before_obj.keys()):
+            restored_sections = {key: str(before_obj.get(key) or "").strip() for key in _AI_SECTION_KEYS}
+            if actor == ACTOR_CONNOR:
+                cfg = _chatroom_config()
+                cfg["connor_persona_sections"] = restored_sections
+                cfg["connor_persona"] = _compile_ai_persona_sections(restored_sections, actor=actor)
+                _save_chatroom_config(cfg)
+            else:
+                wb = load_worldbook()
+                wb["ai_persona_sections"] = restored_sections
+                wb["ai_persona"] = _compile_ai_persona_sections(restored_sections, actor=actor)
+                save_worldbook(wb)
+            await db.execute(
+                "UPDATE persona_evolution_runs SET rolled_back_at=?, updated_at=? WHERE actor=? AND id=?",
+                (now, now, actor, run_id),
+            )
+            await db.commit()
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "run_kind": run_kind,
+                "rolled_back_at": now,
+                "message": "已回退到本次修改前的状态。",
+                "restored_sections": restored_sections,
+            }
+
         return {"ok": False, "message": "这条记录没有可回退的快照。"}
-
-    async with get_db() as db:
-        await db.execute(
-            "UPDATE persona_evolution_runs SET rolled_back_at=?, updated_at=? WHERE actor=? AND id=?",
-            (now, now, actor, run_id),
-        )
-        await db.commit()
-    return {
-        "ok": True,
-        "run_id": run_id,
-        "run_kind": run_kind,
-        "rolled_back_at": now,
-        "message": "已回退到本次修改前的状态。",
-        **extra_payload,
-    }
 
 
 async def delete_evolution_run(actor: str, run_id: str) -> dict:

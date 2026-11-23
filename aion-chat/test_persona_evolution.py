@@ -3,6 +3,7 @@
 这个模块此前没有任何测试，而它决定"什么时候复盘、复盘什么"：
 指纹算错会导致重复跑或漏跑，窗口边界算错会把昨天的内容算进今天。
 """
+import asyncio
 import unittest
 from datetime import datetime, timedelta
 
@@ -554,6 +555,345 @@ class TodayClosedWindowAndReviewTests(unittest.IsolatedAsyncioTestCase):
 
         # 再次显式确认 cleanup 返回 0
         self.assertEqual(await cleanup_old_evolution_runs(ACTOR_MAIN_AI), 0)
+
+    async def test_rollback_preserves_later_manual_traits_and_rejects_conflicting_edits(self):
+        import json
+        from unittest.mock import patch
+        from database import get_db
+        from persona_evolution import list_evolution_runs, rollback_evolution_run, run_persona_evolution
+        from persona_traits import create_manual_trait, list_actor_traits, update_manual_trait
+
+        now_ts = datetime.now(BEIJING_TZ).timestamp()
+        async with get_db() as db:
+            await db.execute("INSERT OR IGNORE INTO conversations(id, title, model, created_at, updated_at) VALUES ('c_rb','私聊','m1',?,?)", (now_ts, now_ts))
+            await db.execute(
+                "INSERT INTO messages(id, conv_id, role, content, created_at, ai_feedback_rating, ai_feedback_reason, ai_feedback_updated_at) "
+                "VALUES ('m_rb1','c_rb','assistant','回复内容',?,?,?,?)",
+                (now_ts, "like", "自然不端着", now_ts),
+            )
+            await db.commit()
+
+        async def fake_model(actor, messages, model_key):
+            return json.dumps({
+                "summary": "加入观察条目",
+                "should_update": True,
+                "trait_ops": [
+                    {"op": "observe", "category": "habit", "text": "回应前先接住情绪", "reason": "点赞反馈"},
+                ],
+            }, ensure_ascii=False)
+
+        with patch("persona_evolution._call_actor_model", side_effect=fake_model):
+            res = await run_persona_evolution(ACTOR_MAIN_AI, trigger="manual")
+        self.assertEqual(res["status"], "applied")
+        auto_trait_id = res["traits"]["observing"][0]["id"]
+
+        # 在这次复盘之后，用户手工添加一条已转正习惯
+        manual_trait = await create_manual_trait(ACTOR_MAIN_AI, "深夜聊天保持轻声陪伴", status="confirmed")
+        rb = await rollback_evolution_run(ACTOR_MAIN_AI, res["run_id"])
+        self.assertTrue(rb["ok"])
+
+        after_rb = await list_actor_traits(ACTOR_MAIN_AI)
+        self.assertEqual(after_rb["observing"], [])
+        self.assertEqual([t["id"] for t in after_rb["confirmed"]], [manual_trait["id"]])
+        self.assertEqual(after_rb["confirmed"][0]["text"], "深夜聊天保持轻声陪伴")
+
+        # 若复盘涉及的条目随后被手工编辑过，再回退应拒绝冲突而不损坏最新手改
+        async with get_db() as db:
+            await db.execute(
+                "INSERT INTO messages(id, conv_id, role, content, created_at, ai_feedback_rating, ai_feedback_reason, ai_feedback_updated_at) "
+                "VALUES ('m_rb2','c_rb','assistant','回复2',?,?,?,?)",
+                (now_ts + 10, "like", "补充反馈", now_ts + 10),
+            )
+            await db.commit()
+
+        async def fake_model2(actor, messages, model_key):
+            return json.dumps({
+                "summary": "加入第二条观察条目",
+                "should_update": True,
+                "trait_ops": [
+                    {"op": "observe", "category": "stance", "text": "有观点直接说", "reason": "第二次反馈"},
+                ],
+            }, ensure_ascii=False)
+
+        with patch("persona_evolution._call_actor_model", side_effect=fake_model2):
+            res2 = await run_persona_evolution(ACTOR_MAIN_AI, trigger="manual")
+        self.assertEqual(res2["status"], "applied")
+        auto2_id = next(t["id"] for t in res2["traits"]["observing"] if t["id"] != auto_trait_id)
+        await update_manual_trait(ACTOR_MAIN_AI, auto2_id, text="有自己判断时温柔但明确地说")
+
+        conflict_rb = await rollback_evolution_run(ACTOR_MAIN_AI, res2["run_id"])
+        self.assertFalse(conflict_rb["ok"])
+        self.assertEqual(conflict_rb["status"], "conflict")
+        latest = await list_actor_traits(ACTOR_MAIN_AI)
+        self.assertEqual(latest["observing"][0]["text"], "有自己判断时温柔但明确地说")
+        self.assertEqual(latest["confirmed"][0]["id"], manual_trait["id"])
+        run_row = next(r for r in await list_evolution_runs(ACTOR_MAIN_AI, limit=10) if r["id"] == res2["run_id"])
+        self.assertIsNone(run_row["rolled_back_at"])
+
+    async def test_micro_anchor_conflict_preserves_manual_edit_saved_while_waiting(self):
+        import json
+        from unittest.mock import patch
+        from database import get_db
+        from persona_micro_anchor import (
+            get_micro_anchor,
+            list_micro_anchor_runs,
+            rollback_micro_anchor_run,
+            run_micro_anchor_review,
+            save_manual_micro_anchor,
+        )
+
+        await save_manual_micro_anchor(ACTOR_MAIN_AI, "初始微锚点：慢慢聊就好。")
+        now_ts = datetime.now(BEIJING_TZ).timestamp()
+        async with get_db() as db:
+            await db.execute("INSERT OR IGNORE INTO conversations(id, title, model, created_at, updated_at) VALUES ('c_ma','私聊','m1',?,?)", (now_ts, now_ts))
+            await db.execute(
+                "INSERT INTO messages(id, conv_id, role, content, created_at, ai_feedback_rating, ai_feedback_reason, ai_feedback_updated_at) "
+                "VALUES ('msg_ma_cf','c_ma','assistant','还行',?,?,?,?)",
+                (now_ts, "like", "自然点很好", now_ts),
+            )
+            await db.commit()
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_model(actor, messages, model_key):
+            entered.set()
+            await release.wait()
+            return json.dumps({
+                "should_update": True,
+                "content": "晚到的模型候选稿：不应该覆盖用户手改。",
+                "reason": "模型微调建议",
+            }, ensure_ascii=False)
+
+        with patch("persona_evolution._call_actor_model", side_effect=gated_model):
+            task = asyncio.create_task(run_micro_anchor_review(ACTOR_MAIN_AI, trigger="manual"))
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            await save_manual_micro_anchor(ACTOR_MAIN_AI, "等待期间保存的新手改微锚点。")
+            release.set()
+            res = await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "conflict")
+        self.assertEqual((await get_micro_anchor(ACTOR_MAIN_AI))["content"], "等待期间保存的新手改微锚点。")
+        runs = await list_micro_anchor_runs(ACTOR_MAIN_AI, limit=10)
+        self.assertEqual(runs[0]["status"], "conflict")
+        self.assertEqual(runs[0]["before_content"], "等待期间保存的新手改微锚点。")
+        self.assertEqual(runs[0]["after_content"], "晚到的模型候选稿：不应该覆盖用户手改。")
+
+        # 不允许把更早或 conflict 记录直接盲目回退盖掉手改
+        conflict_rb = await rollback_micro_anchor_run(ACTOR_MAIN_AI, runs[0]["id"])
+        self.assertFalse(conflict_rb["ok"])
+        self.assertEqual((await get_micro_anchor(ACTOR_MAIN_AI))["content"], "等待期间保存的新手改微锚点。")
+
+    async def test_concurrent_manual_and_scheduled_reviews_do_not_double_apply(self):
+        import json
+        from unittest.mock import patch
+        from database import get_db
+        from persona_evolution import (
+            list_evolution_runs,
+            normalize_evolution_fingerprints,
+            run_persona_evolution,
+        )
+        from persona_traits import create_manual_trait, list_actor_traits
+
+        obs = await create_manual_trait(ACTOR_MAIN_AI, "多听少说教", status="observing")
+        win = (1000.0, 2000.0, "conc_win")
+        async with get_db() as db:
+            await db.execute("INSERT OR IGNORE INTO conversations(id, title, model, created_at, updated_at) VALUES ('c_conc','私聊','m1',1000,1000)")
+            await db.execute(
+                "INSERT INTO messages(id, conv_id, role, content, created_at, ai_feedback_rating, ai_feedback_reason, ai_feedback_updated_at) "
+                "VALUES ('m_conc','c_conc','assistant','好',1500,?,?,1500)",
+                ("like", "确实没说教", ),
+            )
+            await db.commit()
+
+        calls = 0
+        first_entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_model(actor, messages, model_key):
+            nonlocal calls
+            calls += 1
+            first_entered.set()
+            await release.wait()
+            return json.dumps({
+                "summary": "强化一条",
+                "should_update": True,
+                "trait_ops": [{"op": "reinforce", "trait_id": obs["id"], "reason": "单次反馈"}],
+            }, ensure_ascii=False)
+
+        with patch("persona_evolution._call_actor_model", side_effect=slow_model):
+            t1 = asyncio.create_task(run_persona_evolution(ACTOR_MAIN_AI, trigger="manual", _window_override=win))
+            await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+            t2 = asyncio.create_task(run_persona_evolution(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win))
+            await asyncio.sleep(0.05)
+            release.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(sorted([r1["status"], r2["status"]]), ["applied", "duplicate"])
+        traits = await list_actor_traits(ACTOR_MAIN_AI)
+        # evidence_count 只从 1 -> 2，绝对不能 1 -> 3
+        self.assertEqual(len(traits["confirmed"]), 1)
+        self.assertEqual(traits["confirmed"][0]["evidence_count"], 2)
+
+        # normalize_evolution_fingerprints 绝不能删除任何 applied 记录
+        now_ts = datetime.now(BEIJING_TZ).timestamp()
+        async with get_db() as db:
+            await db.execute(
+                "INSERT INTO persona_evolution_runs(id, actor, trigger, status, window_start_ts, window_end_ts, "
+                "window_label, feedback_fingerprint, auto_applied, run_kind, created_at, updated_at) "
+                "VALUES ('dup_applied', ?, 'manual', 'applied', 1000, 2000, 'dup', ?, 1, 'traits', ?, ?)",
+                (ACTOR_MAIN_AI, "fp_keep", now_ts - 20, now_ts - 20),
+            )
+            await db.execute(
+                "INSERT INTO persona_evolution_runs(id, actor, trigger, status, window_start_ts, window_end_ts, "
+                "window_label, feedback_fingerprint, auto_applied, run_kind, created_at, updated_at) "
+                "VALUES ('dup_applied_newer', ?, 'manual', 'applied', 1000, 2000, 'dup', ?, 1, 'traits', ?, ?)",
+                (ACTOR_MAIN_AI, "fp_keep", now_ts - 10, now_ts - 10),
+            )
+            await db.commit()
+        await normalize_evolution_fingerprints(ACTOR_MAIN_AI)
+        run_ids = [r["id"] for r in await list_evolution_runs(ACTOR_MAIN_AI, limit=20)]
+        self.assertIn("dup_applied", run_ids)
+        self.assertIn("dup_applied_newer", run_ids)
+
+    async def test_trait_mutation_rolls_back_when_history_store_fails(self):
+        import json
+        from unittest.mock import patch
+        import persona_evolution
+        from database import get_db
+        from persona_traits import list_actor_traits
+
+        now_ts = datetime.now(BEIJING_TZ).timestamp()
+        async with get_db() as db:
+            await db.execute("INSERT OR IGNORE INTO conversations(id, title, model, created_at, updated_at) VALUES ('c_tx','私聊','m1',?,?)", (now_ts, now_ts))
+            await db.execute(
+                "INSERT INTO messages(id, conv_id, role, content, created_at, ai_feedback_rating, ai_feedback_reason, ai_feedback_updated_at) "
+                "VALUES ('m_tx','c_tx','assistant','内容',?,?,?,?)",
+                (now_ts, "like", "反馈原因", now_ts),
+            )
+            await db.commit()
+
+        real_store_run = persona_evolution._store_run
+
+        async def flaky_store_run(**kwargs):
+            if kwargs.get("status") == "applied":
+                raise OSError("模拟历史落盘磁盘错误")
+            return await real_store_run(**kwargs)
+
+        async def ok_model(actor, messages, model_key):
+            return json.dumps({
+                "summary": "新增特质",
+                "should_update": True,
+                "trait_ops": [{"op": "observe", "category": "habit", "text": "不应该提交的特质", "reason": "测试"}],
+            }, ensure_ascii=False)
+
+        with (
+            patch("persona_evolution._call_actor_model", side_effect=ok_model),
+            patch("persona_evolution._store_run", side_effect=flaky_store_run),
+        ):
+            res = await persona_evolution.run_persona_evolution(ACTOR_MAIN_AI, trigger="manual")
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "failed")
+        traits = await list_actor_traits(ACTOR_MAIN_AI)
+        self.assertEqual(traits["confirmed"], [])
+        self.assertEqual(traits["observing"], [])
+
+    async def test_scheduled_reviews_retry_transient_failures_with_backoff_and_cap(self):
+        import json
+        import time as _time
+        from unittest.mock import patch
+        from database import get_db
+        from persona_evolution import SCHEDULED_MAX_RETRY_ATTEMPTS, run_persona_evolution
+        from persona_micro_anchor import get_micro_anchor, run_micro_anchor_review
+
+        now_ts = _time.time()
+        win = (now_ts - 3600.0, now_ts - 60.0, "retry_win")
+        msg_ts = now_ts - 600.0
+        async with get_db() as db:
+            await db.execute("INSERT OR IGNORE INTO conversations(id, title, model, created_at, updated_at) VALUES ('c_rt','私聊','m1',?,?)", (msg_ts, msg_ts))
+            await db.execute(
+                "INSERT INTO messages(id, conv_id, role, content, created_at, ai_feedback_rating, ai_feedback_reason, ai_feedback_updated_at) "
+                "VALUES ('m_rt','c_rt','assistant','回复',?,?,?,?)",
+                (msg_ts, "like", "需要重试", msg_ts),
+            )
+            await db.commit()
+
+        # 1. 第 1 次定时失败 -> 立刻重试被退避拦下（retry_pending），而不是当成 duplicate
+        with patch("persona_evolution._call_actor_model", side_effect=TimeoutError("temporary timeout")):
+            fail1 = await run_persona_evolution(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+            fail_ma1 = await run_micro_anchor_review(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+        self.assertEqual(fail1["status"], "failed")
+        self.assertEqual(fail_ma1["status"], "failed")
+
+        pending = await run_persona_evolution(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+        pending_ma = await run_micro_anchor_review(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+        self.assertEqual(pending["status"], "retry_pending")
+        self.assertEqual(pending_ma["status"], "retry_pending")
+
+        # 退避期过后自动重试并成功 -> 再次触发返回 duplicate
+        async with get_db() as db:
+            await db.execute("UPDATE persona_evolution_runs SET created_at = created_at - 400 WHERE actor=?", (ACTOR_MAIN_AI,))
+            await db.execute("UPDATE persona_micro_anchor_runs SET created_at = created_at - 400 WHERE actor=?", (ACTOR_MAIN_AI,))
+            await db.commit()
+
+        async def succeed_traits(actor, messages, model_key):
+            return json.dumps({
+                "summary": "重试成功",
+                "should_update": True,
+                "trait_ops": [{"op": "observe", "category": "habit", "text": "退避重跑后写入的习惯", "reason": "重试"}],
+            }, ensure_ascii=False)
+
+        async def succeed_ma(actor, messages, model_key):
+            return json.dumps({
+                "should_update": True,
+                "content": "退避重跑后写入的微锚点。",
+                "reason": "重试成功",
+            }, ensure_ascii=False)
+
+        with patch("persona_evolution._call_actor_model", side_effect=succeed_traits):
+            retry_ok = await run_persona_evolution(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+        with patch("persona_evolution._call_actor_model", side_effect=succeed_ma):
+            retry_ma_ok = await run_micro_anchor_review(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+        self.assertEqual(retry_ok["status"], "applied")
+        self.assertEqual(retry_ma_ok["status"], "applied")
+        self.assertEqual((await get_micro_anchor(ACTOR_MAIN_AI))["content"], "退避重跑后写入的微锚点。")
+
+        dup_after = await run_persona_evolution(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+        dup_ma_after = await run_micro_anchor_review(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win)
+        self.assertEqual(dup_after["status"], "duplicate")
+        self.assertEqual(dup_ma_after["status"], "duplicate")
+
+        # 2. 新窗口连续失败达到重试上限后 scheduled 停试，但 manual 仍可触发
+        win2 = (now_ts - 7200.0, now_ts - 3600.0, "retry_cap_win")
+        async with get_db() as db:
+            await db.execute(
+                "INSERT INTO messages(id, conv_id, role, content, created_at, ai_feedback_rating, ai_feedback_reason, ai_feedback_updated_at) "
+                "VALUES ('m_rt2','c_rt','assistant','回复2',?,?,?,?)",
+                (now_ts - 5000.0, "like", "验证上限", now_ts - 5000.0),
+            )
+            await db.commit()
+
+        for attempt in range(SCHEDULED_MAX_RETRY_ATTEMPTS):
+            if attempt > 0:
+                async with get_db() as db:
+                    await db.execute("UPDATE persona_evolution_runs SET created_at = created_at - 2000 WHERE window_label='retry_cap_win'")
+                    await db.commit()
+            with patch("persona_evolution._call_actor_model", side_effect=TimeoutError("still timing out")):
+                res_fail = await run_persona_evolution(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win2)
+                self.assertEqual(res_fail["status"], "failed")
+
+        exhausted = await run_persona_evolution(ACTOR_MAIN_AI, trigger="scheduled", _window_override=win2)
+        self.assertEqual(exhausted["status"], "retry_exhausted")
+
+        async def manual_override(actor, messages, model_key):
+            return json.dumps({"summary": "手动补跑不受自动退避限制", "should_update": False, "trait_ops": []}, ensure_ascii=False)
+
+        with patch("persona_evolution._call_actor_model", side_effect=manual_override):
+            manual_res = await run_persona_evolution(ACTOR_MAIN_AI, trigger="manual", _window_override=win2)
+        self.assertEqual(manual_res["status"], "reviewed")
 
 
 if __name__ == "__main__":

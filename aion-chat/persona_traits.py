@@ -184,9 +184,30 @@ async def snapshot_actor_traits(actor: str) -> list[dict]:
         return await _fetch_actor_rows(db, actor, include_retired=False)
 
 
-async def restore_actor_traits_snapshot(actor: str, snapshot: list[dict]) -> list[dict]:
-    """将指定角色的活跃习惯条目恢复到某次快照状态。"""
+async def restore_actor_traits_snapshot(
+    actor: str,
+    snapshot: list[dict],
+    *,
+    after_snapshot: list[dict] | None = None,
+) -> list[dict]:
+    """将指定角色的活跃习惯条目恢复到某次快照状态（提供 after_snapshot 时走安全差量回退）。"""
     actor = normalize_actor(actor)
+    if after_snapshot is not None:
+        async with get_db() as db:
+            db.row_factory = aiosqlite.Row
+            await ensure_persona_traits_table(db)
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                res = await rollback_actor_traits_diff(db, actor, snapshot or [], after_snapshot)
+                if not res.get("ok"):
+                    await db.rollback()
+                    raise ValueError(res.get("message") or "无法回退习惯条目。")
+                await db.commit()
+                return res["rows"]
+            except BaseException:
+                await db.rollback()
+                raise
+
     now = time.time()
     clean_rows = []
     for item in snapshot or []:
@@ -249,6 +270,209 @@ async def restore_actor_traits_snapshot(actor: str, snapshot: list[dict]) -> lis
         return await _fetch_actor_rows(db, actor, include_retired=False)
 
 
+def _normalize_evidence_key(raw) -> tuple[tuple[str, str, float], ...]:
+    items = []
+    for entry in _parse_evidence(raw)[-10:]:
+        items.append(
+            (
+                str(entry.get("date") or "").strip(),
+                str(entry.get("reason") or "").strip(),
+                round(float(entry.get("ts") or 0), 6),
+            )
+        )
+    return tuple(items)
+
+
+def _trait_state_key(row: dict) -> tuple:
+    status = str(row.get("status") or "observing").strip().lower()
+    if status not in ("confirmed", "observing"):
+        status = "observing"
+    return (
+        normalize_trait_text(row.get("text")),
+        normalize_category(row.get("category")),
+        status,
+        max(1, int(row.get("evidence_count") or 1)),
+        _normalize_evidence_key(row.get("evidence") or row.get("evidence_json")),
+    )
+
+
+def _snapshot_row_for_restore(actor: str, item: dict, *, fallback_now: float) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    trait_id = str(item.get("id") or "").strip()
+    text = normalize_trait_text(item.get("text"))
+    if not trait_id or not text:
+        return None
+    status = str(item.get("status") or "observing").strip().lower()
+    if status not in ("confirmed", "observing"):
+        status = "observing"
+    evidence = _parse_evidence(item.get("evidence") or item.get("evidence_json"))[-10:]
+    return {
+        "id": trait_id,
+        "actor": actor,
+        "text": text,
+        "category": normalize_category(item.get("category")),
+        "status": status,
+        "evidence_count": max(1, int(item.get("evidence_count") or 1)),
+        "evidence_json": json.dumps(evidence, ensure_ascii=False),
+        "last_seen_at": float(item.get("last_seen_at") or fallback_now),
+        "confirmed_at": item.get("confirmed_at"),
+        "retired_at": None,
+        "created_at": float(item.get("created_at") or fallback_now),
+        "updated_at": float(item.get("updated_at") or fallback_now),
+    }
+
+
+async def rollback_actor_traits_diff(
+    db,
+    actor: str,
+    before_snapshot: list[dict],
+    after_snapshot: list[dict],
+    *,
+    now: float | None = None,
+) -> dict:
+    """在调用方事务内，只精确撤销该次变更涉及且尚未被后续修改冲突的习惯条目。"""
+    actor = normalize_actor(actor)
+    ts = float(now if now is not None else time.time())
+    await ensure_persona_traits_table(db)
+
+    before_by_id = {
+        str(item["id"]).strip(): dict(item)
+        for item in (before_snapshot or [])
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    }
+    after_by_id = {
+        str(item["id"]).strip(): dict(item)
+        for item in (after_snapshot or [])
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    }
+
+    added_ids: list[str] = []
+    modified_ids: list[str] = []
+    removed_ids: list[str] = []
+    for tid in after_by_id:
+        if tid not in before_by_id:
+            added_ids.append(tid)
+        elif _trait_state_key(before_by_id[tid]) != _trait_state_key(after_by_id[tid]):
+            modified_ids.append(tid)
+    for tid in before_by_id:
+        if tid not in after_by_id:
+            removed_ids.append(tid)
+
+    affected_ids = added_ids + modified_ids + removed_ids
+    if not affected_ids:
+        return {"ok": False, "conflict": False, "message": "这条记录没有可回退的习惯变更。"}
+
+    cur = await db.execute("SELECT * FROM persona_traits WHERE actor=?", (actor,))
+    all_live_rows = [_row_to_dict(row) for row in await cur.fetchall()]
+    live_by_id = {row["id"]: row for row in all_live_rows}
+
+    conflicts: list[dict] = []
+    for tid in added_ids:
+        live = live_by_id.get(tid)
+        if not live or live["status"] not in ("confirmed", "observing"):
+            conflicts.append({"trait_id": tid, "reason": "新增条目已被移除或淡出", "text": after_by_id[tid].get("text") or ""})
+        elif _trait_state_key(live) != _trait_state_key(after_by_id[tid]):
+            conflicts.append({"trait_id": tid, "reason": "新增条目之后被修改或继续印证", "text": live["text"]})
+
+    for tid in modified_ids:
+        live = live_by_id.get(tid)
+        if not live or live["status"] not in ("confirmed", "observing"):
+            conflicts.append({"trait_id": tid, "reason": "条目之后已被移除或淡出", "text": after_by_id[tid].get("text") or ""})
+        elif _trait_state_key(live) != _trait_state_key(after_by_id[tid]):
+            conflicts.append({"trait_id": tid, "reason": "条目之后再次被修改、强化或转正", "text": live["text"]})
+
+    for tid in removed_ids:
+        live = live_by_id.get(tid)
+        if live and live["status"] in ("confirmed", "observing"):
+            conflicts.append({"trait_id": tid, "reason": "原已淡出的条目当前又重新活跃", "text": live["text"]})
+
+    confirmed_delta = 0
+    for tid in added_ids:
+        if str(after_by_id[tid].get("status") or "").lower() == "confirmed":
+            confirmed_delta -= 1
+    for tid in modified_ids:
+        was_conf = str(before_by_id[tid].get("status") or "").lower() == "confirmed"
+        now_conf = str(after_by_id[tid].get("status") or "").lower() == "confirmed"
+        if was_conf != now_conf:
+            confirmed_delta += 1 if was_conf else -1
+    for tid in removed_ids:
+        if str(before_by_id[tid].get("status") or "").lower() == "confirmed":
+            confirmed_delta += 1
+
+    current_confirmed = sum(1 for row in all_live_rows if row["status"] == "confirmed")
+    if current_confirmed + confirmed_delta > MAX_CONFIRMED_TRAITS:
+        conflicts.append({
+            "trait_id": "",
+            "reason": f"已转正条目恢复后将超过上限 {MAX_CONFIRMED_TRAITS} 条，请先手工腾出位置",
+            "text": "",
+        })
+
+    if conflicts:
+        return {
+            "ok": False,
+            "conflict": True,
+            "conflicts": conflicts,
+            "message": "无法安全回退：该次复盘涉及的习惯条目后来已被修改、强化或移除，为保留最新更改已取消回退。",
+        }
+
+    for tid in added_ids:
+        await db.execute("DELETE FROM persona_traits WHERE actor=? AND id=?", (actor, tid))
+
+    for tid in modified_ids:
+        restored = _snapshot_row_for_restore(actor, before_by_id[tid], fallback_now=ts)
+        if restored:
+            await db.execute(
+                "UPDATE persona_traits SET text=?, category=?, status=?, evidence_count=?, "
+                "evidence_json=?, last_seen_at=?, confirmed_at=?, retired_at=NULL, updated_at=? "
+                "WHERE actor=? AND id=?",
+                (
+                    restored["text"],
+                    restored["category"],
+                    restored["status"],
+                    restored["evidence_count"],
+                    restored["evidence_json"],
+                    restored["last_seen_at"],
+                    restored["confirmed_at"],
+                    ts,
+                    actor,
+                    tid,
+                ),
+            )
+
+    for tid in removed_ids:
+        restored = _snapshot_row_for_restore(actor, before_by_id[tid], fallback_now=ts)
+        if restored:
+            await db.execute(
+                "INSERT OR REPLACE INTO persona_traits ("
+                "id, actor, text, category, status, evidence_count, evidence_json, "
+                "last_seen_at, confirmed_at, retired_at, created_at, updated_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    restored["id"],
+                    restored["actor"],
+                    restored["text"],
+                    restored["category"],
+                    restored["status"],
+                    restored["evidence_count"],
+                    restored["evidence_json"],
+                    restored["last_seen_at"],
+                    restored["confirmed_at"],
+                    None,
+                    restored["created_at"],
+                    ts,
+                ),
+            )
+
+    rows = await _fetch_actor_rows(db, actor, include_retired=False)
+    return {
+        "ok": True,
+        "conflict": False,
+        "reverted_count": len(affected_ids),
+        "rows": rows,
+    }
+
+
 def _append_evidence(existing: list[dict], *, feedback_date: str, reason: str, ts: float) -> list[dict]:
     items = list(existing or [])
     items.append(
@@ -269,6 +493,312 @@ def _op_trait_id(item: dict) -> str:
     return str(item.get("trait_id") or item.get("id") or item.get("target_id") or "").strip()
 
 
+async def apply_trait_operations_in_tx(
+    db,
+    actor: str,
+    operations: list[dict],
+    *,
+    feedback_date: str = "",
+    now: float | None = None,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """在调用方事务内执行习惯条目结构化更新（不提交），供与运行历史同事务原子落库。"""
+    actor = normalize_actor(actor)
+    ts = float(now if now is not None else time.time())
+    valid_ops = [dict(op) for op in (operations or []) if isinstance(op, dict) and _op_name(op)]
+    db.row_factory = aiosqlite.Row
+    await ensure_persona_traits_table(db)
+    await expire_stale_observing_traits(db, actor, now=ts)
+    before_snapshot = await _fetch_actor_rows(db, actor, include_retired=False)
+    if not valid_ops:
+        return before_snapshot, before_snapshot, []
+
+    active_by_id = {row["id"]: dict(row) for row in before_snapshot}
+    diffs: list[dict] = []
+
+    def _confirmed_count() -> int:
+        return sum(1 for item in active_by_id.values() if item["status"] == "confirmed")
+
+    def _find_by_text(text: str) -> dict | None:
+        key = _dedup_key(text)
+        if not key:
+            return None
+        for item in active_by_id.values():
+            if _dedup_key(item["text"]) == key:
+                return item
+        return None
+
+    async def _retire_row(row: dict, reason: str, *, record_diff: bool = True) -> None:
+        await db.execute(
+            "UPDATE persona_traits SET status='retired', retired_at=?, updated_at=? WHERE actor=? AND id=?",
+            (ts, ts, actor, row["id"]),
+        )
+        active_by_id.pop(row["id"], None)
+        if record_diff:
+            diffs.append(
+                {
+                    "action": "retired",
+                    "trait_id": row["id"],
+                    "label": row["category_label"],
+                    "before_preview": row["text"],
+                    "after_preview": "",
+                    "reason": _safe_short(reason, 300),
+                }
+            )
+
+    async def _reinforce_row(row: dict, new_text: str, new_cat: str | None, reason: str) -> None:
+        before_text = row["text"]
+        next_text = new_text or before_text
+        next_cat = normalize_category(new_cat) if new_cat else row["category"]
+        next_count = int(row["evidence_count"] or 1) + 1
+        evidence = _append_evidence(row["evidence"], feedback_date=feedback_date, reason=reason, ts=ts)
+        next_status = row["status"]
+        confirmed_at = row.get("confirmed_at")
+        action = "reinforced"
+        if (
+            next_status == "observing"
+            and next_count >= PROMOTE_THRESHOLD
+            and _confirmed_count() < MAX_CONFIRMED_TRAITS
+        ):
+            next_status = "confirmed"
+            confirmed_at = ts
+            action = "promoted"
+        await db.execute(
+            "UPDATE persona_traits SET text=?, category=?, status=?, evidence_count=?, "
+            "evidence_json=?, last_seen_at=?, confirmed_at=?, updated_at=? WHERE actor=? AND id=?",
+            (
+                next_text,
+                next_cat,
+                next_status,
+                next_count,
+                json.dumps(evidence, ensure_ascii=False),
+                ts,
+                confirmed_at,
+                ts,
+                actor,
+                row["id"],
+            ),
+        )
+        row.update(
+            {
+                "text": next_text,
+                "category": next_cat,
+                "category_label": CATEGORY_LABELS.get(next_cat, "相处习惯"),
+                "status": next_status,
+                "evidence_count": next_count,
+                "evidence": evidence,
+                "last_seen_at": ts,
+                "confirmed_at": confirmed_at,
+                "updated_at": ts,
+            }
+        )
+        diffs.append(
+            {
+                "action": action,
+                "trait_id": row["id"],
+                "label": row["category_label"],
+                "before_preview": before_text,
+                "after_preview": next_text,
+                "reason": _safe_short(reason, 300),
+            }
+        )
+
+    # 1. 先执行淘汰与合并，为后续转正腾出名额
+    for item in valid_ops:
+        if _op_name(item) != "retire":
+            continue
+        row = active_by_id.get(_op_trait_id(item))
+        if not row:
+            continue
+        await _retire_row(row, str(item.get("reason") or ""))
+
+    for item in valid_ops:
+        if _op_name(item) != "merge":
+            continue
+        raw_ids = item.get("source_ids") or item.get("ids") or []
+        sources = [active_by_id[sid] for sid in (str(x).strip() for x in raw_ids) if sid in active_by_id]
+        new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
+        if len(sources) < 2 or not new_text:
+            continue
+        reason = str(item.get("reason") or "")
+        category = normalize_category(item.get("category") or sources[0]["category"])
+        total_evidence = sum(int(src["evidence_count"] or 1) for src in sources)
+        merged_evidence: list[dict] = []
+        for src in sources:
+            merged_evidence.extend(src.get("evidence") or [])
+        merged_evidence = _append_evidence(merged_evidence, feedback_date=feedback_date, reason=reason, ts=ts)
+        had_confirmed = any(src["status"] == "confirmed" for src in sources)
+        before_preview = " / ".join(src["text"] for src in sources)
+        for src in sources:
+            await _retire_row(src, reason, record_diff=False)
+        should_confirm = (had_confirmed or total_evidence >= PROMOTE_THRESHOLD) and _confirmed_count() < MAX_CONFIRMED_TRAITS
+        new_status = "confirmed" if should_confirm else "observing"
+        confirmed_at = ts if should_confirm else None
+        new_id = _new_trait_id()
+        await db.execute(
+            "INSERT INTO persona_traits ("
+            "id, actor, text, category, status, evidence_count, evidence_json, "
+            "last_seen_at, confirmed_at, retired_at, created_at, updated_at"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                new_id,
+                actor,
+                new_text,
+                category,
+                new_status,
+                total_evidence,
+                json.dumps(merged_evidence, ensure_ascii=False),
+                ts,
+                confirmed_at,
+                None,
+                ts,
+                ts,
+            ),
+        )
+        active_by_id[new_id] = {
+            "id": new_id,
+            "actor": actor,
+            "text": new_text,
+            "category": category,
+            "category_label": CATEGORY_LABELS.get(category, "相处习惯"),
+            "status": new_status,
+            "evidence_count": total_evidence,
+            "evidence": merged_evidence,
+            "last_seen_at": ts,
+            "confirmed_at": confirmed_at,
+            "retired_at": None,
+            "created_at": ts,
+            "updated_at": ts,
+        }
+        diffs.append(
+            {
+                "action": "merged",
+                "trait_id": new_id,
+                "label": CATEGORY_LABELS.get(category, "相处习惯"),
+                "before_preview": before_preview,
+                "after_preview": new_text,
+                "reason": _safe_short(reason, 300),
+            }
+        )
+
+    # 2. 修改单条措辞
+    for item in valid_ops:
+        if _op_name(item) != "update":
+            continue
+        row = active_by_id.get(_op_trait_id(item))
+        new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
+        if not row or not new_text:
+            continue
+        before_text = row["text"]
+        new_cat = normalize_category(item.get("category")) if item.get("category") else row["category"]
+        if new_text == before_text and new_cat == row["category"]:
+            continue
+        await db.execute(
+            "UPDATE persona_traits SET text=?, category=?, updated_at=? WHERE actor=? AND id=?",
+            (new_text, new_cat, ts, actor, row["id"]),
+        )
+        row.update(
+            {
+                "text": new_text,
+                "category": new_cat,
+                "category_label": CATEGORY_LABELS.get(new_cat, "相处习惯"),
+                "updated_at": ts,
+            }
+        )
+        diffs.append(
+            {
+                "action": "modified",
+                "trait_id": row["id"],
+                "label": row["category_label"],
+                "before_preview": before_text,
+                "after_preview": new_text,
+                "reason": _safe_short(str(item.get("reason") or ""), 300),
+            }
+        )
+
+    # 3. 强化已有观察项或已转正条目
+    for item in valid_ops:
+        if _op_name(item) != "reinforce":
+            continue
+        new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
+        row = active_by_id.get(_op_trait_id(item)) or _find_by_text(new_text)
+        if not row:
+            continue
+        new_cat = str(item.get("category") or "").strip() or None
+        await _reinforce_row(row, new_text, new_cat, str(item.get("reason") or ""))
+
+    # 4. 新增观察项（如已存在相同条文，转为强化）
+    for item in valid_ops:
+        if _op_name(item) != "observe":
+            continue
+        new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
+        if not new_text:
+            continue
+        reason = str(item.get("reason") or "")
+        existing = _find_by_text(new_text)
+        if existing:
+            await _reinforce_row(existing, new_text, str(item.get("category") or "").strip() or None, reason)
+            continue
+        observing_rows = sorted(
+            (r for r in active_by_id.values() if r["status"] == "observing"),
+            key=lambda r: (float(r.get("last_seen_at") or 0), float(r.get("updated_at") or 0)),
+        )
+        while len(observing_rows) >= MAX_OBSERVING_TRAITS:
+            oldest = observing_rows.pop(0)
+            await _retire_row(oldest, "观察区已满，自动淡出旧条目", record_diff=False)
+
+        category = normalize_category(item.get("category"))
+        new_id = _new_trait_id()
+        evidence = _append_evidence([], feedback_date=feedback_date, reason=reason, ts=ts)
+        await db.execute(
+            "INSERT INTO persona_traits ("
+            "id, actor, text, category, status, evidence_count, evidence_json, "
+            "last_seen_at, confirmed_at, retired_at, created_at, updated_at"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                new_id,
+                actor,
+                new_text,
+                category,
+                "observing",
+                1,
+                json.dumps(evidence, ensure_ascii=False),
+                ts,
+                None,
+                None,
+                ts,
+                ts,
+            ),
+        )
+        active_by_id[new_id] = {
+            "id": new_id,
+            "actor": actor,
+            "text": new_text,
+            "category": category,
+            "category_label": CATEGORY_LABELS.get(category, "相处习惯"),
+            "status": "observing",
+            "evidence_count": 1,
+            "evidence": evidence,
+            "last_seen_at": ts,
+            "confirmed_at": None,
+            "retired_at": None,
+            "created_at": ts,
+            "updated_at": ts,
+        }
+        diffs.append(
+            {
+                "action": "observed",
+                "trait_id": new_id,
+                "label": CATEGORY_LABELS.get(category, "相处习惯"),
+                "before_preview": "",
+                "after_preview": new_text,
+                "reason": _safe_short(reason, 300),
+            }
+        )
+
+    after_snapshot = await _fetch_actor_rows(db, actor, include_retired=False)
+    return before_snapshot, after_snapshot, diffs
+
+
 async def apply_trait_operations(
     actor: str,
     operations: list[dict],
@@ -278,303 +808,23 @@ async def apply_trait_operations(
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """按结构化操作更新习惯条目：先淘汰/合并腾出名额，再修改、强化晋升和新增观察。"""
     actor = normalize_actor(actor)
-    ts = float(now if now is not None else time.time())
-    valid_ops = [dict(op) for op in (operations or []) if isinstance(op, dict) and _op_name(op)]
-
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await ensure_persona_traits_table(db)
-        await expire_stale_observing_traits(db, actor, now=ts)
-        before_snapshot = await _fetch_actor_rows(db, actor, include_retired=False)
-        if not valid_ops:
-            return before_snapshot, before_snapshot, []
-
-        active_by_id = {row["id"]: dict(row) for row in before_snapshot}
-        diffs: list[dict] = []
-
-        def _confirmed_count() -> int:
-            return sum(1 for item in active_by_id.values() if item["status"] == "confirmed")
-
-        def _find_by_text(text: str) -> dict | None:
-            key = _dedup_key(text)
-            if not key:
-                return None
-            for item in active_by_id.values():
-                if _dedup_key(item["text"]) == key:
-                    return item
-            return None
-
-        async def _retire_row(row: dict, reason: str, *, record_diff: bool = True) -> None:
-            await db.execute(
-                "UPDATE persona_traits SET status='retired', retired_at=?, updated_at=? WHERE actor=? AND id=?",
-                (ts, ts, actor, row["id"]),
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            result = await apply_trait_operations_in_tx(
+                db,
+                actor,
+                operations,
+                feedback_date=feedback_date,
+                now=now,
             )
-            active_by_id.pop(row["id"], None)
-            if record_diff:
-                diffs.append(
-                    {
-                        "action": "retired",
-                        "trait_id": row["id"],
-                        "label": row["category_label"],
-                        "before_preview": row["text"],
-                        "after_preview": "",
-                        "reason": _safe_short(reason, 300),
-                    }
-                )
-
-        async def _reinforce_row(row: dict, new_text: str, new_cat: str | None, reason: str) -> None:
-            before_text = row["text"]
-            next_text = new_text or before_text
-            next_cat = normalize_category(new_cat) if new_cat else row["category"]
-            next_count = int(row["evidence_count"] or 1) + 1
-            evidence = _append_evidence(row["evidence"], feedback_date=feedback_date, reason=reason, ts=ts)
-            next_status = row["status"]
-            confirmed_at = row.get("confirmed_at")
-            action = "reinforced"
-            if (
-                next_status == "observing"
-                and next_count >= PROMOTE_THRESHOLD
-                and _confirmed_count() < MAX_CONFIRMED_TRAITS
-            ):
-                next_status = "confirmed"
-                confirmed_at = ts
-                action = "promoted"
-            await db.execute(
-                "UPDATE persona_traits SET text=?, category=?, status=?, evidence_count=?, "
-                "evidence_json=?, last_seen_at=?, confirmed_at=?, updated_at=? WHERE actor=? AND id=?",
-                (
-                    next_text,
-                    next_cat,
-                    next_status,
-                    next_count,
-                    json.dumps(evidence, ensure_ascii=False),
-                    ts,
-                    confirmed_at,
-                    ts,
-                    actor,
-                    row["id"],
-                ),
-            )
-            row.update(
-                {
-                    "text": next_text,
-                    "category": next_cat,
-                    "category_label": CATEGORY_LABELS.get(next_cat, "相处习惯"),
-                    "status": next_status,
-                    "evidence_count": next_count,
-                    "evidence": evidence,
-                    "last_seen_at": ts,
-                    "confirmed_at": confirmed_at,
-                    "updated_at": ts,
-                }
-            )
-            diffs.append(
-                {
-                    "action": action,
-                    "trait_id": row["id"],
-                    "label": row["category_label"],
-                    "before_preview": before_text,
-                    "after_preview": next_text,
-                    "reason": _safe_short(reason, 300),
-                }
-            )
-
-        # 1. 先执行淘汰与合并，为后续转正腾出名额
-        for item in valid_ops:
-            if _op_name(item) != "retire":
-                continue
-            row = active_by_id.get(_op_trait_id(item))
-            if not row:
-                continue
-            await _retire_row(row, str(item.get("reason") or ""))
-
-        for item in valid_ops:
-            if _op_name(item) != "merge":
-                continue
-            raw_ids = item.get("source_ids") or item.get("ids") or []
-            sources = [active_by_id[sid] for sid in (str(x).strip() for x in raw_ids) if sid in active_by_id]
-            new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
-            if len(sources) < 2 or not new_text:
-                continue
-            reason = str(item.get("reason") or "")
-            category = normalize_category(item.get("category") or sources[0]["category"])
-            total_evidence = sum(int(src["evidence_count"] or 1) for src in sources)
-            merged_evidence: list[dict] = []
-            for src in sources:
-                merged_evidence.extend(src.get("evidence") or [])
-            merged_evidence = _append_evidence(merged_evidence, feedback_date=feedback_date, reason=reason, ts=ts)
-            had_confirmed = any(src["status"] == "confirmed" for src in sources)
-            before_preview = " / ".join(src["text"] for src in sources)
-            for src in sources:
-                await _retire_row(src, reason, record_diff=False)
-            should_confirm = (had_confirmed or total_evidence >= PROMOTE_THRESHOLD) and _confirmed_count() < MAX_CONFIRMED_TRAITS
-            new_status = "confirmed" if should_confirm else "observing"
-            confirmed_at = ts if should_confirm else None
-            new_id = _new_trait_id()
-            await db.execute(
-                "INSERT INTO persona_traits ("
-                "id, actor, text, category, status, evidence_count, evidence_json, "
-                "last_seen_at, confirmed_at, retired_at, created_at, updated_at"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    new_id,
-                    actor,
-                    new_text,
-                    category,
-                    new_status,
-                    total_evidence,
-                    json.dumps(merged_evidence, ensure_ascii=False),
-                    ts,
-                    confirmed_at,
-                    None,
-                    ts,
-                    ts,
-                ),
-            )
-            active_by_id[new_id] = {
-                "id": new_id,
-                "actor": actor,
-                "text": new_text,
-                "category": category,
-                "category_label": CATEGORY_LABELS.get(category, "相处习惯"),
-                "status": new_status,
-                "evidence_count": total_evidence,
-                "evidence": merged_evidence,
-                "last_seen_at": ts,
-                "confirmed_at": confirmed_at,
-                "retired_at": None,
-                "created_at": ts,
-                "updated_at": ts,
-            }
-            diffs.append(
-                {
-                    "action": "merged",
-                    "trait_id": new_id,
-                    "label": CATEGORY_LABELS.get(category, "相处习惯"),
-                    "before_preview": before_preview,
-                    "after_preview": new_text,
-                    "reason": _safe_short(reason, 300),
-                }
-            )
-
-        # 2. 修改单条措辞
-        for item in valid_ops:
-            if _op_name(item) != "update":
-                continue
-            row = active_by_id.get(_op_trait_id(item))
-            new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
-            if not row or not new_text:
-                continue
-            before_text = row["text"]
-            new_cat = normalize_category(item.get("category")) if item.get("category") else row["category"]
-            if new_text == before_text and new_cat == row["category"]:
-                continue
-            await db.execute(
-                "UPDATE persona_traits SET text=?, category=?, updated_at=? WHERE actor=? AND id=?",
-                (new_text, new_cat, ts, actor, row["id"]),
-            )
-            row.update(
-                {
-                    "text": new_text,
-                    "category": new_cat,
-                    "category_label": CATEGORY_LABELS.get(new_cat, "相处习惯"),
-                    "updated_at": ts,
-                }
-            )
-            diffs.append(
-                {
-                    "action": "modified",
-                    "trait_id": row["id"],
-                    "label": row["category_label"],
-                    "before_preview": before_text,
-                    "after_preview": new_text,
-                    "reason": _safe_short(str(item.get("reason") or ""), 300),
-                }
-            )
-
-        # 3. 强化已有观察项或已转正条目
-        for item in valid_ops:
-            if _op_name(item) != "reinforce":
-                continue
-            new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
-            row = active_by_id.get(_op_trait_id(item)) or _find_by_text(new_text)
-            if not row:
-                continue
-            new_cat = str(item.get("category") or "").strip() or None
-            await _reinforce_row(row, new_text, new_cat, str(item.get("reason") or ""))
-
-        # 4. 新增观察项（如已存在相同条文，转为强化）
-        for item in valid_ops:
-            if _op_name(item) != "observe":
-                continue
-            new_text = normalize_trait_text(item.get("text") or item.get("content") or "")
-            if not new_text:
-                continue
-            reason = str(item.get("reason") or "")
-            existing = _find_by_text(new_text)
-            if existing:
-                await _reinforce_row(existing, new_text, str(item.get("category") or "").strip() or None, reason)
-                continue
-            observing_rows = sorted(
-                (r for r in active_by_id.values() if r["status"] == "observing"),
-                key=lambda r: (float(r.get("last_seen_at") or 0), float(r.get("updated_at") or 0)),
-            )
-            while len(observing_rows) >= MAX_OBSERVING_TRAITS:
-                oldest = observing_rows.pop(0)
-                await _retire_row(oldest, "观察区已满，自动淡出旧条目", record_diff=False)
-
-            category = normalize_category(item.get("category"))
-            new_id = _new_trait_id()
-            evidence = _append_evidence([], feedback_date=feedback_date, reason=reason, ts=ts)
-            await db.execute(
-                "INSERT INTO persona_traits ("
-                "id, actor, text, category, status, evidence_count, evidence_json, "
-                "last_seen_at, confirmed_at, retired_at, created_at, updated_at"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    new_id,
-                    actor,
-                    new_text,
-                    category,
-                    "observing",
-                    1,
-                    json.dumps(evidence, ensure_ascii=False),
-                    ts,
-                    None,
-                    None,
-                    ts,
-                    ts,
-                ),
-            )
-            active_by_id[new_id] = {
-                "id": new_id,
-                "actor": actor,
-                "text": new_text,
-                "category": category,
-                "category_label": CATEGORY_LABELS.get(category, "相处习惯"),
-                "status": "observing",
-                "evidence_count": 1,
-                "evidence": evidence,
-                "last_seen_at": ts,
-                "confirmed_at": None,
-                "retired_at": None,
-                "created_at": ts,
-                "updated_at": ts,
-            }
-            diffs.append(
-                {
-                    "action": "observed",
-                    "trait_id": new_id,
-                    "label": CATEGORY_LABELS.get(category, "相处习惯"),
-                    "before_preview": "",
-                    "after_preview": new_text,
-                    "reason": _safe_short(reason, 300),
-                }
-            )
-
-        await db.commit()
-        after_snapshot = await _fetch_actor_rows(db, actor, include_retired=False)
-        return before_snapshot, after_snapshot, diffs
+            await db.commit()
+            return result
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 async def create_manual_trait(

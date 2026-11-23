@@ -24,6 +24,9 @@ test('clampMicroAnchorText enforces 180 chars and strips wrapper header', () => 
 test('status and trait action labels cover all states', () => {
   assert.equal(panel.evolutionStatusLabel('applied'), '已更新');
   assert.equal(panel.evolutionStatusLabel('unchanged'), '保持不变');
+  assert.equal(panel.evolutionStatusLabel('conflict'), '冲突未覆盖');
+  assert.equal(panel.evolutionStatusLabel('retry_pending'), '等待重试');
+  assert.equal(panel.evolutionStatusLabel('retry_exhausted'), '重试耗尽');
   assert.equal(panel.traitActionLabel('observed'), '新入观察区');
   assert.equal(panel.traitActionLabel('promoted'), '已转正');
   assert.equal(panel.traitActionLabel('merged'), '合并精炼');

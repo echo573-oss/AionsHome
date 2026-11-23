@@ -123,6 +123,7 @@
           <div>选择或创建一个聊天室开始吧</div>
         </div>
       </div>
+      <button type="button" class="back-to-latest-btn" id="backToLatestBtn" onclick="backToLatestMessages()" hidden aria-label="回到最新消息">⬇ 回到最新</button>
 
       <div class="bottom-fade-overlay" aria-hidden="true"></div>
       <div class="preview-area" id="previewArea"></div>
@@ -588,9 +589,11 @@
 <script src="/static/syslog-archive.js?v=20261116-826864"></script>
 <script src="/static/window-toc.js?v=20261121-0b86e5"></script>
 <link rel="stylesheet" href="/static/offline-chat.css?v=20261120-06adf4">
-<script src="/static/offline-chat.js?v=20261120-670a9d"></script>
-<script src="/static/persona-evolution-panel.js?v=20261123-8c0722"></script>
-<script src="/static/chatroom.js?v=20261123-028385"></script>
+<script src="/static/offline-chat.js?v=20261123-fcea93"></script>
+<link rel="stylesheet" href="/static/chat-history-pager.css?v=20261123-f25abb">
+<script src="/static/chat-history-pager.js?v=20261123-0816ec"></script>
+<script src="/static/persona-evolution-panel.js?v=20261123-2e3319"></script>
+<script src="/static/chatroom.js?v=20261123-7208f0"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'chatroom', scope_id:currentRoom?.id || ''}));</script>

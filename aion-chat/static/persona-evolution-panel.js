@@ -77,6 +77,9 @@
       applied: '已更新',
       reviewed: '已复盘',
       unchanged: '保持不变',
+      conflict: '冲突未覆盖',
+      retry_pending: '等待重试',
+      retry_exhausted: '重试耗尽',
       skipped: '已跳过',
       failed: '失败',
       duplicate: '已执行',
@@ -398,6 +401,16 @@
       const before = String(run?.before_content || '').trim();
       const after = String(run?.after_content || '').trim();
       if (!before && !after) return '';
+      if (run?.status === 'conflict') {
+        return `
+          <div class="pep-diff-box">
+            <div class="pep-diff-card">
+              <div><b>当前保留</b>：${escapeHtml(before || '（空）')}</div>
+              <div style="margin-top:4px;"><b>模型候选稿（未覆盖）</b>：${escapeHtml(after || '（空）')}</div>
+            </div>
+          </div>
+        `;
+      }
       if (before === after) {
         return `<div class="pep-diff-box"><div class="pep-diff-card"><b>当时微锚点</b><div>${escapeHtml(after)}</div></div></div>`;
       }
@@ -612,7 +625,9 @@
           method: 'POST',
           body: JSON.stringify({ date }),
         });
-        state.microAnchorDirty = false;
+        if (result.status !== 'conflict') {
+          state.microAnchorDirty = false;
+        }
         await load();
         notify(result.message || '微锚点回顾已完成');
       } catch (err) {
