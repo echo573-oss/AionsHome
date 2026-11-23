@@ -15,7 +15,7 @@
       "id": "AH-20261123-01",
       "title": "回退旧复盘会硬删除后来新增的手工习惯",
       "severity": "high",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/persona_traits.py",
       "line": 223,
       "trigger": "先产生一条已应用的习惯复盘；之后新增或编辑手工习惯，再在共用面板对旧记录点「回退」。入口 persona_evolution.py:1538 直接恢复整份旧快照。",
@@ -27,15 +27,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py",
         "result": "TRAIT_ROLLBACK：先通过真实复盘入口形成 applied 记录，再手工添加已转正条目；回退返回 OK，隔离库活跃条目从 2 变 0。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d61b53d7d28a6c815d53557e63a3766b235018b8",
+      "fix_note": "新增 rollback_actor_traits_diff 仅按 before/after 差异校验并回退该次复盘触及的习惯条目，与运行记录状态更新同事务提交；若目标习惯已被后续修改则返回冲突拒绝回退，保留后续手工新增习惯。",
       "locked_digest": "7e7abd01bef4d8cf"
     },
     {
       "id": "AH-20261123-02",
       "title": "微锚点回顾覆盖等待期间已保存的手改",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/persona_micro_anchor.py",
       "line": 604,
       "trigger": "回顾读取旧微锚点后等待模型响应，用户从同一或另一个面板保存新内容，随后回顾才落库。手动回顾和定时回顾均走此路径。",
@@ -47,15 +47,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py",
         "result": "MICRO_OVERWRITE：事件闸门暂停模型，先提交手改再放行。当前值被模型候选覆盖；回退得到的是发起请求前的值。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d61b53d7d28a6c815d53557e63a3766b235018b8",
+      "fix_note": "为 persona_micro_anchors 增加乐观锁 version 列，回顾落库与回退均在事务内按基线版本/内容做 CAS 校验；等待期间若发生手工保存则保留手改并记录 status=conflict 候选稿供前端面板对比展示。",
       "locked_digest": "47b12ecd7b37cf0d"
     },
     {
       "id": "AH-20261123-03",
       "title": "慢定位心跳会把新位置和步数倒写回旧值",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/location.py",
       "line": 742,
       "trigger": "两次心跳重叠，例如 Android 常规上报与手动同步。先到的请求等待地理编码、天气或 POI，第二个先完成；第一个随后按旧快照保存。",
@@ -67,15 +67,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py; D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_concurrency.py",
         "result": "LOCATION_OLD_WINS：真实处理函数写隔离状态文件；慢请求暂停后新请求先写 20 步，放行后老请求将状态写回 10 步并广播更早的 updated_at。纯 Java 另确认 Android 兜底会接受 9 分钟前的缓存样本，采样时间未上报为静态核对。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d8e3e2bf1770af57875e513fde1d563e2c5f94fb",
+      "fix_note": "新增单调接收序号 heartbeat_seq、可选 sampled_at/sent_at/step_sampled_at 与提交互斥锁 _STATUS_COMMIT_LOCK；落盘前拒绝过时位置快照及其广播/副作用，步数按逻辑日与采样顺序单调合并，同时 Android 端补齐采样与发送时间戳上报。",
       "locked_digest": "5ee675d6b147faf8"
     },
     {
       "id": "AH-20261123-04",
       "title": "手动和定时复盘能把同一反馈强化两次",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/persona_evolution.py",
       "line": 1332,
       "trigger": "同一 actor 的手动复盘和定时复盘在第一次写入历史前同时通过指纹查重。模型对两份相同反馈都给出强化同一个特质的操作。",
@@ -87,15 +87,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_concurrency.py",
         "result": "PERSONA_DOUBLE：两个真实复盘入口在模拟模型闸门会合后都返回 applied，单条观察特质计数 1→3 并转正；归并删掉两条历史中的一条。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d61b53d7d28a6c815d53557e63a3766b235018b8",
+      "fix_note": "增加按事件循环与 actor 隔离的在途锁 acquire_inflight_lock 并在提交事务内二次校验指纹唯一性，同时禁止 normalize_evolution_fingerprints 删除已生效的 applied 历史记录。",
       "locked_digest": "0a30cfbafb4f17f4"
     },
     {
       "id": "AH-20261123-05",
       "title": "习惯写入与历史分开提交，失败仍会生效",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/persona_evolution.py",
       "line": 1376,
       "trigger": "apply_trait_operations 已提交特质变化（persona_traits.py:576 附近），接着写复盘记录遇到 I/O 错误、锁冲突或被取消。",
@@ -107,15 +107,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_concurrency.py",
         "result": "PERSONA_SPLIT_COMMIT：只给 applied 记录写入注入合成 OSError，失败记录正常落库；复盘返回 failed，但真实特质表保留了新增条目。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d61b53d7d28a6c815d53557e63a3766b235018b8",
+      "fix_note": "抽出 apply_trait_operations_in_tx 并在模型调用结束后将指纹复核、特质变更、前后快照读取与 _store_run 历史写入合并到同一个数据库事务提交，失败时整体回滚。",
       "locked_digest": "38575dac0621a985"
     },
     {
       "id": "AH-20261123-06",
       "title": "定时复盘把一次模型故障当成窗口已经成功处理",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/persona_evolution.py",
       "line": 1187,
       "trigger": "12:40 后定时复盘遇到暂时性模型超时并写入 failed；同窗口下次轮询。微锚点也按是否存在 scheduled 行判断（persona_micro_anchor.py:475）。",
@@ -127,15 +127,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py",
         "result": "SCHEDULE_RETRY：对特质和微锚点各调用两次同窗口 scheduled；状态依次是 failed、duplicate，两条链路各只调模型一次。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d61b53d7d28a6c815d53557e63a3766b235018b8",
+      "fix_note": "在特质复盘与微锚点回顾中引入 check_scheduled_window_gate，仅以成功终态（applied/noop/conflict）封闭当日定时窗口；failed 记录支持退避重试（300s/900s，最多 3 次）并返回 retry_pending/retry_exhausted 状态，手动触发不受限。",
       "locked_digest": "15d69cf85efde71e"
     },
     {
       "id": "AH-20261123-07",
       "title": "WS 写超时后客户端可能假在线、收不到推送",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/ws.py",
       "line": 166,
       "trigger": "一个已注册连接的写入暂时超时；发送失败分支只从管理器移除连接，不关闭底层 socket。广播和 TTS 失败也有同样清理方式。",
@@ -147,15 +147,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "WEBSOCKET：用可在超时后恢复写入的假 socket 走真实 send_to_client；连接未 close，直接写 pong 成功，而下一次定向发送仍找不到目标。未发真实网络请求。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "f8705696575914829ddc6422424919a82b3a22d9",
+      "fix_note": "在 ConnectionManager 中新增幂等 disconnect 与非阻塞 evict（后台限时 2s 调用 ws.close(1011)），并在 main.py 接收循环校验 manager.is_connected(ws) 及限时发送 pong，确保被逐出连接立即退出接收循环。",
       "locked_digest": "a8eee6e07618b006"
     },
     {
       "id": "AH-20261123-08",
       "title": "一个停机钩子出错会跳过后续后台清理",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/main.py",
       "line": 301,
       "trigger": "退出 lifespan 时，kitchen/post/diary 的 stop 等前段清理抛错，或内部某个 stop 抛错后提前进入 finally。",
@@ -167,15 +167,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "LIFESPAN：提取原 lifespan 的 finally，模拟 kitchen.stop 抛 RuntimeError，后续 post.stop 调用次数为 0，七个任务均未收到 cancel；没有启动服务。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "f8705696575914829ddc6422424919a82b3a22d9",
+      "fix_note": "新增 LifespanShutdownManager，在资源启动后立即登记清理步骤；停机时先统一取消并限时等待后台定时任务，再按 LIFO 顺序逐项独立隔离异常与超时停止各生产者，最后逐项关闭归档线程、CLI 会话池与 HTTP 客户端。",
       "locked_digest": "1fcaea9d19ee0053"
     },
     {
       "id": "AH-20261123-09",
       "title": "安卓步数恢复没完成，定位线程能先写入零基线",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "AionApp/app/src/main/java/com/aion/chat/AionPushService.java",
       "line": 4525,
       "trigger": "重装或本地无当天步数基线，传感器已给出原始计数，服务端步数恢复请求还没返回；定位上报或诊断先调用 getTodaySteps。",
@@ -187,15 +187,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_concurrency.py",
         "result": "ANDROID_STEPS：使用真实 getTodaySteps 方法和内存 SharedPreferences 桩的 JVM 测试；恢复在途时它返回 0 并写入基线，后续 sensor 分支的恢复条件不再成立（分支源码核对，非真机）。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d8e3e2bf1770af57875e513fde1d563e2c5f94fb",
+      "fix_note": "抽出同步的 StepCounterTracker 统一管理步数基线初始化、服务端恢复、05:00 跨天与传感器重启；恢复请求在途且尚无当天基线时 getTodaySteps 返回 -1（定位心跳省略 steps 字段而不写入 0 基线）。",
       "locked_digest": "366f5caf0c9d144d"
     },
     {
       "id": "AH-20261123-10",
       "title": "导入正则缺少实际执行预算",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/theater_presets.py",
       "line": 1012,
       "trigger": "普通导入的规则只要能编译就可启用。服务端 async 预览和对话组装直接同步执行替换；展示侧也在浏览器主线程同步处理。",
@@ -207,15 +207,15 @@
         "cmd": "git show 0e493a8:aion-chat/theater_presets.py; git show 0e493a8:aion-chat/routes/theater_presets.py; git show 0e493a8:aion-chat/static/theater-preset.js",
         "result": "静态核对 Python re.sub、async 预览/组装调用点与浏览器 String.replace 均无独立执行预算；未运行压力样本，未证实 HTML 注入。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "aa053f9ba70aae63698255fdc82eada0fdc85c61",
+      "fix_note": "前后端统一增加 check_regex_safety / checkRegexSafety 拦截嵌套量词、重叠分支重复、反向引用与超大重复次数；替换改为带单条/整轮耗时、替换次数（500）与输出长度（120k）预算的迭代执行，超限自动跳过并回退原文，测试接口通过 asyncio.to_thread 执行。",
       "locked_digest": "a253686469f83332"
     },
     {
       "id": "AH-20261123-11",
       "title": "CLI 增量续写不通知旧位置/健康状态已撤下",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/ai_providers.py",
       "line": 2213,
       "trigger": "热会话上一轮拿到 location 或 health_summary；本轮整个区块因关闭能力、设备缺数据等不再构建，但对话仍符合复用条件。",
@@ -227,15 +227,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "CLI_STATE_DROP：真实增量去重函数在旧记录有 location 而新状态为空时返回空增量和空 next_hashes，没有撤销块。已复现协议层，不代表模型必然误用。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "f8705696575914829ddc6422424919a82b3a22d9",
+      "fix_note": "在 _dedup_incremental_context_messages 中检测到 location 或 health_summary 从上一轮状态消失时追加一次性 CTX_RUNTIME 失效通知块；若对应能力开关已主动关闭则以 cache_miss_reason=state_revoked 重建新 CLI 会话以彻底清除旧状态。",
       "locked_digest": "1d6cabf1b3d2b9ea"
     },
     {
       "id": "AH-20261123-12",
       "title": "跨城市天气请求失败后沿用旧城市缓存且不立即再试",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/location.py",
       "line": 683,
       "trigger": "从 A 地进入 B 地，地理编码成功返回新的 adcode，但 B 地天气查询没有拿到数据；A 地天气仍在一小时缓存期内。",
@@ -247,15 +247,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py",
         "result": "WEATHER_CITY：隔离状态中先设 A 地天气，再让 B 地查询失败；保存的地点归 B、天气仍为 A，下一次 B 心跳没有再调天气。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "d8e3e2bf1770af57875e513fde1d563e2c5f94fb",
+      "fix_note": "在位置状态中记录 weather_adcode 与 weather_failed_at（退避 60s）；跨城市 adcode 变更但新城市天气获取失败时立即清空旧城市天气缓存，并在退避到期后自动重试。",
       "locked_digest": "1aa33b3b478e1dae"
     },
     {
       "id": "AH-20261123-13",
       "title": "日志每次落库都重扫全部房间的保留上限",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/system_logs.py",
       "line": 924,
       "trigger": "每有一次日志写入，保存函数在同一写事务里给 logs 所有分组做窗口编号，再裁剪。已累积许多聊天室时更明显。",
@@ -267,15 +267,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "LOG_PRUNE：合成 100 组、每组 100 条，再插一条私聊；原 SQL 和只裁目标组都只删同一条。SQLite VM 指令数 481097 对 458（仅裁剪 SQL，不是延迟或生产测量）。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "f8705696575914829ddc6422424919a82b3a22d9",
+      "fix_note": "将 room 空字符串归一化为 NULL，并通过 _prune_room_logs 仅在当前写入的 room 分组内按 ORDER BY started DESC, rowid DESC LIMIT -1 OFFSET ? 裁剪超出保留上限的记录，与归档 Outbox 入队保持同一写事务。",
       "locked_digest": "81030392ec1f7ba2"
     },
     {
       "id": "AH-20261123-14",
       "title": "老库缺 preset_id 时接口确认保存却没有持久化",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/routes/theater.py",
       "line": 647,
       "trigger": "存在缺 preset_id 列的旧库，正常迁移未完成或没跑。创建时指定预设或改为明确停用预设，再重开会话。",
@@ -287,15 +287,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "OLD_THEATER_SCHEMA：在隔离库移除新列后走真实创建与更新函数，回包给出指定预设并广播停用成功，重新查询仍为空。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "aa053f9ba70aae63698255fdc82eada0fdc85c61",
+      "fix_note": "database.init_db 改为先查 PRAGMA table_info 再执行 ALTER TABLE 补列，避免裸 except 吞掉迁移错误；routes/theater.py 在缺 preset_id 列时允许普通空预设会话读写，但对显式 preset_id 创建或更新直接返回 503 且不写入、不广播未持久化状态。",
       "locked_digest": "f8842019a0d8d7ea"
     },
     {
       "id": "AH-20261123-15",
       "title": "ST 移植规则的两位捕获替换可能静默删掉文本",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/theater_presets.py",
       "line": 986,
       "trigger": "导入只包含一个捕获组、替换串为 $10 的常见替换写法；两端都把它一律解释为第十组，而不是 JS 原生语义下的第一组加字符 0。",
@@ -307,15 +307,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py; node 原生 String.replace 对照",
         "result": "REGEX_COMPAT：合成内容 12，单捕获组、替换 $10，后端返回空；本机 Node 原生 String.replace 返回 120。前端自定义替换缺同样的回退，静态核对。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "aa053f9ba70aae63698255fdc82eada0fdc85c61",
+      "fix_note": "前后端统一改为单遍扫描模板并遵循 ECMA-262 GetSubstitution 原生语义：两位捕获编号超出实际捕获组数时自动回退尝试前一位捕获组加字面尾数字，均不存在时保留原字面量，并防止 {{match}} 中的 $1 被二次替换。",
       "locked_digest": "d7f2e1b73ade02cd"
     },
     {
       "id": "AH-20261123-16",
       "title": "主私聊日志弹窗收起后仍整表重建",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/static/chat.js",
       "line": 2856,
       "trigger": "主私聊页面打开，日志弹窗处于隐藏状态，收到新的系统日志或已有条目更新。",
@@ -327,8 +327,8 @@
         "cmd": "node D:\\Temp\\AH-20261123-audit\\repro_log_dom.cjs",
         "result": "HIDDEN_MODAL：用真实日志渲染函数和合成条目的 DOM 桩；隐藏时更新一条仍写 innerHTML 一次，重建 100 行。没有实测浏览器耗时。"
       },
-      "commit": "",
-      "fix_note": "",
+      "commit": "ba66504b01d709171ae15f40aef203106f0264af",
+      "fix_note": "在 chat.js 中增加 _scheduleSystemLogRender 门禁：弹窗隐藏时仅更新内存数据、本地缓存与未读错误角标并标记 dirty，跳过 sysLogList.innerHTML 重建；打开弹窗时立即渲染并在弹窗开启期间通过 requestAnimationFrame 同帧合批刷新，关闭时取消待执行帧。",
       "locked_digest": "292aed54128cc64f"
     }
   ],
