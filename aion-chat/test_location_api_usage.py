@@ -563,6 +563,108 @@ class LocationPromptFreshnessTest(unittest.IsolatedAsyncioTestCase):
                 with patch.object(location.time, "time", return_value=base_now + 70):
                     self.assertIn("天气：小雨 11°C", location.format_location_for_prompt())
 
+    async def test_legacy_heartbeat_accepted_after_process_restart_with_persisted_seq(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "location_config.json"
+            status_path = root / "location_status.json"
+            config_path.write_text(json.dumps({"enabled": True, "amap_key": ""}), encoding="utf-8")
+            base_now = time.time() - 5.0
+            status_path.write_text(
+                json.dumps({
+                    **location.DEFAULT_LOCATION_STATUS,
+                    "lng": 100.0,
+                    "lat": 30.0,
+                    "heartbeat_seq": 40,
+                    "updated_at": base_now,
+                }),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.object(location, "LOCATION_CONFIG_PATH", config_path),
+                patch.object(location, "LOCATION_STATUS_PATH", status_path),
+                patch.object(location, "_HEARTBEAT_SEQ", 0),
+                patch.object(location.manager, "broadcast", new=AsyncMock()),
+            ):
+                # 模拟进程重启后内存序号从 0 恢复：首条不带 sampled_at 的旧客户端心跳必须推进至 41 并被接受
+                res = await location.process_heartbeat(101.0, 30.0, is_gcj02=True, steps=25)
+                self.assertFalse(res.get("stale"))
+                saved = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual(101.0, saved["lng"])
+                self.assertEqual(41, saved["heartbeat_seq"])
+
+    async def test_late_post_commit_broadcast_reconciles_to_latest_and_skips_stale_sentinel(self):
+        import asyncio
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "location_config.json"
+            status_path = root / "location_status.json"
+            config_path.write_text(
+                json.dumps({
+                    "enabled": True,
+                    "amap_key": "mock-key",
+                    "home_lng": 100.0,
+                    "home_lat": 30.0,
+                    "home_threshold": 500,
+                }),
+                encoding="utf-8",
+            )
+            status_path.write_text(
+                json.dumps({
+                    **location.DEFAULT_LOCATION_STATUS,
+                    "state": "at_home",
+                    "lng": 100.0,
+                    "lat": 30.0,
+                }),
+                encoding="utf-8",
+            )
+
+            outside_bcast_paused = asyncio.Event()
+            release_outside_bcast = asyncio.Event()
+            published_states: list[str] = []
+            sentinel_states: list[str] = []
+
+            async def fake_broadcast(event: dict):
+                st = ((event or {}).get("data") or {}).get("state")
+                if st == "outside" and not outside_bcast_paused.is_set():
+                    outside_bcast_paused.set()
+                    await release_outside_bcast.wait()
+                published_states.append(st)
+
+            async def fake_state_change(old_s: str, new_s: str, status: dict, cfg: dict):
+                sentinel_states.append(new_s)
+
+            with (
+                patch.object(location, "LOCATION_CONFIG_PATH", config_path),
+                patch.object(location, "LOCATION_STATUS_PATH", status_path),
+                patch.object(location, "_HEARTBEAT_SEQ", 0),
+                patch.object(location, "amap_regeo", new=AsyncMock(return_value={"address": "模拟路", "adcode": "A"})),
+                patch.object(location, "amap_weather", new=AsyncMock(return_value={"live": {"weather": "晴"}})),
+                patch.object(location, "is_location_quiet_hours", return_value=False),
+                patch.object(location.manager, "broadcast", side_effect=fake_broadcast),
+                patch.object(location, "_on_state_change", side_effect=fake_state_change),
+            ):
+                task_outside = asyncio.create_task(location.process_heartbeat(101.0, 30.0, is_gcj02=True))
+                await asyncio.wait_for(outside_bcast_paused.wait(), timeout=2.0)
+
+                # 第二次回家心跳在外出广播挂起期间完成提交、广播与哨兵通知（不死锁）
+                await asyncio.wait_for(
+                    location.process_heartbeat(100.0, 30.0, is_gcj02=True),
+                    timeout=2.0,
+                )
+                saved_mid = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual("at_home", saved_mid["state"])
+
+                # 放行迟到的外出广播后：最终广播状态必须对齐回 at_home，且过时外出不得再触发哨兵
+                release_outside_bcast.set()
+                await asyncio.wait_for(task_outside, timeout=2.0)
+
+            self.assertEqual("at_home", published_states[-1])
+            self.assertEqual(["at_home"], sentinel_states)
+            saved_final = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual("at_home", saved_final["state"])
+
 
 if __name__ == "__main__":
     unittest.main()

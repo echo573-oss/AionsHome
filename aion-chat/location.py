@@ -431,8 +431,57 @@ def _format_stale_age(age_seconds: float) -> str:
 def _next_heartbeat_seq() -> int:
     global _HEARTBEAT_SEQ
     with _STATUS_COMMIT_LOCK:
-        _HEARTBEAT_SEQ += 1
+        try:
+            stored_seq = int(load_location_status().get("heartbeat_seq") or 0)
+        except Exception:
+            stored_seq = 0
+        _HEARTBEAT_SEQ = max(_HEARTBEAT_SEQ, stored_seq) + 1
         return _HEARTBEAT_SEQ
+
+
+def _read_latest_committed_status() -> dict:
+    with _STATUS_COMMIT_LOCK:
+        return load_location_status()
+
+
+def _is_committed_status_current(status: dict) -> bool:
+    seq = int(status.get("heartbeat_seq") or 0)
+    if seq <= 0:
+        return True
+    with _STATUS_COMMIT_LOCK:
+        stored_seq = int(load_location_status().get("heartbeat_seq") or 0)
+        return seq >= stored_seq
+
+
+def _save_chat_status_if_current(text: str, status: dict) -> bool:
+    seq = int(status.get("heartbeat_seq") or 0)
+    with _STATUS_COMMIT_LOCK:
+        if seq > 0:
+            stored_seq = int(load_location_status().get("heartbeat_seq") or 0)
+            if seq < stored_seq:
+                return False
+        save_chat_status(text)
+        return True
+
+
+def _build_location_update_event(status: dict, *, state_changed: bool) -> dict:
+    pois = status.get("nearby_pois") or {}
+    return {
+        "type": "location_update",
+        "data": {
+            "state": status.get("state", "unknown"),
+            "lng": status.get("lng", 0.0),
+            "lat": status.get("lat", 0.0),
+            "accuracy": status.get("accuracy", 0.0),
+            "address": status.get("address", ""),
+            "distance_from_home": status.get("distance_from_home", -1),
+            "weather": status.get("weather") or {},
+            "nearby_pois": pois if pois else None,
+            "updated_at": status.get("updated_at", 0),
+            "state_changed": state_changed,
+            "heartbeat_seq": int(status.get("heartbeat_seq") or 0),
+        },
+    }
 
 
 def _normalize_epoch_seconds(ts: float | None) -> float | None:
@@ -1024,22 +1073,21 @@ async def process_heartbeat(
         )
         save_location_status(new_status)
 
-    # WebSocket 广播（只有胜出的最新快照才广播）
-    await manager.broadcast({
-        "type": "location_update",
-        "data": {
-            "state": new_state,
-            "lng": gcj_lng,
-            "lat": gcj_lat,
-            "accuracy": accuracy,
-            "address": address,
-            "distance_from_home": new_status["distance_from_home"],
-            "weather": weather_data.get("live", {}),
-            "nearby_pois": nearby_pois if nearby_pois else None,
-            "updated_at": now,
-            "state_changed": state_changed,
-        }
-    })
+    # WebSocket 广播与后置副作用：不持锁跨网络 I/O，但发出后若已有更新提交则再广播对齐并跳过过时副作用
+    latest_before_bcast = _read_latest_committed_status()
+    if int(latest_before_bcast.get("heartbeat_seq") or 0) == req_seq:
+        await manager.broadcast(_build_location_update_event(new_status, state_changed=state_changed))
+        last_published_seq = req_seq
+        for _ in range(3):
+            latest_after_bcast = _read_latest_committed_status()
+            latest_seq_now = int(latest_after_bcast.get("heartbeat_seq") or 0)
+            if latest_seq_now <= last_published_seq:
+                break
+            await manager.broadcast(_build_location_update_event(latest_after_bcast, state_changed=False))
+            last_published_seq = latest_seq_now
+
+    latest_for_effects = _read_latest_committed_status()
+    still_current = int(latest_for_effects.get("heartbeat_seq") or 0) == req_seq
 
     result = {
         "state": new_state,
@@ -1052,12 +1100,12 @@ async def process_heartbeat(
         "moved_distance": round(moved_distance, 1) if moved_distance != float('inf') else -1,
     }
 
-    # 全量级：状态变化 → 通知哨兵 + 更新 chat_status
-    if state_changed and not skip_sentinel:
-        await _on_state_change(latest_state, new_state, new_status, cfg)
-    # 刷新级：显著移动但未变状态 → 只更新 chat_status（不叫哨兵）
-    elif need_full_api and new_state == "outside":
-        await _update_chat_status_location(new_status)
+    # 仅当前仍是最新已提交快照时触发状态切换哨兵或更新 chat_status，防止迟到回调倒写
+    if still_current:
+        if state_changed and not skip_sentinel:
+            await _on_state_change(latest_state, new_state, new_status, cfg)
+        elif need_full_api and new_state == "outside":
+            await _update_chat_status_location(new_status)
 
     print(f"[Location] 心跳完成: state={new_state}, full_api={need_full_api}, dist_home={new_status['distance_from_home']}m, moved={moved_distance:.0f}m")
     return result
@@ -1087,11 +1135,13 @@ async def _update_chat_status_location(status: dict):
     if weather_line:
         new_lines.append(weather_line)
 
-    save_chat_status("\n".join(new_lines))
+    _save_chat_status_if_current("\n".join(new_lines), status)
 
 
 async def _on_state_change(old_state: str, new_state: str, status: dict, cfg: dict):
     """位置状态发生变化时：更新 chat_status + 通知哨兵"""
+    if not _is_committed_status_current(status):
+        return
     wb = load_worldbook()
     user_name = (wb.get("user_name") or "你").strip() or "你"
     ai_name = (wb.get("ai_name") or "AI").strip() or "AI"
@@ -1125,7 +1175,8 @@ async def _on_state_change(old_state: str, new_state: str, status: dict, cfg: di
     if weather_line:
         new_lines.append(weather_line)
 
-    save_chat_status("\n".join(new_lines))
+    if not _save_chat_status_if_current("\n".join(new_lines), status):
+        return
 
     # 2. 通知哨兵模型
     await _notify_sentinel(old_state, new_state, status, event_desc)
