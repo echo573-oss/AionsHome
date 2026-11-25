@@ -1055,11 +1055,28 @@ class CodexRuntimeConfigTests(unittest.TestCase):
                 m5, full_prompt=ai_providers._build_cli_prompt(m5, include_image_refs=False), full_image_paths=(),
                 model="gpt-5.6-sol", effort="medium", verbosity="medium", reasoning_summary="auto",
             )
-            delta5, _, reused5, _s5 = res5({**s4, "last_reply_text": "还不知道哦"})
+            delta5, _, reused5, s5 = res5({**s4, "last_reply_text": "还不知道哦"})
             self.assertTrue(reused5)
             self.assertNotIn("当前暂无可用位置状态", delta5)
+            self.assertNotIn("当前暂无可用健康数据", delta5)
+            self.assertEqual(set(s5["ever_injected_revocable_slots"]), {"location", "health_summary"})
 
-        # 若主动关闭 location_context 能力开关：不可再用旧热会话残留位置历史，必须新建会话 state_revoked
+        # 跨轮场景（第 1 轮注入位置 -> 第 2 轮暂时缺数据发出失效提示 -> 第 3 轮用户关闭位置能力）：
+        # 即使当前 slow_context_hashes 里已无 location，也必须因曾注入过且关闭能力而停止复用并记录 state_revoked
+        with patch("capabilities.is_capability_enabled", side_effect=lambda name: name != "location_context"):
+            _, _, reused_cross_turn_loc, meta_cross_turn_loc = res5({**s4, "last_reply_text": "还不知道哦"})
+            self.assertFalse(reused_cross_turn_loc)
+            self.assertEqual(meta_cross_turn_loc["cache_miss_reason"], "state_revoked")
+            self.assertEqual(meta_cross_turn_loc["ever_injected_revocable_slots"], [])
+
+        # 同理验证 health_context 跨轮关闭权限必触发 state_revoked
+        with patch("capabilities.is_capability_enabled", side_effect=lambda name: name != "health_context"):
+            _, _, reused_cross_turn_health, meta_cross_turn_health = res5({**s4, "last_reply_text": "还不知道哦"})
+            self.assertFalse(reused_cross_turn_health)
+            self.assertEqual(meta_cross_turn_health["cache_miss_reason"], "state_revoked")
+            self.assertEqual(meta_cross_turn_health["ever_injected_revocable_slots"], [])
+
+        # 若主动关闭 location_context 能力开关（第 1 轮后直接关闭）：不可再用旧热会话残留位置历史，必须新建会话 state_revoked
         with patch("capabilities.is_capability_enabled", side_effect=lambda name: name != "location_context"):
             _, _, reused_revoked, meta_revoked = res4({**s3, "last_reply_text": "嗯嗯"})
             self.assertFalse(reused_revoked)

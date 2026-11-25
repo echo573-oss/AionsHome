@@ -2241,6 +2241,10 @@ def _base_slot_set(hashes: dict[str, str] | None) -> set[str]:
     return {str(key).split("#", 1)[0] for key in hashes if key}
 
 
+def _extract_revocable_slots(hashes: dict[str, str] | None) -> set[str]:
+    return _base_slot_set(hashes) & set(_REVOCABLE_STATE_SLOTS)
+
+
 def _dropped_revocable_slots(
     prev_hashes: dict[str, str] | None,
     next_hashes: dict[str, str] | None,
@@ -2424,13 +2428,17 @@ def _build_cli_session_resolver(
                     else:
                         plain_raw = _normalize_codex_reply_for_match(last_reply_raw)
                         plain_db = _normalize_codex_reply_for_match(first_tail_text)
-                        revoked_slots = _dropped_revocable_slots(
-                            active_state.get("slow_context_hashes"),
-                            fresh_slow_hashes,
+                        session_ever_slots = (
+                            {
+                                str(slot)
+                                for slot in (active_state.get("ever_injected_revocable_slots") or ())
+                                if str(slot) in _REVOCABLE_STATE_SLOTS
+                            }
+                            | _extract_revocable_slots(active_state.get("slow_context_hashes"))
                         )
-                        if any(not _is_revocable_slot_capability_enabled(slot) for slot in revoked_slots):
-                            # 对应能力被主动关闭时，重开干净会话以清除历史中的旧实时状态；
-                            # 仅暂时无数据时保留热会话并在增量末尾注入撤回通知。
+                        if any(not _is_revocable_slot_capability_enabled(slot) for slot in session_ever_slots):
+                            # 只要该热会话生命周期内曾注入过某实时状态槽位，即便前几轮只是暂时缺数据，
+                            # 一旦用户后续关闭对应权限，也必须断开旧会话以彻底清除历史残留。
                             miss_reason = "state_revoked"
                         else:
                             # 上一轮只输出了协议标签（无可见正文）时，first_tail 是工具二次回复新落库的消息，
@@ -2461,6 +2469,9 @@ def _build_cli_session_resolver(
                                     "conv_fps": conv_fps,
                                     "turn_count": prev_turns + 1,
                                     "slow_context_hashes": next_hashes,
+                                    "ever_injected_revocable_slots": sorted(
+                                        session_ever_slots | _extract_revocable_slots(next_hashes)
+                                    ),
                                     "cache_miss_reason": "",
                                     "deduped_slots": deduped_slots,
                                     "deduped_saved_chars": saved_chars,
@@ -2483,6 +2494,7 @@ def _build_cli_session_resolver(
             "conv_fps": conv_fps,
             "turn_count": 1,
             "slow_context_hashes": fresh_slow_hashes,
+            "ever_injected_revocable_slots": sorted(_extract_revocable_slots(fresh_slow_hashes)),
             "cache_miss_reason": miss_reason,
             "deduped_slots": [],
             "deduped_saved_chars": 0,
