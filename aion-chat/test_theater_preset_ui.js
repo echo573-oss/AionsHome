@@ -167,4 +167,43 @@ test('checkRegexSafety and applyRegexRuleWithMeta enforce safety boundaries and 
   assert.equal(displayOut, msg.content);
   assert.equal(preset._state.lastRegexSkipNotices.length, 1);
   assert.match(preset._state.lastRegexSkipNotices[0].reason, /上限/);
+
+  // 匹配内受控时钟递增与步数预算中断：必须在扫完 2000 字符之前提前中止并返回原文
+  let clockTicks = 0;
+  const fakeClock = () => {
+    clockTicks += 1;
+    return clockTicks;
+  };
+  const longBenign = `${'x'.repeat(2000)}hello`;
+  const midDeadlineRes = preset.applyRegexRuleWithMeta(
+    longBenign,
+    { find_regex: '/hello/g', replace_string: 'world' },
+    {},
+    { timeBudgetMs: 50, nowMs: fakeClock },
+  );
+  assert.equal(midDeadlineRes.skipped, true);
+  assert.equal(midDeadlineRes.output, longBenign);
+  assert.equal(clockTicks < 200, true);
+
+  const stepAbortRes = preset.applyRegexRuleWithMeta(
+    longBenign,
+    { find_regex: '/hello/g', replace_string: 'world' },
+    {},
+    { maxSteps: 100 },
+  );
+  assert.equal(stepAbortRes.skipped, true);
+  assert.equal(stepAbortRes.output, longBenign);
+
+  // 直接验证 PikeVM 运行经典回溯型模式 /(a+)+b/ 为线性时间，且支持前瞻、明确拒绝后行断言
+  const evilRe = preset.compilePikeRegex('/(a+)+b/');
+  const t0 = Date.now();
+  const evilSearch = evilRe.runSearch(`${'a'.repeat(3000)}c`);
+  assert.equal(evilSearch.match, null);
+  assert.equal(Date.now() - t0 < 500, true);
+
+  assert.ok(preset.checkRegexSafety('/(?<=foo)bar/'));
+  assert.equal(
+    preset.applyRegexRule('foo bar', { find_regex: '/(?!foo)b[a-z]+/g', replace_string: 'X' }),
+    'foo X',
+  );
 });

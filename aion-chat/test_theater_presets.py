@@ -568,6 +568,52 @@ class PresetRouteAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         out_msgs = tp.apply_prompt_regex(msgs, rules, round_budget_ms=-1.0)
         self.assertEqual(out_msgs[0]["content"], "你好")
 
+        # 4. PikeVM 匹配内真截止：受控时钟每步/每字递增 1ms，50ms 预算必须在扫完 2000 字前提前中止并回退原文
+        import time
+        from theater_regex_engine import compile_pike_regex
+
+        clock_ticks = 0
+
+        def fake_clock() -> float:
+            nonlocal clock_ticks
+            clock_ticks += 1
+            return clock_ticks * 0.001
+
+        long_benign = ("x" * 2000) + "hello"
+        res_mid_deadline = tp.apply_single_regex_with_meta(
+            long_benign,
+            {"find_regex": "/hello/g", "replace_string": "world"},
+            time_budget_ms=50.0,
+            clock=fake_clock,
+        )
+        self.assertTrue(res_mid_deadline["skipped"])
+        self.assertEqual(res_mid_deadline["output"], long_benign)
+        self.assertLess(clock_ticks, 200)
+
+        # 5. PikeVM 步数预算同样在匹配中途截断并保留原文
+        res_step_abort = tp.apply_single_regex_with_meta(
+            long_benign,
+            {"find_regex": "/hello/g", "replace_string": "world"},
+            max_steps=100,
+        )
+        self.assertTrue(res_step_abort["skipped"])
+        self.assertEqual(res_step_abort["output"], long_benign)
+
+        # 6. 线性时间复杂性验证：直接跑经典指数级回溯模式 /(a+)+b/ 于 3000 个 'a'+'c' 上不得卡顿，且支持前瞻、拒绝后行断言
+        evil_re, _ = compile_pike_regex("/(a+)+b/")
+        t0 = time.perf_counter()
+        self.assertIsNone(evil_re.search(("a" * 3000) + "c"))
+        self.assertLess(time.perf_counter() - t0, 0.35)
+        self.assertEqual(
+            tp.apply_single_regex("foobar bar", {"find_regex": "/(?<=foo)bar/g", "replace_string": "baz"}),
+            "foobar bar",
+        )
+        self.assertIsNotNone(tp.check_regex_safety("/(?<=foo)bar/"))
+        self.assertEqual(
+            tp.apply_single_regex("foo bar", {"find_regex": "/(?!foo)b[a-z]+/g", "replace_string": "X"}),
+            "foo X",
+        )
+
     async def test_novel_prose_uses_preset_while_auxiliary_calls_do_not(self):
         import theater_studio as studio
         import theater_planning as planning

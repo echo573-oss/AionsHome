@@ -40,6 +40,10 @@ window.TheaterPreset = (function () {
   const MAX_REGEX_ROUND_TIME_MS = 200;
   const MAX_REGEX_QUANTIFIER_REPEAT = 1000;
   const MAX_REGEX_GROUP_NESTING = 16;
+  const MAX_PIKE_INSTRUCTIONS = 4096;
+  const MAX_PIKE_QUANTIFIER_REPEAT = 200;
+  const MAX_PIKE_LOOKAHEAD_DEPTH = 2;
+  const MAX_REGEX_VM_STEPS = 5000000;
 
   function nowMs() {
     return (typeof performance !== 'undefined' && typeof performance.now === 'function')
@@ -262,7 +266,7 @@ window.TheaterPreset = (function () {
           const p4 = pattern.slice(i, i + 4);
           const p3 = pattern.slice(i, i + 3);
           if (p4 === '(?<=' || p4 === '(?<!') {
-            i += 4;
+            return '暂不支持后行断言（lookbehind），线性时间正则引擎未开启此类语法';
           } else if (p3 === '(?:' || p3 === '(?=' || p3 === '(?!') {
             i += 3;
           } else if (p3 === '(?P' && pattern[i + 3] === '<') {
@@ -380,19 +384,631 @@ window.TheaterPreset = (function () {
       i += 1;
     }
 
+    try {
+      compilePikeRegex(raw);
+    } catch (err) {
+      return (err && err.message) ? err.message : '正则表达式语法无法在安全引擎中编译';
+    }
+
     return null;
+  }
+
+  function RegexBudgetError(reason) {
+    this.name = 'RegexBudgetError';
+    this.reason = reason;
+    this.message = reason;
+  }
+
+  function splitJsRegexFull(patternStr) {
+    const raw = String(patternStr || '');
+    if (raw.length >= 3 && raw[0] === '/') {
+      const lastSlash = raw.lastIndexOf('/');
+      if (lastSlash > 0) {
+        const flagsRaw = raw.slice(lastSlash + 1);
+        if (/^[a-zA-Z]*$/.test(flagsRaw)) {
+          return { pattern: raw.slice(1, lastSlash), flagsRaw, isGlobal: flagsRaw.includes('g') };
+        }
+      }
+    }
+    return { pattern: raw, flagsRaw: 'g', isGlobal: true };
+  }
+
+  function isPikeWordChar(ch) {
+    if (!ch) return false;
+    const o = ch.charCodeAt(0);
+    return (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o === 95;
+  }
+
+  function isPikeSpaceChar(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' ||
+      ch === '\xa0' || ch === '\u3000' || ch === '\ufeff' || /\s/.test(ch);
+  }
+
+  function matchPikeShorthand(kind, ch) {
+    if (!ch) return false;
+    const o = ch.charCodeAt(0);
+    if (kind === 'd') return o >= 48 && o <= 57;
+    if (kind === 'D') return !(o >= 48 && o <= 57);
+    if (kind === 'w') return isPikeWordChar(ch);
+    if (kind === 'W') return !isPikeWordChar(ch);
+    if (kind === 's') return isPikeSpaceChar(ch);
+    if (kind === 'S') return !isPikeSpaceChar(ch);
+    return false;
+  }
+
+  function matchPikeCharClass(cls, ch, ignoreCase) {
+    const cands = ignoreCase ? [ch, ch.toLowerCase(), ch.toUpperCase()] : [ch];
+    let hit = false;
+    for (const c of cands) {
+      if (cls.singles.has(c)) {
+        hit = true;
+        break;
+      }
+      const o = c.charCodeAt(0);
+      for (let r = 0; r < cls.ranges.length; r += 1) {
+        if (o >= cls.ranges[r][0] && o <= cls.ranges[r][1]) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) break;
+    }
+    if (!hit && cls.shorthands.length) {
+      for (let s = 0; s < cls.shorthands.length; s += 1) {
+        if (matchPikeShorthand(cls.shorthands[s], ch)) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    return cls.negated ? !hit : hit;
+  }
+
+  function anchorMatchesPike(kind, text, idx) {
+    const n = text.length;
+    if (kind === 'bos') return idx === 0;
+    if (kind === 'eos') return idx === n;
+    if (kind === 'bol_m') return idx === 0 || text[idx - 1] === '\n';
+    if (kind === 'eol_m') return idx === n || text[idx] === '\n';
+    const prevWord = idx > 0 && isPikeWordChar(text[idx - 1]);
+    const curWord = idx < n && isPikeWordChar(text[idx]);
+    const isBoundary = prevWord !== curWord;
+    return kind === 'word_b' ? isBoundary : !isBoundary;
+  }
+
+  function compilePikeRegex(patternStr) {
+    const raw = String(patternStr || '');
+    if (!raw.trim() || raw.length > MAX_REGEX_PATTERN_CHARS) {
+      throw new Error('正则表达式为空或过长');
+    }
+    const { pattern, flagsRaw, isGlobal } = splitJsRegexFull(raw);
+    if (!pattern) throw new Error('正则表达式不能为空');
+
+    const compileSub = (pat, lookaheadDepth) => {
+      let pos = 0;
+      let numGroups = 0;
+      const n = pat.length;
+      const hexRe = /^[0-9a-fA-F]+$/;
+
+      const decodeEscape = ch => {
+        const map = { n: '\n', r: '\r', t: '\t', f: '\f', v: '\v', '0': '\0' };
+        if (map[ch] !== undefined) return map[ch];
+        if (ch === 'x' && pos + 2 <= n && hexRe.test(pat.slice(pos, pos + 2))) {
+          const val = parseInt(pat.slice(pos, pos + 2), 16);
+          pos += 2;
+          return String.fromCharCode(val);
+        }
+        if (ch === 'u') {
+          if (pos < n && pat[pos] === '{') {
+            const end = pat.indexOf('}', pos + 1);
+            if (end !== -1) {
+              const hx = pat.slice(pos + 1, end);
+              if (hx && hexRe.test(hx)) {
+                const cp = parseInt(hx, 16);
+                if (cp <= 0x10ffff) {
+                  pos = end + 1;
+                  return String.fromCodePoint(cp);
+                }
+              }
+            }
+          } else if (pos + 4 <= n && hexRe.test(pat.slice(pos, pos + 4))) {
+            const val = parseInt(pat.slice(pos, pos + 4), 16);
+            pos += 4;
+            return String.fromCharCode(val);
+          }
+        }
+        if (ch === 'p' || ch === 'P' || ch === 'c') {
+          throw new Error(`线性时间正则引擎暂不支持 \\${ch} 转义`);
+        }
+        return ch;
+      };
+
+      const parseQuantifierAt = idx => {
+        if (idx >= n) return null;
+        const ch = pat[idx];
+        let minRep = 0;
+        let maxRep = null;
+        let end = idx;
+        if (ch === '*') {
+          end = idx + 1;
+          minRep = 0;
+          maxRep = null;
+        } else if (ch === '+') {
+          end = idx + 1;
+          minRep = 1;
+          maxRep = null;
+        } else if (ch === '?') {
+          end = idx + 1;
+          minRep = 0;
+          maxRep = 1;
+        } else if (ch === '{') {
+          const m = pat.slice(idx).match(/^\{\s*(\d+)\s*(?:,\s*(\d*)\s*)?\}/);
+          if (!m) return null;
+          minRep = Number(m[1]);
+          if (m[2] === undefined) maxRep = minRep;
+          else if (m[2] === '') maxRep = null;
+          else maxRep = Number(m[2]);
+          end = idx + m[0].length;
+          if (minRep > MAX_PIKE_QUANTIFIER_REPEAT || (maxRep !== null && maxRep > MAX_PIKE_QUANTIFIER_REPEAT)) {
+            throw new Error(`正则重复次数上限过大（单次不超过 ${MAX_PIKE_QUANTIFIER_REPEAT}）`);
+          }
+          if (maxRep !== null && maxRep < minRep) {
+            throw new Error('正则量词区间无效（上限小于下限）');
+          }
+        } else {
+          return null;
+        }
+        let greedy = true;
+        if (end < n && pat[end] === '?') {
+          greedy = false;
+          end += 1;
+        }
+        return { end, minRep, maxRep, greedy };
+      };
+
+      const parseClassItem = () => {
+        const ch = pat[pos++];
+        if (ch === '\\') {
+          if (pos >= n) throw new Error('字符类中的反斜杠转义未结束');
+          const nxt = pat[pos++];
+          if ('dDwWsS'.includes(nxt)) return { kind: 'shorthand', val: nxt };
+          if (nxt === 'b') return { kind: 'lit', val: '\b' };
+          return { kind: 'lit', val: decodeEscape(nxt) };
+        }
+        return { kind: 'lit', val: ch };
+      };
+
+      const parseCharClass = () => {
+        pos += 1;
+        let negated = false;
+        if (pos < n && pat[pos] === '^') {
+          negated = true;
+          pos += 1;
+        }
+        const singles = new Set();
+        const ranges = [];
+        const shorthands = [];
+        let first = true;
+        while (pos < n) {
+          if (pat[pos] === ']' && !first) {
+            pos += 1;
+            return { type: 'class', negated, singles, ranges, shorthands };
+          }
+          first = false;
+          const item = parseClassItem();
+          if (item.kind === 'lit' && pos + 1 < n && pat[pos] === '-' && pat[pos + 1] !== ']') {
+            pos += 1;
+            const endItem = parseClassItem();
+            if (endItem.kind !== 'lit') throw new Error('字符类范围端点不能为简写字符类');
+            const lo = item.val.charCodeAt(0);
+            const hi = endItem.val.charCodeAt(0);
+            if (lo > hi) throw new Error('字符类范围起始码点大于结束码点');
+            ranges.push([lo, hi]);
+          } else if (item.kind === 'shorthand') {
+            shorthands.push(item.val);
+          } else {
+            singles.add(item.val);
+          }
+        }
+        throw new Error('字符类 [ 未闭合');
+      };
+
+      const parseGroup = () => {
+        pos += 1;
+        if (pos < n && pat[pos] === '?') {
+          pos += 1;
+          if (pat.slice(pos, pos + 2) === '<=' || pat.slice(pos, pos + 2) === '<!') {
+            throw new Error('暂不支持后行断言（lookbehind），线性时间正则引擎未开启此类语法');
+          }
+          if (pat[pos] === ':') {
+            pos += 1;
+            const body = parseAlt();
+            if (pat[pos] !== ')') throw new Error('分组括号 ( 未闭合');
+            pos += 1;
+            return { type: 'group', body, capIdx: null };
+          }
+          if (pat[pos] === '=' || pat[pos] === '!') {
+            const positive = pat[pos] === '=';
+            pos += 1;
+            if (lookaheadDepth >= MAX_PIKE_LOOKAHEAD_DEPTH) {
+              throw new Error(`前瞻断言嵌套过深（最多 ${MAX_PIKE_LOOKAHEAD_DEPTH} 层）`);
+            }
+            const subStart = pos;
+            const subRes = compileSubLookahead(pat.slice(subStart), lookaheadDepth + 1, numGroups);
+            pos = subStart + subRes.consumed + 1;
+            numGroups += subRes.numGroups;
+            return { type: 'lookahead', compiled: subRes.compiled, positive };
+          }
+          if (pat.slice(pos, pos + 2) === 'P<' || pat[pos] === '<') {
+            const startOff = pat.slice(pos, pos + 2) === 'P<' ? 2 : 1;
+            const gt = pat.indexOf('>', pos + startOff);
+            if (gt === -1) throw new Error('命名分组语法未闭合');
+            pos = gt + 1;
+            numGroups += 1;
+            const capIdx = numGroups;
+            const body = parseAlt();
+            if (pat[pos] !== ')') throw new Error('分组括号 ( 未闭合');
+            pos += 1;
+            return { type: 'group', body, capIdx };
+          }
+          throw new Error('存在暂不支持的分组前缀 (?...)');
+        }
+        numGroups += 1;
+        const capIdx = numGroups;
+        const body = parseAlt();
+        if (pat[pos] !== ')') throw new Error('分组括号 ( 未闭合');
+        pos += 1;
+        return { type: 'group', body, capIdx };
+      };
+
+      const parseAtom = () => {
+        const ch = pat[pos];
+        if (ch === '*' || ch === '+' || ch === '?') {
+          throw new Error('量词缺少前置匹配项');
+        }
+        if (ch === '(') return parseGroup();
+        if (ch === '[') return parseCharClass();
+        if (ch === '\\') {
+          pos += 1;
+          if (pos >= n) throw new Error('正则表达式以孤立的反斜杠结尾');
+          const nxt = pat[pos++];
+          if ('123456789'.includes(nxt) || nxt === 'k') {
+            throw new Error('暂不支持含反向引用的正则，避免指数级回溯');
+          }
+          if ('dDwWsS'.includes(nxt)) {
+            return { type: 'class', negated: false, singles: new Set(), ranges: [], shorthands: [nxt] };
+          }
+          if (nxt === 'b') return { type: 'anchor', kind: 'word_b' };
+          if (nxt === 'B') return { type: 'anchor', kind: 'non_word_b' };
+          if (nxt === 'A') return { type: 'anchor', kind: 'bos' };
+          if (nxt === 'Z' || nxt === 'z') return { type: 'anchor', kind: 'eos' };
+          return { type: 'lit', ch: decodeEscape(nxt) };
+        }
+        if (ch === '.') {
+          pos += 1;
+          return { type: 'dot', dotall: flagsRaw.includes('s') };
+        }
+        if (ch === '^') {
+          pos += 1;
+          return { type: 'anchor', kind: flagsRaw.includes('m') ? 'bol_m' : 'bos' };
+        }
+        if (ch === '$') {
+          pos += 1;
+          return { type: 'anchor', kind: flagsRaw.includes('m') ? 'eol_m' : 'eos' };
+        }
+        pos += 1;
+        return { type: 'lit', ch };
+      };
+
+      const parseSeq = () => {
+        const items = [];
+        while (pos < n) {
+          const ch = pat[pos];
+          if (ch === ')' || ch === '|') break;
+          let atom = parseAtom();
+          const q = parseQuantifierAt(pos);
+          if (q) {
+            if (atom.type === 'anchor') throw new Error('锚点后不支持附加量词');
+            pos = q.end;
+            if (parseQuantifierAt(pos)) throw new Error('暂不支持连续嵌套量词，避免正则回溯卡死');
+            atom = { type: 'repeat', body: atom, minRep: q.minRep, maxRep: q.maxRep, greedy: q.greedy };
+          }
+          items.push(atom);
+        }
+        if (!items.length) return { type: 'empty' };
+        return items.length === 1 ? items[0] : { type: 'seq', items };
+      };
+
+      const parseAlt = () => {
+        const branches = [parseSeq()];
+        while (pos < n && pat[pos] === '|') {
+          pos += 1;
+          branches.push(parseSeq());
+        }
+        return branches.length === 1 ? branches[0] : { type: 'alt', branches };
+      };
+
+      const astRoot = parseAlt();
+      return { astRoot, numGroups, consumed: pos };
+    };
+
+    const buildProgram = (astRoot, numGroups, capOffset, totalCaps) => {
+      const prog = [];
+      const ignoreCase = flagsRaw.includes('i');
+      const emit = inst => {
+        if (prog.length >= MAX_PIKE_INSTRUCTIONS) {
+          throw new Error(`正则编译状态数过多（超过 ${MAX_PIKE_INSTRUCTIONS} 条指令）`);
+        }
+        prog.push(inst);
+        return prog.length - 1;
+      };
+      const compileNode = node => {
+        if (node.type === 'empty') return;
+        if (node.type === 'lit') { emit({ op: 'char', ch: node.ch, ignoreCase }); return; }
+        if (node.type === 'dot') { emit({ op: 'dot', dotall: node.dotall }); return; }
+        if (node.type === 'class') { emit({ op: 'class', cls: node, ignoreCase }); return; }
+        if (node.type === 'anchor') { emit({ op: 'anchor', kind: node.kind }); return; }
+        if (node.type === 'lookahead') { emit({ op: 'lookahead', compiled: node.compiled, positive: node.positive }); return; }
+        if (node.type === 'seq') { for (const it of node.items) compileNode(it); return; }
+        if (node.type === 'group') {
+          if (node.capIdx !== null) {
+            const slotIdx = node.capIdx + capOffset;
+            emit({ op: 'save', slot: slotIdx * 2 });
+            compileNode(node.body);
+            emit({ op: 'save', slot: slotIdx * 2 + 1 });
+          } else {
+            compileNode(node.body);
+          }
+          return;
+        }
+        if (node.type === 'alt') {
+          const jmps = [];
+          for (let bi = 0; bi < node.branches.length; bi += 1) {
+            if (bi < node.branches.length - 1) {
+              const sp = emit({ op: 'split', out1: -1, out2: -1 });
+              prog[sp].out1 = prog.length;
+              compileNode(node.branches[bi]);
+              jmps.push(emit({ op: 'jmp', target: -1 }));
+              prog[sp].out2 = prog.length;
+            } else {
+              compileNode(node.branches[bi]);
+            }
+          }
+          const end = prog.length;
+          for (const j of jmps) prog[j].target = end;
+          return;
+        }
+        if (node.type === 'repeat') {
+          for (let r = 0; r < node.minRep; r += 1) compileNode(node.body);
+          if (node.maxRep === null) {
+            const sp = emit({ op: 'split', out1: -1, out2: -1 });
+            const bStart = prog.length;
+            compileNode(node.body);
+            emit({ op: 'jmp', target: sp });
+            const after = prog.length;
+            prog[sp].out1 = node.greedy ? bStart : after;
+            prog[sp].out2 = node.greedy ? after : bStart;
+          } else {
+            const optCount = node.maxRep - node.minRep;
+            for (let o = 0; o < optCount; o += 1) {
+              const sp = emit({ op: 'split', out1: -1, out2: -1 });
+              const bStart = prog.length;
+              compileNode(node.body);
+              const after = prog.length;
+              prog[sp].out1 = node.greedy ? bStart : after;
+              prog[sp].out2 = node.greedy ? after : bStart;
+            }
+          }
+        }
+      };
+
+      emit({ op: 'save', slot: 0 });
+      compileNode(astRoot);
+      emit({ op: 'save', slot: 1 });
+      emit({ op: 'match' });
+
+      const charMatchesInst = (inst, ch) => {
+        if (inst.op === 'char') {
+          if (inst.ignoreCase) return ch === inst.ch || ch.toLowerCase() === inst.ch.toLowerCase();
+          return ch === inst.ch;
+        }
+        if (inst.op === 'dot') return inst.dotall ? true : (ch !== '\n' && ch !== '\r');
+        if (inst.op === 'class') return matchPikeCharClass(inst.cls, ch, inst.ignoreCase);
+        return false;
+      };
+
+      const addThread = (outList, startPc, startCaps, text, idx, visited, gen, budget) => {
+        const stack = [[startPc, startCaps]];
+        while (stack.length > 0) {
+          const [pc, caps] = stack.pop();
+          if (visited[pc] === gen) continue;
+          visited[pc] = gen;
+          budget.tick();
+          const inst = prog[pc];
+          if (inst.op === 'jmp') {
+            stack.push([inst.target, caps]);
+          } else if (inst.op === 'split') {
+            stack.push([inst.out2, caps]);
+            stack.push([inst.out1, caps]);
+          } else if (inst.op === 'save') {
+            const nextCaps = caps.slice();
+            nextCaps[inst.slot] = idx;
+            stack.push([pc + 1, nextCaps]);
+          } else if (inst.op === 'anchor') {
+            if (anchorMatchesPike(inst.kind, text, idx)) {
+              stack.push([pc + 1, caps]);
+            }
+          } else if (inst.op === 'lookahead') {
+            const subCaps = inst.compiled.runAnchored(text, idx, budget);
+            const matched = subCaps !== null;
+            if (matched === inst.positive) {
+              let nextCaps = caps;
+              if (inst.positive && subCaps) {
+                nextCaps = caps.slice();
+                for (let gi = 2; gi < nextCaps.length; gi += 1) {
+                  if (gi < subCaps.length && subCaps[gi] !== null) nextCaps[gi] = subCaps[gi];
+                }
+              }
+              stack.push([pc + 1, nextCaps]);
+            }
+          } else {
+            outList.push([pc, caps]);
+          }
+        }
+      };
+
+      const runAnchored = (text, startPos, budget) => {
+        const visited = new Array(prog.length).fill(-1);
+        let gen = 1;
+        let clist = [];
+        const initCaps = new Array(totalCaps * 2).fill(null);
+        addThread(clist, 0, initCaps, text, startPos, visited, gen, budget);
+        let bestCaps = null;
+        const tn = text.length;
+        for (let idx = startPos; idx <= tn; idx += 1) {
+          budget.checkClock();
+          if (!clist.length) break;
+          const ch = idx < tn ? text[idx] : '';
+          gen += 1;
+          const nlist = [];
+          for (let ti = 0; ti < clist.length; ti += 1) {
+            budget.tick();
+            const [pc, caps] = clist[ti];
+            const inst = prog[pc];
+            if (inst.op === 'match') {
+              bestCaps = caps;
+              break;
+            }
+            if (idx < tn && charMatchesInst(inst, ch)) {
+              addThread(nlist, pc + 1, caps, text, idx + 1, visited, gen, budget);
+            }
+          }
+          clist = nlist;
+        }
+        return bestCaps;
+      };
+
+      const toMatchArr = (text, caps) => {
+        const arr = [caps[0] !== null && caps[1] !== null ? text.slice(caps[0], caps[1]) : ''];
+        for (let g = 1; g <= numGroups; g += 1) {
+          const s = caps[g * 2];
+          const e = caps[g * 2 + 1];
+          arr.push(s !== null && e !== null ? text.slice(s, e) : undefined);
+        }
+        arr.index = caps[0] ?? 0;
+        arr.end = caps[1] ?? arr.index;
+        arr.input = text;
+        return arr;
+      };
+
+      const obj = {
+        global: isGlobal,
+        unicode: flagsRaw.includes('u'),
+        lastIndex: 0,
+        runAnchored,
+        runSearch(text, pos = 0, opts = {}) {
+          const clockFn = typeof opts.clock === 'function' ? opts.clock : nowMs;
+          const hasCustomClock = typeof opts.clock === 'function';
+          const deadline = opts.deadline !== undefined ? opts.deadline : null;
+          const maxSteps = opts.maxSteps !== undefined ? opts.maxSteps : MAX_REGEX_VM_STEPS;
+          const budget = {
+            steps: 0,
+            checkClock() {
+              if (deadline !== null && clockFn() > deadline) {
+                throw new RegexBudgetError('单条正则执行超时，已自动跳过');
+              }
+            },
+            tick() {
+              this.steps += 1;
+              if (maxSteps !== null && this.steps > maxSteps) {
+                throw new RegexBudgetError(`正则匹配步数超过上限（${maxSteps} 步），已自动跳过`);
+              }
+              if (deadline !== null && (hasCustomClock || (this.steps & 15) === 0)) {
+                if (clockFn() > deadline) {
+                  throw new RegexBudgetError('单条正则执行超时，已自动跳过');
+                }
+              }
+            },
+          };
+
+          const tn = text.length;
+          const start = Math.max(0, Math.min(pos, tn));
+          const visited = new Array(prog.length).fill(-1);
+          const emptyCaps = new Array(totalCaps * 2).fill(null);
+          let gen = 0;
+          let clist = [];
+          let bestCaps = null;
+
+          for (let idx = start; idx <= tn; idx += 1) {
+            budget.checkClock();
+            gen += 1;
+            if (bestCaps === null) {
+              addThread(clist, 0, emptyCaps, text, idx, visited, gen, budget);
+            }
+            if (!clist.length) {
+              if (bestCaps !== null) break;
+              continue;
+            }
+            const ch = idx < tn ? text[idx] : '';
+            gen += 1;
+            const nlist = [];
+            for (let ti = 0; ti < clist.length; ti += 1) {
+              budget.tick();
+              const [pc, caps] = clist[ti];
+              const inst = prog[pc];
+              if (inst.op === 'match') {
+                bestCaps = caps;
+                break;
+              }
+              if (idx < tn && charMatchesInst(inst, ch)) {
+                addThread(nlist, pc + 1, caps, text, idx + 1, visited, gen, budget);
+              }
+            }
+            clist = nlist;
+          }
+          if (bestCaps === null) return { match: null, steps: budget.steps };
+          return { match: toMatchArr(text, bestCaps), steps: budget.steps };
+        },
+        exec(text) {
+          const s = isGlobal ? obj.lastIndex : 0;
+          const { match } = obj.runSearch(String(text ?? ''), s);
+          if (!match) {
+            if (isGlobal) obj.lastIndex = 0;
+            return null;
+          }
+          if (isGlobal) {
+            obj.lastIndex = match[0].length === 0 ? match.index + 1 : match.end;
+          }
+          return match;
+        },
+      };
+      return obj;
+    };
+
+    function compileSubLookahead(subPat, lookaheadDepth, capOffset) {
+      const parsed = compileSub(subPat, lookaheadDepth);
+      if (parsed.consumed >= subPat.length || subPat[parsed.consumed] !== ')') {
+        throw new Error('前瞻断言未闭合');
+      }
+      const totalCaps = capOffset + parsed.numGroups + 1;
+      const compiled = buildProgram(parsed.astRoot, parsed.numGroups, capOffset, totalCaps);
+      return { compiled, numGroups: parsed.numGroups, consumed: parsed.consumed };
+    }
+
+    const topParsed = compileSub(pattern, 0);
+    if (topParsed.consumed < pattern.length) {
+      const badCh = pattern[topParsed.consumed];
+      if (badCh === ')') throw new Error('存在未配对的右括号 )');
+      throw new Error(`无法解析正则字符：${badCh}`);
+    }
+    return buildProgram(topParsed.astRoot, topParsed.numGroups, 0, topParsed.numGroups + 1);
   }
 
   function compileRegex(patternStr) {
     const raw = String(patternStr || '');
     if (!raw || raw.length > MAX_REGEX_PATTERN_CHARS) return null;
     try {
-      const m = raw.match(/^\/([\s\S]+)\/([a-zA-Z]*)$/);
-      if (m) {
-        const flags = [...new Set(m[2].replace(/[^gimsu]/g, ''))].join('');
-        return new RegExp(m[1], flags);
-      }
-      return new RegExp(raw, 'g');
+      return compilePikeRegex(raw);
     } catch (_) {
       return null;
     }
@@ -463,13 +1079,16 @@ window.TheaterPreset = (function () {
     const template = String(rule.replace_string || '');
     const charName = names.charName || '角色';
     const userName = names.userName || '你';
+    const clockFn = typeof limits.nowMs === 'function' ? limits.nowMs : nowMs;
     const maxReplacements = Number.isFinite(limits.maxReplacements) ? limits.maxReplacements : MAX_REGEX_REPLACEMENTS_PER_RULE;
     const maxOutputChars = Number.isFinite(limits.maxOutputChars) ? limits.maxOutputChars : MAX_REGEX_OUTPUT_CHARS;
-    const timeBudgetMs = Number.isFinite(limits.timeBudgetMs) ? Math.max(0.5, limits.timeBudgetMs) : MAX_REGEX_RULE_TIME_MS;
-    const deadline = nowMs() + timeBudgetMs;
+    const maxSteps = Number.isFinite(limits.maxSteps) ? limits.maxSteps : MAX_REGEX_VM_STEPS;
+    const timeBudgetMs = Number.isFinite(limits.timeBudgetMs) ? limits.timeBudgetMs : MAX_REGEX_RULE_TIME_MS;
+    const deadline = clockFn() + timeBudgetMs;
 
     let matchedAny = false;
     let replacements = 0;
+    let stepsUsed = 0;
     let pos = 0;
     let outLen = 0;
     const outParts = [];
@@ -483,13 +1102,17 @@ window.TheaterPreset = (function () {
     });
 
     try {
-      re.lastIndex = 0;
       const isGlobal = Boolean(re.global);
       const isUnicode = Boolean(re.unicode);
       while (pos <= rawText.length) {
-        if (nowMs() > deadline) return skip('单条正则执行超时，已自动跳过');
-        const m = re.exec(rawText);
-        if (nowMs() > deadline) return skip('单条正则执行超时，已自动跳过');
+        const remainingSteps = maxSteps === null ? null : Math.max(0, maxSteps - stepsUsed);
+        const searchRes = re.runSearch(rawText, pos, {
+          deadline,
+          maxSteps: remainingSteps,
+          clock: clockFn,
+        });
+        stepsUsed += searchRes.steps;
+        const m = searchRes.match;
         if (!m) break;
         matchedAny = true;
         if (replacements >= maxReplacements) {
@@ -528,7 +1151,6 @@ window.TheaterPreset = (function () {
           }
           outParts.push(ch);
           pos = m.index + step;
-          re.lastIndex = pos;
         } else {
           pos = m.index + m[0].length;
         }
@@ -548,7 +1170,10 @@ window.TheaterPreset = (function () {
         reason: '',
         replacements,
       };
-    } catch (_) {
+    } catch (err) {
+      if (err && err.name === 'RegexBudgetError') {
+        return skip(err.reason || '正则执行超出预算，已自动跳过');
+      }
       return { output: rawText, matched: false, skipped: true, reason: '正则执行异常，已自动跳过', replacements };
     }
   }
@@ -1347,6 +1972,7 @@ window.TheaterPreset = (function () {
     mount,
     formatDisplay,
     compileRegex,
+    compilePikeRegex,
     checkRegexSafety,
     applyRegexRule,
     applyRegexRuleWithMeta,

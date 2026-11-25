@@ -24,6 +24,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from config import DATA_DIR
+from theater_regex_engine import (
+    MAX_PIKE_VM_STEPS as MAX_REGEX_VM_STEPS,
+    RegexBudgetExceeded,
+    RegexCompileError,
+    RegexMatch,
+    compile_pike_regex,
+)
 
 PRESETS_PATH = DATA_DIR / "theater_presets.json"
 
@@ -1063,7 +1070,7 @@ def check_regex_safety(pattern_str: str) -> Optional[str]:
             stack.append(_new_frame())
             if i + 1 < n and pattern[i + 1] == "?":
                 if pattern[i : i + 4] in ("(?<=", "(?<!"):
-                    i += 4
+                    return "暂不支持后行断言（lookbehind），线性时间正则引擎未开启此类语法"
                 elif pattern[i : i + 3] in ("(?:", "(?=", "(?!"):
                     i += 3
                 elif pattern[i : i + 3] == "(?P" and i + 3 < n and pattern[i + 3] == "<":
@@ -1166,25 +1173,22 @@ def check_regex_safety(pattern_str: str) -> Optional[str]:
         top["last_q"] = False
         i += 1
 
+    try:
+        compile_pike_regex(raw)
+    except RegexCompileError as exc:
+        return str(exc)
+
     return None
 
 
-def compile_js_regex(pattern_str: str) -> tuple[Optional[re.Pattern], bool]:
-    """把 JS 风格 `/pattern/flags` 或裸正则串编译为 Python 正则，返回 (pattern, is_global)。"""
+def compile_js_regex(pattern_str: str) -> tuple[Optional[object], bool]:
+    """把 JS 风格 `/pattern/flags` 或裸正则串编译为线性时间 PikeVM 正则，返回 (pattern, is_global)。"""
     raw = str(pattern_str or "")
     if not raw or len(raw) > MAX_REGEX_PATTERN_CHARS:
         return None, False
-    pattern, flags_s, is_global = _split_js_regex(raw)
-    flags = 0
-    if "i" in flags_s:
-        flags |= re.IGNORECASE
-    if "m" in flags_s:
-        flags |= re.MULTILINE
-    if "s" in flags_s:
-        flags |= re.DOTALL
     try:
-        return re.compile(pattern, flags), is_global
-    except re.error:
+        return compile_pike_regex(raw)
+    except RegexCompileError:
         return None, False
 
 
@@ -1334,6 +1338,8 @@ def apply_single_regex_with_meta(
     time_budget_ms: float = MAX_REGEX_RULE_TIME_MS,
     max_replacements: int = MAX_REGEX_REPLACEMENTS_PER_RULE,
     max_output_chars: int = MAX_REGEX_OUTPUT_CHARS,
+    max_steps: int = MAX_REGEX_VM_STEPS,
+    clock=None,
 ) -> dict:
     if not text:
         return {"output": text, "matched": False, "skipped": False, "reason": "", "replacements": 0}
@@ -1355,12 +1361,14 @@ def apply_single_regex_with_meta(
 
     template = str(rule.get("replace_string") or "")
     trim_strings = list(rule.get("trim_strings") or [])
+    clock_fn = clock if clock is not None else time.perf_counter
     budget_sec = float(time_budget_ms) / 1000.0
-    deadline = time.perf_counter() + budget_sec
+    deadline = clock_fn() + budget_sec
     pos = 0
     out_parts: list[str] = []
     out_len = 0
     replacements = 0
+    steps_used = 0
     matched_any = False
 
     def _skip(reason: str) -> dict:
@@ -1374,11 +1382,15 @@ def apply_single_regex_with_meta(
 
     try:
         while pos <= len(text):
-            if time.perf_counter() > deadline:
-                return _skip("单条正则执行超时，已自动跳过")
-            m = compiled.search(text, pos)
-            if time.perf_counter() > deadline:
-                return _skip("单条正则执行超时，已自动跳过")
+            remaining_steps = None if max_steps is None else max(0, int(max_steps) - steps_used)
+            m, step_delta = compiled.run_search(
+                text,
+                pos,
+                deadline=deadline,
+                max_steps=remaining_steps,
+                clock=clock_fn,
+            )
+            steps_used += step_delta
             if m is None:
                 break
             matched_any = True
@@ -1417,6 +1429,8 @@ def apply_single_regex_with_meta(
             if out_len > max_output_chars:
                 return _skip(f"正则输出长度超过上限（{max_output_chars} 字），已自动跳过")
             out_parts.append(tail)
+    except RegexBudgetExceeded as exc:
+        return _skip(exc.reason or "正则执行超出预算，已自动跳过")
     except Exception:
         return {"output": text, "matched": False, "skipped": True, "reason": "正则执行异常，已自动跳过", "replacements": replacements}
 
