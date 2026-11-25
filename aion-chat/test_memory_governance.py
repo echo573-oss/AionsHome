@@ -256,6 +256,29 @@ class MemoryVectorGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTest
             res = await active_memory_search.search_actor_memories("aion", [active_memory_search.MemorySearchRequest("无关词")])
         self.assertIn("m_legacy_blank", [r.memory_id for r in res])
 
+        # 路径大小写区分：/Route 与 /route 绝不共用向量空间
+        cfg_upper = {"use_openai": True, "base_url": "https://gw.test/Route", "model": "same-alias", "api_key": "k1"}
+        cfg_lower = {"use_openai": True, "base_url": "https://gw.test/route", "model": "same-alias", "api_key": "k1"}
+        k_upper = memory_vectors.current_embedding_model_key(cfg_upper)
+        k_lower = memory_vectors.current_embedding_model_key(cfg_lower)
+        self.assertNotEqual(k_upper, k_lower)
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, embedding, embedding_model, archive_state) "
+                "VALUES ('case_other', 'important', '大小写隔离他空间卡', ?, ?, ?, 'active')",
+                (time.time(), memory._pack_embedding([1.0, 0.0]), k_upper),
+            )
+            await db.commit()
+        with (
+            patch.object(memory_vectors, "get_embedding_config", return_value=cfg_lower),
+            patch.object(memory, "get_embedding_config", return_value=cfg_lower),
+            patch.object(memory_vectors, "_fetch_embedding_once", AsyncMock(return_value=[1.0, 0.0])),
+        ):
+            recalled_case, _ = await memory.recall_memories("毫无关系的词", top_k=5)
+            searched_case = await active_memory_search.search_actor_memories("aion", [active_memory_search.MemorySearchRequest("毫无关系的词")])
+        self.assertNotIn("case_other", [r["id"] for r in recalled_case])
+        self.assertNotIn("case_other", [r.memory_id for r in searched_case])
+
     async def test_backfill_skips_cold_superseded_and_deleted_and_clears_pending(self):
         now = time.time()
         async with database.get_db() as db:
@@ -305,6 +328,55 @@ class MemoryVectorGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTest
         self.assertEqual(cold[0], "cold")
         self.assertIsNone(cold[1])
         self.assertEqual(pend, [])
+
+        # 失败分支：记录 pending 前若记录已被删除，原子校验绝不写出孤儿 pending
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, archive_state) VALUES ('bf_del_fail', 'important', '失败删卡测试', ?, 'active')",
+                (now - 3,),
+            )
+            await db.commit()
+
+        async def embed_none_and_delete(text: str):
+            async with database.get_db() as d2:
+                await d2.execute("DELETE FROM memories WHERE id='bf_del_fail'")
+                await d2.commit()
+            return None
+
+        await memory_vectors.backfill_missing_vectors(
+            database.get_db, "main", embed_fn=embed_none_and_delete, current_model="openai:local:m1", max_items=10, time_budget_s=2.0
+        )
+        async with database.get_db() as db:
+            orphan = await (await db.execute("SELECT memory_id FROM memory_pending_vectors WHERE memory_id='bf_del_fail'")).fetchall()
+        self.assertEqual(orphan, [])
+
+        # 旧编辑接口 /api/memories/{id} 等待期间并发被替代为 cold 时，绝不能写回向量或模型
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, archive_state) VALUES ('legacy_edit_target', 'daily', '旧版正文字段', ?, 'active')",
+                (now - 4,),
+            )
+            await db.commit()
+
+        async def supersede_while_editing(_text: str, **_kw):
+            async with database.get_db() as d2:
+                await d2.execute(
+                    "UPDATE memories SET archive_state='cold', superseded_by='new_card', embedding=NULL, embedding_model='' "
+                    "WHERE id='legacy_edit_target'"
+                )
+                await d2.commit()
+            return [0.0, 1.0]
+
+        with (
+            patch.object(mem_routes, "get_embedding", side_effect=supersede_while_editing),
+            patch.object(mem_routes.manager, "broadcast", AsyncMock()),
+        ):
+            await mem_routes.update_memory("legacy_edit_target", mem_routes.MemoryUpdate(content="更新后文案"))
+        async with database.get_db() as db:
+            le_row = await (await db.execute("SELECT archive_state, embedding, embedding_model FROM memories WHERE id='legacy_edit_target'")).fetchone()
+        self.assertEqual(le_row[0], "cold")
+        self.assertIsNone(le_row[1])
+        self.assertEqual(le_row[2] or "", "")
 
     async def test_vector_index_hard_budget_rejects_oversized_snapshot_and_keeps_smaller(self):
         idx = memory_vectors.MemoryVectorIndex(budget_bytes=800)
@@ -368,16 +440,18 @@ class MemoryFtsGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCas
             )
             await db.commit()
 
-            hits = await memory_fts.search_messages_fts(db, "aion", "红木抽屉")
+            self.assertTrue(await memory_fts.ensure_fts_ready(db, scope="all", time_budget_s=5.0))
+            hits = await memory_fts.search_messages_fts(db, "aion", "红木抽屉", sync_budget_s=5.0)
+            self.assertIsNotNone(hits)
             self.assertEqual([r["id"] for r in hits], ["msg1"])
 
-            rec_hits = await memory_fts.search_records_fts(db, "chatroom", "台灯")
+            rec_hits = await memory_fts.search_records_fts(db, "chatroom", "台灯", sync_budget_s=5.0)
             self.assertIn("cr_lamp1", rec_hits)
 
             # ON DELETE CASCADE 删会话时，BEFORE DELETE 触发器必须清理对应 FTS 消息
             await db.execute("DELETE FROM conversations WHERE id='c1'")
             await db.commit()
-            after_cascade = await memory_fts.search_messages_fts(db, "aion", "红木抽屉")
+            after_cascade = await memory_fts.search_messages_fts(db, "aion", "红木抽屉", sync_budget_s=5.0)
             self.assertEqual(after_cascade, [])
 
             # 篡改 records 版本指纹时只重建 records 作用域并写回新版本
@@ -496,6 +570,31 @@ class MemoryFtsGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCas
         self.assertNotIn("2024y05m07d", toks_m)
         self.assertIn("2025y06m08d", toks_c)
         self.assertNotIn("2024y05m07d", toks_c)
+
+    async def test_search_messages_fts_returns_none_when_deadline_exhausted(self):
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute("INSERT INTO conversations (id, title, created_at, updated_at) VALUES ('conv_dl', '超时会话', ?, ?)", (now, now))
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES ('msg_dl', 'conv_dl', 'user', '超时降级验证句子', ?)",
+                (now,),
+            )
+            await db.commit()
+            await db.execute("UPDATE memory_index_meta SET value='stale:0' WHERE key='fts_messages_version'")
+            await db.commit()
+
+            ticks = iter([100.0, 100.0, 100.7, 100.7, 100.8, 100.9])
+            orig_monotonic = time.monotonic
+
+            def _fts_only_monotonic():
+                frame = sys._getframe(1)
+                if frame.f_code.co_filename.endswith("memory_fts.py"):
+                    return next(ticks, 101.0)
+                return orig_monotonic()
+
+            with patch.object(memory_fts.time, "monotonic", new=_fts_only_monotonic):
+                res = await memory_fts.search_messages_fts(db, "aion", "超时降级", sync_budget_s=0.6)
+            self.assertIsNone(res)
 
 
 class MemoryRankingAndDegradedTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCase):
@@ -772,6 +871,43 @@ class SupersedeWorkflowAndSearchTests(_IsolatedDbMixin, unittest.IsolatedAsyncio
             )
             self.assertEqual(cr_res[0].raw.get("supersede_status"), "missing")
             self.assertNotIn("不应跨scope读取", active_memory_search.format_memory_search_context(cr_res, "跨scope"))
+
+    async def test_memory_detail_never_returns_cold_terminal_on_concurrent_supersede(self):
+        now = time.time()
+        async with database.get_db() as db:
+            for mid, content in [("det_a", "初始A"), ("det_b", "替代B"), ("det_c", "最新C")]:
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, archive_state) "
+                    "VALUES (?, 'important', ?, '[]', 0.8, ?, 'active')",
+                    (mid, content, now),
+                )
+            await db.commit()
+
+        with patch.object(memory_library, "_broadcast", AsyncMock()):
+            self.assertEqual(200, self.client.post("/api/memory-library/main/det_b/supersede", json={"old_ids": ["det_a"]}).status_code)
+
+            orig_resolve = memory_library.resolve_supersede_chain
+            calls = 0
+
+            async def racing_resolve(db_arg, tbl, start_id, first_target_id, **kwargs):
+                nonlocal calls
+                res = await orig_resolve(db_arg, tbl, start_id, first_target_id, **kwargs)
+                calls += 1
+                if calls == 1 and res.get("latest_id") == "det_b":
+                    async with database.get_db() as db2:
+                        await db2.execute(
+                            "UPDATE memories SET archive_state='cold', superseded_by='det_c' WHERE id='det_b'"
+                        )
+                        await db2.commit()
+                return res
+
+            with patch.object(memory_library, "resolve_supersede_chain", side_effect=racing_resolve):
+                det = self.client.get("/api/memory-library/main/det_a").json()
+        sup_item = det.get("superseded_by_item")
+        self.assertIsNotNone(sup_item)
+        self.assertEqual(sup_item["archive_state"], "active")
+        self.assertEqual(sup_item["id"], "det_c")
+        self.assertTrue(det["is_superseded"])
 
 
 class OfflineMemoryRulerGateTest(unittest.IsolatedAsyncioTestCase):
