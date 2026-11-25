@@ -111,7 +111,7 @@ function buildMailboxHarness({ localStorage, windowOverrides = {} } = {}) {
 
   const code = sliceBetween(mailboxSrc, '  const CATEGORY_LABELS =', "  $('back').addEventListener");
   const exported = vm.runInContext(
-    `${code}\n({ state, loadMailbox, handleAction, openForwardDialog, dispatchForwardTarget, openEditDialog });`,
+    `${code}\n({ state, loadMailbox, handleAction, openForwardDialog, dispatchForwardTarget, openEditDialog, openSupersedeDialog, searchSupersedeCandidates, submitSupersede, closeSupersedeDialog });`,
     ctx,
   );
   Object.assign(ctx, exported);
@@ -391,4 +391,80 @@ test('home redraw preserves unread badge state without losing dot until next pol
   // Trigger layout/skin redraw; rendered HTML must keep .show!
   ctx.renderApps();
   assert.equal(domBadges.get('memoryMailboxBadge').classList.contains('show'), true);
+});
+
+test('mailbox supersede dialog isolates late searches, errors, and submits across close/target/store changes (AH-20261125-10)', async () => {
+  const ctx = buildMailboxHarness();
+  const { pendingRequests, getEl } = ctx.__test;
+
+  // 1) Open dialog for card A in main, start candidate load + manual search, then close & open card B in chatroom
+  const openA = ctx.openSupersedeDialog({ id: 'card-a', content: '新卡A', review_state: 'pending' }, 'main');
+  const idxLoadA = pendingRequests.length - 1;
+  pendingRequests[idxLoadA].resolve({
+    ok: true,
+    json: async () => ({ candidates: [] }),
+  });
+  await openA;
+
+  getEl('supersedeSearchInput').value = '旧A';
+  const searchA = ctx.searchSupersedeCandidates();
+  const idxSearchA = pendingRequests.length - 1;
+
+  ctx.closeSupersedeDialog();
+  const openB = ctx.openSupersedeDialog({ id: 'card-b', content: '新卡B', review_state: 'confirmed' }, 'chatroom');
+  const idxLoadB = pendingRequests.length - 1;
+  pendingRequests[idxLoadB].resolve({
+    ok: true,
+    json: async () => ({ candidates: [{ id: 'cand-b', content: '候选B', match_reason: '语义接近', created_at: 1700000000 }] }),
+  });
+  await openB;
+  assert.ok(getEl('supersedeList').innerHTML.includes('候选B'));
+
+  // Late response from A search must NOT overwrite B's list or pool
+  pendingRequests[idxSearchA].resolve({
+    ok: true,
+    json: async () => ({ items: [{ id: 'stale-a', content: '陈旧A结果', archive_state: 'active', created_at: 1700000000 }] }),
+  });
+  await searchA;
+  assert.ok(getEl('supersedeList').innerHTML.includes('候选B'));
+  assert.ok(!getEl('supersedeList').innerHTML.includes('陈旧A结果'));
+  assert.equal(ctx.state.supersedePool.has('stale-a'), false);
+
+  // 2) Late error on old search in same dialog after newer search cleared/succeeded must NOT write error
+  getEl('supersedeSearchInput').value = '第一次失败';
+  const badSearch = ctx.searchSupersedeCandidates();
+  const idxBad = pendingRequests.length - 1;
+  getEl('supersedeSearchInput').value = '第二次成功';
+  const goodSearch = ctx.searchSupersedeCandidates();
+  const idxGood = pendingRequests.length - 1;
+
+  pendingRequests[idxGood].resolve({
+    ok: true,
+    json: async () => ({ items: [{ id: 'cand-b2', content: '新搜索B2', archive_state: 'active', created_at: 1700000000 }] }),
+  });
+  await goodSearch;
+  pendingRequests[idxBad].reject(new Error('旧查询报错'));
+  await badSearch;
+  assert.equal(getEl('supersedeError').textContent, '');
+  assert.ok(getEl('supersedeList').innerHTML.includes('新搜索B2'));
+
+  // 3) Late submit error from closed dialog B must NOT clobber newly opened dialog C
+  ctx.state.supersedePicked.add('cand-b2');
+  const submitB = ctx.submitSupersede();
+  const idxSubB = pendingRequests.length - 1;
+  ctx.closeSupersedeDialog();
+
+  const openC = ctx.openSupersedeDialog({ id: 'card-c', content: '新卡C', review_state: 'pending' }, 'main');
+  const idxLoadC = pendingRequests.length - 1;
+  pendingRequests[idxLoadC].resolve({
+    ok: true,
+    json: async () => ({ candidates: [{ id: 'cand-c', content: '候选C', match_reason: '主题接近', created_at: 1700000000 }] }),
+  });
+  await openC;
+
+  pendingRequests[idxSubB].reject(new Error('B提交延迟失败'));
+  await submitB;
+  assert.equal(getEl('supersedeError').textContent, '');
+  assert.equal(getEl('supersedeDialog').open, true);
+  assert.equal(ctx.state.supersedeTarget.id, 'card-c');
 });

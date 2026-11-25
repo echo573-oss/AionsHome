@@ -317,7 +317,8 @@
       if (!el('dialog').open || ticket !== dialogRequest) return;
       const newItem = data.item;
       const pool = new Map((data.candidates || []).map(c => [c.id, c]));
-      modal('标记替代旧记忆', `<p class="note">被勾选的旧记忆会移入「已归档（已过期）」并停止主动向量召回，仍可在需要时回溯历史。</p><p class="detail-text" style="font-size:13px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">${esc(newItem.content)}</p><div class="searchrow" style="margin-bottom:8px"><input id="supersedeSearchInput" type="search" placeholder="搜其他活跃记忆补选…" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;background:var(--bg);color:var(--text)"><button class="secondary" type="button" id="supersedeSearchBtn">搜索</button></div><div id="supersedeList" style="max-height:240px;overflow:auto"></div>`, '<button class="secondary" id="cancelSupersede">取消</button><button class="primary" id="confirmSupersede">标记已替代</button>');
+      const activeTicket = modal('标记替代旧记忆', `<p class="note">被勾选的旧记忆会移入「已归档（已过期）」并停止主动向量召回，仍可在需要时回溯历史。</p><p class="detail-text" style="font-size:13px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">${esc(newItem.content)}</p><div class="searchrow" style="margin-bottom:8px"><input id="supersedeSearchInput" type="search" placeholder="搜其他活跃记忆补选…" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;background:var(--bg);color:var(--text)"><button class="secondary" type="button" id="supersedeSearchBtn">搜索</button></div><div id="supersedeList" style="max-height:240px;overflow:auto"></div>`, '<button class="secondary" id="cancelSupersede">取消</button><button class="primary" id="confirmSupersede">标记已替代</button>');
+      let searchSeq = 0;
       renderCandidates([...pool.values()]);
       el('supersedeList').onchange = ev => {
         const cb = ev.target.closest('[data-sup-id]');
@@ -326,23 +327,39 @@
         else picked.delete(cb.dataset.supId);
       };
       const doSearch = async () => {
+        const seq = ++searchSeq;
         const q = (el('supersedeSearchInput').value || '').trim();
-        if (!q) { renderCandidates([...pool.values()]); return; }
-        const res = await request('GET', `${base(store)}?view=memories&limit=8&q=${encodeURIComponent(q)}`);
-        if (!el('dialog').open || ticket !== dialogRequest) return;
-        const found = (res.items || []).filter(r => r.id !== id && r.archive_state !== 'cold');
-        found.forEach(r => { if (!pool.has(r.id)) pool.set(r.id, r); });
-        renderCandidates(found);
+        if (!q) {
+          if (el('dialog').open && activeTicket === dialogRequest) {
+            renderCandidates([...pool.values()]);
+            if (el('dialogError')) el('dialogError').textContent = '';
+          }
+          return;
+        }
+        try {
+          const res = await request('GET', `${base(store)}?view=memories&limit=8&q=${encodeURIComponent(q)}`);
+          if (!el('dialog').open || activeTicket !== dialogRequest || seq !== searchSeq) return;
+          const found = (res.items || []).filter(r => r.id !== id && r.archive_state !== 'cold');
+          found.forEach(r => { if (!pool.has(r.id)) pool.set(r.id, r); });
+          renderCandidates(found);
+          if (el('dialogError')) el('dialogError').textContent = '';
+        } catch (e) {
+          if (!el('dialog').open || activeTicket !== dialogRequest || seq !== searchSeq) return;
+          if (el('dialogError')) el('dialogError').textContent = e.message;
+        }
       };
-      el('supersedeSearchBtn').onclick = () => { doSearch().catch(e => { el('dialogError').textContent = e.message; }); };
+      el('supersedeSearchBtn').onclick = () => { void doSearch(); };
       el('cancelSupersede').onclick = dismissDialog;
       el('confirmSupersede').onclick = () => submitDialog(el('confirmSupersede'), async () => {
         const oldIds = [...picked.keys()];
         if (!oldIds.length) throw new Error('请先勾选至少一条要替代的旧记忆');
         await request('POST', `${endpoint(id, store)}/supersede`, {old_ids: oldIds, confirm_new: false});
-        el('dialog').close();
+        if (activeTicket === dialogRequest) el('dialog').close();
         notify(`已将 ${oldIds.length} 条旧记忆标为已过期`);
-        if (store === state.store) { await loadList({keepPosition:true}); openDetail(id); }
+        if (store === state.store) {
+          await loadList({keepPosition:true});
+          if (activeTicket === dialogRequest) openDetail(id);
+        }
       });
     } catch (e) { if (el('dialog').open && ticket === dialogRequest) el('dialogError').textContent = e.message; }
   }

@@ -59,6 +59,93 @@ test('cancelling a dirty editor respects the discard decision', () => {
   ctx.dismissDialog(); assert.equal(closed,0);
   discard=true; ctx.dismissDialog(); assert.equal(closed,1);
 });
+test('library supersede manual search renders matching results and ignores stale responses (AH-20261125-09)', async () => {
+  const nodes = new Map();
+  const el = id => {
+    if (!nodes.has(id)) nodes.set(id, { innerHTML: '', value: '', textContent: '', open: false, close() { this.open = false; }, showModal() { this.open = true; } });
+    return nodes.get(id);
+  };
+  const pending = [];
+  const ctx = vm.createContext({
+    state: { store: 'main' },
+    el,
+    esc: s => String(s ?? ''),
+    day: () => '2026-11-25',
+    kindLabel: () => '长期重要',
+    base: () => '/api/memory-library/main',
+    endpoint: id => `/api/memory-library/main/${id}`,
+    dismissDialog() {},
+    submitDialog(_, fn) { return fn(); },
+    dialogRequest: 0,
+    request: (method, url) => new Promise((resolve, reject) => pending.push({ method, url, resolve, reject })),
+  });
+  ctx.modal = () => { el('dialog').open = true; return ++ctx.dialogRequest; };
+  load(ctx, '  async function openSupersede', '  function navigate');
+
+  const openPromise = ctx.openSupersede('new-1');
+  assert.equal(pending.length, 1);
+  pending[0].resolve({ item: { id: 'new-1', content: '新记忆' }, candidates: [] });
+  await openPromise;
+  assert.equal(ctx.dialogRequest, 2);
+
+  // Manual search should render server result instead of dropping on ticket !== dialogRequest.
+  el('supersedeSearchInput').value = '旧护照';
+  ctx.el('supersedeSearchBtn').onclick();
+  assert.equal(pending.length, 2);
+  assert.ok(pending[1].url.includes('q=%E6%97%A7%E6%8A%A4%E7%85%A7'));
+
+  // Trigger a second search before first settles; also let first fail or resolve late.
+  el('supersedeSearchInput').value = '新护照';
+  ctx.el('supersedeSearchBtn').onclick();
+  assert.equal(pending.length, 3);
+
+  pending[2].resolve({ items: [{ id: 'latest-match', content: '最新匹配结果', archive_state: 'active' }] });
+  await new Promise(r => setImmediate(r));
+  assert.ok(el('supersedeList').innerHTML.includes('最新匹配结果'));
+
+  pending[1].reject(new Error('旧查询超时'));
+  await new Promise(r => setImmediate(r));
+  assert.ok(el('supersedeList').innerHTML.includes('最新匹配结果'));
+  assert.equal(el('dialogError').textContent, '');
+});
+
+test('library detail renders unresolved supersede warning when target deleted (AH-20261125-03)', () => {
+  const nodes = new Map();
+  const el = id => {
+    if (!nodes.has(id)) nodes.set(id, { innerHTML: '', textContent: '' });
+    return nodes.get(id);
+  };
+  const ctx = vm.createContext({
+    state: {
+      store: 'main',
+      pane: 'source',
+      detail: {
+        item: { id: 'old-1', content: '旧喜好', archive_state: 'cold', superseded_by: '__deleted__', created_at: 1700000000 },
+        related: [],
+        originals: [],
+        is_superseded: true,
+        supersede_status: 'deleted',
+        superseded_by_item: null,
+        supersedes: [],
+      },
+    },
+    names: { main: '主记忆库' },
+    el,
+    esc: s => String(s ?? ''),
+    periodLabel: () => '原子记忆',
+    stamp: () => '2026-11-25',
+    kindLabel: () => '日常',
+    keywords: () => '',
+    day: () => '2026-11-25',
+  });
+  load(ctx, '  function renderDetail()', '  async function loadSources');
+  ctx.renderDetail();
+  const html = el('detailBody').innerHTML;
+  assert.ok(html.includes('已过期 · 已被新记忆替代'));
+  assert.ok(html.includes('未找到当前有效的最新替代记忆'));
+  assert.ok(!html.includes('data-supersede='));
+});
+
 test('chatroom entry opens the shared manager and retains the current room', () => {
   const chat = fs.readFileSync(path.join(__dirname,'static/chatroom.js'),'utf8');
   let destination;
