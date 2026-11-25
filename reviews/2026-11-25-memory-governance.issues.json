@@ -1,0 +1,374 @@
+{
+  "schema_version": 1,
+  "scope": "记忆治理重构、中文 FTS5、超时降级／RRF 与过期替代链",
+  "reviewed_range": "d85ae12..d7d8e13",
+  "base_commit": "d85ae1226eff058922a400cfe91f7d7689df84f8",
+  "reviewed_commit": "d7d8e130158d7efc9f60516d153119d70c64267c",
+  "review_date": "2026-11-25",
+  "issues": [
+    {
+      "id": "AH-20261125-01",
+      "title": "FTS 并发同步会覆盖新内容并吞掉脏队列更新",
+      "severity": "high",
+      "status": "fixed",
+      "file": "aion-chat/memory_fts.py",
+      "line": 374,
+      "trigger": "新消息首次建索引时，另一个连接在同步器读完源行、开始写 FTS 前提交编辑；同类窗口也存在于读取脏 op 与开启写事务之间。",
+      "impact": "FTS 保存旧词，但把新编辑的脏项删掉。新词漏查，旧词可命中已不含旧词的新正文；队列显示干净，一般后续查询不会自愈。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "每块在读取脏队列前取得写事务，或给脏项分配单调版本并条件删除；测试首次索引与编辑、删后重建并发。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+        "result": "FTS_RACE (processed=1, remaining=0); 新词“长白山”无命中；旧词“冰川”匹配 race_new、返回新正文“长白山天池”。"
+      },
+      "commit": "7d5c4b0",
+      "fix_note": "为 memory_fts_dirty 增加触发器单调递增 dirty_seq；sync_dirty_fts 采用锁外读取分词 + BEGIN IMMEDIATE 复核 dirty_seq 条件写入与条件删除的两阶段 CAS，并支持跳过项重试；回归 commit c9e0c5a（test_memory_governance 16/16 通过）。",
+      "locked_digest": "6307aadb804f180b"
+    },
+    {
+      "id": "AH-20261125-02",
+      "title": "召回热路径的 FTS 写入不受降级时间预算约束",
+      "severity": "high",
+      "status": "fixed",
+      "file": "aion-chat/memory_fts.py",
+      "line": 469,
+      "trigger": "Embedding 用完 4 秒等待，FTS 尚有脏项；另一连接持有 SQLite 写锁。版本重建也发生在预算之外。",
+      "impact": "标称 0.12 秒降级同步仍会等待共享连接 15 秒 busy timeout；私聊和聊天室均在发送请求前等待这条路径。向量补算也只限制算向量，不限制 DB 写入。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "将 FTS 写入、全量入队和向量补算移出召回路径；以统一 deadline、短 busy timeout 做只读检索，超时直接退出到关键词。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+        "result": "FTS_TIMING 5.453s；模拟 Embedding 恰在 4s 返回 None、真实 SQLite 写锁短暂竞争，实际召回 >5s。"
+      },
+      "commit": "7d5c4b0",
+      "fix_note": "将 FTS 重建/同步与前台向量补算移出私聊及聊天室召回热路径，改由 warmup_fts_background 巡检维护；新增短 busy_timeout 只读检索 search_records_fts_readonly 及内存词法兜底，按预算约束写入超时（4s 超时 + 1.6s 写锁下主库/聊天室均约 4.05s 返回；test_memory_governance 16/16 通过）。",
+      "locked_digest": "1888661f736704f2"
+    },
+    {
+      "id": "AH-20261125-03",
+      "title": "过期链截断、显式打开和删除路径可把旧事实呈现成当前事实",
+      "severity": "high",
+      "status": "fixed",
+      "file": "aion-chat/active_memory_search.py",
+      "line": 475,
+      "trigger": "通过正常 POST 连续替代四次；显式打开已替代卡的 memory: 引用；或删除末端替代卡。",
+      "impact": "超过三跳时把仍属冷档的中间节点称为“最新替代事实”。open_memory_source 没有读 superseded_by、不会标过期。删除清空入边后，旧冷卡仍可搜索却丢失过期信号。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "统一所有输出路径的过期解析；只把确认存在、未再被替代且可作为当前事实的终点称为最新，截断/断链时保留过期警告；删除需要保留可识别的过期状态或在事务中重接有效替代链。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+        "result": "正常 POST 建 chain0→…→chain4；回执称 chain3 最新，显式打开 chain0 未标过期；删除 chain4 后查询命中 chain3 也未标过期。"
+      },
+      "commit": "20b4146",
+      "fix_note": "统一 resolve_supersede_chain（16 跳、同 store/scope 校验、仅活跃且无后续的终点算 resolved）；open_memory_source 与主动搜索统一标注过期告警及未找到最新事实提示；删卡重接有效后继或写 __deleted__ 哨兵保留过期态；详情接口与前端 renderDetail 同步（另 507e72a 调整 supersede_memories 校验顺序、d1a62d8 升 ?v=、c9e0c5a 补 5 跳与跨库回归；test_memory_library 17/17、test_memory_governance 16/16 通过）。",
+      "locked_digest": "50184b86002c61d0"
+    },
+    {
+      "id": "AH-20261125-04",
+      "title": "向量可能被写成错误模型指纹，同宿主不同路由也可能串空间",
+      "severity": "high",
+      "status": "fixed",
+      "file": "aion-chat/memory_vectors.py",
+      "line": 326,
+      "trigger": "兼容网关同 host 不同 base path 用同模型别名；或写入请求进行中修改向量配置，写入端 await 后重新取指纹。",
+      "impact": "不同向量空间的同维度向量被当成兼容；缓存、排序和补算都无法识别错误标记。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "保存不含凭据、但包含规范化路由路径的模型身份；每次请求用同一配置快照生成并返回向量及其模型身份，覆盖单次写入、批量重建、补算和查询比较。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+        "result": "MODEL_ROUTE_KEYS：两个不同路径生成同一个 key。MODEL_RACE：请求用 same-alias，模拟换配置后数据库把返回向量标成 new-space。"
+      },
+      "commit": "507e72a",
+      "fix_note": "current_embedding_model_key 提取不含凭据与 query 的 host[:port]/norm_path；get_embedding 缓存与返回绑定 TaggedEmbedding(model_key)；写入、编辑、压缩、重建、补算及查询比较统一绑定当次请求配置快照并保留空指纹旧向量兼容（test_embedding_client 8/8、test_memory_governance 16/16 通过）。",
+      "locked_digest": "04526409f4acab14"
+    },
+    {
+      "id": "AH-20261125-05",
+      "title": "只要有任一 FTS 命中，历史查询就漏掉不可索引的精确命中",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/active_memory_search.py",
+      "line": 725,
+      "trigger": "同一查询既命中普通消息，也精确命中旧 NULL ID 行，或命中超过前 2500 字的长消息后段。",
+      "impact": "NULL ID 文档虽用 rowid 合成键入索引，回表只按 m.id 查；长文只索引前缀。如果有其他 FTS 命中，旧全文精确匹配被直接跳过。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "NULL ID 使用真实 rowid 回表并生成可稳定重开的来源 ID；长文分片索引，或合并现有精确扫描结果。短语索引应保留重复词元及正确的段落边界。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_history_coverage.py",
+        "result": "同一组三条合成历史：基线命中 private:None、private:head、private:tail，新提交只剩 private:head。附测重复 bigram：哈哈哈哈的 phrase 自匹配失败。"
+      },
+      "commit": "7d5c4b0",
+      "fix_note": "FTS 消息索引上限升至 20 万字并保留有序重复 bigram 与段落边界占位符，search_messages_fts 兼容 id 与 __rowid:<N> 回表且生成可被 open_memory_source 打开的 __rowid: 来源 ID，并在有普通 FTS 命中时合并超限正文及脏行定向精确补充命中（test_memory_search_evidence 7/7、test_memory_governance 16/16 通过）。",
+      "locked_digest": "423f10cf36268d2a"
+    },
+    {
+      "id": "AH-20261125-06",
+      "title": "降级时两字 DF 守卫误杀明确的两字查询",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/memory_ranking.py",
+      "line": 663,
+      "trigger": "至少 15 张卡，用户查询恰好是两字实体；两个有正文精确命中的卡超过 8% DF，且没有标签替它们兜底，Embedding 不可用。",
+      "impact": "高置信 FTS 精确命中的有效卡全部被挡在降级门槛外，用户会得到空召回。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "对短查询全文等价的确切命中保留词法通道，保留对长句中偶然撞上一个高频双字的惩罚；添加正文无关键词的 20 卡回归。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+        "result": "两张护照记录的 FTS 分 0.6554/0.6751，被压成 0.24，查询「护照」结果为空。"
+      },
+      "commit": "ba8e494",
+      "fix_note": "score_and_rank_memories 对非通用词的明确短查询全词命中跳过 8% DF 截断，保留长句单字偶撞高频词与通用词防噪惩罚（test_memory_governance 20 卡无标签「护照」回归通过；test_active_memory_recall 14/15，唯一失败为 HEAD 既有组群上下文设备状态用例）。",
+      "locked_digest": "1631f87329e2eb86"
+    },
+    {
+      "id": "AH-20261125-07",
+      "title": "只改日期不会更新记忆 FTS 日期词元",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/database.py",
+      "line": 1278,
+      "trigger": "已建索引后通过记忆库只调整卡片日期，source_start_ts/source_end_ts 变化而正文、关键词、归档状态不变。",
+      "impact": "主库和聊天室的 FTS 仍保留旧日词元，新日不匹配，队列没有重建标记。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "触发器覆盖实际用来生成 date tokens 的字段，至少比较新旧有效取值；升级已有索引版本并补纯日期编辑回归。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+        "result": "把日期从 2024-05-07 改为 2025-06-08，FTS 精确日期词元旧/新命中为 (1,0)，dirty=0。"
+      },
+      "commit": "7d5c4b0",
+      "fix_note": "memories 与 chatroom_memories 更新触发器纳入 source_start_ts、source_end_ts、created_at 比较，FTS body 写入起止日日期词元并升级 FTS_VERSION 自动重建（test_memory_governance 双库纯改日期回归通过）。",
+      "locked_digest": "d601506593f7f73b"
+    },
+    {
+      "id": "AH-20261125-08",
+      "title": "向量补算可给刚冷藏的旧卡写回向量",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/memory_vectors.py",
+      "line": 519,
+      "trigger": "补算读到活跃卡后，等待向量期间用户执行替代或冷藏；正文不变。",
+      "impact": "旧卡仍是 cold，当前自动召回不会选中它，但补算恢复了刚清空的向量与模型指纹，破坏冷藏状态约定和维护统计；写失败还可能回填无效待补项。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "在写时原子重验活跃状态、scope、正文与所需模型；同样在记 pending 前验行状态，归档或删卡统一清理 pending。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+        "result": "BACKFILL_COLD checked=1 filled=1 failed=0；实际行 archive_state=cold，embedding_model 非空、向量 [0,1]。"
+      },
+      "commit": "507e72a",
+      "fix_note": "update_memory_embedding 增加 require_active、required_scope 与 expected_content 原子条件，backfill_missing_vectors／rebuild／update_memory／compression 冷藏及删卡统一在写库前后校验活跃与归档状态并清理无效 pending（test_calendar_memory_compression 33/33、test_memory_governance 16/16 通过）。",
+      "locked_digest": "a34d097838a5810d"
+    },
+    {
+      "id": "AH-20261125-09",
+      "title": "记忆库替代弹窗的手动搜索成功响应全被丢弃",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/static/memory-library.js",
+      "line": 331,
+      "trigger": "打开替代弹窗后搜索自动候选中没有的旧卡。",
+      "impact": "两次 modal() 使 dialogRequest +2，搜索回调仍比较第一次的 ticket，服务端结果永远不会显示，用户不能手动补选。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "使用渲染第二次 modal 返回的票据；为每次查询另设序号，防晚响应或错误污染别的弹窗。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
+        "result": "VM 执行原函数：两个 GET 都成功，手动匹配项 matched_visible=false。"
+      },
+      "commit": "d1a62d8",
+      "fix_note": "memory-library.js::openSupersede 改用第二次 modal() 返回票据并增加 searchSeq 序号保护，手动搜索成功响应与异常均按当前弹窗票据与最新查询过滤，同步更新 memory.html ?v=20261125-628ea7（test_memory_editor_ui 7/7、test_static_version_consistency 4/4、test_asset_manifest 7/7 通过）。",
+      "locked_digest": "8fff772884bb83bf"
+    },
+    {
+      "id": "AH-20261125-10",
+      "title": "记忆邮箱的旧查询能覆盖新卡、甚至跨库的替代弹窗",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/static/memory-mailbox.js",
+      "line": 486,
+      "trigger": "发起手动查询后关闭弹窗，打开另一张卡的替代弹窗，然后第一个请求才返回。",
+      "impact": "新弹窗显示另一目标或另一库的候选，并允许勾选；提交时按当前库解释旧 ID，可能失败或误选。关闭中的 POST 响应也未检查弹窗身份。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "每次打开/关闭递增弹窗令牌，并分别保护加载、搜索、成功/异常和提交收尾；查询结果只能写回它自己的目标与库。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
+        "result": "VM 先查 main:first，再打开 chatroom:second；先前的 main 搜索返回后，当前弹窗 old_visible=true。"
+      },
+      "commit": "d1a62d8",
+      "fix_note": "memory-mailbox.js 为替代弹窗增加 supersedeToken、supersedeSearchSeq 与 closeSupersedeDialog，加载、搜索、报错、提交与切库关闭全链路校验目标 ID 与 store，同步更新 memory-mailbox.html ?v=20261125-681350（test_memory_mailbox_ui 中全部 4 项邮箱/替代弹窗用例通过，1 项 HEAD 既有首页角标用例缺 isDesktopHome 失败）。",
+      "locked_digest": "683dd9c9108b2dec"
+    },
+    {
+      "id": "AH-20261125-11",
+      "title": "综合回归模块依赖第一个导入 config，组合跑时连导入都失败",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/test_memory_governance.py",
+      "line": 19,
+      "trigger": "同进程先导入 test_active_memory_search（或已加载 config/database），再导入 test_memory_governance；标准 unittest discovery 也是同一进程。",
+      "impact": "导入期断言误判已经隔离的测试目录，综合回归不能参与常规测试发现；环境变量已被换成另一个临时路径。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "只在独立入口首次导入前选隔离目录；普通 discovery 复用已安全隔离的配置，每个测试再用 fixture patch 三路径、恢复环境；加两模块组合运行。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "python -m unittest -v test_active_memory_search test_memory_governance",
+        "result": "组合执行在第 37 行导入失败；config.DATA_DIR 已在 D:\\Temp 但不是重新创建的 _BOOT_TMP。单独跑 7/7 通过。",
+        "discovery": "unittest discover -q -s . -p test_*memory*.py：目标 189 项发现同一导入错误；另有一项依赖共享测试库的向量排序失败。",
+        "companion_observation": "最小组合：python -m unittest -q test_delete_conversation_memory_cleanup test_memory_vector_accel.MemoryVectorRecallIntegrationTests.test_recall_and_surfacing_preserve_expected_ranking。基线 3/3，目标 2/3；绝对排序被前一个测试遗留的 mem_del_1_* 影响，新召回会补算共享夹具数据。向量用例单独跑通过。"
+      },
+      "commit": "c9e0c5a",
+      "fix_note": "test_memory_governance.py 与 eval_memory_ruler.py 改为仅在未加载 config 且未设 AIONSHOME_DATA_DIR 时创建引导临时目录，_IsolatedDbMixin 保存恢复环境并断言三路径隔离；test_memory_vector_accel.MemoryVectorRecallIntegrationTests 改为独立临时库（单跑 16/16、无预设组合跑 30/30、unittest discover 16/16、清理后接向量排序组合跑 3/3 均通过）。",
+      "locked_digest": "eab613a8ade56776"
+    },
+    {
+      "id": "AH-20261125-12",
+      "title": "矩阵缓存保留单个超额快照，配置的上限并非硬上限",
+      "severity": "medium",
+      "status": "fixed",
+      "file": "aion-chat/memory_vectors.py",
+      "line": 692,
+      "trigger": "单个记忆空间的矩阵比预算大；或者文本缓存本身内存大但未计入 bytes_used。",
+      "impact": "LRU 淘汰条件只在有至少两个空间时生效，会长期留下超额快照；默认 256 MiB 不是实际可保留的上限。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "大于预算的快照不入缓存，保留较小的既有空间；区分向量字节与文本/对象估算，单测单空间超限。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+        "result": "把预算设为 4 字节只加载一个 8 字节向量，_total_bytes 持续为 8。"
+      },
+      "commit": "507e72a",
+      "fix_note": "MemoryVectorIndex 将行元数据估算计入 bytes_used，淘汰规则移除 len(_spaces) > 1 豁免，大于 budget_bytes 的超限快照不入缓存并保留较小既有空间（test_memory_vector_accel 3/3、test_memory_governance 16/16 通过）。",
+      "locked_digest": "94af55e8f4500628"
+    }
+  ],
+  "_locked_snapshot": {
+    "AH-20261125-01": {
+      "title": "FTS 并发同步会覆盖新内容并吞掉脏队列更新",
+      "severity": "high",
+      "file": "aion-chat/memory_fts.py",
+      "line": 374,
+      "trigger": "新消息首次建索引时，另一个连接在同步器读完源行、开始写 FTS 前提交编辑；同类窗口也存在于读取脏 op 与开启写事务之间。",
+      "impact": "FTS 保存旧词，但把新编辑的脏项删掉。新词漏查，旧词可命中已不含旧词的新正文；队列显示干净，一般后续查询不会自愈。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "每块在读取脏队列前取得写事务，或给脏项分配单调版本并条件删除；测试首次索引与编辑、删后重建并发。"
+    },
+    "AH-20261125-02": {
+      "title": "召回热路径的 FTS 写入不受降级时间预算约束",
+      "severity": "high",
+      "file": "aion-chat/memory_fts.py",
+      "line": 469,
+      "trigger": "Embedding 用完 4 秒等待，FTS 尚有脏项；另一连接持有 SQLite 写锁。版本重建也发生在预算之外。",
+      "impact": "标称 0.12 秒降级同步仍会等待共享连接 15 秒 busy timeout；私聊和聊天室均在发送请求前等待这条路径。向量补算也只限制算向量，不限制 DB 写入。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "将 FTS 写入、全量入队和向量补算移出召回路径；以统一 deadline、短 busy timeout 做只读检索，超时直接退出到关键词。"
+    },
+    "AH-20261125-03": {
+      "title": "过期链截断、显式打开和删除路径可把旧事实呈现成当前事实",
+      "severity": "high",
+      "file": "aion-chat/active_memory_search.py",
+      "line": 475,
+      "trigger": "通过正常 POST 连续替代四次；显式打开已替代卡的 memory: 引用；或删除末端替代卡。",
+      "impact": "超过三跳时把仍属冷档的中间节点称为“最新替代事实”。open_memory_source 没有读 superseded_by、不会标过期。删除清空入边后，旧冷卡仍可搜索却丢失过期信号。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "统一所有输出路径的过期解析；只把确认存在、未再被替代且可作为当前事实的终点称为最新，截断/断链时保留过期警告；删除需要保留可识别的过期状态或在事务中重接有效替代链。"
+    },
+    "AH-20261125-04": {
+      "title": "向量可能被写成错误模型指纹，同宿主不同路由也可能串空间",
+      "severity": "high",
+      "file": "aion-chat/memory_vectors.py",
+      "line": 326,
+      "trigger": "兼容网关同 host 不同 base path 用同模型别名；或写入请求进行中修改向量配置，写入端 await 后重新取指纹。",
+      "impact": "不同向量空间的同维度向量被当成兼容；缓存、排序和补算都无法识别错误标记。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "保存不含凭据、但包含规范化路由路径的模型身份；每次请求用同一配置快照生成并返回向量及其模型身份，覆盖单次写入、批量重建、补算和查询比较。"
+    },
+    "AH-20261125-05": {
+      "title": "只要有任一 FTS 命中，历史查询就漏掉不可索引的精确命中",
+      "severity": "medium",
+      "file": "aion-chat/active_memory_search.py",
+      "line": 725,
+      "trigger": "同一查询既命中普通消息，也精确命中旧 NULL ID 行，或命中超过前 2500 字的长消息后段。",
+      "impact": "NULL ID 文档虽用 rowid 合成键入索引，回表只按 m.id 查；长文只索引前缀。如果有其他 FTS 命中，旧全文精确匹配被直接跳过。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "NULL ID 使用真实 rowid 回表并生成可稳定重开的来源 ID；长文分片索引，或合并现有精确扫描结果。短语索引应保留重复词元及正确的段落边界。"
+    },
+    "AH-20261125-06": {
+      "title": "降级时两字 DF 守卫误杀明确的两字查询",
+      "severity": "medium",
+      "file": "aion-chat/memory_ranking.py",
+      "line": 663,
+      "trigger": "至少 15 张卡，用户查询恰好是两字实体；两个有正文精确命中的卡超过 8% DF，且没有标签替它们兜底，Embedding 不可用。",
+      "impact": "高置信 FTS 精确命中的有效卡全部被挡在降级门槛外，用户会得到空召回。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "对短查询全文等价的确切命中保留词法通道，保留对长句中偶然撞上一个高频双字的惩罚；添加正文无关键词的 20 卡回归。"
+    },
+    "AH-20261125-07": {
+      "title": "只改日期不会更新记忆 FTS 日期词元",
+      "severity": "medium",
+      "file": "aion-chat/database.py",
+      "line": 1278,
+      "trigger": "已建索引后通过记忆库只调整卡片日期，source_start_ts/source_end_ts 变化而正文、关键词、归档状态不变。",
+      "impact": "主库和聊天室的 FTS 仍保留旧日词元，新日不匹配，队列没有重建标记。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "触发器覆盖实际用来生成 date tokens 的字段，至少比较新旧有效取值；升级已有索引版本并补纯日期编辑回归。"
+    },
+    "AH-20261125-08": {
+      "title": "向量补算可给刚冷藏的旧卡写回向量",
+      "severity": "medium",
+      "file": "aion-chat/memory_vectors.py",
+      "line": 519,
+      "trigger": "补算读到活跃卡后，等待向量期间用户执行替代或冷藏；正文不变。",
+      "impact": "旧卡仍是 cold，当前自动召回不会选中它，但补算恢复了刚清空的向量与模型指纹，破坏冷藏状态约定和维护统计；写失败还可能回填无效待补项。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "在写时原子重验活跃状态、scope、正文与所需模型；同样在记 pending 前验行状态，归档或删卡统一清理 pending。"
+    },
+    "AH-20261125-09": {
+      "title": "记忆库替代弹窗的手动搜索成功响应全被丢弃",
+      "severity": "medium",
+      "file": "aion-chat/static/memory-library.js",
+      "line": 331,
+      "trigger": "打开替代弹窗后搜索自动候选中没有的旧卡。",
+      "impact": "两次 modal() 使 dialogRequest +2，搜索回调仍比较第一次的 ticket，服务端结果永远不会显示，用户不能手动补选。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "使用渲染第二次 modal 返回的票据；为每次查询另设序号，防晚响应或错误污染别的弹窗。"
+    },
+    "AH-20261125-10": {
+      "title": "记忆邮箱的旧查询能覆盖新卡、甚至跨库的替代弹窗",
+      "severity": "medium",
+      "file": "aion-chat/static/memory-mailbox.js",
+      "line": 486,
+      "trigger": "发起手动查询后关闭弹窗，打开另一张卡的替代弹窗，然后第一个请求才返回。",
+      "impact": "新弹窗显示另一目标或另一库的候选，并允许勾选；提交时按当前库解释旧 ID，可能失败或误选。关闭中的 POST 响应也未检查弹窗身份。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "每次打开/关闭递增弹窗令牌，并分别保护加载、搜索、成功/异常和提交收尾；查询结果只能写回它自己的目标与库。"
+    },
+    "AH-20261125-11": {
+      "title": "综合回归模块依赖第一个导入 config，组合跑时连导入都失败",
+      "severity": "medium",
+      "file": "aion-chat/test_memory_governance.py",
+      "line": 19,
+      "trigger": "同进程先导入 test_active_memory_search（或已加载 config/database），再导入 test_memory_governance；标准 unittest discovery 也是同一进程。",
+      "impact": "导入期断言误判已经隔离的测试目录，综合回归不能参与常规测试发现；环境变量已被换成另一个临时路径。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "只在独立入口首次导入前选隔离目录；普通 discovery 复用已安全隔离的配置，每个测试再用 fixture patch 三路径、恢复环境；加两模块组合运行。"
+    },
+    "AH-20261125-12": {
+      "title": "矩阵缓存保留单个超额快照，配置的上限并非硬上限",
+      "severity": "medium",
+      "file": "aion-chat/memory_vectors.py",
+      "line": 692,
+      "trigger": "单个记忆空间的矩阵比预算大；或者文本缓存本身内存大但未计入 bytes_used。",
+      "impact": "LRU 淘汰条件只在有至少两个空间时生效，会长期留下超额快照；默认 256 MiB 不是实际可保留的上限。",
+      "found_by": "独立 Code Review（d85ae12..d7d8e13）",
+      "fix_hint": "大于预算的快照不入缓存，保留较小的既有空间；区分向量字节与文本/对象估算，单测单空间超限。"
+    }
+  }
+}
