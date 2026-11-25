@@ -627,6 +627,13 @@ def score_and_rank_memories(
         else ""
     )
     fts_tokens = _extract_fts_eval_tokens(eff_fts_query) if (fts_map or need_mem_fts) else []
+    short_core = re.sub(r"[\s，。！？、,.!?；;：:（）()\"'“”‘’]+", "", clean_query).lower()
+    is_explicit_short = (
+        2 <= len(short_core) <= 4
+        and len(fts_tokens) == 1
+        and fts_tokens[0] == short_core
+        and fts_tokens[0] not in _GENERIC_KEYWORDS
+    )
     fts_df: dict[str, int] = {}
     if fts_tokens and (fts_map or need_mem_fts):
         for row in rows:
@@ -669,7 +676,10 @@ def score_and_rank_memories(
             elif len(matched_tokens) == 1:
                 tok = matched_tokens[0]
                 tok_df_ratio = fts_df.get(tok, 1) / max(1, corpus_size)
-                if len(tok) == 2 and corpus_size >= 15 and tok_df_ratio > 0.08:
+                if is_explicit_short and short_core in hay:
+                    # 明确短实体全词命中时保留词法召回通路，避免 8% DF 守卫误杀无标签双字查询
+                    fts_eff = fts_score * (0.65 if (corpus_size >= 15 and tok_df_ratio > 0.40) else 0.90)
+                elif len(tok) == 2 and corpus_size >= 15 and tok_df_ratio > 0.08:
                     fts_eff = min(fts_score * 0.45, 0.24)
                 elif len(tok) == 2 and not q_kws and len(clean_query) > 10 and len(fts_tokens) >= 4:
                     fts_eff = min(fts_score * 0.55, 0.30)
