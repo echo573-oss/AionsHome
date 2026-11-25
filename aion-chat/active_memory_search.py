@@ -361,8 +361,11 @@ def actor_memory_query(actor: Literal["aion", "connor"]) -> tuple[str, tuple]:
     raise ValueError("unsupported memory actor")
 
 
+DELETED_SUPERSEDE_SENTINEL = "__deleted__"
+
+
 def _with_optional_actor_cols(sql: str, cols: set[str]) -> str:
-    extra = [c for c in ("embedding_model", "superseded_by") if c in cols]
+    extra = [c for c in ("archive_state", "embedding_model", "superseded_by") if c in cols]
     if not extra:
         return sql
     return sql.replace(" FROM ", f", {', '.join(extra)} FROM ", 1)
@@ -433,7 +436,7 @@ async def search_actor_memories(
                         item.hit_reasons.append("冷档案命中")
                 if any(request.include_detail for request in limited):
                     await _attach_source_details(cold_direct[:3], actor, limited)
-                await _annotate_superseded_cold_results(cold_direct, actor=actor, table_name=table_name)
+                await _annotate_superseded_results(cold_direct, actor=actor, table_name=table_name)
                 return cold_direct[:MAX_RESULTS]
         # No reliable summary: search original conversations, including never-summarized details.
         history = await search_chat_history(actor, limited, now=now)
@@ -441,16 +444,79 @@ async def search_actor_memories(
             return history
     if any(request.include_detail for request in limited) or (results and not results[0].direct):
         await _attach_source_details(results[:3], actor, limited)
+    await _annotate_superseded_results(results, actor=actor, table_name=table_name)
     return results
 
 
-async def _annotate_superseded_cold_results(
+async def resolve_supersede_chain(
+    db,
+    table_name: str,
+    start_id: str,
+    first_target_id: str | None,
+    *,
+    scope_sql: str = "",
+    max_hops: int = 16,
+    cols: set[str] | None = None,
+) -> dict:
+    """在同一 store/scope 内安全解析 superseded_by 链，只承认未再被替代且仍活跃的终点。"""
+    first = str(first_target_id or "").strip()
+    if not first:
+        return {"is_superseded": False, "status": "active", "latest_row": None, "latest_id": "", "hops": 0}
+    if first == DELETED_SUPERSEDE_SENTINEL:
+        return {"is_superseded": True, "status": "deleted", "latest_row": None, "latest_id": "", "hops": 0}
+
+    cols_set = cols if cols is not None else await table_columns(db, table_name)
+    if "superseded_by" not in cols_set:
+        return {"is_superseded": True, "status": "missing", "latest_row": None, "latest_id": "", "hops": 0}
+
+    arch_expr = "COALESCE(archive_state,'active') AS archive_state" if "archive_state" in cols_set else "'active' AS archive_state"
+    sel_cols = f"id, content, created_at, source_start_ts, source_end_ts, {arch_expr}, superseded_by"
+    visited = {str(start_id)}
+    cur_id = first
+    hops = 0
+    while True:
+        if cur_id == DELETED_SUPERSEDE_SENTINEL:
+            return {"is_superseded": True, "status": "deleted", "latest_row": None, "latest_id": "", "hops": hops}
+        if cur_id in visited:
+            return {"is_superseded": True, "status": "cycle", "latest_row": None, "latest_id": "", "hops": hops}
+        if hops >= max_hops:
+            return {"is_superseded": True, "status": "truncated", "latest_row": None, "latest_id": "", "hops": hops}
+        visited.add(cur_id)
+        row = await (await db.execute(
+            f"SELECT {sel_cols} FROM {table_name} WHERE id=?{scope_sql}",
+            (cur_id,),
+        )).fetchone()
+        if not row:
+            return {"is_superseded": True, "status": "missing", "latest_row": None, "latest_id": "", "hops": hops}
+        hops += 1
+        row_d = dict(row)
+        next_id = str(row_d.get("superseded_by") or "").strip()
+        if not next_id:
+            if str(row_d.get("archive_state") or "active") == "active":
+                return {
+                    "is_superseded": True,
+                    "status": "resolved",
+                    "latest_row": row_d,
+                    "latest_id": str(row_d["id"]),
+                    "hops": hops,
+                }
+            return {"is_superseded": True, "status": "archived_end", "latest_row": None, "latest_id": "", "hops": hops}
+        cur_id = next_id
+
+
+_UNRESOLVED_SUPERSEDE_LINE = (
+    "最新替代事实：未找到当前有效的最新替代记忆"
+    "（原替代记忆已删除、已归档或链路中断，请勿将本条旧记忆当作现状）"
+)
+
+
+async def _annotate_superseded_results(
     results: Sequence[MemorySearchResult],
     *,
     actor: Literal["aion", "connor"],
     table_name: str,
 ) -> None:
-    """为命中的已冷藏旧记忆标注替代链，防止 AI 把过期偏好或旧状态当成现状。"""
+    """为命中的已替代旧记忆标注统一替代链与防过期提示，防止把旧状态当成现状。"""
     superseded_items = [item for item in results if str(item.raw.get("superseded_by") or "").strip()]
     if not superseded_items:
         return
@@ -458,35 +524,21 @@ async def _annotate_superseded_cold_results(
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cols = await table_columns(db, table_name)
-        has_sup_col = "superseded_by" in cols
-        sel_cols = "id, content, created_at, source_start_ts, source_end_ts" + (
-            ", superseded_by" if has_sup_col else ""
-        )
         for item in superseded_items:
             item.raw["superseded"] = True
             item.hit_reasons = ["已被新记忆替代（仅作过往历史）"] + [
                 r for r in item.hit_reasons if r != "已被新记忆替代（仅作过往历史）"
             ]
-            if not has_sup_col:
-                continue
-            cur_id = str(item.raw.get("superseded_by") or "").strip()
-            visited = {item.memory_id}
-            latest_row = None
-            for _ in range(3):
-                if not cur_id or cur_id in visited:
-                    break
-                visited.add(cur_id)
-                row = await (await db.execute(
-                    f"SELECT {sel_cols} FROM {table_name} WHERE id=?{scope_sql}",
-                    (cur_id,),
-                )).fetchone()
-                if not row:
-                    break
-                latest_row = dict(row)
-                next_id = str(latest_row.get("superseded_by") or "").strip()
-                if not next_id:
-                    break
-                cur_id = next_id
+            info = await resolve_supersede_chain(
+                db,
+                table_name,
+                item.memory_id,
+                str(item.raw.get("superseded_by") or ""),
+                scope_sql=scope_sql,
+                cols=cols,
+            )
+            item.raw["supersede_status"] = info["status"]
+            latest_row = info["latest_row"] if info["status"] == "resolved" else None
             if latest_row:
                 tinfo = _memory_time_payload(latest_row)
                 latest_ts = float(tinfo.get("memory_time") or latest_row.get("created_at") or 0)
@@ -494,7 +546,15 @@ async def _annotate_superseded_cold_results(
                     f"最新替代事实（memory:{latest_row['id']}｜{_format_time(latest_ts)}）："
                     f"{_excerpt(latest_row.get('content') or '', '', SUMMARY_LIMIT)}"
                 )
-                item.sources = [line] + [s for s in item.sources if s != line][:max(0, MAX_SOURCES - 1)]
+            else:
+                line = _UNRESOLVED_SUPERSEDE_LINE
+            rest = [s for s in item.sources if s != line]
+            if not item.raw.get("opened"):
+                rest = rest[:max(0, MAX_SOURCES - 1)]
+            item.sources = [line] + rest
+
+
+_annotate_superseded_cold_results = _annotate_superseded_results
 
 
 async def _attach_source_details(
@@ -641,21 +701,27 @@ async def _load_direct_child_lines(
 async def open_memory_source(actor: str, source_id: str, query: str = '') -> list[MemorySearchResult]:
     if source_id.startswith('memory:'):
         mem_id = source_id[len('memory:'):]
+        table_name = 'memories' if actor == 'aion' else 'chatroom_memories'
         sql, params = actor_memory_query(actor)
         # Explicitly opening an ancestor may read a cold record, still within the actor's store.
         sql = sql.replace("COALESCE(archive_state,'active')='active'", '1=1')
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
-            row = await (await db.execute(sql + ' AND id=?', (*params, mem_id))).fetchone()
+            cols = await table_columns(db, table_name)
+            row = await (await db.execute(_with_optional_actor_cols(sql, cols) + ' AND id=?', (*params, mem_id))).fetchone()
             child_lines = await _load_direct_child_lines(db, actor, mem_id, query) if row else []
         if not row:
             return []
         row = dict(row)
+        reasons = ['打开记忆来源']
+        if str(row.get('archive_state') or 'active') == 'cold' and not str(row.get('superseded_by') or '').strip():
+            reasons.append('冷档案')
         result = MemorySearchResult(mem_id, actor, row['content'], _memory_time_payload(row)['memory_time'] or 0,
-                                    1, ['打开记忆来源'], True, raw={**row, 'opened': True})
+                                    1, reasons, True, raw={**row, 'opened': True})
         await _attach_source_details([result], actor, [MemorySearchRequest(query, include_detail=True)])
         if child_lines:
             result.sources = list(dict.fromkeys([*child_lines, *result.sources]))
+        await _annotate_superseded_results([result], actor=actor, table_name=table_name)
         return [result]
     row = await _read_message(actor, source_id)
     if not row:

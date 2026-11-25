@@ -9,6 +9,7 @@ import aiosqlite
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
+from active_memory_search import DELETED_SUPERSEDE_SENTINEL, resolve_supersede_chain
 from database import get_db
 from memory import (
     get_embedding, _pack_embedding, _unpack_embedding, _memory_time_payload,
@@ -136,6 +137,7 @@ def _item(row, store):
     item['is_atom'] = not item.get('compression_batch_id') and not item.get('compression_stage') and not _list(item.get('source_memory_ids'))
     item['review_state'] = str(item.get('review_state') or '')
     item['superseded_by'] = str(item.get('superseded_by') or '')
+    item['is_superseded'] = bool(item['superseded_by'])
     cat = _mailbox_category(item, store)
     item['mailbox_category'] = cat
     item['mailbox_category_label'] = _MAILBOX_CATEGORY_LABELS.get(cat, '')
@@ -352,7 +354,8 @@ async def supersede_candidates(store: Store, mem_id: str):
         )).fetchone()
         rows = await (await db.execute(
             f"SELECT {_fields(store)}, embedding, embedding_model FROM {_table(store)} "
-            f"WHERE id != ? AND {_scope(store)} AND COALESCE(archive_state,'active')='active'",
+            f"WHERE id != ? AND {_scope(store)} AND COALESCE(archive_state,'active')='active' "
+            f"AND COALESCE(superseded_by,'')=''",
             (mem_id,),
         )).fetchall()
         exclude_en = _MAIN_SELF_EN_TOKENS if store == 'main' else _CHATROOM_SELF_EN_TOKENS
@@ -444,14 +447,16 @@ async def supersede_memories(store: Store, mem_id: str, body: SupersedeRequest):
             new_item = await _get(db, store, mem_id)
             if new_item.get('archive_state') == 'cold':
                 raise HTTPException(409, '已归档的记忆不能作为新事实去替代其他记忆')
+            if str(new_item.get('superseded_by') or '').strip():
+                raise HTTPException(409, '已被替代的过期记忆不能作为新事实去替代其他记忆')
             for old_id in clean_old_ids:
                 await _get(db, store, old_id)
 
             # 顺着新记忆已有的 superseded_by 链检查，防止形成 A -> B -> A 循环替代
             cur_sup = str(new_item.get('superseded_by') or '').strip()
             visited = {mem_id}
-            for _ in range(10):
-                if not cur_sup or cur_sup in visited:
+            for _ in range(32):
+                if not cur_sup or cur_sup == DELETED_SUPERSEDE_SENTINEL or cur_sup in visited:
                     break
                 if cur_sup in clean_old_ids:
                     raise HTTPException(409, '检测到循环替代关系，已取消操作')
@@ -500,16 +505,20 @@ async def supersede_memories(store: Store, mem_id: str, body: SupersedeRequest):
 
 @router.get('/{store}/{mem_id}')
 async def memory_detail(store: Store, mem_id: str):
+    scope_sql = " AND scope='connor'" if store == 'chatroom' else ''
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         item = await _get(db, store, mem_id)
         related = await _related(db, store, mem_id)
         sup_id = str(item.get('superseded_by') or '').strip()
+        sup_info = await resolve_supersede_chain(
+            db, _table(store), mem_id, sup_id, scope_sql=scope_sql,
+        )
         superseded_by_item = None
-        if sup_id:
+        if sup_info['status'] == 'resolved' and sup_info['latest_id']:
             sup_row = await (await db.execute(
                 f'SELECT {_fields(store)} FROM {_table(store)} WHERE id=? AND {_scope(store)}',
-                (sup_id,),
+                (sup_info['latest_id'],),
             )).fetchone()
             superseded_by_item = _item(sup_row, store) if sup_row else None
         sup_rows = await (await db.execute(
@@ -523,6 +532,8 @@ async def memory_detail(store: Store, mem_id: str):
         'item': item,
         'related': related,
         'originals': [{**_item(row, store), 'lineage_exact': row.get('lineage_exact', True)} for row in originals],
+        'is_superseded': bool(sup_info['is_superseded']),
+        'supersede_status': sup_info['status'],
         'superseded_by_item': superseded_by_item,
         'supersedes': supersedes,
     }
@@ -670,22 +681,42 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
 
 @router.delete('/{store}/{mem_id}')
 async def delete_memory(store: Store, mem_id: str, confirm_related: bool = False):
+    from memory_vectors import clear_pending_vector
+
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await _ensure_review_columns(db, _table(store))
         await db.execute('BEGIN IMMEDIATE')
-        await _get(db, store, mem_id)
+        target = await _get(db, store, mem_id)
         related = await _related(db, store, mem_id)
         if related and not confirm_related:
+            await db.rollback()
             raise HTTPException(409, '这条记忆被其他记忆引用，请查看关联后确认删除')
         for row in related:
             if row['source_memory_ids'] is not None:
                 parents = [p for p in _list(row['source_memory_ids']) if p != mem_id]
                 await db.execute(f'UPDATE {_table(store)} SET source_memory_ids=? WHERE id=?', (json.dumps(parents), row['id']))
-        await db.execute(
-            f"UPDATE {_table(store)} SET superseded_by='' WHERE superseded_by=? AND {_scope(store)}",
-            (mem_id,),
-        )
+        raw_next = str(target.get('superseded_by') or '').strip()
+        forward_target = DELETED_SUPERSEDE_SENTINEL
+        if raw_next and raw_next != DELETED_SUPERSEDE_SENTINEL and raw_next != mem_id:
+            next_exists = await (await db.execute(
+                f'SELECT id FROM {_table(store)} WHERE id=? AND {_scope(store)}',
+                (raw_next,),
+            )).fetchone()
+            if next_exists:
+                forward_target = raw_next
+        if forward_target == DELETED_SUPERSEDE_SENTINEL:
+            await db.execute(
+                f'UPDATE {_table(store)} SET superseded_by=? WHERE superseded_by=? AND {_scope(store)}',
+                (DELETED_SUPERSEDE_SENTINEL, mem_id),
+            )
+        else:
+            await db.execute(
+                f'UPDATE {_table(store)} SET superseded_by = CASE WHEN id=? THEN ? ELSE ? END '
+                f'WHERE superseded_by=? AND {_scope(store)}',
+                (forward_target, DELETED_SUPERSEDE_SENTINEL, forward_target, mem_id),
+            )
+        await clear_pending_vector(db, store, mem_id)
         await db.execute('DELETE FROM memory_compression_batch_inputs WHERE store=? AND memory_id=?', (store, mem_id))
         await db.execute(f'DELETE FROM {_table(store)} WHERE id=? AND {_scope(store)}', (mem_id,))
         await db.commit()

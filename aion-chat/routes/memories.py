@@ -11,6 +11,7 @@ import aiosqlite
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
+from active_memory_search import DELETED_SUPERSEDE_SENTINEL
 from config import load_digest_anchor, load_worldbook, save_digest_anchor
 from database import get_db
 from memory import (
@@ -454,7 +455,26 @@ async def update_memory_kind(mem_id: str, body: MemoryKindUpdate):
 
 @router.delete("/api/memories/{mem_id}")
 async def delete_memory(mem_id: str):
+    from memory_vectors import clear_pending_vector, table_columns
+
     async with get_db() as db:
+        cols = await table_columns(db, "memories")
+        if "superseded_by" in cols:
+            row = await (await db.execute("SELECT superseded_by FROM memories WHERE id=?", (mem_id,))).fetchone()
+            raw_next = str(row[0] or "").strip() if row else ""
+            forward_target = DELETED_SUPERSEDE_SENTINEL
+            if raw_next and raw_next != DELETED_SUPERSEDE_SENTINEL and raw_next != mem_id:
+                exists = await (await db.execute("SELECT id FROM memories WHERE id=?", (raw_next,))).fetchone()
+                if exists:
+                    forward_target = raw_next
+            if forward_target == DELETED_SUPERSEDE_SENTINEL:
+                await db.execute("UPDATE memories SET superseded_by=? WHERE superseded_by=?", (DELETED_SUPERSEDE_SENTINEL, mem_id))
+            else:
+                await db.execute(
+                    "UPDATE memories SET superseded_by = CASE WHEN id=? THEN ? ELSE ? END WHERE superseded_by=?",
+                    (forward_target, DELETED_SUPERSEDE_SENTINEL, forward_target, mem_id),
+                )
+        await clear_pending_vector(db, "main", mem_id)
         await db.execute("DELETE FROM memories WHERE id=?", (mem_id,))
         event = {"type": "memory_deleted", "data": {"id": mem_id}}
         seq = await append_sync_event(db, event)

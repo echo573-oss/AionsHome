@@ -159,14 +159,15 @@
     } catch (e) { if (serial === detailRequest) el('detailBody').innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`; }
   }
   function renderDetail() {
-    const {item:m, related, originals, superseded_by_item:supersededBy = null, supersedes = []} = state.detail;
+    const {item:m, related, originals, superseded_by_item:supersededBy = null, supersedes = [], is_superseded:detailSuperseded} = state.detail;
+    const isSuperseded = Boolean(detailSuperseded ?? m.superseded_by);
     const statusText = m.archive_state === 'cold'
-      ? (m.superseded_by ? '已过期 · 已被新记忆替代' : '已归档 · 保留来源')
-      : '活跃 · 参与召回';
+      ? (isSuperseded ? '已过期 · 已被新记忆替代' : '已归档 · 保留来源')
+      : (isSuperseded ? '已过期 · 已被新记忆替代' : '活跃 · 参与召回');
     const supNotice = supersededBy
       ? `<button class="related" data-related="${esc(supersededBy.id)}"><small>已被最新记忆替代 · 点此查看</small>${esc(supersededBy.content)}</button>`
-      : (m.superseded_by ? `<p class="note">曾标记为被新记忆（${esc(m.superseded_by)}）替代。</p>` : '');
-    const supAction = m.archive_state !== 'cold'
+      : (isSuperseded ? `<p class="note">已过期：未找到当前有效的最新替代记忆（原替代记忆已删除、归档或链路中断），请勿将本条当作现状。</p>` : '');
+    const supAction = (m.archive_state !== 'cold' && !isSuperseded)
       ? `<div style="margin-top:10px"><button class="secondary" data-supersede="${esc(m.id)}">⇄ 标记替代旧记忆…</button></div>`
       : '';
     const relCount = related.length + originals.length + (supersededBy ? 1 : 0) + supersedes.length;
