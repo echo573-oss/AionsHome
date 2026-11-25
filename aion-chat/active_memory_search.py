@@ -15,6 +15,8 @@ import aiosqlite
 
 from database import get_db
 from memory import _json_list, _memory_time_payload, _unpack_embedding, batch_cosine_matrix, cosine_similarity, get_embedding
+from memory_fts import search_messages_fts
+from memory_vectors import current_embedding_model_key, embedding_model_compatible, table_columns
 
 
 MAX_REQUESTS = 5
@@ -359,6 +361,13 @@ def actor_memory_query(actor: Literal["aion", "connor"]) -> tuple[str, tuple]:
     raise ValueError("unsupported memory actor")
 
 
+def _with_optional_actor_cols(sql: str, cols: set[str]) -> str:
+    extra = [c for c in ("embedding_model", "superseded_by") if c in cols]
+    if not extra:
+        return sql
+    return sql.replace(" FROM ", f", {', '.join(extra)} FROM ", 1)
+
+
 async def search_actor_memories(
     actor: Literal["aion", "connor"],
     requests: Sequence[MemorySearchRequest],
@@ -379,17 +388,25 @@ async def search_actor_memories(
             else:
                 combined.extend(await search_actor_memories(actor, [request], now=now))
         return list({item.memory_id: item for item in combined}.values())[:MAX_RESULTS]
+    table_name = "memories" if actor == "aion" else "chatroom_memories"
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        cols = await table_columns(db, table_name)
         sql, params = actor_memory_query(actor)
+        sql = _with_optional_actor_cols(sql, cols)
         cursor = await db.execute(sql, params)
         rows = [dict(row) for row in await cursor.fetchall()]
 
+    current_model = current_embedding_model_key()
     embeddings = await asyncio.gather(
         *(get_embedding(request.query, timeout=4) for request in limited), return_exceptions=True
     )
     valid_queries = [q if (isinstance(q, list) and q) else None for q in embeddings]
-    matrix_scores = batch_cosine_matrix(valid_queries, [row.get("embedding") for row in rows])
+    compatible_blobs = [
+        row.get("embedding") if embedding_model_compatible(row.get("embedding_model"), current_model) else None
+        for row in rows
+    ]
+    matrix_scores = batch_cosine_matrix(valid_queries, compatible_blobs)
     vector_scores: dict[tuple[str, int], float] = {
         (str(rows[row_idx].get("id")), q_idx): score
         for (row_idx, q_idx), score in matrix_scores.items()
@@ -404,6 +421,8 @@ async def search_actor_memories(
         )
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
+            cold_cols = await table_columns(db, table_name)
+            cold_sql = _with_optional_actor_cols(cold_sql, cold_cols)
             cold_rows = [dict(row) for row in await (await db.execute(cold_sql, cold_params)).fetchall()]
         if cold_rows:
             cold_results = rank_memory_rows(cold_rows, limited, actor=actor, now=now)
@@ -588,6 +607,49 @@ async def open_memory_source(actor: str, source_id: str, query: str = '') -> lis
                                sources=[_source_line(r, query) for r in ordered], raw={'history': True})]
 
 
+async def _attach_chat_neighbors(
+    db: aiosqlite.Connection,
+    actor: str,
+    results: Sequence[MemorySearchResult],
+    query: str,
+    *,
+    top_n: int = 3,
+) -> None:
+    """为排名靠前的历史消息命中自动附带同窗口前 1 句，减少指代不明导致的二次追问。"""
+    if not results:
+        return
+    sources_cfg = {kind: (sql, speaker, window, scope) for kind, sql, speaker, window, scope in _history_sources(actor)}
+    seen_ids = {item.memory_id for item in results}
+    for result in results[:top_n]:
+        meta = result.raw or {}
+        kind = meta.get("kind")
+        window_id = meta.get("window_id")
+        created_at = meta.get("created_at")
+        source_rowid = meta.get("source_rowid")
+        cfg = sources_cfg.get(kind)
+        if not cfg or window_id is None or created_at is None or source_rowid is None:
+            continue
+        sql, speaker, window, scope = cfg
+        try:
+            prev = await (
+                await db.execute(
+                    f"SELECT m.*, m.rowid AS source_rowid, {speaker} AS speaker, {window} AS window_id {sql} "
+                    f"WHERE {scope} AND {window}=? AND (m.created_at, m.rowid) < (?, ?) "
+                    f"ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
+                    (window_id, created_at, source_rowid),
+                )
+            ).fetchone()
+        except Exception:
+            continue
+        if not prev:
+            continue
+        prev_dict = {**dict(prev), "source_id": f"{kind}:{prev['id']}"}
+        if _pending_rps_result(prev_dict) or prev_dict["source_id"] in seen_ids:
+            continue
+        seen_ids.add(prev_dict["source_id"])
+        result.sources = [f"前文上下文 {_source_line(prev_dict, query)}", *result.sources]
+
+
 async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest], *, now=None, bounds=None) -> list[MemorySearchResult]:
     matched = {}
     async with get_db() as db:
@@ -602,6 +664,38 @@ async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest
                 start, end = resolve_memory_time_window(request, now=now)
                 if _has_explicit_time_filter(request) and (start is None or end is None):
                     continue
+
+            fts_rows = await search_messages_fts(
+                db, actor, request.query, start_ts=start, end_ts=end, mode=request.mode, limit=20,
+            )
+            if fts_rows:
+                for row in fts_rows:
+                    if _pending_rps_result(row):
+                        continue
+                    hits = sum(term in str(row.get("content") or "").casefold() for term in terms)
+                    score = float(max(1, hits)) + float(row.get("fts_score") or 0.0)
+                    result = MemorySearchResult(
+                        row["source_id"],
+                        actor,
+                        _excerpt(row["content"], request.query, SUMMARY_LIMIT),
+                        row["created_at"],
+                        score,
+                        ["历史聊天全文命中"],
+                        True,
+                        sources=[_source_line(row, request.query)],
+                        raw={
+                            "history": True,
+                            "kind": row["source_kind"],
+                            "window_id": row["window_id"],
+                            "created_at": row["created_at"],
+                            "source_rowid": row["source_rowid"],
+                        },
+                    )
+                    previous = matched.get(result.memory_id)
+                    if previous is None or result.score > previous.score:
+                        matched[result.memory_id] = result
+                continue
+
             for kind, sql, speaker, window, scope in _history_sources(actor):
                 conditions = [scope, '(' + ' OR '.join('instr(lower(m.content),?)>0' for _ in terms) + ')']
                 params = list(terms)
@@ -616,7 +710,7 @@ async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest
                     ordering = f'({rank_sql}) DESC,' + ordering
                     params.extend(terms)
                 rows = await (await db.execute(
-                    f'SELECT m.*, {speaker} AS speaker, {window} AS window_id {sql} '
+                    f'SELECT m.*, m.rowid AS source_rowid, {speaker} AS speaker, {window} AS window_id {sql} '
                     f"WHERE {' AND '.join(conditions)} ORDER BY {ordering} LIMIT 20", params,
                 )).fetchall()
                 for value in rows:
@@ -624,21 +718,37 @@ async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest
                     if _pending_rps_result(row):
                         continue
                     hits = sum(term in row['content'].casefold() for term in terms)
-                    result = MemorySearchResult(row['source_id'], actor, _excerpt(row['content'], request.query, SUMMARY_LIMIT),
-                                                row['created_at'], hits, ['历史聊天文本命中'], True,
-                                                sources=[_source_line(row, request.query)], raw={'history': True})
+                    result = MemorySearchResult(
+                        row['source_id'],
+                        actor,
+                        _excerpt(row['content'], request.query, SUMMARY_LIMIT),
+                        row['created_at'],
+                        hits,
+                        ['历史聊天文本命中'],
+                        True,
+                        sources=[_source_line(row, request.query)],
+                        raw={
+                            'history': True,
+                            'kind': kind,
+                            'window_id': row['window_id'],
+                            'created_at': row['created_at'],
+                            'source_rowid': row['source_rowid'],
+                        },
+                    )
                     previous = matched.get(result.memory_id)
                     if previous is None or result.score > previous.score:
                         matched[result.memory_id] = result
-    results = list(matched.values())
-    modes = {r.mode for r in requests}
-    if modes == {'earliest'}:
-        results.sort(key=lambda r: (r.occurred_at, -r.score))
-    elif modes == {'latest'}:
-        results.sort(key=lambda r: (r.occurred_at, r.score), reverse=True)
-    else:
-        results.sort(key=lambda r: (r.score, r.occurred_at), reverse=True)
-    return results[:MAX_RESULTS]
+        results = list(matched.values())
+        modes = {r.mode for r in requests}
+        if modes == {'earliest'}:
+            results.sort(key=lambda r: (r.occurred_at, -r.score))
+        elif modes == {'latest'}:
+            results.sort(key=lambda r: (r.occurred_at, r.score), reverse=True)
+        else:
+            results.sort(key=lambda r: (r.score, r.occurred_at), reverse=True)
+        results = results[:MAX_RESULTS]
+        await _attach_chat_neighbors(db, actor, results, " ".join(r.query for r in requests[:MAX_REQUESTS]))
+        return results
 
 
 MEMORY_FOLLOWUP_INSTRUCTION = (

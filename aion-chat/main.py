@@ -373,6 +373,8 @@ async def lifespan(app: FastAPI):
         shutdown.register_task("connor_persona_evolution_task", asyncio.create_task(connor_persona_evolution_loop()))
         # 聊天数据每日自动备份（凌晨 3 点；NAS 同步失败不影响服务）
         shutdown.register_task("backup_task", asyncio.create_task(backup_service.backup_loop()))
+        from memory_fts import warmup_fts_background
+        shutdown.register_task("fts_warmup_task", asyncio.create_task(warmup_fts_background(get_db)))
         idle_autonomy_mgr.start()
         shutdown.register_producer("idle_autonomy", idle_autonomy_mgr.stop)
         board_patrol_mgr.start()
