@@ -316,7 +316,11 @@ async def list_memories(
 
 @router.post("/api/memories")
 async def create_memory(body: MemoryCreate):
+    from memory_vectors import clear_pending_vector, current_embedding_model_key, embedding_model_of, record_pending_vector, table_columns
+
+    pre_model = current_embedding_model_key()
     vec = await get_embedding(body.content)
+    emb_model = embedding_model_of(vec, pre_model) if vec else ""
     mem_id = f"mem_{int(time.time() * 1000)}"
     now = time.time()
     mem = {
@@ -337,8 +341,6 @@ async def create_memory(body: MemoryCreate):
     mem.update(_memory_time_payload(mem))
     event = {"type": "memory_added", "data": mem}
     async with get_db() as db:
-        from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector, table_columns
-
         cols = await table_columns(db, "memories")
         insert_cols = [
             "id", "content", "type", "created_at", "source_conv", "embedding",
@@ -351,7 +353,7 @@ async def create_memory(body: MemoryCreate):
         ]
         if "embedding_model" in cols:
             insert_cols.append("embedding_model")
-            insert_vals.append(current_embedding_model_key() if vec else "")
+            insert_vals.append(emb_model)
         await db.execute(
             f"INSERT INTO memories ({', '.join(insert_cols)}) VALUES ({','.join('?' for _ in insert_cols)})",
             tuple(insert_vals),
@@ -368,16 +370,19 @@ async def create_memory(body: MemoryCreate):
 
 @router.put("/api/memories/{mem_id}")
 async def update_memory(mem_id: str, body: MemoryUpdate):
-    vec = await get_embedding(body.content)
-    async with get_db() as db:
-        from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector, table_columns
+    from memory_vectors import _row_is_active_for_store, clear_pending_vector, current_embedding_model_key, embedding_model_of, record_pending_vector, table_columns
 
+    pre_model = current_embedding_model_key()
+    vec = await get_embedding(body.content)
+    emb_model = embedding_model_of(vec, pre_model) if vec else ""
+    async with get_db() as db:
         cols = await table_columns(db, "memories")
+        is_active = await _row_is_active_for_store(db, "main", mem_id)
         fields = ["content=?", "embedding=?"]
-        params = [body.content, _pack_embedding(vec) if vec else None]
+        params = [body.content, (_pack_embedding(vec) if (vec and is_active) else None)]
         if "embedding_model" in cols:
             fields.append("embedding_model=?")
-            params.append(current_embedding_model_key() if vec else "")
+            params.append(emb_model if (vec and is_active) else "")
         if body.type is not None:
             fields.append("type=?")
             params.append(body.type)
@@ -400,7 +405,7 @@ async def update_memory(mem_id: str, body: MemoryUpdate):
             params.append(str(body.evidence_summary or "").strip())
         params.append(mem_id)
         await db.execute(f"UPDATE memories SET {', '.join(fields)} WHERE id=?", params)
-        if vec:
+        if not is_active or vec:
             await clear_pending_vector(db, "main", mem_id)
         else:
             await record_pending_vector(db, "main", mem_id, "write_time_unavailable")

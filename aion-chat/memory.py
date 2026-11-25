@@ -82,7 +82,9 @@ from memory_vectors import (
     cosine_similarity as _mv_cosine_similarity,
     current_embedding_model_key,
     embedding_model_compatible,
+    embedding_model_of,
     find_missing_vector_rows,
+    _row_is_active_for_store,
     get_embedding as _mv_get_embedding,
     get_vector_index,
     record_pending_vector,
@@ -513,6 +515,8 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
         query_keywords = []
     model_key = current_embedding_model_key()
     query_vec = await get_embedding(clean_query, timeout=4)
+    if query_vec:
+        model_key = embedding_model_of(query_vec, model_key)
     fts_query = sanitize_fts_query_for_recall(
         clean_query, query_keywords, exclude_en_tokens=_MAIN_SELF_EN_TOKENS
     )
@@ -829,6 +833,7 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
 
     # 2. 话题相关浮现
     if topic and topic.strip() and len(result) < max_total:
+        pre_topic_model = current_embedding_model_key()
         topic_vec = await get_embedding(topic, timeout=4)
         if topic_vec:
             async with get_db() as db:
@@ -847,7 +852,7 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
                 rows = await cur.fetchall()
             scored = []
             candidate_rows = [row for row in rows if row["id"] not in surfaced_ids]
-            model_key = current_embedding_model_key()
+            model_key = embedding_model_of(topic_vec, pre_topic_model)
             compat_blobs = [
                 row["embedding"]
                 if ("embedding_model" not in set(row.keys()) or embedding_model_compatible(row["embedding_model"], model_key))
@@ -1826,9 +1831,10 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
         group_created = 0
         group_failed = False
         for item in memory_items:
+            pre_model = current_embedding_model_key()
             vec = await get_embedding(item["content"])
             emb_blob = _pack_embedding(vec) if vec else None
-            emb_model = current_embedding_model_key() if vec else ""
+            emb_model = embedding_model_of(vec, pre_model) if vec else ""
             mem_id = f"mem_{int(time.time()*1000)}_{abs(hash(item['content'])) % 10000}"
             keywords_json = json.dumps(item["keywords"], ensure_ascii=False)
             source_json = (
@@ -2202,25 +2208,38 @@ def _parse_memory_time(value, fallback_ts: float) -> float:
 
 
 async def rebuild_embeddings() -> dict:
-    """重建向量索引：用当前配置的 embedding 模型为所有记忆重新生成向量，不触发 AI 总结"""
+    """重建向量索引：用当前配置的 embedding 模型为活跃记忆重新生成向量，不触发 AI 总结"""
     success = 0
     failed = 0
     total = 0
-    model_key = current_embedding_model_key()
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
-        # 主聊天记忆表
-        cur = await db.execute("SELECT id, content FROM memories ORDER BY id")
+        # 主聊天记忆表（仅活跃记忆，避免写回已冷藏卡片）
+        cur = await db.execute("SELECT id, content FROM memories WHERE COALESCE(archive_state,'active')='active' ORDER BY id")
         rows = await cur.fetchall()
         total += len(rows)
         for row in rows:
+            pre_model = current_embedding_model_key()
             emb = await get_embedding(row["content"][:2000])
             if emb:
-                await update_memory_embedding(db, "memories", row["id"], emb, model_key=model_key)
-                await clear_pending_vector(db, "main", row["id"])
-                success += 1
+                actual_model = embedding_model_of(emb, pre_model)
+                updated = await update_memory_embedding(
+                    db, "memories", row["id"], emb,
+                    expected_content=row["content"],
+                    model_key=actual_model,
+                    require_active=True,
+                )
+                if updated or not await _row_is_active_for_store(db, "main", row["id"]):
+                    await clear_pending_vector(db, "main", row["id"])
+                if updated:
+                    success += 1
+                else:
+                    failed += 1
             else:
-                await record_pending_vector(db, "main", row["id"], "rebuild_unavailable")
+                if await _row_is_active_for_store(db, "main", row["id"]):
+                    await record_pending_vector(db, "main", row["id"], "rebuild_unavailable")
+                else:
+                    await clear_pending_vector(db, "main", row["id"])
                 failed += 1
             if success % 5 == 0:
                 await db.commit()
@@ -2228,17 +2247,31 @@ async def rebuild_embeddings() -> dict:
         await db.commit()
         # 聊天室记忆表
         try:
-            cur2 = await db.execute("SELECT id, content FROM chatroom_memories ORDER BY id")
+            cur2 = await db.execute("SELECT id, content FROM chatroom_memories WHERE COALESCE(archive_state,'active')='active' ORDER BY id")
             cr_rows = await cur2.fetchall()
             total += len(cr_rows)
             for row in cr_rows:
+                pre_model = current_embedding_model_key()
                 emb = await get_embedding(row["content"][:2000])
                 if emb:
-                    await update_memory_embedding(db, "chatroom_memories", row["id"], emb, model_key=model_key)
-                    await clear_pending_vector(db, "chatroom", row["id"])
-                    success += 1
+                    actual_model = embedding_model_of(emb, pre_model)
+                    updated = await update_memory_embedding(
+                        db, "chatroom_memories", row["id"], emb,
+                        expected_content=row["content"],
+                        model_key=actual_model,
+                        require_active=True,
+                    )
+                    if updated or not await _row_is_active_for_store(db, "chatroom", row["id"]):
+                        await clear_pending_vector(db, "chatroom", row["id"])
+                    if updated:
+                        success += 1
+                    else:
+                        failed += 1
                 else:
-                    await record_pending_vector(db, "chatroom", row["id"], "rebuild_unavailable")
+                    if await _row_is_active_for_store(db, "chatroom", row["id"]):
+                        await record_pending_vector(db, "chatroom", row["id"], "rebuild_unavailable")
+                    else:
+                        await clear_pending_vector(db, "chatroom", row["id"])
                     failed += 1
                 if success % 5 == 0:
                     await db.commit()

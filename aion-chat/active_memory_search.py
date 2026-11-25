@@ -16,7 +16,7 @@ import aiosqlite
 from database import get_db
 from memory import _json_list, _memory_time_payload, _unpack_embedding, batch_cosine_matrix, cosine_similarity, get_embedding
 from memory_fts import search_messages_fts
-from memory_vectors import current_embedding_model_key, embedding_model_compatible, table_columns
+from memory_vectors import current_embedding_model_key, embedding_model_compatible, embedding_model_of, table_columns
 
 
 MAX_REQUESTS = 5
@@ -400,20 +400,26 @@ async def search_actor_memories(
         cursor = await db.execute(sql, params)
         rows = [dict(row) for row in await cursor.fetchall()]
 
-    current_model = current_embedding_model_key()
+    pre_model = current_embedding_model_key()
     embeddings = await asyncio.gather(
         *(get_embedding(request.query, timeout=4) for request in limited), return_exceptions=True
     )
     valid_queries = [q if (isinstance(q, list) and q) else None for q in embeddings]
-    compatible_blobs = [
-        row.get("embedding") if embedding_model_compatible(row.get("embedding_model"), current_model) else None
-        for row in rows
-    ]
-    matrix_scores = batch_cosine_matrix(valid_queries, compatible_blobs)
-    vector_scores: dict[tuple[str, int], float] = {
-        (str(rows[row_idx].get("id")), q_idx): score
-        for (row_idx, q_idx), score in matrix_scores.items()
-    }
+    vector_scores: dict[tuple[str, int], float] = {}
+    q_groups: dict[str, list[tuple[int, list[float]]]] = {}
+    for q_idx, q_vec in enumerate(valid_queries):
+        if q_vec is not None:
+            q_model = embedding_model_of(q_vec, pre_model)
+            q_groups.setdefault(q_model, []).append((q_idx, q_vec))
+    for q_model, group in q_groups.items():
+        compatible_blobs = [
+            row.get("embedding") if embedding_model_compatible(row.get("embedding_model"), q_model) else None
+            for row in rows
+        ]
+        group_scores = batch_cosine_matrix([q_vec for _, q_vec in group], compatible_blobs)
+        for (row_idx, local_idx), score in group_scores.items():
+            orig_q_idx = group[local_idx][0]
+            vector_scores[(str(rows[row_idx].get("id")), orig_q_idx)] = score
 
     results = rank_memory_rows(rows, limited, actor=actor, vector_scores=vector_scores, now=now)
     if not results or not any(item.direct or "语义相似" in item.hit_reasons for item in results):

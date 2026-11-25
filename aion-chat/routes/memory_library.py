@@ -26,7 +26,7 @@ from memory_ranking import (
     memories_content_overlap,
     sanitize_fts_query_for_recall,
 )
-from memory_vectors import clear_pending_vector, current_embedding_model_key, embedding_model_compatible
+from memory_vectors import clear_pending_vector, current_embedding_model_key, embedding_model_compatible, embedding_model_of
 from memory_write_policy import long_term_memory_sql, long_term_promotion_review
 
 router = APIRouter(prefix='/api/memory-library')
@@ -384,6 +384,8 @@ async def supersede_candidates(store: Store, mem_id: str):
     if not new_vec and new_item.get('content'):
         try:
             new_vec = await get_embedding(new_item['content'], timeout=2)
+            if new_vec:
+                model_key = embedding_model_of(new_vec, model_key)
         except Exception:
             new_vec = None
 
@@ -447,8 +449,6 @@ async def supersede_memories(store: Store, mem_id: str, body: SupersedeRequest):
             new_item = await _get(db, store, mem_id)
             if new_item.get('archive_state') == 'cold':
                 raise HTTPException(409, '已归档的记忆不能作为新事实去替代其他记忆')
-            if str(new_item.get('superseded_by') or '').strip():
-                raise HTTPException(409, '已被替代的过期记忆不能作为新事实去替代其他记忆')
             for old_id in clean_old_ids:
                 await _get(db, store, old_id)
 
@@ -466,6 +466,8 @@ async def supersede_memories(store: Store, mem_id: str, body: SupersedeRequest):
                     (cur_sup,),
                 )).fetchone()
                 cur_sup = str(hop['superseded_by'] or '').strip() if hop else ''
+            if str(new_item.get('superseded_by') or '').strip():
+                raise HTTPException(409, '已被替代的过期记忆不能作为新事实去替代其他记忆')
 
             for old_id in clean_old_ids:
                 await db.execute(
@@ -546,7 +548,9 @@ async def create_memory(store: Store, body: MemoryWrite):
     if store == 'main' and body.memory_kind == 'lumi_thought':
         raise HTTPException(400, 'Lumi 的想法只属于 Lumi 记忆库')
     mem_id = 'mem_' + uuid.uuid4().hex
+    pre_model = current_embedding_model_key()
     vec = await get_embedding(body.content)
+    emb_model = embedding_model_of(vec, pre_model) if vec else ''
     is_thought = body.memory_kind in ('lan_thought', 'lumi_thought')
     now = time.time()
     occurred = None if is_thought else (datetime.combine(body.date, datetime.min.time()).timestamp() if body.date else None)
@@ -572,10 +576,10 @@ async def create_memory(store: Store, body: MemoryWrite):
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await _ensure_review_columns(db, _table(store))
-        from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector
-
-        values['embedding_model'] = current_embedding_model_key() if vec else ''
+        values['embedding_model'] = emb_model
         await db.execute(f'INSERT INTO {_table(store)} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})', tuple(values.values()))
+        from memory_vectors import clear_pending_vector, record_pending_vector
+
         if not vec:
             await record_pending_vector(db, store, mem_id, 'write_time_unavailable')
         else:
@@ -599,12 +603,12 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
                   unresolved=int(body.unresolved), evidence_summary=body.evidence_summary,
                   review_state='confirmed', reviewed_at=time.time())
     embedding_ready = True
+    vec = None
     if old['content'] != body.content:
-        from memory_vectors import current_embedding_model_key
-
+        pre_model = current_embedding_model_key()
         vec = await get_embedding(body.content)
         values['embedding'] = _pack_embedding(vec) if vec else None
-        values['embedding_model'] = current_embedding_model_key() if vec else ''
+        values['embedding_model'] = embedding_model_of(vec, pre_model) if vec else ''
         embedding_ready = bool(vec)  # Never leave a vector for the old content attached.
     if store == 'main':
         if body.memory_kind != old['memory_kind']:
@@ -623,6 +627,11 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
         await _ensure_review_columns(db, _table(store))
         await db.execute('BEGIN IMMEDIATE')
         live = await _get(db, store, mem_id)
+        live_active = str(live.get('archive_state') or 'active') == 'active'
+        if old['content'] != body.content and not live_active:
+            values['embedding'] = None
+            values['embedding_model'] = ''
+            embedding_ready = False
         if body.memory_kind == 'long_term':
             promotion = await long_term_promotion_review(db, _table(store), mem_id)
             if promotion:
@@ -669,7 +678,7 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
         if old['content'] != body.content:
             from memory_vectors import clear_pending_vector, record_pending_vector
 
-            if embedding_ready:
+            if not live_active or embedding_ready:
                 await clear_pending_vector(db, store, mem_id)
             else:
                 await record_pending_vector(db, store, mem_id, 'write_time_unavailable')
@@ -851,27 +860,45 @@ async def digest(store: Store):
 
 @router.post('/{store}/maintenance/rebuild')
 async def rebuild(store: Store):
-    from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector, update_memory_embedding
+    from memory_vectors import (
+        _row_is_active_for_store,
+        clear_pending_vector,
+        current_embedding_model_key,
+        embedding_model_of,
+        record_pending_vector,
+        update_memory_embedding,
+    )
 
-    model_key = current_embedding_model_key()
+    req_scope = 'connor' if store == 'chatroom' else None
     async with get_db() as db:
         await _ensure_review_columns(db, _table(store))
-        rows = await (await db.execute(f'SELECT id,content FROM {_table(store)} WHERE {_scope(store)}')).fetchall()
+        rows = await (await db.execute(
+            f"SELECT id,content FROM {_table(store)} WHERE {_scope(store)} AND COALESCE(archive_state,'active')='active'"
+        )).fetchall()
     success = 0
     for mem_id, content in rows:
+        pre_model = current_embedding_model_key()
         vec = await get_embedding(content)
         if vec:
+            actual_model = embedding_model_of(vec, pre_model)
             async with get_db() as db:
-                # An edit made while rebuilding must not receive the old content's vector.
+                # An edit made while rebuilding must not receive the old content's vector, nor write back a cold card.
                 updated = await update_memory_embedding(
-                    db, _table(store), mem_id, vec, expected_content=content, model_key=model_key,
+                    db, _table(store), mem_id, vec,
+                    expected_content=content,
+                    model_key=actual_model,
+                    require_active=True,
+                    required_scope=req_scope,
                 )
-                if updated:
+                if updated or not await _row_is_active_for_store(db, store, mem_id):
                     await clear_pending_vector(db, store, mem_id)
                 await db.commit()
                 success += updated
         else:
             async with get_db() as db:
-                await record_pending_vector(db, store, mem_id, 'rebuild_unavailable')
+                if await _row_is_active_for_store(db, store, mem_id):
+                    await record_pending_vector(db, store, mem_id, 'rebuild_unavailable')
+                else:
+                    await clear_pending_vector(db, store, mem_id)
                 await db.commit()
     return {'ok': True, 'total': len(rows), 'success': success, 'failed': len(rows)-success}

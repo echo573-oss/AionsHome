@@ -19,7 +19,7 @@ import os
 import struct
 import threading
 import time
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 from urllib.parse import urlparse
 import weakref
 
@@ -38,10 +38,24 @@ _UNSET = object()
 _embedding_clients: dict[str | None, httpx.AsyncClient] = {}
 _EMBEDDING_CACHE_MAX = 256
 _EMBEDDING_CACHE_TTL_SECONDS = 600.0
-_embedding_cache: OrderedDict[tuple, tuple[float, tuple[float, ...]]] = OrderedDict()
+_embedding_cache: OrderedDict[tuple, tuple[float, tuple[float, ...], str]] = OrderedDict()
 _embedding_inflight: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, list]] = (
     weakref.WeakKeyDictionary()
 )
+
+
+class TaggedEmbedding(list):
+    """随当次请求配置快照生成的向量列表，绑定其实际对应的模型指纹。"""
+
+    def __init__(self, values, *, model_key: str = ""):
+        super().__init__(values)
+        self.model_key = str(model_key or "").strip()
+
+
+def embedding_model_of(vec, fallback: str = "") -> str:
+    """优先提取向量实例自带的模型指纹，无绑定时退回请求前捕获的快照值。"""
+    bound = str(getattr(vec, "model_key", "") or "").strip()
+    return bound or str(fallback or "").strip()
 
 
 def _pack_embedding(values: list[float]) -> bytes:
@@ -260,6 +274,31 @@ async def close_embedding_client() -> None:
         await client.aclose()
 
 
+def _normalize_openai_endpoint(raw_base: str) -> str:
+    """提取不含凭据、查询参数与片段的 host[:port]/path 规范身份。"""
+    text = str(raw_base or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        host_part = f"{host}:{port}"
+    else:
+        host_part = host
+    segments = [seg for seg in (parsed.path or "").split("/") if seg]
+    norm_path = ("/" + "/".join(segments)) if segments else ""
+    return f"{host_part}{norm_path}".lower()
+
+
 @timed("embedding")
 async def get_embedding(
     text: str,
@@ -270,17 +309,22 @@ async def get_embedding(
 ) -> list[float] | None:
     """聊天召回可指定总等待上限；后台写入沿用客户端的 30 秒超时。"""
     ecfg = (get_config or get_embedding_config)()
-    if not ecfg.get("api_key"):
+    if not ecfg or not ecfg.get("api_key"):
         return None
 
+    snap_model = current_embedding_model_key(ecfg)
     proxy = None if ecfg.get("use_openai") else _native_gemini_proxy()
     cache_key = _embedding_cache_key(ecfg, text, proxy)
     cached = _embedding_cache.get(cache_key)
     if cached is not None:
-        ts, vec = cached
+        if len(cached) >= 3:
+            ts, vec, cached_model = cached[0], cached[1], str(cached[2] or snap_model)
+        else:
+            ts, vec = cached[0], cached[1]
+            cached_model = snap_model
         if time.monotonic() - ts <= _EMBEDDING_CACHE_TTL_SECONDS:
             _embedding_cache.move_to_end(cache_key)
-            return list(vec)
+            return TaggedEmbedding(vec, model_key=cached_model)
         _embedding_cache.pop(cache_key, None)
 
     loop = asyncio.get_running_loop()
@@ -315,23 +359,21 @@ async def get_embedding(
             loop_inflight.pop(cache_key, None)
 
     if isinstance(result, list) and result:
-        _embedding_cache[cache_key] = (time.monotonic(), tuple(result))
+        _embedding_cache[cache_key] = (time.monotonic(), tuple(result), snap_model)
         _embedding_cache.move_to_end(cache_key)
         while len(_embedding_cache) > _EMBEDDING_CACHE_MAX:
             _embedding_cache.popitem(last=False)
-        return list(result)
+        return TaggedEmbedding(result, model_key=snap_model)
     return None
 
 
 def current_embedding_model_key(ecfg: dict | None = None) -> str:
-    """生成不含密钥的模型来源指纹，用于识别换模型后失效的旧向量。"""
+    """生成不含密钥但包含规范化路由路径的模型来源指纹，识别换模型／换路由后失效的旧向量。"""
     cfg = ecfg if ecfg is not None else get_embedding_config()
     model = str(cfg.get("model") or "").strip()
     if cfg.get("use_openai"):
-        raw_base = str(cfg.get("base_url") or "").strip()
-        parsed = urlparse(raw_base if "://" in raw_base else f"https://{raw_base}") if raw_base else None
-        host = (parsed.netloc or parsed.path or "").strip().lower() if parsed else ""
-        return f"openai:{host}:{model}"
+        endpoint = _normalize_openai_endpoint(str(cfg.get("base_url") or ""))
+        return f"openai:{endpoint}:{model}"
     return f"gemini:{model}"
 
 
@@ -362,8 +404,10 @@ async def update_memory_embedding(
     *,
     expected_content: str | None = None,
     model_key: str | None = None,
+    require_active: bool = False,
+    required_scope: str | None = None,
 ) -> int:
-    """写入向量并同步登记 embedding_model；可选按原文做并发保护。"""
+    """写入向量并同步登记 embedding_model；支持原文、活跃状态与 scope 原子保护。"""
     if not vec:
         return 0
     cols = await table_columns(db, table)
@@ -371,16 +415,36 @@ async def update_memory_embedding(
     params: list[Any] = [_pack_embedding(vec)]
     if "embedding_model" in cols:
         sets.append("embedding_model=?")
-        params.append(model_key if model_key is not None else current_embedding_model_key())
+        resolved_model = model_key if model_key is not None else embedding_model_of(vec, current_embedding_model_key())
+        params.append(resolved_model)
     if "embedding_stale" in cols:
         sets.append("embedding_stale=0")
-    where = "id=?"
+    where = ["id=?"]
     params.append(mem_id)
     if expected_content is not None:
-        where += " AND content=?"
+        where.append("content=?")
         params.append(expected_content)
-    cur = await db.execute(f"UPDATE {table} SET {', '.join(sets)} WHERE {where}", tuple(params))
+    if require_active and "archive_state" in cols:
+        where.append("COALESCE(archive_state,'active')='active'")
+    if required_scope is not None and "scope" in cols:
+        where.append("scope=?")
+        params.append(required_scope)
+    cur = await db.execute(f"UPDATE {table} SET {', '.join(sets)} WHERE {' AND '.join(where)}", tuple(params))
     return max(0, int(cur.rowcount or 0))
+
+
+async def _row_is_active_for_store(db, store: Literal["main", "chatroom"], mem_id: str) -> bool:
+    """确认记录仍存在且处于允许写入向量的活跃状态，避免为冷档／已删卡记 pending。"""
+    table, scope_sql = _store_table_and_scope(store)
+    cols = await table_columns(db, table)
+    arch_sql = " AND COALESCE(archive_state,'active')='active'" if "archive_state" in cols else ""
+    try:
+        row = await (
+            await db.execute(f"SELECT 1 FROM {table} WHERE id=? AND {scope_sql}{arch_sql}", (mem_id,))
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
 
 
 async def record_pending_vector(
@@ -489,7 +553,10 @@ async def backfill_missing_vectors(
     if not missing:
         return {"checked": 0, "filled": 0, "failed": 0}
 
+    from memory_fts import _temporary_busy_timeout
+
     table, _ = _store_table_and_scope(store)
+    req_scope = "connor" if store == "chatroom" else None
     deadline = time.monotonic() + float(time_budget_s)
     filled = 0
     failed = 0
@@ -497,6 +564,7 @@ async def backfill_missing_vectors(
         remaining = deadline - time.monotonic()
         if remaining <= 0.05:
             break
+        snap_model = str(current_model or current_embedding_model_key())
         reason = ""
         vec = None
         try:
@@ -508,42 +576,99 @@ async def backfill_missing_vectors(
         except Exception as exc:
             reason = f"error:{type(exc).__name__}"
 
+        write_rem_s = max(0.05, deadline - time.monotonic())
+        write_timeout_ms = max(25, min(200, int(write_rem_s * 1000)))
+        actual_model = embedding_model_of(vec, snap_model) if vec else ""
         try:
             async with db_getter() as db:
-                if vec:
-                    updated = await update_memory_embedding(
-                        db,
-                        table,
-                        item["id"],
-                        vec,
-                        expected_content=item["content"],
-                        model_key=current_model,
-                    )
-                    if updated:
-                        await clear_pending_vector(db, store, item["id"])
-                        filled += 1
-                else:
-                    await record_pending_vector(db, store, item["id"], reason)
-                    failed += 1
-                await db.commit()
+                async with _temporary_busy_timeout(db, write_timeout_ms):
+                    if vec:
+                        updated = await update_memory_embedding(
+                            db,
+                            table,
+                            item["id"],
+                            vec,
+                            expected_content=item["content"],
+                            model_key=actual_model,
+                            require_active=True,
+                            required_scope=req_scope,
+                        )
+                        if updated:
+                            await clear_pending_vector(db, store, item["id"])
+                            filled += 1
+                        else:
+                            if await _row_is_active_for_store(db, store, item["id"]):
+                                row_chk = await (
+                                    await db.execute(f"SELECT embedding, embedding_model FROM {table} WHERE id=?", (item["id"],))
+                                ).fetchone()
+                                if row_chk and row_chk[0] and embedding_model_compatible(row_chk[1], actual_model):
+                                    await clear_pending_vector(db, store, item["id"])
+                                else:
+                                    await record_pending_vector(db, store, item["id"], "content_changed")
+                            else:
+                                await clear_pending_vector(db, store, item["id"])
+                    else:
+                        if await _row_is_active_for_store(db, store, item["id"]):
+                            await record_pending_vector(db, store, item["id"], reason)
+                            failed += 1
+                        else:
+                            await clear_pending_vector(db, store, item["id"])
+                    await db.commit()
         except Exception:
             failed += 1
     return {"checked": len(missing), "filled": filled, "failed": failed}
 
 
+def _estimate_row_meta_bytes(rows: Sequence[dict]) -> int:
+    """估算快照元数据（字典条目与文本字段）占用的字节数。"""
+    total = 64 * len(rows)
+    for row in rows:
+        total += 256
+        for k, v in row.items():
+            if isinstance(k, str):
+                total += len(k.encode("utf-8", errors="ignore"))
+            if isinstance(v, str):
+                total += len(v.encode("utf-8", errors="ignore"))
+            elif isinstance(v, (bytes, bytearray, memoryview)):
+                total += len(v)
+    return total
+
+
 class _SpaceSnapshot:
     """单个记忆库的只读向量矩阵快照。"""
 
-    __slots__ = ("cache_key", "gen", "file_sig", "rows", "dim_groups", "missing_count", "bytes_used")
+    __slots__ = (
+        "cache_key",
+        "gen",
+        "file_sig",
+        "rows",
+        "dim_groups",
+        "missing_count",
+        "vector_bytes",
+        "meta_bytes",
+        "bytes_used",
+    )
 
-    def __init__(self, cache_key, gen: int, file_sig: tuple, rows: tuple[dict, ...], dim_groups: dict, missing_count: int, bytes_used: int):
+    def __init__(
+        self,
+        cache_key,
+        gen: int,
+        file_sig: tuple,
+        rows: tuple[dict, ...],
+        dim_groups: dict,
+        missing_count: int,
+        vector_bytes: int,
+        meta_bytes: int = 0,
+    ):
         self.cache_key = cache_key
         self.gen = gen
         self.file_sig = file_sig
         self.rows = rows
         self.dim_groups = dim_groups
         self.missing_count = missing_count
-        self.bytes_used = bytes_used
+        self.vector_bytes = int(vector_bytes)
+        self.meta_bytes = int(meta_bytes)
+        self.bytes_used = self.vector_bytes + self.meta_bytes
 
 
 class MemoryVectorIndex:
@@ -614,7 +739,7 @@ class MemoryVectorIndex:
             bucket[1].append(raw_bytes)
 
         dim_groups: dict[int, tuple[list[int], Any]] = {}
-        bytes_used = 0
+        vector_bytes = 0
         if np_impl is not None:
             for dim, (indices, blob_list) in blobs_by_dim.items():
                 mat = np_impl.frombuffer(b"".join(blob_list), dtype=np_impl.float32).reshape(len(indices), dim)
@@ -623,12 +748,13 @@ class MemoryVectorIndex:
                 unit = np_impl.zeros_like(mat)
                 unit[nonzero] = mat[nonzero] / norms[nonzero, None]
                 dim_groups[dim] = (indices, unit)
-                bytes_used += int(unit.nbytes)
+                vector_bytes += int(unit.nbytes)
         else:
             for dim, (indices, blob_list) in blobs_by_dim.items():
                 dim_groups[dim] = (indices, blob_list)
-                bytes_used += sum(len(b) for b in blob_list)
+                vector_bytes += sum(len(b) for b in blob_list)
 
+        meta_bytes = _estimate_row_meta_bytes(stripped_rows)
         return _SpaceSnapshot(
             cache_key=cache_key,
             gen=gen,
@@ -636,7 +762,8 @@ class MemoryVectorIndex:
             rows=tuple(stripped_rows),
             dim_groups=dim_groups,
             missing_count=missing_count,
-            bytes_used=bytes_used,
+            vector_bytes=vector_bytes,
+            meta_bytes=meta_bytes,
         )
 
     async def load_and_score(
@@ -687,11 +814,19 @@ class MemoryVectorIndex:
                     old = self._spaces.pop(cache_key, None)
                     if old is not None:
                         self._total_bytes -= old.bytes_used
-                    self._spaces[cache_key] = snap
-                    self._total_bytes += snap.bytes_used
-                    while (len(self._spaces) > self._max_spaces or self._total_bytes > self._budget_bytes) and len(self._spaces) > 1:
-                        _, evicted = self._spaces.popitem(last=False)
-                        self._total_bytes -= evicted.bytes_used
+                    if (
+                        self._max_spaces > 0
+                        and self._budget_bytes > 0
+                        and snap.bytes_used <= self._budget_bytes
+                    ):
+                        while self._spaces and (
+                            len(self._spaces) >= self._max_spaces
+                            or self._total_bytes + snap.bytes_used > self._budget_bytes
+                        ):
+                            _, evicted = self._spaces.popitem(last=False)
+                            self._total_bytes -= evicted.bytes_used
+                        self._spaces[cache_key] = snap
+                        self._total_bytes += snap.bytes_used
 
         sims = self._score_snapshot(snap, query_vec, np_impl=np_impl)
         return list(snap.rows), sims, snap.missing_count

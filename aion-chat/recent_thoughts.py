@@ -495,11 +495,12 @@ async def create_long_term_thought_card(
     now = time.time()
     imp = max(0.0, min(1.0, float(importance)))
     from memory import _memory_time_payload, _pack_embedding, get_embedding, memory_kind_label
-    from memory_vectors import current_embedding_model_key, table_columns
+    from memory_vectors import current_embedding_model_key, embedding_model_of, table_columns
 
+    pre_model = current_embedding_model_key()
     vec = await get_embedding(body)
     emb_blob = _pack_embedding(vec) if vec else None
-    emb_model = current_embedding_model_key() if vec else ""
+    emb_model = embedding_model_of(vec, pre_model) if vec else ""
 
     if actor == "aion":
         card_id = "mem_lan_thought_" + uuid.uuid4().hex
@@ -770,12 +771,15 @@ async def update_long_term_thought_card(
         embedding_ready = True
         embedding_stale = False
     else:
+        from memory_vectors import current_embedding_model_key, embedding_model_of
+
+        pre_model = current_embedding_model_key()
         vec = await get_embedding(body)
         if vec:
             emb_blob = _pack_embedding(vec)
             embedding_ready = True
             embedding_stale = False
-            new_emb_model = current_embedding_model_key()
+            new_emb_model = embedding_model_of(vec, pre_model)
         else:
             # 向量重算失败时保留旧向量（不静默写空导致被召回 SQL 过滤），并显式标出状态
             emb_blob = old_emb

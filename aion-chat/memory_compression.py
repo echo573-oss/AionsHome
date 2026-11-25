@@ -502,8 +502,13 @@ async def _call_compression_model(model_key: str, prompt: str) -> dict | None:
 
 async def _embedding_for_content(content: str):
     from memory import get_embedding
+    from memory_vectors import TaggedEmbedding, current_embedding_model_key, embedding_model_of
 
-    return await get_embedding(content)
+    pre_model = current_embedding_model_key()
+    vec = await get_embedding(content)
+    if vec:
+        return TaggedEmbedding(vec, model_key=embedding_model_of(vec, pre_model))
+    return vec
 
 
 def _clean_keywords(value) -> list[str]:
@@ -809,7 +814,7 @@ async def _insert_output(
     raw_embedding: bytes | None = None,
 ) -> None:
     from memory import _pack_embedding
-    from memory_vectors import current_embedding_model_key
+    from memory_vectors import current_embedding_model_key, embedding_model_of
 
     packed = raw_embedding if raw_embedding is not None else (_pack_embedding(embedding) if embedding else None)
     emb_model = ""
@@ -817,7 +822,7 @@ async def _insert_output(
         if raw_embedding is not None:
             emb_model = str((template_row or {}).get("embedding_model") or "")
         else:
-            emb_model = current_embedding_model_key()
+            emb_model = embedding_model_of(embedding, current_embedding_model_key())
     parents = item.get("source_memory_ids")
     if parents is not None:
         if not isinstance(parents, list) or not parents or any(
@@ -1286,6 +1291,10 @@ async def _run_calendar_compression(
                     f"WHERE id IN ({placeholders}){scope_sql} AND COALESCE(archive_state,'active')='active'",
                     (time.time(), *input_ids),
                 )
+                from memory_vectors import clear_pending_vector
+
+                for archived_id in input_ids:
+                    await clear_pending_vector(db, target, archived_id)
                 await db.execute(
                     "UPDATE memory_compression_batches SET status='completed', completed_at=? WHERE id=?",
                     (time.time(), batch_id),

@@ -99,23 +99,36 @@ async def bring_home(actor, content, *, platform, channel, message_id, occurred_
 async def index_memory(actor, mem_id):
     """Optional enrichment, separate from the durable save and never a second LLM call."""
     from memory import get_embedding
-    from memory_vectors import clear_pending_vector, current_embedding_model_key, update_memory_embedding
+    from memory_vectors import (
+        _row_is_active_for_store,
+        clear_pending_vector,
+        current_embedding_model_key,
+        embedding_model_of,
+        record_pending_vector,
+        update_memory_embedding,
+    )
     table = _table(actor)
     store = "main" if actor == "aion" else "chatroom"
+    req_scope = "connor" if actor == "connor" else None
     async with get_db() as db:
-        row = await (await db.execute(f'SELECT content FROM {table} WHERE id=? AND embedding IS NULL', (mem_id,))).fetchone()
+        row = await (await db.execute(f"SELECT content FROM {table} WHERE id=? AND COALESCE(archive_state,'active')='active' AND embedding IS NULL", (mem_id,))).fetchone()
     if not row:
         return
     try:
+        pre_model = current_embedding_model_key()
         vector = await asyncio.wait_for(get_embedding(row[0]), 12)
         if vector:
+            actual_model = embedding_model_of(vector, pre_model)
             async with get_db() as db:
-                await update_memory_embedding(
+                updated = await update_memory_embedding(
                     db, table, mem_id, vector,
                     expected_content=row[0],
-                    model_key=current_embedding_model_key(),
+                    model_key=actual_model,
+                    require_active=True,
+                    required_scope=req_scope,
                 )
-                await clear_pending_vector(db, store, mem_id)
+                if updated or not await _row_is_active_for_store(db, store, mem_id):
+                    await clear_pending_vector(db, store, mem_id)
                 await db.commit()
     except (TimeoutError, OSError, ValueError):
         pass

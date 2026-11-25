@@ -37,6 +37,7 @@ from memory_vectors import (
     backfill_missing_vectors,
     current_embedding_model_key,
     embedding_model_compatible,
+    embedding_model_of,
     get_vector_index,
 )
 from memory_coverage import (
@@ -557,6 +558,8 @@ async def recall_chatroom_memories(
     clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
     model_key = current_embedding_model_key()
     query_emb = await get_embedding(clean_query, timeout=4)
+    if query_emb:
+        model_key = embedding_model_of(query_emb, model_key)
     exclude_en = _MAIN_SELF_EN_TOKENS if scope == "aion" else _CHATROOM_SELF_EN_TOKENS
     fts_query = sanitize_fts_query_for_recall(
         clean_query, query_keywords, exclude_en_tokens=exclude_en
@@ -740,6 +743,7 @@ async def build_surfacing_chatroom_memories(
 
     # 2. 话题相关浮现
     if topic and topic.strip() and len(result) < max_total:
+        pre_topic_model = current_embedding_model_key()
         topic_vec = await get_embedding(topic, timeout=4)
         if topic_vec:
             async with get_db() as db:
@@ -757,7 +761,7 @@ async def build_surfacing_chatroom_memories(
                 rows = await cur.fetchall()
             scored = []
             candidate_rows = [row for row in rows if row["id"] not in surfaced_ids]
-            model_key = current_embedding_model_key()
+            model_key = embedding_model_of(topic_vec, pre_topic_model)
             compat_blobs = [
                 row["embedding"]
                 if ("embedding_model" not in set(row.keys()) or embedding_model_compatible(row["embedding_model"], model_key))
@@ -976,11 +980,12 @@ async def save_chatroom_memory(
     evidence_detail_level: str = "summary",
 ) -> Optional[str]:
     """保存一条聊天室记忆"""
+    from memory_vectors import record_pending_vector
+
+    pre_model = current_embedding_model_key()
     emb = await get_embedding(content)
     emb_blob = _pack_embedding(emb) if emb else None
-    from memory_vectors import current_embedding_model_key, record_pending_vector
-
-    emb_model = current_embedding_model_key() if emb else ""
+    emb_model = embedding_model_of(emb, pre_model) if emb else ""
     mem_id = f"crm_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
     now = float(created_at) if created_at else time.time()
     kind = memory_kind if memory_kind in ('daily', 'friend', 'lumi_thought') else 'long_term'
