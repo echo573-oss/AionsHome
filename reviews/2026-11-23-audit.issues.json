@@ -35,7 +35,7 @@
       "id": "AH-20261123-02",
       "title": "微锚点回顾覆盖等待期间已保存的手改",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/persona_micro_anchor.py",
       "line": 604,
       "trigger": "回顾读取旧微锚点后等待模型响应，用户从同一或另一个面板保存新内容，随后回顾才落库。手动回顾和定时回顾均走此路径。",
@@ -47,15 +47,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py",
         "result": "MICRO_OVERWRITE：事件闸门暂停模型，先提交手改再放行。当前值被模型候选覆盖；回退得到的是发起请求前的值。"
       },
-      "commit": "d61b53d7d28a6c815d53557e63a3766b235018b8",
-      "fix_note": "为 persona_micro_anchors 增加乐观锁 version 列，回顾落库与回退均在事务内按基线版本/内容做 CAS 校验；等待期间若发生手工保存则保留手改并记录 status=conflict 候选稿供前端面板对比展示。\n\n独立复核退回： 回顾等待期手改保护通过（旧 applied / 新 conflict），但回退的「按版本」声明不成立。persona_micro_anchor.py:363 在事务内只比较内容。模拟 A→B（待回退的旧记录）→C→再次手工保存 B，版本已到 4，回退旧记录仍报成功，现值变 A。回退应持久化并比较对应的写入版本，历史缺版本时用保守规则。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after（02 ABA_rollback）。",
+      "commit": "38b375652981342e98226c4465543ea84d2ce4ec",
+      "fix_note": "为 persona_micro_anchors 增加乐观锁 version 列，回顾落库与回退均在事务内按基线版本/内容做 CAS 校验；等待期间若发生手工保存则保留手改并记录 status=conflict 候选稿供前端面板对比展示。\n\n独立复核退回： 回顾等待期手改保护通过（旧 applied / 新 conflict），但回退的「按版本」声明不成立。persona_micro_anchor.py:363 在事务内只比较内容。模拟 A→B（待回退的旧记录）→C→再次手工保存 B，版本已到 4，回退旧记录仍报成功，现值变 A。回退应持久化并比较对应的写入版本，历史缺版本时用保守规则。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after（02 ABA_rollback）。\n\n二轮修复：为 persona_micro_anchor_runs 迁移并持久化 before_version/after_version 列；save_manual_micro_anchor 与 run_micro_anchor_review 记录每次写入的版本；rollback_micro_anchor_run 在单一 BEGIN IMMEDIATE 事务内读取目标记录与当前微锚点，严格校验 live.version == after_version 且内容匹配才执行 CAS 回退并更新 rolled_back_at，拒绝 A→B→C→B 同文不同版本盲退，也对 after_version 为空的旧版历史记录保守返回 conflict。增量回归 test_persona_evolution（38 项）全绿。",
       "locked_digest": "47b12ecd7b37cf0d"
     },
     {
       "id": "AH-20261123-03",
       "title": "慢定位心跳会把新位置和步数倒写回旧值",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/location.py",
       "line": 742,
       "trigger": "两次心跳重叠，例如 Android 常规上报与手动同步。先到的请求等待地理编码、天气或 POI，第二个先完成；第一个随后按旧快照保存。",
@@ -67,8 +67,8 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_audit.py; D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_concurrency.py",
         "result": "LOCATION_OLD_WINS：真实处理函数写隔离状态文件；慢请求暂停后新请求先写 20 步，放行后老请求将状态写回 10 步并广播更早的 updated_at。纯 Java 另确认 Android 兜底会接受 9 分钟前的缓存样本，采样时间未上报为静态核对。"
       },
-      "commit": "d8e3e2bf1770af57875e513fde1d563e2c5f94fb",
-      "fix_note": "新增单调接收序号 heartbeat_seq、可选 sampled_at/sent_at/step_sampled_at 与提交互斥锁 _STATUS_COMMIT_LOCK；落盘前拒绝过时位置快照及其广播/副作用，步数按逻辑日与采样顺序单调合并，同时 Android 端补齐采样与发送时间戳上报。\n\n独立复核退回： 原慢地理编码场景对照已修（旧：10 步/两次推送，新：20 步/一次）。但 location.py:26、:478–488 把新进程从零开始的序号与旧进程落盘序号直接比较；状态中保留 40 时，新进程第一条不带 sampled_at 的旧版心跳被拒（基准会接收）。此外 :1028–1057 已落盘的旧请求可在 await 广播中落后；模拟前一次外出广播被挂起、后一次回家先送达，最终广播与哨兵顺序均为「回家→外出」，状态文件却是回家。修正跨进程序号，并使广播与哨兵按提交版本有序或丢弃过时快照。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' after。",
+      "commit": "63d7eba5b2a475e5fd17e7051b1492f8f0688bd6",
+      "fix_note": "新增单调接收序号 heartbeat_seq、可选 sampled_at/sent_at/step_sampled_at 与提交互斥锁 _STATUS_COMMIT_LOCK；落盘前拒绝过时位置快照及其广播/副作用，步数按逻辑日与采样顺序单调合并，同时 Android 端补齐采样与发送时间戳上报。\n\n独立复核退回： 原慢地理编码场景对照已修（旧：10 步/两次推送，新：20 步/一次）。但 location.py:26、:478–488 把新进程从零开始的序号与旧进程落盘序号直接比较；状态中保留 40 时，新进程第一条不带 sampled_at 的旧版心跳被拒（基准会接收）。此外 :1028–1057 已落盘的旧请求可在 await 广播中落后；模拟前一次外出广播被挂起、后一次回家先送达，最终广播与哨兵顺序均为「回家→外出」，状态文件却是回家。修正跨进程序号，并使广播与哨兵按提交版本有序或丢弃过时快照。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' after。\n\n二轮修复：_next_heartbeat_seq() 在 _STATUS_COMMIT_LOCK 下从磁盘已提交的 heartbeat_seq 延续初始化，重启后首条无 sampled_at 合法心跳直接顺延序号并正常接收；网络 I/O（地理编码/天气/广播/哨兵）保持在锁外执行，提交后若广播或等待期间状态已被更新心跳超过，通过 _is_committed_status_current 与有界重读纠偏避免早先「外出」覆盖较新「回家」广播/聊天状态与哨兵回调。增量回归 test_location_api_usage（14 项）与 test_location_chat_status_cache（1 项）全绿。",
       "locked_digest": "5ee675d6b147faf8"
     },
     {
@@ -135,7 +135,7 @@
       "id": "AH-20261123-07",
       "title": "WS 写超时后客户端可能假在线、收不到推送",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/ws.py",
       "line": 166,
       "trigger": "一个已注册连接的写入暂时超时；发送失败分支只从管理器移除连接，不关闭底层 socket。广播和 TTS 失败也有同样清理方式。",
@@ -147,15 +147,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "WEBSOCKET：用可在超时后恢复写入的假 socket 走真实 send_to_client；连接未 close，直接写 pong 成功，而下一次定向发送仍找不到目标。未发真实网络请求。"
       },
-      "commit": "f8705696575914829ddc6422424919a82b3a22d9",
-      "fix_note": "在 ConnectionManager 中新增幂等 disconnect 与非阻塞 evict（后台限时 2s 调用 ws.close(1011)），并在 main.py 接收循环校验 manager.is_connected(ws) 及限时发送 pong，确保被逐出连接立即退出接收循环。\n\n独立复核退回： 原场景修前不 close、修后发送超时发起 close，修后新用例也证明收到下一帧时不再回 pong。但 main.py:846–849 等待 receive_text 时未订阅逐出信号，ws.py:149–151 close 超时后静默返回。合成连接的关闭与接收同时等挂，修后关闭任务超时并已回收，端点仍不退出，连接已失去推送资格。应让逐出同时中断接收等待，不单靠 close 成功或下一帧。真实设备及代理下的重连时间仍需确认。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' after（07 blocked receive）。",
+      "commit": "6bc72aff78280ea1b80ff300d849535d865d8250",
+      "fix_note": "在 ConnectionManager 中新增幂等 disconnect 与非阻塞 evict（后台限时 2s 调用 ws.close(1011)），并在 main.py 接收循环校验 manager.is_connected(ws) 及限时发送 pong，确保被逐出连接立即退出接收循环。\n\n独立复核退回： 原场景修前不 close、修后发送超时发起 close，修后新用例也证明收到下一帧时不再回 pong。但 main.py:846–849 等待 receive_text 时未订阅逐出信号，ws.py:149–151 close 超时后静默返回。合成连接的关闭与接收同时等挂，修后关闭任务超时并已回收，端点仍不退出，连接已失去推送资格。应让逐出同时中断接收等待，不单靠 close 成功或下一帧。真实设备及代理下的重连时间仍需确认。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' after（07 blocked receive）。\n\n二轮修复：ConnectionManager 为每条连接维护逐出 asyncio.Event 与 _evicted_once 幂等去重集；evict/disconnect 触发逐出事件，main.py websocket_endpoint 改为调用 ConnectionManager.receive_text(ws)，通过 asyncio.wait(FIRST_COMPLETED) 将 ws.receive_text() 与 evict_event.wait() 竞争调度，即使 close() 超时且客户端不再发下一帧，接收协程也会立即中断并退出循环；同一 socket 重复 evict/disconnect 仅发起一次底层 close。增量回归 test_ws_broadcast（5 项）全绿；真实移动网/代理重连时延仍需真机观测。",
       "locked_digest": "a8eee6e07618b006"
     },
     {
       "id": "AH-20261123-08",
       "title": "一个停机钩子出错会跳过后续后台清理",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/main.py",
       "line": 301,
       "trigger": "退出 lifespan 时，kitchen/post/diary 的 stop 等前段清理抛错，或内部某个 stop 抛错后提前进入 finally。",
@@ -167,15 +167,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "LIFESPAN：提取原 lifespan 的 finally，模拟 kitchen.stop 抛 RuntimeError，后续 post.stop 调用次数为 0，七个任务均未收到 cancel；没有启动服务。"
       },
-      "commit": "f8705696575914829ddc6422424919a82b3a22d9",
-      "fix_note": "新增 LifespanShutdownManager，在资源启动后立即登记清理步骤；停机时先统一取消并限时等待后台定时任务，再按 LIFO 顺序逐项独立隔离异常与超时停止各生产者，最后逐项关闭归档线程、CLI 会话池与 HTTP 客户端。\n\n独立复核退回： 普通 stop 抛异常后跳过清理的问题已修：基准复现未取消任务和未停下一组件，修后异常隔离用例通过。但 main.py:209–213 先同步调用钩子，异步 wait_for 也会等待被取消的任务完成；:230 对 gather 同理。合成 stop 的 20ms 超时被拖到约 156ms，且结果未报失败；后台任务等待 20ms 后，到 100ms 后仍挡住依赖清理（测试最后释放，不留运行任务）。需把同步阻塞与协程取消区分，按真正的截止时刻结束等待并隔离残余任务。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' after。",
+      "commit": "cb925848ef09e1c11469dc6c99094c3d50b3f19d",
+      "fix_note": "新增 LifespanShutdownManager，在资源启动后立即登记清理步骤；停机时先统一取消并限时等待后台定时任务，再按 LIFO 顺序逐项独立隔离异常与超时停止各生产者，最后逐项关闭归档线程、CLI 会话池与 HTTP 客户端。\n\n独立复核退回： 普通 stop 抛异常后跳过清理的问题已修：基准复现未取消任务和未停下一组件，修后异常隔离用例通过。但 main.py:209–213 先同步调用钩子，异步 wait_for 也会等待被取消的任务完成；:230 对 gather 同理。合成 stop 的 20ms 超时被拖到约 156ms，且结果未报失败；后台任务等待 20ms 后，到 100ms 后仍挡住依赖清理（测试最后释放，不留运行任务）。需把同步阻塞与协程取消区分，按真正的截止时刻结束等待并隔离残余任务。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_async_edges.py' after。\n\n二轮修复：LifespanShutdownManager 弃用 wait_for 改用 asyncio.wait 真实截止时刻控制，同步 stop() 放进 daemon 守护线程限定时限，超时任务/线程记录在 timed_out_steps、lingering_tasks、lingering_threads 并附加 done_callback 兜底回收异常、输出告警而不阻塞后续清理或事件循环。残余未退出任务通过 shutting_down 标记及 http_pool.py 的 close_all_http_clients(for_shutdown=True) 封闭已关闭事件循环的 HTTP 池（禁止停机期重建连接池并立即抛出 RuntimeError，配套 reopen_http_pool() 供下次 lifespan 启动解锁），同时停止阶段阻塞写入入队以避免碰触已关闭依赖。增量回归 test_lifespan_shutdown（2 项）与 test_http_pool（5 项）全绿。",
       "locked_digest": "1fcaea9d19ee0053"
     },
     {
       "id": "AH-20261123-09",
       "title": "安卓步数恢复没完成，定位线程能先写入零基线",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "AionApp/app/src/main/java/com/aion/chat/AionPushService.java",
       "line": 4525,
       "trigger": "重装或本地无当天步数基线，传感器已给出原始计数，服务端步数恢复请求还没返回；定位上报或诊断先调用 getTodaySteps。",
@@ -187,15 +187,15 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_concurrency.py",
         "result": "ANDROID_STEPS：使用真实 getTodaySteps 方法和内存 SharedPreferences 桩的 JVM 测试；恢复在途时它返回 0 并写入基线，后续 sensor 分支的恢复条件不再成立（分支源码核对，非真机）。"
       },
-      "commit": "d8e3e2bf1770af57875e513fde1d563e2c5f94fb",
-      "fix_note": "抽出同步的 StepCounterTracker 统一管理步数基线初始化、服务端恢复、05:00 跨天与传感器重启；恢复请求在途且尚无当天基线时 getTodaySteps 返回 -1（定位心跳省略 steps 字段而不写入 0 基线）。\n\n独立复核退回： 普通在途窗口已修：旧版直接给 0，新版先返回 -1 后正常恢复 3200。延迟成功仍丢：StepCounterTracker.java:104–105 到 20 秒放弃 pending，AionPushService.java:359、:4483 的恢复 HTTP 仍可继续等；21 秒左右读取出 0 和写新基线，22 秒收到当日 3200 后最终仍是 0，且上报分支接受 0。应将 HTTP 的完整超时与状态机统一，等待或恢复不明时不要用零覆盖，设计同日迟到结果的安全合并。纯 JVM/内存存储，未发真实请求。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_step.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_step.py' after。",
+      "commit": "31a04138a0469d5041ddfd6499f7cda4c44e5370",
+      "fix_note": "抽出同步的 StepCounterTracker 统一管理步数基线初始化、服务端恢复、05:00 跨天与传感器重启；恢复请求在途且尚无当天基线时 getTodaySteps 返回 -1（定位心跳省略 steps 字段而不写入 0 基线）。\n\n独立复核退回： 普通在途窗口已修：旧版直接给 0，新版先返回 -1 后正常恢复 3200。延迟成功仍丢：StepCounterTracker.java:104–105 到 20 秒放弃 pending，AionPushService.java:359、:4483 的恢复 HTTP 仍可继续等；21 秒左右读取出 0 和写新基线，22 秒收到当日 3200 后最终仍是 0，且上报分支接受 0。应将 HTTP 的完整超时与状态机统一，等待或恢复不明时不要用零覆盖，设计同日迟到结果的安全合并。纯 JVM/内存存储，未发真实请求。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_step.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\verify_step.py' after。\n\n二轮修复：AionPushService 恢复请求改用 30s readTimeout/callTimeout 派生客户端与 StepCounterTracker 状态机（30s HTTP 超时、35s 等待保底、60s 失败重试退避）对齐，不再无限期挂起；StepCounterTracker 区分本地可读值与允许上报服务端的 getReportableTodaySteps()，无论恢复仍在途还是超时降级为未确认（restoreUnconfirmed=true）均暂不上报 steps（返回 -1，避免 0 覆盖服务端当天记录），同日 22 秒等迟到恢复响应（如 3200 步）返回时，若尚未收到真实服务端偏移则基于当次采样增量安全合并而不再丢弃，跨 05:00 自动重置。JVM 回归 StepCounterTrackerTest（5 项）、LocationPushServiceGuardTest（1 项）、LocationFixPolicyTest（6 项）全绿；真机弱网/APK 安装需人工复测。",
       "locked_digest": "366f5caf0c9d144d"
     },
     {
       "id": "AH-20261123-10",
       "title": "导入正则缺少实际执行预算",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/theater_presets.py",
       "line": 1012,
       "trigger": "普通导入的规则只要能编译就可启用。服务端 async 预览和对话组装直接同步执行替换；展示侧也在浏览器主线程同步处理。",
@@ -207,15 +207,15 @@
         "cmd": "git show 0e493a8:aion-chat/theater_presets.py; git show 0e493a8:aion-chat/routes/theater_presets.py; git show 0e493a8:aion-chat/static/theater-preset.js",
         "result": "静态核对 Python re.sub、async 预览/组装调用点与浏览器 String.replace 均无独立执行预算；未运行压力样本，未证实 HTML 注入。"
       },
-      "commit": "aa053f9ba70aae63698255fdc82eada0fdc85c61",
-      "fix_note": "前后端统一增加 check_regex_safety / checkRegexSafety 拦截嵌套量词、重叠分支重复、反向引用与超大重复次数；替换改为带单条/整轮耗时、替换次数（500）与输出长度（120k）预算的迭代执行，超限自动跳过并回退原文，测试接口通过 asyncio.to_thread 执行。\n\n独立复核退回： 静态筛选、替换次数、输出限制和超时后回退不等同可中止匹配。theater_presets.py:1377–1381 / static/theater-preset.js:490–492 只在一次同步 search/exec 的前后看时钟；后端预览移线程也不会终止该次工作。使用正常清洗规则及注入时钟的匹配桩验证：预算 50ms，匹配独占 120ms，直到返回才标记 skipped。未用压力表达式，也未证实真实规则造成阻塞事故。需选具备执行复杂度保证的引擎或可取消的隔离执行单元。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after（10 single_engine_call）。",
+      "commit": "53d80b1606e82836e66186dae378aadd7cce8d4e",
+      "fix_note": "前后端统一增加 check_regex_safety / checkRegexSafety 拦截嵌套量词、重叠分支重复、反向引用与超大重复次数；替换改为带单条/整轮耗时、替换次数（500）与输出长度（120k）预算的迭代执行，超限自动跳过并回退原文，测试接口通过 asyncio.to_thread 执行。\n\n独立复核退回： 静态筛选、替换次数、输出限制和超时后回退不等同可中止匹配。theater_presets.py:1377–1381 / static/theater-preset.js:490–492 只在一次同步 search/exec 的前后看时钟；后端预览移线程也不会终止该次工作。使用正常清洗规则及注入时钟的匹配桩验证：预算 50ms，匹配独占 120ms，直到返回才标记 skipped。未用压力表达式，也未证实真实规则造成阻塞事故。需选具备执行复杂度保证的引擎或可取消的隔离执行单元。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after（10 single_engine_call）。\n\n二轮修复：前后端均替换为自研无回溯线性时间 PikeVM（O(|text|×|states|)：后端新增 theater_regex_engine.py，前端 static/theater-preset.js 内置同构 PikeVM，并同步更新 theater.html 的 ?v=20261125-da76d6），在 NFA 步进内层（含前瞻子图共享同一 _Budget）实时检查步数上限（5,000,000 步）与自定义 clock 截止时间，超时在匹配中途立即抛出 RegexTimeout/RegexBudgetError 并中止、跳过本条且保留原文。兼容边界取舍：支持常用字面量、简写字符类(\\d\\D\\w\\W\\s\\S)、字符组、边界锚点(^/$//\\b/\\B)、命名/非捕获/捕获分组、贪婪与惰性量词(单次重复<=200，NFA指令<=4096)、前瞻断言(?=...) /(?!...)(深度<=2)及 g/i/m/s/u 标志，并完整保持 ECMA-262 $10 两位捕获组回退语义；明确在导入/保存校验阶段拒绝反向引用(\\1..\\9,\\k<...>)、后行断言(?<=)/(?<!) 与 \\p/\\P/\\c 转义。增量回归 test_theater_presets（9 项）、Node test_theater_preset_ui + test_static_version_consistency（8 项）及 pytest test_asset_manifest（7 项）全绿；第三方复杂 ST 正则兼容情况仍需实机导入观察。",
       "locked_digest": "a253686469f83332"
     },
     {
       "id": "AH-20261123-11",
       "title": "CLI 增量续写不通知旧位置/健康状态已撤下",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/ai_providers.py",
       "line": 2213,
       "trigger": "热会话上一轮拿到 location 或 health_summary；本轮整个区块因关闭能力、设备缺数据等不再构建，但对话仍符合复用条件。",
@@ -227,8 +227,8 @@
         "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\AH-20261123-audit\\repro_runtime.py",
         "result": "CLI_STATE_DROP：真实增量去重函数在旧记录有 location 而新状态为空时返回空增量和空 next_hashes，没有撤销块。已复现协议层，不代表模型必然误用。"
       },
-      "commit": "f8705696575914829ddc6422424919a82b3a22d9",
-      "fix_note": "在 _dedup_incremental_context_messages 中检测到 location 或 health_summary 从上一轮状态消失时追加一次性 CTX_RUNTIME 失效通知块；若对应能力开关已主动关闭则以 cache_miss_reason=state_revoked 重建新 CLI 会话以彻底清除旧状态。\n\n独立复核退回： 暂时缺数时撤回提示已修，同轮主动关闭也会重开；但跨轮的关闭残留未修。ai_providers.py:2287–2291 发提示后，下一轮只用最新 slow_context_hashes（2427–2434），不记会话历史里是否曾发送该状态。复现：第 1 轮发送位置，第 2 轮暂时缺数据并提示失效，第 3 轮关闭位置能力仍 reuse=true，未发 state_revoked。应保留独立的会话级曾注入槽位，直到切断该会话。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after（11 temporary_unavailable 与 disable_while_already_missing；未使用真实模型）。",
+      "commit": "8c136edb7e2e4f8952e1a51e52addce968e20a91",
+      "fix_note": "在 _dedup_incremental_context_messages 中检测到 location 或 health_summary 从上一轮状态消失时追加一次性 CTX_RUNTIME 失效通知块；若对应能力开关已主动关闭则以 cache_miss_reason=state_revoked 重建新 CLI 会话以彻底清除旧状态。\n\n独立复核退回： 暂时缺数时撤回提示已修，同轮主动关闭也会重开；但跨轮的关闭残留未修。ai_providers.py:2287–2291 发提示后，下一轮只用最新 slow_context_hashes（2427–2434），不记会话历史里是否曾发送该状态。复现：第 1 轮发送位置，第 2 轮暂时缺数据并提示失效，第 3 轮关闭位置能力仍 reuse=true，未发 state_revoked。应保留独立的会话级曾注入槽位，直到切断该会话。复核命令：& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\AH-20261123-verify\\checks.py' after（11 temporary_unavailable 与 disable_while_already_missing；未使用真实模型）。\n\n二轮修复：在 CLI 会话元数据（fresh_meta/next_meta，Codex App Server 与 AGY CLI 共用持久化）新增会话生命周期累计列表 ever_injected_revocable_slots；_build_cli_session_resolver 优先按历史曾注入槽位与当前能力开关交叉核对，第 1 轮注入 → 第 2 轮暂时缺数据（发送一次性失效提示并保留复用）→ 第 3 轮关闭对应能力即使当下槽位已空，仍检测到曾注入槽位被撤回并切断热会话、返回 cache_miss_reason=state_revoked；若仍为短暂缺数则继续复用且不重复发失效提示。增量回归 test_codex_cli_minimal_mode（25 项）全绿；未使用真实外部模型。",
       "locked_digest": "1d6cabf1b3d2b9ea"
     },
     {
