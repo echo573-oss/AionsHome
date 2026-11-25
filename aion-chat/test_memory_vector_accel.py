@@ -1,13 +1,18 @@
 """NumPy 向量化余弦召回与主动搜索批量计算回归测试。"""
 
 import math
+import os
+from pathlib import Path
 import random
 import struct
+import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import chatroom
+import config
+import database
 import memory
 from database import get_db, init_db
 
@@ -79,6 +84,25 @@ class MemoryVectorMathTests(unittest.TestCase):
 
 class MemoryVectorRecallIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self._prev_data_dir = os.environ.get("AIONSHOME_DATA_DIR")
+        self._tmp = tempfile.TemporaryDirectory(prefix="aion_vec_accel_")
+        self._tmp_dir = self._tmp.name
+        self._db_path = Path(self._tmp_dir) / "vec_accel.db"
+        os.environ["AIONSHOME_DATA_DIR"] = self._tmp_dir
+        self._patches = [
+            patch.object(config, "DATA_DIR", Path(self._tmp_dir)),
+            patch.object(config, "DB_PATH", self._db_path),
+            patch.object(database, "DB_PATH", self._db_path),
+        ]
+        for p in self._patches:
+            p.start()
+        for p_val in (config.DATA_DIR, config.DB_PATH, database.DB_PATH):
+            self.assertEqual(
+                os.path.commonpath([os.path.abspath(str(p_val)), os.path.abspath(self._tmp_dir)]),
+                os.path.abspath(self._tmp_dir),
+            )
+        memory.clear_embedding_cache()
+        memory.clear_vector_index_cache()
         await init_db()
         now = time.time()
         self.q_vec = [1.0, 0.0, 0.0, 0.0]
@@ -113,6 +137,17 @@ class MemoryVectorRecallIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 ("room_cr", "整理书架分类标签", "书架,整理", 0.4, 0, now - 7200, self.low_blob),
             )
             await db.commit()
+
+    async def asyncTearDown(self):
+        memory.clear_vector_index_cache()
+        memory.clear_embedding_cache()
+        for p in reversed(self._patches):
+            p.stop()
+        if self._prev_data_dir is None:
+            os.environ.pop("AIONSHOME_DATA_DIR", None)
+        else:
+            os.environ["AIONSHOME_DATA_DIR"] = self._prev_data_dir
+        self._tmp.cleanup()
 
     async def test_recall_and_surfacing_preserve_expected_ranking(self):
         with patch.object(memory, "get_embedding", new=AsyncMock(return_value=self.q_vec)), \

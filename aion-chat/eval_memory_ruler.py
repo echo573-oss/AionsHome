@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 from contextlib import ExitStack
 from datetime import datetime, timedelta
 import hashlib
@@ -25,10 +26,11 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-# 若作为独立脚本启动，必须在首次 import config/database 之前隔离 AIONSHOME_DATA_DIR。
+# 若作为独立脚本启动且尚未配置隔离目录，必须在首次 import config/database 之前隔离 AIONSHOME_DATA_DIR。
 _BOOT_TMP_DIR: tempfile.TemporaryDirectory | None = None
-if "config" not in sys.modules:
+if "config" not in sys.modules and not os.environ.get("AIONSHOME_DATA_DIR"):
     _BOOT_TMP_DIR = tempfile.TemporaryDirectory(prefix="aion_ruler_boot_")
+    atexit.register(_BOOT_TMP_DIR.cleanup)
     os.environ["AIONSHOME_DATA_DIR"] = _BOOT_TMP_DIR.name
 
 

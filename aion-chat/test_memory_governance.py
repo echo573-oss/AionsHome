@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import time
@@ -16,9 +18,12 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-_BOOT_TMP = tempfile.TemporaryDirectory(prefix="aion_gov_boot_")
-atexit.register(_BOOT_TMP.cleanup)
-os.environ["AIONSHOME_DATA_DIR"] = _BOOT_TMP.name
+# 仅在独立启动且尚未加载 config / 未指定隔离目录时初始化临时数据目录，兼容组合测试与 unittest discover
+_BOOT_TMP = None
+if "config" not in sys.modules and not os.environ.get("AIONSHOME_DATA_DIR"):
+    _BOOT_TMP = tempfile.TemporaryDirectory(prefix="aion_gov_boot_")
+    atexit.register(_BOOT_TMP.cleanup)
+    os.environ["AIONSHOME_DATA_DIR"] = _BOOT_TMP.name
 
 import aiosqlite
 from fastapi import FastAPI
@@ -27,14 +32,17 @@ from fastapi.testclient import TestClient
 import config
 import database
 
+_REAL_DATA_DIR = os.path.abspath(str((_HERE / "data").resolve()))
 for _label, _path in (
     ("config.DATA_DIR", config.DATA_DIR),
     ("config.DB_PATH", config.DB_PATH),
     ("database.DB_PATH", database.DB_PATH),
 ):
     _abs_p = os.path.abspath(str(_path))
-    _abs_r = os.path.abspath(_BOOT_TMP.name)
-    assert os.path.commonpath([_abs_p, _abs_r]) == _abs_r, f"{_label} 未隔离到临时目录: {_abs_p}"
+    if _BOOT_TMP is not None:
+        _abs_r = os.path.abspath(_BOOT_TMP.name)
+        assert os.path.commonpath([_abs_p, _abs_r]) == _abs_r, f"{_label} 未隔离到临时目录: {_abs_p}"
+    assert os.path.commonpath([_abs_p, _REAL_DATA_DIR]) != _REAL_DATA_DIR, f"{_label} 禁止指向真实 data/: {_abs_p}"
 
 import active_memory_search
 import chatroom
@@ -43,14 +51,17 @@ import memory
 import memory_fts
 import memory_ranking
 import memory_vectors
+from routes import memories as mem_routes
 from routes import memory_library
 
 
 class _IsolatedDbMixin:
     async def asyncSetUp(self):
+        self._prev_data_dir_env = os.environ.get("AIONSHOME_DATA_DIR")
         self.tmp = tempfile.TemporaryDirectory(prefix="aion_gov_case_")
         self.tmp_dir = self.tmp.name
         self.db_path = Path(self.tmp_dir) / "test_gov.db"
+        os.environ["AIONSHOME_DATA_DIR"] = self.tmp_dir
         self.patches = [
             patch.object(config, "DATA_DIR", Path(self.tmp_dir)),
             patch.object(config, "DB_PATH", self.db_path),
@@ -58,18 +69,24 @@ class _IsolatedDbMixin:
         ]
         for p in self.patches:
             p.start()
-        self.assertEqual(
-            os.path.commonpath([os.path.abspath(str(database.DB_PATH)), os.path.abspath(self.tmp_dir)]),
-            os.path.abspath(self.tmp_dir),
-        )
+        for p_val in (config.DATA_DIR, config.DB_PATH, database.DB_PATH):
+            self.assertEqual(
+                os.path.commonpath([os.path.abspath(str(p_val)), os.path.abspath(self.tmp_dir)]),
+                os.path.abspath(self.tmp_dir),
+            )
         memory.clear_embedding_cache()
         memory.clear_vector_index_cache()
         await database.init_db()
 
     async def asyncTearDown(self):
         memory.clear_vector_index_cache()
+        memory.clear_embedding_cache()
         for p in reversed(self.patches):
             p.stop()
+        if self._prev_data_dir_env is None:
+            os.environ.pop("AIONSHOME_DATA_DIR", None)
+        else:
+            os.environ["AIONSHOME_DATA_DIR"] = self._prev_data_dir_env
         self.tmp.cleanup()
 
 
@@ -77,13 +94,18 @@ class MemoryVectorGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTest
     async def test_model_fingerprint_and_compatibility_never_leak_secret(self):
         cfg = {
             "use_openai": True,
-            "base_url": "https://api.Example.COM/v1/embeddings",
+            "base_url": "https://user:top-secret-pw@api.Example.COM/v1/embeddings?k=1",
             "model": "text-embedding-3-large",
             "api_key": "sk-super-secret-value",
         }
         key = memory_vectors.current_embedding_model_key(cfg)
-        self.assertEqual(key, "openai:api.example.com:text-embedding-3-large")
+        self.assertEqual(key, "openai:api.example.com/v1/embeddings:text-embedding-3-large")
         self.assertNotIn("secret", key)
+        self.assertNotIn("user", key)
+        self.assertNotEqual(
+            memory_vectors.current_embedding_model_key({**cfg, "base_url": "https://api.Example.COM/v2/embeddings"}),
+            key,
+        )
         self.assertTrue(memory_vectors.embedding_model_compatible("", key))
         self.assertTrue(memory_vectors.embedding_model_compatible(key, key))
         self.assertFalse(memory_vectors.embedding_model_compatible("gemini:text-embedding-004", key))
@@ -181,6 +203,142 @@ class MemoryVectorGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTest
         self.assertEqual(row_conc["content"], "已被用户中途改写")
         self.assertIsNone(row_conc["embedding"])
 
+    async def test_model_identity_path_isolation_and_inflight_config_switch(self):
+        cfgs = [
+            {"use_openai": True, "base_url": "https://gw.test/route-a", "model": "same-alias", "api_key": "k1"},
+            {"use_openai": True, "base_url": "https://gw.test/route-b", "model": "same-alias", "api_key": "k2"},
+        ]
+        key_a = memory_vectors.current_embedding_model_key(cfgs[0])
+        key_b = memory_vectors.current_embedding_model_key(cfgs[1])
+        self.assertNotEqual(key_a, key_b)
+
+        cur = {"idx": 0}
+
+        async def racing_fetch(ecfg, text, proxy, **kw):
+            vec = [1.0, 0.0] if ecfg is cfgs[0] else [0.0, 1.0]
+            cur["idx"] = 1
+            return vec
+
+        with (
+            patch.object(memory_vectors, "get_embedding_config", side_effect=lambda: cfgs[cur["idx"]]),
+            patch.object(memory, "get_embedding_config", side_effect=lambda: cfgs[cur["idx"]]),
+            patch.object(memory_library, "_broadcast", AsyncMock()),
+            patch.object(memory_vectors, "_fetch_embedding_once", side_effect=racing_fetch),
+        ):
+            created = await memory_library.create_memory("main", memory_library.MemoryWrite(content="写入中切模型"))
+            self.assertTrue(created["embedding_ready"])
+            cur["idx"] = 0
+            updated = await memory_library.update_memory(
+                "main", created["id"], memory_library.MemoryWrite(content="编辑中切模型")
+            )
+            self.assertTrue(updated["embedding_ready"])
+            cur["idx"] = 0
+            rebuilt = await memory_library.rebuild("main")
+            self.assertEqual(rebuilt["success"], 1)
+
+        async with database.get_db() as db:
+            row = await (await db.execute("SELECT embedding, embedding_model FROM memories WHERE id=?", (created["id"],))).fetchone()
+            self.assertEqual(row[1], key_a)
+            self.assertEqual(memory_vectors._unpack_embedding(row[0]), [1.0, 0.0])
+
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, embedding, embedding_model, archive_state) "
+                "VALUES ('m_legacy_blank', 'daily', '无指纹旧卡', ?, ?, '', 'active')",
+                (time.time(), memory._pack_embedding([1.0, 0.0])),
+            )
+            await db.commit()
+
+        with (
+            patch.object(memory_vectors, "get_embedding_config", return_value=cfgs[1]),
+            patch.object(memory, "get_embedding_config", return_value=cfgs[1]),
+            patch.object(memory_vectors, "_fetch_embedding_once", AsyncMock(return_value=[1.0, 0.0])),
+        ):
+            res = await active_memory_search.search_actor_memories("aion", [active_memory_search.MemorySearchRequest("无关词")])
+        self.assertIn("m_legacy_blank", [r.memory_id for r in res])
+
+    async def test_backfill_skips_cold_superseded_and_deleted_and_clears_pending(self):
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, archive_state) VALUES ('bf_sup', 'important', '补算中被替代', ?, 'active')",
+                (now,),
+            )
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, archive_state) VALUES ('bf_cold', 'important', '补算中变冷藏', ?, 'active')",
+                (now - 1,),
+            )
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, archive_state) VALUES ('bf_del', 'important', '补算中被删除', ?, 'active')",
+                (now - 2,),
+            )
+            await memory_vectors.record_pending_vector(db, "main", "bf_sup", "init", now=now - 600)
+            await memory_vectors.record_pending_vector(db, "main", "bf_cold", "init", now=now - 600)
+            await memory_vectors.record_pending_vector(db, "main", "bf_del", "init", now=now - 600)
+            await db.commit()
+
+        async def racing_embed(text: str):
+            async with database.get_db() as d2:
+                if "替代" in text:
+                    await d2.execute("UPDATE memories SET archive_state='cold', superseded_by='other' WHERE id='bf_sup'")
+                    await d2.commit()
+                    return [0.0, 1.0]
+                if "冷藏" in text:
+                    await d2.execute("UPDATE memories SET archive_state='cold' WHERE id='bf_cold'")
+                    await d2.commit()
+                    return None
+                if "删除" in text:
+                    await d2.execute("DELETE FROM memories WHERE id='bf_del'")
+                    await d2.commit()
+                    return [1.0, 0.0]
+            return [1.0, 0.0]
+
+        await memory_vectors.backfill_missing_vectors(
+            database.get_db, "main", embed_fn=racing_embed, current_model="openai:local:m1", max_items=10, time_budget_s=2.0
+        )
+        async with database.get_db() as db:
+            sup = await (await db.execute("SELECT archive_state, embedding, embedding_model FROM memories WHERE id='bf_sup'")).fetchone()
+            cold = await (await db.execute("SELECT archive_state, embedding, embedding_model FROM memories WHERE id='bf_cold'")).fetchone()
+            pend = await (await db.execute("SELECT memory_id FROM memory_pending_vectors WHERE memory_id IN ('bf_sup','bf_cold','bf_del')")).fetchall()
+        self.assertEqual(sup[0], "cold")
+        self.assertIsNone(sup[1])
+        self.assertEqual(sup[2] or "", "")
+        self.assertEqual(cold[0], "cold")
+        self.assertIsNone(cold[1])
+        self.assertEqual(pend, [])
+
+    async def test_vector_index_hard_budget_rejects_oversized_snapshot_and_keeps_smaller(self):
+        idx = memory_vectors.MemoryVectorIndex(budget_bytes=800)
+        async with database.get_db() as db:
+            async def small_rows(_):
+                return [{"id": "s1", "content": "ok", "embedding": memory._pack_embedding([1.0, 0.0]), "embedding_model": "m"}]
+
+            async def big_rows(_):
+                return [{"id": "b1", "content": "X" * 2000, "embedding": memory._pack_embedding([0.0, 1.0]), "embedding_model": "m"}]
+
+            await idx.load_and_score(db, store_key="main", current_model="m", query_vec=[1.0, 0.0], fetch_rows_fn=small_rows)
+            kept_bytes = idx._total_bytes
+            self.assertGreater(kept_bytes, 0)
+            self.assertLessEqual(kept_bytes, 800)
+
+            _, sims, _ = await idx.load_and_score(
+                db, store_key="chatroom", current_model="m", query_vec=[0.0, 1.0], fetch_rows_fn=big_rows
+            )
+            self.assertEqual(idx._total_bytes, kept_bytes)
+            self.assertLessEqual(idx._total_bytes, idx._budget_bytes)
+            self.assertAlmostEqual(sims[0], 1.0, places=4)
+
+        tiny = memory_vectors.MemoryVectorIndex(budget_bytes=4)
+        async with database.get_db() as db:
+            async def one_vec(_):
+                return [{"id": "v1", "embedding": memory._pack_embedding([0.0, 1.0]), "embedding_model": "m"}]
+
+            _, sims2, _ = await tiny.load_and_score(
+                db, store_key="main", current_model="m", query_vec=[0.0, 1.0], fetch_rows_fn=one_vec
+            )
+            self.assertEqual(tiny._total_bytes, 0)
+            self.assertLessEqual(tiny._total_bytes, tiny._budget_bytes)
+            self.assertAlmostEqual(sims2[0], 1.0, places=4)
+
 
 class MemoryFtsGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCase):
     async def test_fts_tokenization_triggers_cascade_delete_and_version_rebuild(self):
@@ -234,6 +392,111 @@ class MemoryFtsGovernanceTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCas
             ).fetchone()
             self.assertEqual(ver[0], memory_fts.FTS_VERSION)
 
+    async def test_concurrent_fts_sync_and_dual_sync_preserve_latest_edit(self):
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, content, created_at, importance, archive_state) VALUES ('race_m1', '我们在冰川喝茶。', ?, 0.8, 'active')",
+                (now,),
+            )
+            await db.commit()
+            self.assertTrue(await memory_fts.ensure_fts_ready(db, scope="records"))
+            await db.execute("UPDATE memories SET content='我们在冰川看日出。' WHERE id='race_m1'")
+            await db.commit()
+
+        orig_fetch = memory_fts._fetch_source_rows_for_dirty
+        raced = False
+
+        async def racing_fetch(db_arg, tbl, ids):
+            nonlocal raced
+            rows = await orig_fetch(db_arg, tbl, ids)
+            if not raced:
+                raced = True
+                async with database.get_db() as db2:
+                    await db2.execute("UPDATE memories SET content='我们改去长白山温泉。' WHERE id='race_m1'")
+                    await db2.commit()
+            return rows
+
+        async with database.get_db() as db:
+            with patch.object(memory_fts, "_fetch_source_rows_for_dirty", side_effect=racing_fetch):
+                proc, rem = await memory_fts.sync_dirty_fts(db, scope="records")
+            self.assertEqual(rem, 0)
+            self.assertGreaterEqual(proc, 1)
+            self.assertIn("race_m1", await memory_fts.search_records_fts(db, "main", "长白山", read_only=True))
+            self.assertNotIn("race_m1", await memory_fts.search_records_fts(db, "main", "冰川", read_only=True))
+
+    async def test_message_fts_repeated_bigram_long_tail_and_null_id_with_normal_hits(self):
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute("INSERT INTO conversations (id, title, created_at, updated_at) VALUES ('conv_h', '历史', ?, ?)", (now, now))
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES ('msg_ha', 'conv_h', 'user', '太逗了哈哈哈哈真开心', ?)",
+                (now - 30,),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES ('msg_sw_norm', 'conv_h', 'user', '提到过瑞士火车站', ?)",
+                (now - 25,),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES ('msg_long_tail', 'conv_h', 'user', ?, ?)",
+                (("铺垫段落。" * 520) + "后来我们在瑞士火车站买票", now - 20),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES ('msg_hk_norm', 'conv_h', 'user', '普通北海道明信片', ?)",
+                (now - 12,),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (NULL, 'conv_h', 'user', '旧消息没有ID但去了北海道', ?)",
+                (now - 10,),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (NULL, 'conv_h', 'assistant', '那天北海道大雪', ?)",
+                (now - 9,),
+            )
+            await db.commit()
+            self.assertTrue(await memory_fts.ensure_fts_ready(db, scope="messages"))
+
+        r_ha = await active_memory_search.search_chat_history("aion", [active_memory_search.MemorySearchRequest("哈哈哈哈")])
+        self.assertIn("private:msg_ha", [r.memory_id for r in r_ha])
+
+        r_sw = await active_memory_search.search_chat_history("aion", [active_memory_search.MemorySearchRequest("瑞士火车站")])
+        sw_ids = [r.memory_id for r in r_sw]
+        self.assertIn("private:msg_sw_norm", sw_ids)
+        self.assertIn("private:msg_long_tail", sw_ids)
+
+        r_hk = await active_memory_search.search_chat_history("aion", [active_memory_search.MemorySearchRequest("北海道")])
+        hk_ids = [r.memory_id for r in r_hk]
+        rowid_hits = [mid for mid in hk_ids if mid.startswith("private:__rowid:")]
+        self.assertIn("private:msg_hk_norm", hk_ids)
+        self.assertTrue(rowid_hits)
+        opened = await active_memory_search.open_memory_source("aion", rowid_hits[0], "北海道")
+        self.assertTrue(opened and "北海道" in opened[0].content)
+
+    async def test_pure_date_edit_triggers_fts_reindex_for_both_stores(self):
+        old_ts = datetime(2024, 5, 7, 12, 0).timestamp()
+        new_ts = datetime(2025, 6, 8, 12, 0).timestamp()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, content, created_at, source_start_ts, source_end_ts, archive_state) VALUES ('md_1', '海边散步', ?, ?, ?, 'active')",
+                (old_ts, old_ts, old_ts),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id, room_id, scope, content, created_at, source_start_ts, source_end_ts, archive_state) VALUES ('cmd_1', 'r1', 'connor', '山顶观星', ?, ?, ?, 'active')",
+                (old_ts, old_ts, old_ts),
+            )
+            await db.commit()
+            self.assertTrue(await memory_fts.ensure_fts_ready(db, scope="records"))
+            await db.execute("UPDATE memories SET source_start_ts=?, source_end_ts=? WHERE id='md_1'", (new_ts, new_ts))
+            await db.execute("UPDATE chatroom_memories SET source_start_ts=?, source_end_ts=? WHERE id='cmd_1'", (new_ts, new_ts))
+            await db.commit()
+            await memory_fts.sync_dirty_fts(db, scope="records")
+            toks_m = (await (await db.execute("SELECT body FROM memory_fts_records WHERE memory_id='md_1' AND store='main'")).fetchone())[0]
+            toks_c = (await (await db.execute("SELECT body FROM memory_fts_records WHERE memory_id='cmd_1' AND store='chatroom'")).fetchone())[0]
+        self.assertIn("2025y06m08d", toks_m)
+        self.assertNotIn("2024y05m07d", toks_m)
+        self.assertIn("2025y06m08d", toks_c)
+        self.assertNotIn("2024y05m07d", toks_c)
+
 
 class MemoryRankingAndDegradedTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCase):
     async def test_time_window_parser_and_noise_guarded_degraded_recall(self):
@@ -268,6 +531,68 @@ class MemoryRankingAndDegradedTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTe
             empty_noise, _ = await memory.recall_memories("晚安好梦哈哈今天天气不错", top_k=3)
             self.assertEqual(empty_noise, [])
 
+    async def test_recall_degraded_write_lock_budget_and_version_mismatch_stay_fast(self):
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, created_at, archive_state) VALUES ('timed_lock', 'important', '火山岩石地质标本笔记', ?, 'active')",
+                (now,),
+            )
+            await db.execute("UPDATE memory_index_meta SET value='old-stale-ver' WHERE key='fts_records_version'")
+            await db.commit()
+
+        q_wait = asyncio.Event()
+
+        def hold_lock():
+            con = sqlite3.connect(str(database.DB_PATH), timeout=15)
+            con.isolation_level = None
+            con.execute("BEGIN IMMEDIATE")
+            time.sleep(1.5)
+            con.rollback()
+            con.close()
+
+        async def hold_writer():
+            await q_wait.wait()
+            await asyncio.sleep(3.8)
+            await asyncio.to_thread(hold_lock)
+
+        async def slow_emb(text, timeout=None):
+            q_wait.set()
+            await asyncio.sleep(min(timeout or 10, 4.0))
+            return None
+
+        t0 = time.monotonic()
+        with patch.object(memory, "get_embedding", side_effect=slow_emb):
+            bg = asyncio.create_task(hold_writer())
+            items, _ = await memory.recall_memories("火山岩石")
+        dur = time.monotonic() - t0
+        await bg
+        self.assertLess(dur, 4.5)
+        self.assertIn("timed_lock", [it["id"] for it in items])
+
+    async def test_explicit_two_char_query_without_keywords_survives_degraded_df_guard(self):
+        now = time.time()
+        async with database.get_db() as db:
+            for idx in range(20):
+                content = (
+                    "护照续签材料在书架"
+                    if idx == 0
+                    else ("出差护照已取回" if idx == 1 else f"其它日常记录编号{idx}")
+                )
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, created_at, archive_state) VALUES (?, 'important', ?, '[]', ?, 'active')",
+                    (f"short_{idx}", content, now - idx),
+                )
+            await db.commit()
+            await memory_fts.ensure_fts_ready(db, scope="records")
+
+        with patch.object(memory, "get_embedding", new=AsyncMock(return_value=None)):
+            matched, _ = await memory.recall_memories("护照")
+            self.assertEqual({it["id"] for it in matched}, {"short_0", "short_1"})
+
+            long_noise, _ = await memory.recall_memories("昨天闲聊提到街头商店以及护照旁边咖啡杯样式和故事")
+            self.assertNotIn("short_1", [it["id"] for it in long_noise])
+
 
 class SupersedeWorkflowAndSearchTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -290,12 +615,12 @@ class SupersedeWorkflowAndSearchTests(_IsolatedDbMixin, unittest.IsolatedAsyncio
         async with database.get_db() as db:
             await db.execute(
                 "INSERT INTO memories (id, type, content, keywords, importance, created_at, embedding, embedding_model, archive_state, review_state, unresolved) "
-                "VALUES ('m_old1', 'important', '坚决不吃折耳根，闻到味道都受不了', '[\"折耳根\",\"忌口\"]', 0.8, ?, ?, 'openai:api.local:m1', 'active', 'pending', 1)",
+                "VALUES ('m_old1', 'important', '坚决不吃折耳根，闻到味道都受不了', '[\"折耳根\",\"忌口\"]', 0.8, ?, ?, 'openai:api.local/v1:m1', 'active', 'pending', 1)",
                 (now - 2000, memory._pack_embedding([1.0, 0.0])),
             )
             await db.execute(
                 "INSERT INTO memories (id, type, content, keywords, importance, created_at, embedding, embedding_model, archive_state, review_state) "
-                "VALUES ('m_new', 'important', '最近去贵州出差竟然习惯并喜欢上凉拌折耳根了', '[\"折耳根\",\"饮食变化\"]', 0.9, ?, ?, 'openai:api.local:m1', 'active', 'pending')",
+                "VALUES ('m_new', 'important', '最近去贵州出差竟然习惯并喜欢上凉拌折耳根了', '[\"折耳根\",\"饮食变化\"]', 0.9, ?, ?, 'openai:api.local/v1:m1', 'active', 'pending')",
                 (now - 100, memory._pack_embedding([0.96, 0.28])),
             )
             await db.execute(
@@ -372,11 +697,81 @@ class SupersedeWorkflowAndSearchTests(_IsolatedDbMixin, unittest.IsolatedAsyncio
         self.assertIn("已过期旧事实", ctx_text)
         self.assertIn("最新替代事实（memory:m_new", ctx_text)
 
-        # 删除新卡时清理冷卡上的悬空 superseded_by
+        # 删除末端新卡后保留冷卡的过期状态标记，避免旧事实变回当前真相
         del_resp = self.client.delete("/api/memory-library/main/m_new")
         self.assertEqual(del_resp.status_code, 200)
-        old_after = self.client.get("/api/memory-library/main/m_old1").json()["item"]
-        self.assertEqual(old_after["superseded_by"], "")
+        old_detail_after = self.client.get("/api/memory-library/main/m_old1").json()
+        self.assertEqual(old_detail_after["item"]["superseded_by"], "__deleted__")
+        self.assertTrue(old_detail_after["is_superseded"])
+        self.assertEqual(old_detail_after["supersede_status"], "deleted")
+        self.assertIsNone(old_detail_after["superseded_by_item"])
+
+        with patch.object(active_memory_search, "get_embedding", new=AsyncMock(return_value=None)):
+            stale_after = await active_memory_search.search_actor_memories(
+                "aion", [active_memory_search.MemorySearchRequest("折耳根")]
+            )
+        self.assertTrue(stale_after and stale_after[0].raw.get("superseded"))
+        ctx_deleted = active_memory_search.format_memory_search_context(stale_after, "折耳根")
+        self.assertIn("已过期旧事实", ctx_deleted)
+        self.assertIn("未找到当前有效的最新替代记忆", ctx_deleted)
+
+    async def test_five_hop_chain_explicit_open_terminal_delete_cycle_and_scope(self):
+        now = time.time()
+        async with database.get_db() as db:
+            for idx, txt in enumerate(["特有代号钨钼合金最早方案", "版本VA1", "版本VA2", "版本VA3", "最新版本VA4"]):
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, archive_state) "
+                    "VALUES (?, 'important', ?, '[]', 0.8, ?, 'active')",
+                    (f"ch{idx}", txt, now + idx),
+                )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id, room_id, scope, content, created_at, archive_state, superseded_by) "
+                "VALUES ('cr_s1', 'r1', 'connor', '跨scope过期样本', ?, 'cold', 'cr_other_scope')",
+                (now + 10,),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id, room_id, scope, content, created_at, archive_state) "
+                "VALUES ('cr_other_scope', 'r1', 'group', '不应跨scope读取', ?, 'active')",
+                (now + 11,),
+            )
+            await db.commit()
+
+        with (
+            patch.object(memory_library, "_broadcast", AsyncMock()),
+            patch.object(active_memory_search, "get_embedding", AsyncMock(return_value=None)),
+            patch.object(mem_routes.manager, "broadcast", AsyncMock()),
+        ):
+            for idx in range(1, 5):
+                resp = self.client.post(f"/api/memory-library/main/ch{idx}/supersede", json={"old_ids": [f"ch{idx - 1}"]})
+                self.assertEqual(resp.status_code, 200)
+
+            auto = await active_memory_search.search_actor_memories(
+                "aion", [active_memory_search.MemorySearchRequest("钨钼合金")]
+            )
+            self.assertIn("最新替代事实（memory:ch4", active_memory_search.format_memory_search_context(auto, "钨钼合金"))
+
+            opened = await active_memory_search.open_memory_source("aion", "memory:ch0", "钨钼合金")
+            self.assertTrue(opened and opened[0].raw.get("superseded"))
+            ctx_open = active_memory_search.format_memory_search_context(opened, "钨钼合金")
+            self.assertIn("已过期旧事实", ctx_open)
+            self.assertIn("最新替代事实（memory:ch4", ctx_open)
+
+            # 删除末端 ch4 后，ch3 与 ch0 均保留过期提示且绝不把 ch3 称作最新事实
+            self.assertEqual(200, self.client.delete("/api/memory-library/main/ch4").status_code)
+            ctx_open_after = active_memory_search.format_memory_search_context(
+                await active_memory_search.open_memory_source("aion", "memory:ch0", "钨钼合金"),
+                "钨钼合金",
+            )
+            self.assertIn("已过期旧事实", ctx_open_after)
+            self.assertIn("未找到当前有效的最新替代记忆", ctx_open_after)
+            self.assertNotIn("最新替代事实（memory:ch3", ctx_open_after)
+
+            # 跨 scope 隔离
+            cr_res = await active_memory_search.search_actor_memories(
+                "connor", [active_memory_search.MemorySearchRequest("跨scope过期样本")]
+            )
+            self.assertEqual(cr_res[0].raw.get("supersede_status"), "missing")
+            self.assertNotIn("不应跨scope读取", active_memory_search.format_memory_search_context(cr_res, "跨scope"))
 
 
 class OfflineMemoryRulerGateTest(unittest.IsolatedAsyncioTestCase):
