@@ -559,18 +559,37 @@ def _source_line(row: dict, query: str = '') -> str:
     return f"[{row['source_id']}｜{_format_time(row['created_at'])}｜{names.get(row['speaker'], row['speaker'])}] {_excerpt(row['content'], query)}"
 
 
+def _row_source_id(kind: str, row) -> str:
+    raw_id = row["id"] if row["id"] is not None else f"__rowid:{row['source_rowid']}"
+    return f"{kind}:{raw_id}"
+
+
 async def _read_message(actor: str, source_id: str) -> dict | None:
     prefix, separator, raw_id = source_id.partition(':')
     if not separator:
         return None
+    rowid_target: int | None = None
+    if raw_id.startswith('__rowid:'):
+        try:
+            rowid_target = int(raw_id[len('__rowid:'):])
+        except ValueError:
+            return None
+        if rowid_target <= 0:
+            return None
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         for kind, sql, speaker, window, scope in _history_sources(actor):
             if kind != prefix:
                 continue
+            if rowid_target is not None:
+                where = f'{scope} AND m.id IS NULL AND m.rowid=?'
+                param: object = rowid_target
+            else:
+                where = f'{scope} AND m.id=?'
+                param = raw_id
             row = await (await db.execute(
-                f'SELECT m.*, m.rowid AS source_rowid, {speaker} AS speaker, {window} AS window_id {sql} WHERE {scope} AND m.id=?',
-                (raw_id,),
+                f'SELECT m.*, m.rowid AS source_rowid, {speaker} AS speaker, {window} AS window_id {sql} WHERE {where}',
+                (param,),
             )).fetchone()
             if row and not _pending_rps_result(dict(row)):
                 return {**dict(row), 'source_id': source_id}
@@ -654,7 +673,7 @@ async def open_memory_source(actor: str, source_id: str, query: str = '') -> lis
                     (row['window_id'], row['created_at'], row['source_rowid']),
                 )).fetchone()
                 if other and not _pending_rps_result(dict(other)):
-                    neighbors.append({**dict(other), 'source_id': f"{kind}:{other['id']}"})
+                    neighbors.append({**dict(other), 'source_id': _row_source_id(kind, other)})
     ordered = sorted([*neighbors, row], key=lambda r: (r['created_at'], r['source_rowid']))
     return [MemorySearchResult(source_id, actor, _excerpt(row['content'], query, SUMMARY_LIMIT),
                                row['created_at'], 3, ['聊天原文；前后消息仅作上下文'], True,
@@ -697,7 +716,7 @@ async def _attach_chat_neighbors(
             continue
         if not prev:
             continue
-        prev_dict = {**dict(prev), "source_id": f"{kind}:{prev['id']}"}
+        prev_dict = {**dict(prev), "source_id": _row_source_id(kind, prev)}
         if _pending_rps_result(prev_dict) or prev_dict["source_id"] in seen_ids:
             continue
         seen_ids.add(prev_dict["source_id"])
@@ -705,6 +724,8 @@ async def _attach_chat_neighbors(
 
 
 async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest], *, now=None, bounds=None) -> list[MemorySearchResult]:
+    from memory_fts import _MAX_INDEX_CHARS
+
     matched = {}
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
@@ -748,11 +769,21 @@ async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest
                     previous = matched.get(result.memory_id)
                     if previous is None or result.score > previous.score:
                         matched[result.memory_id] = result
-                continue
 
+            # FTS 已有命中时，仍补充扫描未入索引的超长消息后段与尚未消化的脏行；
+            # FTS 未命中 / 未就绪 / 单字查询时维持全量 instr 兜底扫描。
+            only_unindexed = bool(fts_rows)
             for kind, sql, speaker, window, scope in _history_sources(actor):
+                src_table = 'messages' if kind == 'private' else 'chatroom_messages'
                 conditions = [scope, '(' + ' OR '.join('instr(lower(m.content),?)>0' for _ in terms) + ')']
                 params = list(terms)
+                if only_unindexed:
+                    conditions.append(
+                        f"(length(m.content) > ? OR EXISTS ("
+                        f"SELECT 1 FROM memory_fts_dirty d WHERE d.source_table=? "
+                        f"AND d.row_id=COALESCE(m.id, '__rowid:' || m.rowid)))"
+                    )
+                    params.extend([_MAX_INDEX_CHARS, src_table])
                 if start is not None:
                     conditions.append('m.created_at>=?'); params.append(start)
                 if end is not None:
@@ -768,7 +799,7 @@ async def search_chat_history(actor: str, requests: Sequence[MemorySearchRequest
                     f"WHERE {' AND '.join(conditions)} ORDER BY {ordering} LIMIT 20", params,
                 )).fetchall()
                 for value in rows:
-                    row = {**dict(value), 'source_id': f"{kind}:{value['id']}"}
+                    row = {**dict(value), 'source_id': _row_source_id(kind, value)}
                     if _pending_rps_result(row):
                         continue
                     hits = sum(term in row['content'].casefold() for term in terms)

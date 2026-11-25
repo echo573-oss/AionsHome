@@ -592,6 +592,8 @@ def score_and_rank_memories(
     vec_sims: list[float] | None = None,
     fts_scores: dict[str, float] | None = None,
     fts_query: str = "",
+    fts_unavailable: bool = False,
+    dirty_ids: set[str] | None = None,
     exclude_en_tokens: set[str] | frozenset[str] | None = None,
     threshold: float = DEFAULT_RECALL_THRESHOLD,
     time_payload_fn: Callable[[dict], dict] | None = None,
@@ -614,17 +616,19 @@ def score_and_rank_memories(
     degraded = not bool(query_vec)
     q_kws = query_keywords or []
     fts_map = fts_scores or {}
+    dirty_set = dirty_ids or set()
+    need_mem_fts = bool(fts_unavailable or dirty_set)
     q_start, q_end = extract_query_time_window(clean_query, now=now)
     builder = row_to_item_fn or _default_row_to_item
 
     eff_fts_query = fts_query or (
         sanitize_fts_query_for_recall(clean_query, q_kws, exclude_en_tokens=exclude_en_tokens)
-        if fts_map
+        if (fts_map or need_mem_fts)
         else ""
     )
-    fts_tokens = _extract_fts_eval_tokens(eff_fts_query) if fts_map else []
+    fts_tokens = _extract_fts_eval_tokens(eff_fts_query) if (fts_map or need_mem_fts) else []
     fts_df: dict[str, int] = {}
-    if fts_tokens and fts_map:
+    if fts_tokens and (fts_map or need_mem_fts):
         for row in rows:
             hay = (str(row.get("content") or "") + "\n" + str(row.get("keywords") or "")).lower()
             for tok in fts_tokens:
@@ -652,8 +656,13 @@ def score_and_rank_memories(
             corpus_size=corpus_size,
         )
         fts_score = float(fts_map.get(row_id, 0.0))
+        hay = (str(row.get("content") or "") + "\n" + str(row.get("keywords") or "")).lower()
+        # 当 FTS 不可用（只读跳过重建/写锁退避）或当前行正位于 dirty 队列时，用纯内存词元命中兜底
+        if fts_score <= 0.0 and fts_tokens and (fts_unavailable or (row_id and row_id in dirty_set) or not row_id):
+            matched_mem = [tok for tok in fts_tokens if tok in hay]
+            if matched_mem:
+                fts_score = min(0.82, 0.45 + 0.37 * (len(matched_mem) / max(1, len(fts_tokens))))
         if fts_score > 0.0 and fts_tokens:
-            hay = (str(row.get("content") or "") + "\n" + str(row.get("keywords") or "")).lower()
             matched_tokens = [tok for tok in fts_tokens if tok in hay]
             if not matched_tokens:
                 fts_eff = 0.0

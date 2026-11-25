@@ -374,7 +374,36 @@ async def lifespan(app: FastAPI):
         # 聊天数据每日自动备份（凌晨 3 点；NAS 同步失败不影响服务）
         shutdown.register_task("backup_task", asyncio.create_task(backup_service.backup_loop()))
         from memory_fts import warmup_fts_background
-        shutdown.register_task("fts_warmup_task", asyncio.create_task(warmup_fts_background(get_db)))
+
+        async def _periodic_vector_backfill():
+            from config import get_embedding_config
+            from memory import get_embedding
+            from memory_vectors import backfill_missing_vectors, current_embedding_model_key
+
+            ecfg = get_embedding_config()
+            if not ecfg.get("api_key"):
+                return
+            model_key = current_embedding_model_key(ecfg)
+            for store_name in ("main", "chatroom"):
+                await backfill_missing_vectors(
+                    get_db,
+                    store_name,
+                    embed_fn=get_embedding,
+                    current_model=model_key,
+                    max_items=2,
+                    time_budget_s=0.8,
+                )
+
+        shutdown.register_task(
+            "fts_warmup_task",
+            asyncio.create_task(
+                warmup_fts_background(
+                    get_db,
+                    keep_watching=True,
+                    maintenance_fn=_periodic_vector_backfill,
+                )
+            ),
+        )
         idle_autonomy_mgr.start()
         shutdown.register_producer("idle_autonomy", idle_autonomy_mgr.stop)
         board_patrol_mgr.start()

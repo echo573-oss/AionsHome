@@ -19,7 +19,7 @@ from memory import (
     _memory_time_payload, _format_raw_evidence_block, _table_columns,
     _select_lineage_source_rows, _resolve_lineage_source_groups, _evidence_filter_keywords,
 )
-from memory_fts import search_records_fts
+from memory_fts import _is_locked_error, _temporary_busy_timeout, search_records_fts, search_records_fts_readonly
 from memory_ranking import (
     DEFAULT_RECALL_THRESHOLD,
     _CHATROOM_SELF_EN_TOKENS,
@@ -600,48 +600,51 @@ async def recall_chatroom_memories(
             out.append(d)
         return out
 
+    fts_scores: dict[str, float] = {}
+    dirty_ids: set[str] = set()
+    fts_ready = False
+    read_timeout_ms = 120 if not query_emb else 250
     try:
         async with get_db() as db:
-            if scope == "connor":
-                rows, sims, missing_count = await get_vector_index().load_and_score(
-                    db,
-                    store_key="chatroom",
-                    current_model=model_key,
-                    query_vec=query_emb,
-                    fetch_rows_fn=_fetch_rows,
-                )
-            else:
-                rows = await _fetch_rows(db)
-                if query_emb:
-                    blobs = [
-                        r.get("embedding") if r.get("_has_vector") else None
-                        for r in rows
-                    ]
-                    sims = batch_cosine_similarities(query_emb, blobs)
-                else:
-                    sims = [0.0] * len(rows)
-                missing_count = sum(1 for r in rows if not r.get("_has_vector"))
-
-            if not rows:
-                return []
-
-            fts_scores: dict[str, float] = {}
-            if fts_query:
-                try:
-                    sync_budget = 0.12 if not query_emb else 0.5
-                    fts_scores = await search_records_fts(
+            async with _temporary_busy_timeout(db, read_timeout_ms):
+                if scope == "connor":
+                    rows, sims, _missing_count = await get_vector_index().load_and_score(
                         db,
-                        "chatroom",
-                        fts_query,
-                        archive_state="active",
-                        scope=scope,
-                        limit=50,
-                        sync_budget_s=sync_budget,
+                        store_key="chatroom",
+                        current_model=model_key,
+                        query_vec=query_emb,
+                        fetch_rows_fn=_fetch_rows,
                     )
-                except Exception:
-                    fts_scores = {}
+                else:
+                    rows = await _fetch_rows(db)
+                    if query_emb:
+                        blobs = [
+                            r.get("embedding") if r.get("_has_vector") else None
+                            for r in rows
+                        ]
+                        sims = batch_cosine_similarities(query_emb, blobs)
+                    else:
+                        sims = [0.0] * len(rows)
+
+                if not rows:
+                    return []
+
+                if fts_query:
+                    try:
+                        fts_scores, dirty_ids, fts_ready = await search_records_fts_readonly(
+                            db,
+                            "chatroom",
+                            fts_query,
+                            archive_state="active",
+                            scope=scope,
+                            limit=50,
+                            timeout_ms=read_timeout_ms,
+                        )
+                    except Exception:
+                        fts_scores, dirty_ids, fts_ready = {}, set(), False
     except aiosqlite.OperationalError as e:
-        if "no such table" in str(e).lower():
+        low = str(e).lower()
+        if "no such table" in low or _is_locked_error(e):
             return []
         raise
 
@@ -652,6 +655,9 @@ async def recall_chatroom_memories(
         query_vec=query_emb,
         vec_sims=sims,
         fts_scores=fts_scores,
+        fts_query=fts_query,
+        fts_unavailable=bool(fts_query and not fts_ready),
+        dirty_ids=dirty_ids,
         exclude_en_tokens=exclude_en,
         threshold=threshold,
         time_payload_fn=_memory_time_payload,
@@ -681,18 +687,6 @@ async def recall_chatroom_memories(
                 break
             matched.append(mem)
 
-    if query_emb and missing_count > 0 and scope == "connor":
-        try:
-            await backfill_missing_vectors(
-                get_db,
-                "chatroom",
-                embed_fn=get_embedding,
-                current_model=model_key,
-                max_items=2,
-                time_budget_s=0.4,
-            )
-        except Exception:
-            pass
     return matched[:top_k]
 
 

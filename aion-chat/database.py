@@ -10,7 +10,7 @@ from message_dedup import ensure_message_ingress_dedupe_table
 # 数据库结构版本。写在 SQLite 的 PRAGMA user_version 里，
 # 以后新增迁移时按版本号顺序推进，而不是继续堆裸 ALTER TABLE。
 # 现有表结构都是「幂等迁移」写出来的，改结构时顺手把这里往上加一。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 async def _read_schema_version(db) -> int:
@@ -1221,9 +1221,20 @@ async def _ensure_memory_governance_schema(db) -> None:
             row_id TEXT NOT NULL,
             op TEXT NOT NULL,
             updated_at REAL NOT NULL,
+            dirty_seq INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source_table, row_id)
         )
     """)
+    dirty_cols = {
+        row[1]
+        for row in await (await db.execute("PRAGMA table_info(memory_fts_dirty)")).fetchall()
+    }
+    if dirty_cols and "dirty_seq" not in dirty_cols:
+        await db.execute("ALTER TABLE memory_fts_dirty ADD COLUMN dirty_seq INTEGER NOT NULL DEFAULT 0")
+    await db.execute(
+        "INSERT OR IGNORE INTO memory_index_generations(key, gen) "
+        "SELECT 'fts_dirty_seq', COALESCE(MAX(dirty_seq), 0) FROM memory_fts_dirty"
+    )
     await db.execute("""
         CREATE TABLE IF NOT EXISTS memory_fts_docmap (
             source_table TEXT NOT NULL,
@@ -1262,9 +1273,17 @@ async def _ensure_memory_governance_schema(db) -> None:
         BEGIN
             INSERT INTO memory_index_generations(key, gen) VALUES ('main', 1)
             ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'memories',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_memories_gen_update", """
@@ -1279,10 +1298,21 @@ async def _ensure_memory_governance_schema(db) -> None:
         WHEN OLD.content IS NOT NEW.content
           OR COALESCE(OLD.keywords,'') IS NOT COALESCE(NEW.keywords,'')
           OR COALESCE(OLD.archive_state,'active') IS NOT COALESCE(NEW.archive_state,'active')
+          OR OLD.source_start_ts IS NOT NEW.source_start_ts
+          OR OLD.source_end_ts IS NOT NEW.source_end_ts
+          OR OLD.created_at IS NOT NEW.created_at
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'memories',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_memories_delete", """
@@ -1290,9 +1320,17 @@ async def _ensure_memory_governance_schema(db) -> None:
         BEGIN
             INSERT INTO memory_index_generations(key, gen) VALUES ('main', 1)
             ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('memories', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'memories',
+                COALESCE(OLD.id, '__rowid:' || OLD.rowid),
+                'delete',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_chatroom_memories_insert", """
@@ -1300,9 +1338,17 @@ async def _ensure_memory_governance_schema(db) -> None:
         BEGIN
             INSERT INTO memory_index_generations(key, gen) VALUES ('chatroom', 1)
             ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('chatroom_memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'chatroom_memories',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_chatroom_memories_gen_update", """
@@ -1318,10 +1364,21 @@ async def _ensure_memory_governance_schema(db) -> None:
           OR COALESCE(OLD.keywords,'') IS NOT COALESCE(NEW.keywords,'')
           OR COALESCE(OLD.archive_state,'active') IS NOT COALESCE(NEW.archive_state,'active')
           OR COALESCE(OLD.scope,'') IS NOT COALESCE(NEW.scope,'')
+          OR OLD.source_start_ts IS NOT NEW.source_start_ts
+          OR OLD.source_end_ts IS NOT NEW.source_end_ts
+          OR OLD.created_at IS NOT NEW.created_at
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('chatroom_memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'chatroom_memories',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_chatroom_memories_delete", """
@@ -1329,66 +1386,129 @@ async def _ensure_memory_governance_schema(db) -> None:
         BEGIN
             INSERT INTO memory_index_generations(key, gen) VALUES ('chatroom', 1)
             ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('chatroom_memories', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'chatroom_memories',
+                COALESCE(OLD.id, '__rowid:' || OLD.rowid),
+                'delete',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_messages_fts_insert", """
         CREATE TRIGGER trg_messages_fts_insert AFTER INSERT ON messages
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'messages',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_messages_fts_update", """
-        CREATE TRIGGER trg_messages_fts_update AFTER UPDATE OF content ON messages
+        CREATE TRIGGER trg_messages_fts_update AFTER UPDATE OF content, created_at ON messages
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'messages',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_messages_fts_delete", """
         CREATE TRIGGER trg_messages_fts_delete AFTER DELETE ON messages
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('messages', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'messages',
+                COALESCE(OLD.id, '__rowid:' || OLD.rowid),
+                'delete',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_conversations_fts_delete", """
         CREATE TRIGGER trg_conversations_fts_delete BEFORE DELETE ON conversations
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            SELECT 'messages', COALESCE(id, '__rowid:' || rowid), 'delete', CAST(strftime('%s','now') AS REAL)
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            SELECT
+                'messages',
+                COALESCE(id, '__rowid:' || rowid),
+                'delete',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
             FROM messages WHERE conv_id = OLD.id
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_chatroom_messages_fts_insert", """
         CREATE TRIGGER trg_chatroom_messages_fts_insert AFTER INSERT ON chatroom_messages
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('chatroom_messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'chatroom_messages',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_chatroom_messages_fts_update", """
-        CREATE TRIGGER trg_chatroom_messages_fts_update AFTER UPDATE OF content ON chatroom_messages
+        CREATE TRIGGER trg_chatroom_messages_fts_update AFTER UPDATE OF content, created_at ON chatroom_messages
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('chatroom_messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'chatroom_messages',
+                COALESCE(NEW.id, '__rowid:' || NEW.rowid),
+                'upsert',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
         ("trg_chatroom_messages_fts_delete", """
         CREATE TRIGGER trg_chatroom_messages_fts_delete AFTER DELETE ON chatroom_messages
         BEGIN
-            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
-            VALUES ('chatroom_messages', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
-            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+            INSERT INTO memory_index_generations(key, gen) VALUES ('fts_dirty_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at, dirty_seq)
+            VALUES (
+                'chatroom_messages',
+                COALESCE(OLD.id, '__rowid:' || OLD.rowid),
+                'delete',
+                CAST(strftime('%s','now') AS REAL),
+                (SELECT gen FROM memory_index_generations WHERE key='fts_dirty_seq')
+            )
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at, dirty_seq=excluded.dirty_seq;
         END
         """),
     ]

@@ -27,7 +27,7 @@ from memory_coverage import (
     filter_uncovered_messages,
     mark_covered,
 )
-from memory_fts import search_records_fts
+from memory_fts import _is_locked_error, _temporary_busy_timeout, search_records_fts, search_records_fts_readonly
 from memory_ranking import (
     DEFAULT_MEMORY_OVERLAP_THRESHOLD,
     DEFAULT_RECALL_THRESHOLD,
@@ -517,45 +517,49 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
         clean_query, query_keywords, exclude_en_tokens=_MAIN_SELF_EN_TOKENS
     )
 
+    fts_scores: dict[str, float] = {}
+    dirty_ids: set[str] = set()
+    fts_ready = False
+    read_timeout_ms = 120 if not query_vec else 250
     try:
         async with get_db() as db:
-            all_rows, all_sims, missing_count = await get_vector_index().load_and_score(
-                db,
-                store_key="main",
-                current_model=model_key,
-                query_vec=query_vec,
-                fetch_rows_fn=_main_fetch_rows_builder(model_key),
-                np_mod=_np,
-            )
-            if anchor_excluded:
-                filtered_rows: list[dict] = []
-                filtered_sims: list[float] = []
-                for row, sim in zip(all_rows, all_sims):
-                    if row.get("id") not in anchor_excluded:
-                        filtered_rows.append(row)
-                        filtered_sims.append(sim)
-            else:
-                filtered_rows, filtered_sims = all_rows, all_sims
+            async with _temporary_busy_timeout(db, read_timeout_ms):
+                all_rows, all_sims, _missing_count = await get_vector_index().load_and_score(
+                    db,
+                    store_key="main",
+                    current_model=model_key,
+                    query_vec=query_vec,
+                    fetch_rows_fn=_main_fetch_rows_builder(model_key),
+                    np_mod=_np,
+                )
+                if anchor_excluded:
+                    filtered_rows: list[dict] = []
+                    filtered_sims: list[float] = []
+                    for row, sim in zip(all_rows, all_sims):
+                        if row.get("id") not in anchor_excluded:
+                            filtered_rows.append(row)
+                            filtered_sims.append(sim)
+                else:
+                    filtered_rows, filtered_sims = all_rows, all_sims
 
-            if not filtered_rows:
-                return [], []
+                if not filtered_rows:
+                    return [], []
 
-            fts_scores: dict[str, float] = {}
-            if fts_query:
-                try:
-                    sync_budget = 0.12 if not query_vec else 0.5
-                    fts_scores = await search_records_fts(
-                        db,
-                        "main",
-                        fts_query,
-                        archive_state="active",
-                        limit=50,
-                        sync_budget_s=sync_budget,
-                    )
-                except Exception:
-                    fts_scores = {}
+                if fts_query:
+                    try:
+                        fts_scores, dirty_ids, fts_ready = await search_records_fts_readonly(
+                            db,
+                            "main",
+                            fts_query,
+                            archive_state="active",
+                            limit=50,
+                            timeout_ms=read_timeout_ms,
+                        )
+                    except Exception:
+                        fts_scores, dirty_ids, fts_ready = {}, set(), False
     except aiosqlite.OperationalError as e:
-        if "no such table" in str(e).lower():
+        low = str(e).lower()
+        if "no such table" in low or _is_locked_error(e):
             return [], []
         raise
 
@@ -566,25 +570,15 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
         query_vec=query_vec,
         vec_sims=filtered_sims,
         fts_scores=fts_scores,
+        fts_query=fts_query,
+        fts_unavailable=bool(fts_query and not fts_ready),
+        dirty_ids=dirty_ids,
         exclude_en_tokens=_MAIN_SELF_EN_TOKENS,
         threshold=threshold,
         time_payload_fn=_memory_time_payload,
     )
     debug_top6 = all_scored[:6]
     matched = dedupe_memories(passed, exclude_ids=exclude_ids)[:top_k]
-
-    if query_vec and missing_count > 0:
-        try:
-            await backfill_missing_vectors(
-                get_db,
-                "main",
-                embed_fn=get_embedding,
-                current_model=model_key,
-                max_items=2,
-                time_budget_s=0.4,
-            )
-        except Exception:
-            pass
     return matched, debug_top6
 
 
