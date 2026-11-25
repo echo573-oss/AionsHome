@@ -207,6 +207,60 @@ class WebSocketBroadcastIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(pong_hang_ws, pong_mgr.active)
         self.assertEqual(pong_hang_ws.close.call_count, 1)
 
+    async def test_eviction_interrupts_blocked_receive_even_when_close_times_out_and_stays_idempotent(self):
+        import main
+
+        async def hang_forever(*_args, **_kwargs):
+            await asyncio.Future()
+
+        mgr = ConnectionManager()
+        mgr._send_timeout = 0.03
+        mgr._close_timeout = 0.03
+
+        stalled_ws = AsyncMock()
+        stalled_ws.send_text.side_effect = hang_forever
+        stalled_ws.close.side_effect = hang_forever
+        entered_rx = asyncio.Event()
+
+        async def blocked_receive():
+            entered_rx.set()
+            await asyncio.Future()
+
+        stalled_ws.receive_text.side_effect = blocked_receive
+
+        healthy_ws = AsyncMock()
+        healthy_received = asyncio.Event()
+
+        async def healthy_send(_msg: str):
+            healthy_received.set()
+
+        healthy_ws.send_text.side_effect = healthy_send
+        await mgr.connect(healthy_ws)
+        mgr.register_client_id(healthy_ws, "healthy")
+
+        with patch.object(main, "manager", mgr):
+            ep_task = asyncio.create_task(main.websocket_endpoint(stalled_ws))
+            await asyncio.wait_for(entered_rx.wait(), timeout=1.0)
+            mgr.register_client_id(stalled_ws, "stalled")
+
+            # 客户端既发送超时、close 也卡死、且永远不再发送下一帧：接收协程必须在限定时间内自动退出
+            sent_ok = await mgr.send_to_client("stalled", {"type": "ping_probe"})
+            self.assertFalse(sent_ok)
+            await asyncio.wait_for(ep_task, timeout=0.35)
+
+        # 等待 close 超时收尾并再次调用 evict/disconnect 验证幂等（close 只执行一次）
+        await asyncio.sleep(0.06)
+        mgr.evict(stalled_ws)
+        mgr.disconnect(stalled_ws)
+        self.assertEqual(stalled_ws.close.call_count, 1)
+        self.assertFalse(mgr._close_tasks)
+        self.assertNotIn(stalled_ws, mgr.active)
+
+        # 健康连接仍可正常接收广播
+        await mgr.broadcast({"type": "still_alive", "data": {"ok": True}})
+        self.assertTrue(healthy_received.is_set())
+        self.assertIn(healthy_ws, mgr.active)
+
 
 if __name__ == "__main__":
     unittest.main()

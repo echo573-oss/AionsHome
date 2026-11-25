@@ -875,8 +875,8 @@ async def websocket_endpoint(ws: WebSocket):
     await manager.connect(ws)
     try:
         while manager.is_connected(ws):
-            text = await ws.receive_text()
-            if not manager.is_connected(ws):
+            text = await manager.receive_text(ws)
+            if text is None or not manager.is_connected(ws):
                 break
             try:
                 msg = json.loads(text)

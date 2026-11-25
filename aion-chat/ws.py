@@ -5,7 +5,7 @@ WebSocket 连接管理器
 from generation_control import current_generation, generation_event
 
 import asyncio, json, logging, time
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 from fastapi import WebSocket
 from config import load_worldbook
 
@@ -102,9 +102,62 @@ class ConnectionManager:
         self._close_timeout: float = WS_CLOSE_TIMEOUT_SECONDS
         self._closing: set[WebSocket] = set()
         self._close_tasks: set[asyncio.Task] = set()
+        self._evict_events: dict[WebSocket, asyncio.Event] = {}
+        self._evicted_once: WeakSet = WeakSet()
+        self._evicted_fallback_ids: set[int] = set()
 
     def is_connected(self, ws: WebSocket) -> bool:
         return ws in self.active
+
+    def get_eviction_event(self, ws: WebSocket) -> asyncio.Event:
+        ev = self._evict_events.get(ws)
+        if ev is None:
+            ev = asyncio.Event()
+            ev.set()
+        return ev
+
+    async def receive_text(self, ws: WebSocket) -> str | None:
+        """等待下一帧文本，若连接在发送/广播路径被逐出则立即中断等待并退出。"""
+        if not self.is_connected(ws):
+            return None
+        evict_event = self._evict_events.get(ws)
+        if evict_event is None or evict_event.is_set():
+            return None
+        recv_task = asyncio.create_task(ws.receive_text())
+        evict_task = asyncio.create_task(evict_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                (recv_task, evict_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if evict_task in done or not self.is_connected(ws) or evict_event.is_set():
+                if not recv_task.done():
+                    recv_task.cancel()
+                    cancel_wait = min(0.2, float(getattr(self, "_close_timeout", WS_CLOSE_TIMEOUT_SECONDS) or 0.2))
+                    await asyncio.wait({recv_task}, timeout=max(0.01, cancel_wait))
+                if recv_task.done():
+                    try:
+                        recv_task.exception()
+                    except BaseException:
+                        pass
+                else:
+                    def _consume_exc(t: asyncio.Task) -> None:
+                        if t.done() and not t.cancelled():
+                            try:
+                                t.exception()
+                            except BaseException:
+                                pass
+                    recv_task.add_done_callback(_consume_exc)
+                return None
+            return recv_task.result()
+        finally:
+            for child in (evict_task, recv_task):
+                if not child.done():
+                    child.cancel()
+                    try:
+                        await asyncio.wait({child}, timeout=0.05)
+                    except Exception:
+                        pass
 
     async def _send_with_timeout(self, ws: WebSocket, text: str) -> None:
         await asyncio.wait_for(ws.send_text(text), timeout=self._send_timeout)
@@ -112,12 +165,17 @@ class ConnectionManager:
     async def connect(self, ws: WebSocket):
         await ws.accept()
         self.active.append(ws)
+        self._evict_events[ws] = asyncio.Event()
         log.info("WS connected, total=%d", len(self.active))
 
     def disconnect(self, ws: WebSocket):
         removed = False
         if ws in self.active:
             self.active.remove(ws)
+            removed = True
+        ev = self._evict_events.pop(ws, None)
+        if ev is not None:
+            ev.set()
             removed = True
         if self.tts_clients.pop(ws, None) is not None:
             removed = True
@@ -135,6 +193,19 @@ class ConnectionManager:
             removed = True
         if removed:
             log.info("WS disconnected, total=%d", len(self.active))
+
+    def _mark_evicted_once(self, ws: WebSocket) -> bool:
+        try:
+            if ws in self._evicted_once:
+                return False
+            self._evicted_once.add(ws)
+            return True
+        except TypeError:
+            oid = id(ws)
+            if oid in self._evicted_fallback_ids:
+                return False
+            self._evicted_fallback_ids.add(oid)
+            return True
 
     async def _close_evicted(self, ws: WebSocket, *, code: int = 1011, reason: str = "send timeout") -> None:
         try:
@@ -155,7 +226,7 @@ class ConnectionManager:
     def evict(self, ws: WebSocket, *, code: int = 1011, reason: str = "send timeout") -> asyncio.Task | None:
         """幂等注销并异步关闭底层连接，避免假在线且不拖慢其他健康客户端。"""
         self.disconnect(ws)
-        if ws in self._closing:
+        if ws in self._closing or not self._mark_evicted_once(ws):
             return None
         try:
             loop = asyncio.get_running_loop()
