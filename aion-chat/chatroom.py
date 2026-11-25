@@ -15,12 +15,29 @@ from config import DATA_DIR, DEFAULT_MODEL, MODELS, load_worldbook, load_codex_c
 from database import get_db
 from model_json import extract_digest_json_object, extract_json_object
 from memory import (
-    get_embedding, cosine_similarity, batch_cosine_similarities, _pack_embedding, _unpack_embedding, _keyword_match_score,
+    get_embedding, cosine_similarity, batch_cosine_similarities, _pack_embedding, _unpack_embedding,
     _memory_time_payload, _format_raw_evidence_block, _table_columns,
     _select_lineage_source_rows, _resolve_lineage_source_groups, _evidence_filter_keywords,
-    clean_timeline_query_text, dedupe_memories, any_memory_overlap,
-    DEFAULT_RECALL_THRESHOLD, _MAIN_SELF_EN_TOKENS, _CHATROOM_SELF_EN_TOKENS,
-    _build_keyword_df, _filter_salient_recall,
+)
+from memory_fts import search_records_fts
+from memory_ranking import (
+    DEFAULT_RECALL_THRESHOLD,
+    _CHATROOM_SELF_EN_TOKENS,
+    _MAIN_SELF_EN_TOKENS,
+    _build_keyword_df,
+    _filter_salient_recall,
+    _keyword_match_score,
+    any_memory_overlap,
+    clean_timeline_query_text,
+    dedupe_memories,
+    sanitize_fts_query_for_recall,
+    score_and_rank_memories,
+)
+from memory_vectors import (
+    backfill_missing_vectors,
+    current_embedding_model_key,
+    embedding_model_compatible,
+    get_vector_index,
 )
 from memory_coverage import (
     OWNER_SECOND,
@@ -514,6 +531,14 @@ def _chatroom_row_opt_fields(row) -> dict:
     }
 
 
+def _chatroom_row_to_item(row: dict) -> dict:
+    return {
+        k: v
+        for k, v in row.items()
+        if k not in ("embedding", "embedding_model", "_has_vector")
+    }
+
+
 @timed("second_recall")
 async def recall_chatroom_memories(
     query_text: str,
@@ -524,97 +549,150 @@ async def recall_chatroom_memories(
     threshold: float = DEFAULT_RECALL_THRESHOLD,
     min_results: int = 0,
 ) -> list[dict]:
-    """从 Connor 记忆库召回相关摘要记忆（所有聊天窗口共享）。"""
+    """从 Connor 记忆库召回相关摘要记忆（所有聊天窗口共享）；向量超时时降级词法召回。"""
     base_cols = (
         "id, room_id, scope, scope AS type, content, keywords, importance, "
         "embedding, source_start_ts, source_end_ts, created_at, unresolved, source_msg_id, evidence_summary"
     )
     clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
+    model_key = current_embedding_model_key()
     query_emb = await get_embedding(clean_query, timeout=4)
-    if not query_emb:
-        if min_results <= 0:
-            return []
-        async with get_db() as db:
-            db.row_factory = aiosqlite.Row
-            cols = await _table_columns(db, "chatroom_memories")
-            opt_cols = [c for c in ("memory_kind", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
-            select_cols = base_cols + ((", " + ", ".join(opt_cols)) if opt_cols else "")
-            cur = await db.execute(
-                f"SELECT {select_cols} FROM chatroom_memories "
-                "WHERE scope = ? AND COALESCE(archive_state,'active')='active' "
-                "ORDER BY unresolved DESC, importance DESC, created_at DESC LIMIT ?",
-                (scope, min(top_k, min_results)),
-            )
-            rows = await cur.fetchall()
-        fallback = []
-        for row in rows:
-            mem = dict(row)
-            for k, v in _chatroom_row_opt_fields(row).items():
-                mem.setdefault(k, v)
-            mem["score"] = 0.0
-            mem["vec_sim"] = 0.0
-            mem["kw_score"] = 0.0
-            mem.update(_memory_time_payload(mem))
-            fallback.append(mem)
-        return dedupe_memories(fallback)[:top_k]
+    exclude_en = _MAIN_SELF_EN_TOKENS if scope == "aion" else _CHATROOM_SELF_EN_TOKENS
+    fts_query = sanitize_fts_query_for_recall(
+        clean_query, query_keywords, exclude_en_tokens=exclude_en
+    )
 
-    async with get_db() as db:
+    async def _fetch_rows(db) -> list[dict]:
         db.row_factory = aiosqlite.Row
         cols = await _table_columns(db, "chatroom_memories")
-        opt_cols = [c for c in ("memory_kind", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
+        opt_cols = [
+            c for c in (
+                "embedding_model",
+                "memory_kind",
+                "compression_stage",
+                "period_kind",
+                "compression_batch_id",
+                "thought_edit_times",
+            )
+            if c in cols
+        ]
         select_cols = base_cols + ((", " + ", ".join(opt_cols)) if opt_cols else "")
         cur = await db.execute(
-            f"SELECT {select_cols} FROM chatroom_memories WHERE embedding IS NOT NULL "
-            "AND scope = ? AND COALESCE(archive_state,'active')='active'",
+            f"SELECT {select_cols} FROM chatroom_memories "
+            "WHERE scope = ? AND COALESCE(archive_state,'active')='active' "
+            "ORDER BY unresolved DESC, importance DESC, created_at DESC",
             (scope,),
         )
-        rows = await cur.fetchall()
+        raw_rows = await cur.fetchall()
+        out: list[dict] = []
+        for row in raw_rows:
+            d = dict(row)
+            for k, v in _chatroom_row_opt_fields(row).items():
+                d.setdefault(k, v)
+            blob = d.get("embedding")
+            stored_model = d.get("embedding_model")
+            d["_has_vector"] = bool(
+                isinstance(blob, (bytes, bytearray, memoryview))
+                and len(blob) > 0
+                and len(blob) % 4 == 0
+                and embedding_model_compatible(stored_model, model_key)
+            )
+            out.append(d)
+        return out
 
-    corpus_size, kw_df = _build_keyword_df(rows)
-    exclude_en = _MAIN_SELF_EN_TOKENS if scope == "aion" else _CHATROOM_SELF_EN_TOKENS
-    vec_sims = batch_cosine_similarities(query_emb, [row["embedding"] for row in rows])
-    scored = []
-    for row_idx, row in enumerate(rows):
-        mem = dict(row)
-        for k, v in _chatroom_row_opt_fields(row).items():
-            mem.setdefault(k, v)
-        vec_sim = vec_sims[row_idx]
-        kw_score = _keyword_match_score(
-            query_keywords or [],
-            mem.get("keywords", ""),
-            query_text=clean_query,
-            mem_content=mem.get("content", ""),
-            exclude_en_tokens=exclude_en,
-            kw_df=kw_df,
-            corpus_size=corpus_size,
-        )
-        importance = float(mem.get("importance") or 0.5)
-        final = vec_sim * 0.66 + kw_score * 0.30 + importance * 0.04
-        mem["score"] = round(final, 4)
-        mem["vec_sim"] = round(vec_sim, 4)
-        mem["kw_score"] = round(kw_score, 4)
-        mem["importance"] = round(importance, 2)
-        mem.update(_memory_time_payload(mem))
-        scored.append(mem)
+    try:
+        async with get_db() as db:
+            if scope == "connor":
+                rows, sims, missing_count = await get_vector_index().load_and_score(
+                    db,
+                    store_key="chatroom",
+                    current_model=model_key,
+                    query_vec=query_emb,
+                    fetch_rows_fn=_fetch_rows,
+                )
+            else:
+                rows = await _fetch_rows(db)
+                if query_emb:
+                    blobs = [
+                        r.get("embedding") if r.get("_has_vector") else None
+                        for r in rows
+                    ]
+                    sims = batch_cosine_similarities(query_emb, blobs)
+                else:
+                    sims = [0.0] * len(rows)
+                missing_count = sum(1 for r in rows if not r.get("_has_vector"))
 
-    scored.sort(key=lambda x: x["score"], reverse=True)
-    deduped_scored = dedupe_memories(scored)
-    salient_ids = {
-        m["id"]
-        for m in _filter_salient_recall(
-            scored, threshold=threshold, corpus_size=corpus_size,
-        )
-    }
-    matched = [m for m in deduped_scored if m["id"] in salient_ids][:top_k]
-    if min_results > 0 and len(matched) < min_results:
-        seen_ids = {m["id"] for m in matched}
-        for mem in deduped_scored:
-            if len(matched) >= min(top_k, min_results):
+            if not rows:
+                return []
+
+            fts_scores: dict[str, float] = {}
+            if fts_query:
+                try:
+                    sync_budget = 0.12 if not query_emb else 0.5
+                    fts_scores = await search_records_fts(
+                        db,
+                        "chatroom",
+                        fts_query,
+                        archive_state="active",
+                        scope=scope,
+                        limit=50,
+                        sync_budget_s=sync_budget,
+                    )
+                except Exception:
+                    fts_scores = {}
+    except aiosqlite.OperationalError as e:
+        if "no such table" in str(e).lower():
+            return []
+        raise
+
+    all_scored, passed = score_and_rank_memories(
+        rows,
+        clean_query=clean_query,
+        query_keywords=query_keywords,
+        query_vec=query_emb,
+        vec_sims=sims,
+        fts_scores=fts_scores,
+        exclude_en_tokens=exclude_en,
+        threshold=threshold,
+        time_payload_fn=_memory_time_payload,
+        row_to_item_fn=_chatroom_row_to_item,
+    )
+    matched = dedupe_memories(passed)[:top_k]
+
+    target_min = min(top_k, min_results) if min_results > 0 else 0
+    if target_min > len(matched):
+        if query_emb:
+            extras = dedupe_memories(all_scored, existing=matched)
+        else:
+            fallback_pool: list[dict] = []
+            for r in rows:
+                item = _chatroom_row_to_item(r)
+                item["score"] = 0.0
+                item["vec_sim"] = 0.0
+                item["kw_score"] = 0.0
+                item["fts_score"] = 0.0
+                item["lexical_score"] = 0.0
+                item["degraded_recall"] = True
+                item.update(_memory_time_payload(item))
+                fallback_pool.append(item)
+            extras = dedupe_memories(fallback_pool, existing=matched)
+        for mem in extras:
+            if len(matched) >= target_min:
                 break
-            if mem["id"] in seen_ids:
-                continue
             matched.append(mem)
-            seen_ids.add(mem["id"])
+
+    if query_emb and missing_count > 0 and scope == "connor":
+        try:
+            await backfill_missing_vectors(
+                get_db,
+                "chatroom",
+                embed_fn=get_embedding,
+                current_model=model_key,
+                max_items=2,
+                time_budget_s=0.4,
+            )
+        except Exception:
+            pass
     return matched[:top_k]
 
 
@@ -673,7 +751,7 @@ async def build_surfacing_chatroom_memories(
             async with get_db() as db:
                 db.row_factory = aiosqlite.Row
                 cols = await _table_columns(db, "chatroom_memories")
-                opt_cols = [c for c in ("memory_kind", "room_id", "source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
+                opt_cols = [c for c in ("embedding_model", "memory_kind", "room_id", "source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in cols]
                 opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
                 cur = await db.execute(
                     f"SELECT id, content, scope AS type, created_at, embedding, keywords, importance, "
@@ -685,7 +763,14 @@ async def build_surfacing_chatroom_memories(
                 rows = await cur.fetchall()
             scored = []
             candidate_rows = [row for row in rows if row["id"] not in surfaced_ids]
-            sims = batch_cosine_similarities(topic_vec, [row["embedding"] for row in candidate_rows])
+            model_key = current_embedding_model_key()
+            compat_blobs = [
+                row["embedding"]
+                if ("embedding_model" not in set(row.keys()) or embedding_model_compatible(row["embedding_model"], model_key))
+                else None
+                for row in candidate_rows
+            ]
+            sims = batch_cosine_similarities(topic_vec, compat_blobs)
             for row_idx, row in enumerate(candidate_rows):
                 sim = sims[row_idx]
                 if sim >= 0.50:

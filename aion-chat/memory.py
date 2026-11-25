@@ -27,6 +27,38 @@ from memory_coverage import (
     filter_uncovered_messages,
     mark_covered,
 )
+from memory_fts import search_records_fts
+from memory_ranking import (
+    DEFAULT_MEMORY_OVERLAP_THRESHOLD,
+    DEFAULT_RECALL_THRESHOLD,
+    _CHATROOM_SELF_EN_TOKENS,
+    _DATE_KEYWORD_RE,
+    _DEDUPE_BOILERPLATE_RE,
+    _DEDUPE_DATE_PREFIX_RE,
+    _ENGLISH_STOPWORDS,
+    _GENERIC_KEYWORDS,
+    _IMAGE_PLACEHOLDER_RE,
+    _KEYWORD_WRAP_RE,
+    _MAIN_SELF_EN_TOKENS,
+    _PARTICIPANT_SELF_EN_TOKENS,
+    _TIMELINE_META_TAG_RE,
+    _TIMELINE_SCENE_PREFIX_RE,
+    _TIMELINE_SPEAKER_PREFIX_RE,
+    _build_keyword_df,
+    _filter_salient_recall,
+    _is_user_timeline_entry,
+    _keyword_match_score,
+    _memory_char_ngrams,
+    _parse_memory_keywords,
+    _reverse_keyword_match_score,
+    any_memory_overlap,
+    clean_timeline_query_text,
+    dedupe_memories,
+    memories_content_overlap,
+    sanitize_fts_query_for_recall,
+    score_and_rank_memories,
+    select_recalled_memories,
+)
 from memory_vectors import (
     _EMBEDDING_CACHE_MAX,
     _EMBEDDING_CACHE_TTL_SECONDS,
@@ -417,336 +449,52 @@ async def get_embedding(text: str, *, timeout: float | None = None) -> list[floa
     )
 
 
-# ── 关键词匹配与去重辅助 ──────────────────────
-_DATE_KEYWORD_RE = re.compile(r"^\d{4}[-年/.]\d{1,2}(?:[-月/.]\d{1,2}日?)?$")
-_KEYWORD_WRAP_RE = re.compile(r'[“”"\'《》【】\[\]()（）]')
-DEFAULT_RECALL_THRESHOLD = 0.50
-_GENERIC_KEYWORDS = {
-    "喜欢", "陪伴", "闲聊", "聊天", "日常", "今天", "明天", "昨天",
-    "前天", "最近", "现在", "以前", "以后", "知", "岚", "用户",
-    # 抽象情绪/互动高频词：长句聊天极易偶发子串撞车，不能单靠它们把低相关记忆顶过阈值
-    "改变", "表达", "边界", "关系", "思考", "问题", "方式", "风格", "语气",
-    "态度", "感觉", "情绪", "反应", "状态", "话题", "经历", "内容", "规则",
-    "沟通", "回应", "过程", "细节", "时刻", "理解", "主动", "靠近", "观察",
-    "彼此", "自己", "我们", "认真", "好奇", "信任", "玩笑",
-}
-_ENGLISH_STOPWORDS = {
-    "the", "and", "for", "you", "are", "with", "from", "that", "this",
-    "meta", "app", "com", "http", "https", "www", "png", "jpg", "mp3", "wav",
-}
-_PARTICIPANT_SELF_EN_TOKENS = frozenset({
-    "aion", "lan", "connor", "lumi", "lucian", "luc",
-    "gpt", "codex", "claude", "argon", "aionhome", "aionshome",
-})
-_MAIN_SELF_EN_TOKENS = _PARTICIPANT_SELF_EN_TOKENS
-_CHATROOM_SELF_EN_TOKENS = _PARTICIPANT_SELF_EN_TOKENS | frozenset({"gemini"})
-_DEDUPE_DATE_PREFIX_RE = re.compile(
-    r"^(?:\[\d{4}-\d{2}-\d{2}\]\s*|"
-    r"\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?(?:[，,\s]*|[-\d年月日（）()雨天晴天左右凌晨晚上睡前白天夜里对话顺序推定]*))"
-)
-_DEDUPE_BOILERPLATE_RE = re.compile(
-    r"(?:Gemini|Lumi|Aion|Connor|岚|知|我|她|他|的|了|在|和|与|是|有|也|都|就|还|"
-    r"说|提到|表示|觉得|告诉|[，。！？、；：“”‘’（）()\[\]\s\-])",
-    re.IGNORECASE,
-)
-_TIMELINE_SCENE_PREFIX_RE = re.compile(r"^(?:（以下切换到(?:群聊|私聊)场景）\s*)+")
-_TIMELINE_SPEAKER_PREFIX_RE = re.compile(r"^(?:当前用户消息|历史消息)\s*-\s*[^：:\n]+[：:]\s*")
-_TIMELINE_META_TAG_RE = re.compile(r"\s*<meta\b[^>]*>.*?</meta\s*>", re.DOTALL | re.IGNORECASE)
-_IMAGE_PLACEHOLDER_RE = re.compile(r"\[\[image:[^\]]+\]\]")
+# ── 关键词匹配、RRF 排序与去重逻辑已抽离至 memory_ranking.py（顶部保留向后兼容导出） ──
 
 
-def clean_timeline_query_text(text: str) -> str:
-    """剥离时间线渲染前缀（如「当前用户消息 - 知：」）、<meta> 时间标签与图片占位符。"""
-    cleaned = str(text or "")
-    cleaned = _TIMELINE_META_TAG_RE.sub("", cleaned)
-    cleaned = _IMAGE_PLACEHOLDER_RE.sub("", cleaned)
-    cleaned = _TIMELINE_SCENE_PREFIX_RE.sub("", cleaned.strip())
-    cleaned = _TIMELINE_SPEAKER_PREFIX_RE.sub("", cleaned.strip())
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def _is_user_timeline_entry(msg: dict) -> bool:
-    """识别真实用户消息：兼容 render_merged_timeline 的 _timeline_sender 与普通 role/sender。"""
-    if not isinstance(msg, dict):
-        return False
-    sender = msg.get("_timeline_sender") or msg.get("sender") or msg.get("role")
-    if sender != "user":
-        return False
-    raw = str(msg.get("content") or "").lstrip()
-    if raw.startswith("历史消息 -") and not msg.get("_timeline_sender") and not msg.get("sender"):
-        return False
-    return True
-
-
-def _parse_memory_keywords(value) -> list[str]:
-    """兼容新式 JSON 数组与旧式中英文逗号分隔关键词。"""
-    if isinstance(value, list):
-        parsed = value
-    else:
-        text = str(value or "").strip()
-        if not text:
-            return []
-        try:
-            decoded = json.loads(text)
-            parsed = decoded if isinstance(decoded, list) else re.split(r"[,，、;；\n]+", text)
-        except (json.JSONDecodeError, TypeError):
-            parsed = re.split(r"[,，、;；\n]+", text)
-    return [str(item).strip() for item in parsed if str(item).strip()]
-
-
-def _build_keyword_df(rows: list) -> tuple[int, dict[str, int]]:
-    """统计记忆池中清洗后关键词与正文英文词元的文档频次，抑制高频词误命中。"""
-    corpus_size = len(rows)
-    kw_df: dict[str, int] = {}
-    for row in rows:
-        raw_kws = row["keywords"]
-        seen = set()
-        for kw in _parse_memory_keywords(raw_kws):
-            ck = _KEYWORD_WRAP_RE.sub("", str(kw or "")).strip().lower()
-            if len(ck) >= 2 and not _DATE_KEYWORD_RE.match(ck):
-                seen.add(ck)
-        raw_content = str(row["content"] or "").lower()
-        for tok in set(re.findall(r"[a-zA-Z]{3,}", raw_content)):
-            seen.add(f"en:{tok}")
-        for ck in seen:
-            kw_df[ck] = kw_df.get(ck, 0) + 1
-    return corpus_size, kw_df
-
-
-def _reverse_keyword_match_score(
-    query_text: str,
-    mem_kws: list[str],
-    mem_content: str = "",
-    *,
-    exclude_en_tokens: set[str] | frozenset[str] | None = None,
-    kw_df: dict[str, int] | None = None,
-    corpus_size: int = 0,
-) -> float:
-    """当未提供提取好的 query_keywords 时，用查询文本反向匹配记忆自带的关键词与专有名词。"""
-    q = clean_timeline_query_text(query_text).lower()
-    if not q:
-        return 0.0
-    cleaned_kws = []
-    for kw in mem_kws:
-        ck = _KEYWORD_WRAP_RE.sub("", str(kw or "")).strip()
-        if len(ck) >= 2 and not _DATE_KEYWORD_RE.match(ck) and ck.lower() not in _GENERIC_KEYWORDS:
-            cleaned_kws.append(ck.lower())
-
-    hits = 0.0
-    for kl in cleaned_kws:
-        if kl in q:
-            # 长闲聊中的单个两字词容易子串误撞，降低其单命中权重，高频关键词进一步按 DF 衰减
-            weight = 0.6 if (len(kl) == 2 and len(q) > 12 and len(cleaned_kws) >= 2) else 1.0
-            if corpus_size >= 20 and kw_df:
-                df_ratio = kw_df.get(kl, 1) / corpus_size
-                if df_ratio > 0.03:
-                    weight *= max(0.35, 1.0 - df_ratio * 6.0)
-            hits += weight
-
-    exclude_set = _ENGLISH_STOPWORDS | set(exclude_en_tokens or ())
-    en_tokens = [
-        tok for tok in re.findall(r"[a-zA-Z]{3,}", q)
-        if tok not in exclude_set
-    ]
-    if en_tokens and mem_content:
-        mc_lower = mem_content.lower()
-        for tok in set(en_tokens):
-            if corpus_size >= 15 and kw_df and (kw_df.get(f"en:{tok}", 0) / corpus_size) > 0.15:
-                continue
-            if tok in mc_lower and all(tok not in kl for kl in cleaned_kws):
-                hits += 0.8
-
-    if hits <= 0.0:
-        return 0.0
-    denom = max(2.0, min(len(cleaned_kws), 3)) if cleaned_kws else 2.0
-    return min(1.0, hits / denom)
-
-
-def _keyword_match_score(
-    query_keywords: list[str],
-    mem_keywords_json: str,
-    *,
-    query_text: str = "",
-    mem_content: str = "",
-    exclude_en_tokens: set[str] | frozenset[str] | None = None,
-    kw_df: dict[str, int] | None = None,
-    corpus_size: int = 0,
-) -> float:
-    """计算关键词命中率：优先使用显式 query_keywords，并结合查询文本反向匹配记忆关键词。"""
-    mem_kws = _parse_memory_keywords(mem_keywords_json)
-    explicit_score = 0.0
-    if query_keywords and mem_kws:
-        mem_kws_lower = [k.lower() for k in mem_kws]
-        hits = sum(
-            1
-            for qk in query_keywords
-            if any(qk.lower() in mk or mk in qk.lower() for mk in mem_kws_lower)
-        )
-        explicit_score = hits / len(query_keywords)
-    reverse_score = (
-        _reverse_keyword_match_score(
-            query_text,
-            mem_kws,
-            mem_content,
-            exclude_en_tokens=exclude_en_tokens,
-            kw_df=kw_df,
-            corpus_size=corpus_size,
-        )
-        if query_text
-        else 0.0
-    )
-    return max(explicit_score, reverse_score)
-
-
-def _memory_char_ngrams(text: str, n: int = 3) -> set[str]:
-    cleaned = _DEDUPE_DATE_PREFIX_RE.sub("", str(text or "").strip())
-    cleaned = _DEDUPE_BOILERPLATE_RE.sub("", cleaned)
-    if len(cleaned) < n:
-        return {cleaned} if cleaned else set()
-    return {cleaned[i : i + n] for i in range(len(cleaned) - n + 1)}
-
-
-def memories_content_overlap(text_a: str, text_b: str) -> float:
-    """计算两条记忆去除日期和称呼模板后的字符 3-gram 重合度，用于过滤同义重复记忆。"""
-    a_raw = str(text_a or "").strip()
-    b_raw = str(text_b or "").strip()
-    if not a_raw or not b_raw:
-        return 0.0
-    if a_raw == b_raw:
-        return 1.0
-    g1 = _memory_char_ngrams(a_raw, 3)
-    g2 = _memory_char_ngrams(b_raw, 3)
-    if min(len(g1), len(g2)) < 14:
-        return 0.0
-    return len(g1 & g2) / min(len(g1), len(g2))
-
-
-DEFAULT_MEMORY_OVERLAP_THRESHOLD = 0.35
-
-
-def any_memory_overlap(
-    text: str,
-    existing_items: list[dict],
-    threshold: float = DEFAULT_MEMORY_OVERLAP_THRESHOLD,
-) -> bool:
-    """判断一条记忆文本是否与已有记忆列表中任一条在 3-gram 上高度重合。"""
-    return any(
-        memories_content_overlap(text, prev.get("content", "")) >= threshold
-        for prev in (existing_items or [])
-    )
-
-
-def dedupe_memories(
-    candidates: list[dict],
-    existing: list[dict] | None = None,
-    *,
-    exclude_ids: set[str] | None = None,
-    overlap_threshold: float = DEFAULT_MEMORY_OVERLAP_THRESHOLD,
-) -> list[dict]:
-    """按 ID 与内容 3-gram 重合度对记忆列表去重（同时对比已入选的 existing 列表）。"""
-    seen_ids = set(exclude_ids or set())
-    accepted_texts: list[str] = []
-    for item in existing or []:
-        if item.get("id"):
-            seen_ids.add(item["id"])
-        content = str(item.get("content") or "").strip()
-        if content:
-            accepted_texts.append(content)
-
-    deduped: list[dict] = []
-    for cand in candidates or []:
-        cid = cand.get("id")
-        if cid and cid in seen_ids:
-            continue
-        content = str(cand.get("content") or "").strip()
-        if content and any(
-            memories_content_overlap(content, prev) >= overlap_threshold
-            for prev in accepted_texts
-        ):
-            continue
-        if cid:
-            seen_ids.add(cid)
-        if content:
-            accepted_texts.append(content)
-        deduped.append(cand)
-    return deduped
-
-
-def _filter_salient_recall(
-    all_scored: list[dict],
-    *,
-    threshold: float = DEFAULT_RECALL_THRESHOLD,
-    corpus_size: int | None = None,
-    top_dropoff: float = 0.065,
-) -> list[dict]:
-    """按总分门槛、语料显著度基线与相对落差筛选真正相关的召回记忆。"""
-    if not all_scored:
-        return []
-    n = corpus_size if corpus_size is not None else len(all_scored)
-    passed = [r for r in all_scored if float(r.get("score", 0.0)) >= threshold]
-    if not passed:
-        return []
-    # 仅在真实规模语料库启用相对显著度与落差过滤，避免影响 1-5 条的小型测试夹具
-    if n >= 15 and len(all_scored) >= 15:
-        vec_vals = sorted(float(r.get("vec_sim", 0.0)) for r in all_scored)
-        mid = len(vec_vals) // 2
-        med = (
-            vec_vals[mid]
-            if len(vec_vals) % 2 == 1
-            else (vec_vals[mid - 1] + vec_vals[mid]) / 2.0
-        )
-        mean = sum(vec_vals) / len(vec_vals)
-        var = sum((x - mean) ** 2 for x in vec_vals) / len(vec_vals)
-        std = math.sqrt(var)
-        if std > 1e-6:
-            salient = []
-            for item in passed:
-                vec_sim = float(item.get("vec_sim", 0.0))
-                kw_score = float(item.get("kw_score", 0.0))
-                gap = vec_sim - med
-                z = (vec_sim - mean) / std
-                if (
-                    (gap >= 0.092 and z >= 2.0)
-                    or (kw_score >= 0.20 and gap >= 0.045)
-                    or (kw_score >= 0.45 and gap >= 0.02)
-                ):
-                    salient.append(item)
-            passed = salient
-    if not passed:
-        return []
-    if top_dropoff > 0 and n >= 15:
-        top_score = float(passed[0].get("score", 0.0))
-        passed = [
-            item for item in passed
-            if float(item.get("score", 0.0)) >= top_score - top_dropoff
-        ]
-    return passed
-
-
-def select_recalled_memories(
-    matched_mems: list[dict] | None,
-    fallback_candidates: list[dict] | None = None,
-    *,
-    surfaced: list[dict] | None = None,
-    surfaced_ids: set[str] | None = None,
-    min_score: float = DEFAULT_RECALL_THRESHOLD,
-    limit: int = 5,
-) -> list[dict]:
-    """合并精确召回与候选列表，按阈值过滤并与背景记忆做 ID + 3-gram 去重。"""
-    seen_ids = {m.get("id") for m in (matched_mems or []) if m.get("id")}
-    pool = list(matched_mems or []) + [
-        item for item in (fallback_candidates or [])
-        if item.get("id") not in seen_ids
-    ]
-    valid = [item for item in pool if float(item.get("score", 0.0)) >= min_score]
-    return dedupe_memories(valid, existing=surfaced, exclude_ids=surfaced_ids)[:limit]
-
-
-# ── 记忆召回（向量 + 关键词 + 重要度 综合评分）────
+# ── 记忆召回（向量 + 词法/FTS + RRF + 时间意图 综合评分）────
 def worldbook_anchor_memory_ids(persona: str | None) -> set[str]:
     """只识别人设中正式列出的 Anchor，跳过正文里随口提到的编号。"""
     numbers = re.findall(r"(?m)^[ \t]*NA-([0-9]{2})[ \t]*[｜|]", persona or "")
     return {f"mem_lan_na{number}" for number in numbers}
+
+
+def _main_fetch_rows_builder(current_model: str):
+    async def _fetch_rows(db) -> list[dict]:
+        db.row_factory = aiosqlite.Row
+        mem_cols = await _table_columns(db, "memories")
+        opt_cols = [
+            c for c in (
+                "embedding_model",
+                "compression_stage",
+                "period_kind",
+                "compression_batch_id",
+                "thought_edit_times",
+            )
+            if c in mem_cols
+        ]
+        opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
+        cur = await db.execute(
+            f"SELECT id, content, type, created_at, source_conv, embedding, keywords, importance, "
+            f"source_start_ts, source_end_ts, source_msg_id, evidence_summary{opt_sql} "
+            "FROM memories WHERE COALESCE(archive_state,'active')='active'"
+        )
+        raw_rows = await cur.fetchall()
+        rows: list[dict] = []
+        for row in raw_rows:
+            d = dict(row)
+            blob = d.get("embedding")
+            stored_model = d.get("embedding_model")
+            d["_has_vector"] = bool(
+                isinstance(blob, (bytes, bytearray, memoryview))
+                and len(blob) > 0
+                and len(blob) % 4 == 0
+                and embedding_model_compatible(stored_model, current_model)
+            )
+            rows.append(d)
+        return rows
+
+    return _fetch_rows
 
 
 @timed("main_recall")
@@ -755,74 +503,88 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
                           worldbook_persona: str | None = None,
                           exclude_ids: set[str] | None = None) -> tuple[list[dict], list[dict]]:
     """
-    综合评分 = 向量相似度×0.66 + 关键词命中率×0.30 + 重要度×0.04
-    threshold 为最终得分门槛，并结合语料分布过滤日常闲聊背景噪声。
+    综合评分 = 向量相似度 + 词法/FTS 命中 + RRF 融合 + 时间意图 + 重要度。
+    当 query embedding 超时/失败时自动降级为关键词/FTS 词法召回，避免完全失忆。
     返回 (matched, debug_top6): matched 为达标且去重后的结果, debug_top6 为得分最高的前6条（含未达标）
     """
     clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
-    excluded = json.dumps(sorted(worldbook_anchor_memory_ids(worldbook_persona)))
-    query_vec = await get_embedding(clean_query, timeout=4)
-    if not query_vec:
-        return [], []
+    anchor_excluded = worldbook_anchor_memory_ids(worldbook_persona)
     if query_keywords is None:
         query_keywords = []
-    async with get_db() as db:
-        db.row_factory = aiosqlite.Row
-        mem_cols = await _table_columns(db, "memories")
-        opt_cols = [c for c in ("compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in mem_cols]
-        opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
-        cur = await db.execute(
-            f"SELECT id, content, type, created_at, source_conv, embedding, keywords, importance, "
-            f"source_start_ts, source_end_ts, source_msg_id, evidence_summary{opt_sql} "
-            "FROM memories WHERE embedding IS NOT NULL "
-            "AND COALESCE(archive_state,'active')='active' "
-            "AND id NOT IN (SELECT value FROM json_each(?))",
-            (excluded,),
-        )
-        rows = await cur.fetchall()
-    corpus_size, kw_df = _build_keyword_df(rows)
-    vec_sims = batch_cosine_similarities(query_vec, [row["embedding"] for row in rows])
-    all_scored = []
-    for row_idx, row in enumerate(rows):
-        row_keys = set(row.keys())
-        vec_sim = vec_sims[row_idx]
-        kw_score = _keyword_match_score(
-            query_keywords,
-            row["keywords"],
-            query_text=clean_query,
-            mem_content=row["content"] or "",
-            exclude_en_tokens=_MAIN_SELF_EN_TOKENS,
-            kw_df=kw_df,
-            corpus_size=corpus_size,
-        )
-        importance = float(row["importance"] or 0.5)
-        final_score = vec_sim * 0.66 + kw_score * 0.30 + importance * 0.04
-        item = {
-            "id": row["id"], "content": row["content"], "type": row["type"],
-            "created_at": row["created_at"],
-            "score": round(final_score, 4),
-            "vec_sim": round(vec_sim, 4),
-            "kw_score": round(kw_score, 4),
-            "importance": round(importance, 2),
-            "keywords": row["keywords"] or "",
-            "source_start_ts": row["source_start_ts"],
-            "source_end_ts": row["source_end_ts"],
-            "source_conv": row["source_conv"],
-            "source_msg_id": row["source_msg_id"],
-            "evidence_summary": row["evidence_summary"] if "evidence_summary" in row_keys else "",
-            "compression_stage": row["compression_stage"] if "compression_stage" in row_keys else 0,
-            "period_kind": row["period_kind"] if "period_kind" in row_keys else "",
-            "compression_batch_id": row["compression_batch_id"] if "compression_batch_id" in row_keys else "",
-            "thought_edit_times": row["thought_edit_times"] if "thought_edit_times" in row_keys else "[]",
-        }
-        item.update(_memory_time_payload(item))
-        all_scored.append(item)
-    all_scored.sort(key=lambda x: x["score"], reverse=True)
-    debug_top6 = all_scored[:6]
-    passed = _filter_salient_recall(
-        all_scored, threshold=threshold, corpus_size=corpus_size,
+    model_key = current_embedding_model_key()
+    query_vec = await get_embedding(clean_query, timeout=4)
+    fts_query = sanitize_fts_query_for_recall(
+        clean_query, query_keywords, exclude_en_tokens=_MAIN_SELF_EN_TOKENS
     )
+
+    try:
+        async with get_db() as db:
+            all_rows, all_sims, missing_count = await get_vector_index().load_and_score(
+                db,
+                store_key="main",
+                current_model=model_key,
+                query_vec=query_vec,
+                fetch_rows_fn=_main_fetch_rows_builder(model_key),
+                np_mod=_np,
+            )
+            if anchor_excluded:
+                filtered_rows: list[dict] = []
+                filtered_sims: list[float] = []
+                for row, sim in zip(all_rows, all_sims):
+                    if row.get("id") not in anchor_excluded:
+                        filtered_rows.append(row)
+                        filtered_sims.append(sim)
+            else:
+                filtered_rows, filtered_sims = all_rows, all_sims
+
+            if not filtered_rows:
+                return [], []
+
+            fts_scores: dict[str, float] = {}
+            if fts_query:
+                try:
+                    sync_budget = 0.12 if not query_vec else 0.5
+                    fts_scores = await search_records_fts(
+                        db,
+                        "main",
+                        fts_query,
+                        archive_state="active",
+                        limit=50,
+                        sync_budget_s=sync_budget,
+                    )
+                except Exception:
+                    fts_scores = {}
+    except aiosqlite.OperationalError as e:
+        if "no such table" in str(e).lower():
+            return [], []
+        raise
+
+    all_scored, passed = score_and_rank_memories(
+        filtered_rows,
+        clean_query=clean_query,
+        query_keywords=query_keywords,
+        query_vec=query_vec,
+        vec_sims=filtered_sims,
+        fts_scores=fts_scores,
+        exclude_en_tokens=_MAIN_SELF_EN_TOKENS,
+        threshold=threshold,
+        time_payload_fn=_memory_time_payload,
+    )
+    debug_top6 = all_scored[:6]
     matched = dedupe_memories(passed, exclude_ids=exclude_ids)[:top_k]
+
+    if query_vec and missing_count > 0:
+        try:
+            await backfill_missing_vectors(
+                get_db,
+                "main",
+                embed_fn=get_embedding,
+                current_model=model_key,
+                max_items=2,
+                time_budget_s=0.4,
+            )
+        except Exception:
+            pass
     return matched, debug_top6
 
 
@@ -1078,7 +840,7 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
             async with get_db() as db:
                 db.row_factory = aiosqlite.Row
                 mem_cols = await _table_columns(db, "memories")
-                opt_cols = [c for c in ("source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in mem_cols]
+                opt_cols = [c for c in ("embedding_model", "source_msg_id", "compression_stage", "period_kind", "compression_batch_id", "thought_edit_times") if c in mem_cols]
                 opt_sql = (", " + ", ".join(opt_cols)) if opt_cols else ""
                 cur = await db.execute(
                     f"SELECT id, content, type, created_at, embedding, keywords, importance, "
@@ -1091,7 +853,14 @@ async def build_surfacing_memories(topic: str = "", keywords: list[str] = None,
                 rows = await cur.fetchall()
             scored = []
             candidate_rows = [row for row in rows if row["id"] not in surfaced_ids]
-            sims = batch_cosine_similarities(topic_vec, [row["embedding"] for row in candidate_rows])
+            model_key = current_embedding_model_key()
+            compat_blobs = [
+                row["embedding"]
+                if ("embedding_model" not in set(row.keys()) or embedding_model_compatible(row["embedding_model"], model_key))
+                else None
+                for row in candidate_rows
+            ]
+            sims = batch_cosine_similarities(topic_vec, compat_blobs)
             for row_idx, row in enumerate(candidate_rows):
                 row_keys = set(row.keys())
                 sim = sims[row_idx]
