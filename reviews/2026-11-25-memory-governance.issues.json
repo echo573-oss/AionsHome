@@ -262,7 +262,7 @@
       "id": "AH-20261125-10",
       "title": "记忆邮箱的旧查询能覆盖新卡、甚至跨库的替代弹窗",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/memory-mailbox.js",
       "line": 486,
       "trigger": "发起手动查询后关闭弹窗，打开另一张卡的替代弹窗，然后第一个请求才返回。",
@@ -270,25 +270,31 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "每次打开/关闭递增弹窗令牌，并分别保护加载、搜索、成功/异常和提交收尾；查询结果只能写回它自己的目标与库。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "node 'D:\\Temp\\ah_mg_r2_khp8mqiw\\verify_ui_r2.cjs' before; node 'D:\\Temp\\ah_mg_r2_khp8mqiw\\verify_ui_r2.cjs' after",
-        "result": "指定场景已修：初始成功/报错晚到均不污染非空手动搜索；迟到 close 到重新打开后不会清空新弹窗；实读 Windows 快照 CRLF 文件，memory-mailbox.js 后缀 7ac717、memory-library.js 后缀 4d65f8 都与 HTML 相同。仍有同一流程回归：static/memory-mailbox.js:484、498、514–519，初始 GET 在途时直接空白搜索，或先发手动搜索再清空搜索，都会推进同一个序号。随后初始 GET 正常返回却被丢弃，界面不能回到自动候选；7f19540 两种空输入时序均能显示自动候选。修法：分开缓存初始候选与选择当前视图；非空手动搜索时禁止初始回调重画，空查询时消费该弹窗自己的初始结果。",
+        "verification": "mutation-tested",
+        "cmd": "node D:\\Temp\\ah_mg_r3_407bc025\\verify_mailbox_browser.cjs 7f19540; node D:\\Temp\\ah_mg_r3_407bc025\\verify_mailbox_browser.cjs 595bae6; node D:\\Temp\\ah_mg_r3_407bc025\\verify_mailbox_browser.cjs 769d85a; node --test test_memory_mailbox_ui.js（在各提交的隔离 CRLF 快照中）",
+        "result": "独立 Chromium + 真实 HTML/JS、拦截全部网络并控制模拟响应。7f19540 6/13（复现晚到初始成功/报错污染、跨弹窗及迟到原生 close）；595bae6 8/13（直接空搜索、搜索后清空在两种响应顺序都丢自动候选，手动结果及零匹配视图之后清空取不到缓存）；769d85a 13/13。新代码在这三类空搜索/回退情形均通过，跨卡/跨库/同 ID 跨库、晚成功/失败提交、初始成功/报错晚到均隔离；真实 HTMLDialogElement 的 isTrusted close 事件在重开且 open=true 后不清新目标，正常关闭则失效在途请求。仓库邮箱增量在三版均 4/5，AH-20261125-10 用例通过，唯一失败为既有首页角标 isDesktopHome 未定义。Windows CRLF 快照读到 744/744 个 CRLF，原始字节 SHA-256=15f2a7ae95bb7fa3a14a88c2e854dd41fb52b71205fefc2b6f0d624ea50b6248，HTML 查询后缀 20261125-15f2a7 一致。",
+        "reviewed_commit": "769d85a3538f45c21fea3af4b7e7e1e90065884a",
         "previous_review": {
           "verification": "reproduced",
-          "cmd": "node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' before; node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' after",
-          "result": "原跨库旧搜索/旧报错覆盖已修，旧提交成功也不会关闭新弹窗。但 static/memory-mailbox.js:497–504 初始候选不受搜索序号保护：先完成手动搜索，再让旧初始加载成功会把未匹配候选混进当前视图；若初始加载失败则清空当前搜索结果。651–653 原生 close 延后至重开后触发的 VM 场景还会清空新 target。应对初始加载共享渲染序号，并忽略弹窗已重新打开时的迟到 close。memory-mailbox.html 的 681350 与 Git LF blob 相符，Windows CRLF 原始字节 f4b242，不是同一哈希口径。",
-          "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
-          "initial_audit": {
+          "cmd": "node 'D:\\Temp\\ah_mg_r2_khp8mqiw\\verify_ui_r2.cjs' before; node 'D:\\Temp\\ah_mg_r2_khp8mqiw\\verify_ui_r2.cjs' after",
+          "result": "指定场景已修：初始成功/报错晚到均不污染非空手动搜索；迟到 close 到重新打开后不会清空新弹窗；实读 Windows 快照 CRLF 文件，memory-mailbox.js 后缀 7ac717、memory-library.js 后缀 4d65f8 都与 HTML 相同。仍有同一流程回归：static/memory-mailbox.js:484、498、514–519，初始 GET 在途时直接空白搜索，或先发手动搜索再清空搜索，都会推进同一个序号。随后初始 GET 正常返回却被丢弃，界面不能回到自动候选；7f19540 两种空输入时序均能显示自动候选。修法：分开缓存初始候选与选择当前视图；非空手动搜索时禁止初始回调重画，空查询时消费该弹窗自己的初始结果。",
+          "previous_review": {
             "verification": "reproduced",
-            "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
-            "result": "VM 先查 main:first，再打开 chatroom:second；先前的 main 搜索返回后，当前弹窗 old_visible=true。"
+            "cmd": "node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' before; node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' after",
+            "result": "原跨库旧搜索/旧报错覆盖已修，旧提交成功也不会关闭新弹窗。但 static/memory-mailbox.js:497–504 初始候选不受搜索序号保护：先完成手动搜索，再让旧初始加载成功会把未匹配候选混进当前视图；若初始加载失败则清空当前搜索结果。651–653 原生 close 延后至重开后触发的 VM 场景还会清空新 target。应对初始加载共享渲染序号，并忽略弹窗已重新打开时的迟到 close。memory-mailbox.html 的 681350 与 Git LF blob 相符，Windows CRLF 原始字节 f4b242，不是同一哈希口径。",
+            "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+            "initial_audit": {
+              "verification": "reproduced",
+              "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
+              "result": "VM 先查 main:first，再打开 chatroom:second；先前的 main 搜索返回后，当前弹窗 old_visible=true。"
+            }
           }
         }
       },
       "commit": "769d85a",
       "fix_note": "memory-mailbox.js 为替代弹窗增加 supersedeToken、supersedeSearchSeq 与 closeSupersedeDialog，加载、搜索、报错、提交与切库关闭全链路校验目标 ID 与 store，同步更新 memory-mailbox.html ?v=20261125-681350（test_memory_mailbox_ui 中全部 4 项邮箱/替代弹窗用例通过，1 项 HEAD 既有首页角标用例缺 isDesktopHome 失败）。 【二轮补修 aafba6f】memory-mailbox.js::openSupersedeDialog 为初始候选加载绑定 loadSeq 序号，屏蔽迟到初始候选/报错污染后续手动搜索；supersedeDialog close 监听在 dlg.open 为真时忽略迟到原生 close；统一 Windows CRLF 并更新 memory-mailbox.html ?v=20261125-7ac717 与 test_memory_mailbox_ui.js 回归（4/5 通过，唯一失败为 HEAD 既有首页角标用例缺 isDesktopHome）。 【三轮补修 769d85a】memory-mailbox.js 将自动候选加载状态（supersedePool/supersedeAutoLoading/supersedeAutoError）与当前视图查询词 supersedeActiveQuery 解耦：初始 /supersede-candidates 仅受 supersedeToken/目标身份约束，始终缓存候选并在 supersedeActiveQuery 为空时回填，不再因在途空搜索或输入后清空而丢弃自动候选；同步升 memory-mailbox.html ?v=20261125-15f2a7 并补齐 test_memory_mailbox_ui.js 空搜索与清空回退回归（4/5 通过，唯一失败为 HEAD 既有首页角标用例缺 isDesktopHome）。",
       "locked_digest": "683dd9c9108b2dec",
-      "reviewed_commit": "595bae619243c7fec913b96c4099296e5959c70d"
+      "reviewed_commit": "769d85a3538f45c21fea3af4b7e7e1e90065884a"
     },
     {
       "id": "AH-20261125-11",
