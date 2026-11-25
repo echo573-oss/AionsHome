@@ -51,7 +51,14 @@ async def _ensure_review_columns(db, table: str | None = None):
         cols = {row[1] for row in await (await db.execute(f'PRAGMA table_info({name})')).fetchall()}
         if not cols:
             continue
-        for col, spec in (('review_state', "TEXT DEFAULT ''"), ('reviewed_at', 'REAL'), ('thought_edit_times', "TEXT DEFAULT '[]'")):
+        for col, spec in (
+            ('review_state', "TEXT DEFAULT ''"),
+            ('reviewed_at', 'REAL'),
+            ('thought_edit_times', "TEXT DEFAULT '[]'"),
+            ('embedding_model', "TEXT DEFAULT ''"),
+            ('superseded_by', "TEXT DEFAULT ''"),
+            ('archived_at', 'REAL'),
+        ):
             if col not in cols:
                 await db.execute(f'ALTER TABLE {name} ADD COLUMN {col} {spec}')
 
@@ -302,11 +309,14 @@ async def mailbox_action(store: Store, mem_id: str, body: MailboxAction):
                 (now, mem_id),
             )
         elif body.action == 'cold_archive':
+            from memory_vectors import clear_pending_vector
+
             await db.execute(
-                f"UPDATE {_table(store)} SET archive_state='cold', embedding=NULL, "
+                f"UPDATE {_table(store)} SET archive_state='cold', embedding=NULL, embedding_model='', "
                 f"review_state='confirmed', reviewed_at=? WHERE id=? AND {_scope(store)}",
                 (now, mem_id),
             )
+            await clear_pending_vector(db, store, mem_id)
         await db.commit()
         item = await _get(db, store, mem_id)
     await _broadcast(store, 'memory_updated', item)
@@ -357,7 +367,14 @@ async def create_memory(store: Store, body: MemoryWrite):
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await _ensure_review_columns(db, _table(store))
+        from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector
+
+        values['embedding_model'] = current_embedding_model_key() if vec else ''
         await db.execute(f'INSERT INTO {_table(store)} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})', tuple(values.values()))
+        if not vec:
+            await record_pending_vector(db, store, mem_id, 'write_time_unavailable')
+        else:
+            await clear_pending_vector(db, store, mem_id)
         await db.commit()
         item = await _get(db, store, mem_id)
     await _broadcast(store, 'memory_added', item)
@@ -378,8 +395,11 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
                   review_state='confirmed', reviewed_at=time.time())
     embedding_ready = True
     if old['content'] != body.content:
+        from memory_vectors import current_embedding_model_key
+
         vec = await get_embedding(body.content)
         values['embedding'] = _pack_embedding(vec) if vec else None
+        values['embedding_model'] = current_embedding_model_key() if vec else ''
         embedding_ready = bool(vec)  # Never leave a vector for the old content attached.
     if store == 'main':
         if body.memory_kind != old['memory_kind']:
@@ -441,6 +461,13 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
             await db.execute(f'UPDATE {_table(store)} SET {",".join(k+"=?" for k in values)} WHERE id=? AND {_scope(store)}', (*values.values(), mem_id))
         if body.memory_kind == 'daily':
             await normalize_downgraded_fact(db, _table(store), mem_id)
+        if old['content'] != body.content:
+            from memory_vectors import clear_pending_vector, record_pending_vector
+
+            if embedding_ready:
+                await clear_pending_vector(db, store, mem_id)
+            else:
+                await record_pending_vector(db, store, mem_id, 'write_time_unavailable')
         await db.commit()
         item = await _get(db, store, mem_id)
     await _broadcast(store, 'memory_updated', item)
@@ -594,7 +621,11 @@ async def digest(store: Store):
 
 @router.post('/{store}/maintenance/rebuild')
 async def rebuild(store: Store):
+    from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector, update_memory_embedding
+
+    model_key = current_embedding_model_key()
     async with get_db() as db:
+        await _ensure_review_columns(db, _table(store))
         rows = await (await db.execute(f'SELECT id,content FROM {_table(store)} WHERE {_scope(store)}')).fetchall()
     success = 0
     for mem_id, content in rows:
@@ -602,7 +633,15 @@ async def rebuild(store: Store):
         if vec:
             async with get_db() as db:
                 # An edit made while rebuilding must not receive the old content's vector.
-                cur = await db.execute(f'UPDATE {_table(store)} SET embedding=? WHERE id=? AND content=?', (_pack_embedding(vec), mem_id, content))
+                updated = await update_memory_embedding(
+                    db, _table(store), mem_id, vec, expected_content=content, model_key=model_key,
+                )
+                if updated:
+                    await clear_pending_vector(db, store, mem_id)
                 await db.commit()
-                success += cur.rowcount
+                success += updated
+        else:
+            async with get_db() as db:
+                await record_pending_vector(db, store, mem_id, 'rebuild_unavailable')
+                await db.commit()
     return {'ok': True, 'total': len(rows), 'success': success, 'failed': len(rows)-success}

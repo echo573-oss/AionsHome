@@ -495,25 +495,34 @@ async def create_long_term_thought_card(
     now = time.time()
     imp = max(0.0, min(1.0, float(importance)))
     from memory import _memory_time_payload, _pack_embedding, get_embedding, memory_kind_label
+    from memory_vectors import current_embedding_model_key, table_columns
 
     vec = await get_embedding(body)
     emb_blob = _pack_embedding(vec) if vec else None
+    emb_model = current_embedding_model_key() if vec else ""
 
     if actor == "aion":
         card_id = "mem_lan_thought_" + uuid.uuid4().hex
         origin = f"{THOUGHT_SOURCE}{source_ref}" if source_ref else "room_thought_card"
         async with get_db() as db:
             await _ensure_embedding_stale_column(db, "memories")
+            cols = await table_columns(db, "memories")
+            insert_cols = [
+                "id", "content", "type", "created_at", "source_conv", "embedding", "keywords", "importance",
+                "source_start_ts", "source_end_ts", "unresolved", "source_msg_id", "evidence_summary",
+                "evidence_detail_level", "archive_state", "thought_edit_times",
+            ]
+            insert_vals = [
+                card_id, body, LAN_THOUGHT_TYPE, now, origin,
+                emb_blob, kw or "[]", imp, now, now, 0, "[]",
+                "岚的长期想法卡片", "summary", "active", "[]",
+            ]
+            if "embedding_model" in cols:
+                insert_cols.append("embedding_model")
+                insert_vals.append(emb_model)
             await db.execute(
-                "INSERT INTO memories "
-                "(id,content,type,created_at,source_conv,embedding,keywords,importance,"
-                "source_start_ts,source_end_ts,unresolved,source_msg_id,evidence_summary,evidence_detail_level,archive_state,thought_edit_times) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    card_id, body, LAN_THOUGHT_TYPE, now, origin,
-                    emb_blob, kw or "[]", imp, now, now, 0, "[]",
-                    "岚的长期想法卡片", "summary", "active", "[]",
-                ),
+                f"INSERT INTO memories ({','.join(insert_cols)}) VALUES({','.join('?' for _ in insert_cols)})",
+                tuple(insert_vals),
             )
             await db.commit()
         item = {
@@ -542,17 +551,23 @@ async def create_long_term_thought_card(
     card_id = "cr_lumi_thought_" + uuid.uuid4().hex
     async with get_db() as db:
         await _ensure_embedding_stale_column(db, "chatroom_memories")
+        cols = await table_columns(db, "chatroom_memories")
+        insert_cols = [
+            "id", "room_id", "scope", "content", "keywords", "importance", "created_at", "embedding",
+            "source_start_ts", "source_end_ts", "unresolved", "source_msg_id", "memory_kind",
+            "evidence_summary", "evidence_detail_level", "archive_state", "thought_edit_times",
+        ]
+        insert_vals = [
+            card_id, room_id, "connor", body, kw, imp, now, emb_blob,
+            now, now, 0, "[]", LUMI_THOUGHT_KIND,
+            "Lumi 的长期想法卡片", "summary", "active", "[]",
+        ]
+        if "embedding_model" in cols:
+            insert_cols.append("embedding_model")
+            insert_vals.append(emb_model)
         await db.execute(
-            "INSERT INTO chatroom_memories "
-            "(id,room_id,scope,content,keywords,importance,created_at,embedding,"
-            "source_start_ts,source_end_ts,unresolved,source_msg_id,memory_kind,"
-            "evidence_summary,evidence_detail_level,archive_state,thought_edit_times) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                card_id, room_id, "connor", body, kw, imp, now, emb_blob,
-                now, now, 0, "[]", LUMI_THOUGHT_KIND,
-                "Lumi 的长期想法卡片", "summary", "active", "[]",
-            ),
+            f"INSERT INTO chatroom_memories ({','.join(insert_cols)}) VALUES({','.join('?' for _ in insert_cols)})",
+            tuple(insert_vals),
         )
         await db.commit()
     item = {
@@ -724,6 +739,7 @@ async def update_long_term_thought_card(
     if len(body) < 4:
         return None
     from memory import _memory_time_payload, _pack_embedding, get_embedding, memory_kind_label
+    from memory_vectors import current_embedding_model_key, table_columns
 
     store = "main" if actor == "aion" else "chatroom"
     table = "memories" if actor == "aion" else "chatroom_memories"
@@ -748,6 +764,7 @@ async def update_long_term_thought_card(
     expected_content = str(old.get("content") or "")
     old_emb = old.get("embedding")
     content_unchanged = (body == expected_content)
+    new_emb_model: str | None = None
     if content_unchanged and old_emb is not None:
         emb_blob = old_emb
         embedding_ready = True
@@ -758,6 +775,7 @@ async def update_long_term_thought_card(
             emb_blob = _pack_embedding(vec)
             embedding_ready = True
             embedding_stale = False
+            new_emb_model = current_embedding_model_key()
         else:
             # 向量重算失败时保留旧向量（不静默写空导致被召回 SQL 过滤），并显式标出状态
             emb_blob = old_emb
@@ -768,6 +786,8 @@ async def update_long_term_thought_card(
         "embedding": emb_blob,
         "embedding_stale": 1 if embedding_stale else 0,
     }
+    if new_emb_model is not None:
+        extra_updates["embedding_model"] = new_emb_model
     if keywords is not None:
         extra_updates["keywords"] = _parse_keywords(keywords)
 
@@ -775,6 +795,8 @@ async def update_long_term_thought_card(
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await _ensure_embedding_stale_column(db, table)
+        if "embedding_model" in extra_updates and "embedding_model" not in await table_columns(db, table):
+            extra_updates.pop("embedding_model", None)
         await db.execute("BEGIN IMMEDIATE")
         try:
             res = await apply_thought_card_update_in_tx(

@@ -336,11 +336,29 @@ async def create_memory(body: MemoryCreate):
     mem.update(_memory_time_payload(mem))
     event = {"type": "memory_added", "data": mem}
     async with get_db() as db:
+        from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector, table_columns
+
+        cols = await table_columns(db, "memories")
+        insert_cols = [
+            "id", "content", "type", "created_at", "source_conv", "embedding",
+            "keywords", "importance", "source_start_ts", "source_end_ts",
+            "evidence_summary", "evidence_detail_level",
+        ]
+        insert_vals = [
+            mem_id, body.content, body.type, now, None,
+            _pack_embedding(vec) if vec else None, "", 0.5, None, None, "", "summary",
+        ]
+        if "embedding_model" in cols:
+            insert_cols.append("embedding_model")
+            insert_vals.append(current_embedding_model_key() if vec else "")
         await db.execute(
-            "INSERT INTO memories (id, content, type, created_at, source_conv, embedding, keywords, importance, source_start_ts, source_end_ts, evidence_summary, evidence_detail_level) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (mem_id, body.content, body.type, now, None, _pack_embedding(vec) if vec else None, "", 0.5, None, None, "", "summary"),
+            f"INSERT INTO memories ({', '.join(insert_cols)}) VALUES ({','.join('?' for _ in insert_cols)})",
+            tuple(insert_vals),
         )
+        if not vec:
+            await record_pending_vector(db, "main", mem_id, "write_time_unavailable")
+        else:
+            await clear_pending_vector(db, "main", mem_id)
         seq = await append_sync_event(db, event)
         await db.commit()
     await manager.broadcast(attach_sync_seq(event, seq))
@@ -351,8 +369,14 @@ async def create_memory(body: MemoryCreate):
 async def update_memory(mem_id: str, body: MemoryUpdate):
     vec = await get_embedding(body.content)
     async with get_db() as db:
+        from memory_vectors import clear_pending_vector, current_embedding_model_key, record_pending_vector, table_columns
+
+        cols = await table_columns(db, "memories")
         fields = ["content=?", "embedding=?"]
         params = [body.content, _pack_embedding(vec) if vec else None]
+        if "embedding_model" in cols:
+            fields.append("embedding_model=?")
+            params.append(current_embedding_model_key() if vec else "")
         if body.type is not None:
             fields.append("type=?")
             params.append(body.type)
@@ -375,6 +399,10 @@ async def update_memory(mem_id: str, body: MemoryUpdate):
             params.append(str(body.evidence_summary or "").strip())
         params.append(mem_id)
         await db.execute(f"UPDATE memories SET {', '.join(fields)} WHERE id=?", params)
+        if vec:
+            await clear_pending_vector(db, "main", mem_id)
+        else:
+            await record_pending_vector(db, "main", mem_id, "write_time_unavailable")
         if body.type is not None and memory_kind_for_type(body.type) == "daily":
             await normalize_downgraded_fact(db, "memories", mem_id)
         event_data = {"id": mem_id, **body.model_dump(exclude_none=True)}

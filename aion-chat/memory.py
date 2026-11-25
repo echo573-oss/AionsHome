@@ -27,6 +27,36 @@ from memory_coverage import (
     filter_uncovered_messages,
     mark_covered,
 )
+from memory_vectors import (
+    _EMBEDDING_CACHE_MAX,
+    _EMBEDDING_CACHE_TTL_SECONDS,
+    _embedding_cache,
+    _embedding_cache_key,
+    _embedding_clients,
+    _embedding_inflight,
+    _fetch_embedding_once,
+    _get_embedding_client,
+    _native_gemini_proxy,
+    _pack_embedding,
+    _unpack_embedding,
+    _valid_float32_blobs,
+    backfill_missing_vectors,
+    batch_cosine_matrix as _mv_batch_cosine_matrix,
+    batch_cosine_similarities as _mv_batch_cosine_similarities,
+    clear_embedding_cache,
+    clear_pending_vector,
+    clear_vector_index_cache,
+    close_embedding_client,
+    cosine_similarity as _mv_cosine_similarity,
+    current_embedding_model_key,
+    embedding_model_compatible,
+    find_missing_vector_rows,
+    get_embedding as _mv_get_embedding,
+    get_vector_index,
+    record_pending_vector,
+    table_columns as _mv_table_columns,
+    update_memory_embedding,
+)
 from memory_write_policy import LONG_TERM_MEMORY_VOICE
 from ws import manager
 from system_logs import (
@@ -227,15 +257,7 @@ def _format_thought_time_label(base_ts: float | None, edits: list[float]) -> str
 async def _table_columns(db: aiosqlite.Connection, table_name: str) -> set[str]:
     if table_name not in ("memories", "chatroom_memories"):
         raise ValueError(f"Unsupported table: {table_name}")
-    cur = await db.execute(f"PRAGMA table_info({table_name})")
-    rows = await cur.fetchall()
-    cols: set[str] = set()
-    for row in rows:
-        try:
-            cols.add(str(row["name"] if hasattr(row, "keys") and "name" in row.keys() else row[1]))
-        except Exception:
-            cols.add(str(row[1]))
-    return cols
+    return await _mv_table_columns(db, table_name)
 
 
 def _memory_time_payload(mem: dict) -> dict:
@@ -372,267 +394,27 @@ def _unpack_embedding(blob: bytes) -> list[float]:
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
-    if not a or not b or len(a) != len(b):
-        return 0.0
-    if _np is not None:
-        va = _np.asarray(a, dtype=_np.float64)
-        vb = _np.asarray(b, dtype=_np.float64)
-        denom = float(_np.linalg.norm(va) * _np.linalg.norm(vb))
-        if denom == 0.0 or not math.isfinite(denom):
-            return 0.0
-        val = float(_np.dot(va, vb) / denom)
-        return val if math.isfinite(val) else 0.0
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(x * x for x in b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
-
-
-def _valid_float32_blobs(blobs, expected_bytes: int) -> tuple[list[int], list[bytes]]:
-    valid_indices: list[int] = []
-    valid_blobs: list[bytes] = []
-    for idx, blob in enumerate(blobs):
-        if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) == expected_bytes:
-            valid_indices.append(idx)
-            valid_blobs.append(bytes(blob) if isinstance(blob, memoryview) else blob)
-    return valid_indices, valid_blobs
+    return _mv_cosine_similarity(a, b, np_mod=_np)
 
 
 def batch_cosine_similarities(query_vec, blobs) -> list[float]:
     """批量计算单个查询向量与一组打包 float32 embedding blob 的余弦相似度。"""
-    out = [0.0] * len(blobs)
-    if not query_vec or not blobs:
-        return out
-    if _np is not None:
-        q_arr = _np.asarray(query_vec, dtype=_np.float32)
-        if q_arr.ndim != 1 or q_arr.size == 0:
-            return out
-        q_norm = float(_np.linalg.norm(q_arr))
-        if q_norm == 0.0 or not math.isfinite(q_norm):
-            return out
-        q_unit = q_arr / q_norm
-        valid_indices, valid_blobs = _valid_float32_blobs(blobs, q_arr.size * 4)
-        if not valid_indices:
-            return out
-        mat = _np.frombuffer(b"".join(valid_blobs), dtype=_np.float32).reshape(len(valid_indices), q_arr.size)
-        norms = _np.linalg.norm(mat, axis=1)
-        dots = mat @ q_unit
-        nonzero = _np.isfinite(norms) & (norms > 0)
-        sims = _np.zeros(len(valid_indices), dtype=_np.float32)
-        sims[nonzero] = dots[nonzero] / norms[nonzero]
-        for pos, row_idx in enumerate(valid_indices):
-            val = float(sims[pos])
-            out[row_idx] = val if math.isfinite(val) else 0.0
-        return out
-
-    expected_bytes = len(query_vec) * 4
-    for idx, blob in enumerate(blobs):
-        if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != expected_bytes:
-            continue
-        try:
-            mem_vec = _unpack_embedding(blob)
-            out[idx] = cosine_similarity(query_vec, mem_vec)
-        except Exception:
-            continue
-    return out
+    return _mv_batch_cosine_similarities(query_vec, blobs, np_mod=_np)
 
 
 def batch_cosine_matrix(query_vecs, blobs) -> dict[tuple[int, int], float]:
     """批量计算多个查询向量与一组打包 embedding blob 的余弦相似度映射 {(row_idx, query_idx): score}。"""
-    scores: dict[tuple[int, int], float] = {}
-    if not query_vecs or not blobs:
-        return scores
-
-    groups: dict[int, list[tuple[int, list[float] | tuple[float, ...]]]] = {}
-    for q_idx, q_vec in enumerate(query_vecs):
-        if isinstance(q_vec, (list, tuple)) and len(q_vec) > 0:
-            groups.setdefault(len(q_vec), []).append((q_idx, q_vec))
-
-    for dim, group in groups.items():
-        if _np is None:
-            for q_idx, q_vec in group:
-                sims = batch_cosine_similarities(q_vec, blobs)
-                expected_bytes = dim * 4
-                for row_idx, blob in enumerate(blobs):
-                    if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) == expected_bytes:
-                        scores[(row_idx, q_idx)] = sims[row_idx]
-            continue
-
-        valid_indices, valid_blobs = _valid_float32_blobs(blobs, dim * 4)
-        if not valid_indices:
-            continue
-
-        q_units = []
-        for _q_idx, q_vec in group:
-            q_arr = _np.asarray(q_vec, dtype=_np.float32)
-            q_norm = float(_np.linalg.norm(q_arr)) if q_arr.ndim == 1 and q_arr.size == dim else 0.0
-            if q_norm > 0.0 and math.isfinite(q_norm):
-                q_units.append(q_arr / q_norm)
-            else:
-                q_units.append(_np.zeros(dim, dtype=_np.float32))
-        q_mat = _np.stack(q_units, axis=0)  # (Q, D)
-
-        mat = _np.frombuffer(b"".join(valid_blobs), dtype=_np.float32).reshape(len(valid_indices), dim)
-        norms = _np.linalg.norm(mat, axis=1)
-        nonzero = _np.isfinite(norms) & (norms > 0)
-        mat_unit = _np.zeros_like(mat)
-        mat_unit[nonzero] = mat[nonzero] / norms[nonzero, None]
-
-        sim_mat = mat_unit @ q_mat.T  # (N, Q)
-        for row_pos, row_idx in enumerate(valid_indices):
-            for col_pos, (q_idx, _) in enumerate(group):
-                val = float(sim_mat[row_pos, col_pos])
-                scores[(row_idx, q_idx)] = val if math.isfinite(val) else 0.0
-
-    return scores
+    return _mv_batch_cosine_matrix(query_vecs, blobs, np_mod=_np)
 
 
-_embedding_clients: dict[str | None, httpx.AsyncClient] = {}
-_EMBEDDING_CACHE_MAX = 256
-_EMBEDDING_CACHE_TTL_SECONDS = 600.0
-_embedding_cache: OrderedDict[tuple, tuple[float, tuple[float, ...]]] = OrderedDict()
-_embedding_inflight: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, list]] = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def _native_gemini_proxy() -> str | None:
-    return os.environ.get("AION_GEMINI_PROXY", "").strip() or None
-
-
-def _get_embedding_client(proxy: str | None = None) -> httpx.AsyncClient:
-    client = _embedding_clients.get(proxy)
-    if client is None or client.is_closed:
-        # 在应用事件循环内按需创建；认证和模型仍逐次从配置读取。
-        client = httpx.AsyncClient(
-            timeout=30, limits=httpx.Limits(keepalive_expiry=60), proxy=proxy,
-        )
-        _embedding_clients[proxy] = client
-    return client
-
-
-def clear_embedding_cache() -> None:
-    """清空内存中的向量查询短时缓存。"""
-    _embedding_cache.clear()
-
-
-def _embedding_cache_key(ecfg: dict, text: str, proxy: str | None) -> tuple:
-    key_digest = hashlib.sha256(str(ecfg["api_key"]).encode("utf-8")).hexdigest()[:16]
-    return (
-        bool(ecfg["use_openai"]),
-        str(ecfg.get("base_url") or ""),
-        str(ecfg.get("model") or ""),
-        key_digest,
-        proxy,
-        text,
-    )
-
-
-async def _fetch_embedding_once(ecfg: dict, text: str, proxy: str | None) -> list[float] | None:
-    if ecfg["use_openai"]:
-        # OpenAI 兼容格式（硅基流动等）
-        url = f"{ecfg['base_url']}/v1/embeddings"
-        headers = {"Authorization": f"Bearer {ecfg['api_key']}", "Content-Type": "application/json"}
-        body = {"model": ecfg["model"], "input": text}
-        try:
-            resp = await _get_embedding_client().post(url, json=body, headers=headers)
-            if resp.status_code != 200:
-                print(f"[Embedding] OpenAI 兼容调用失败 {resp.status_code}: {resp.text[:300]}")
-                return None
-            return resp.json()["data"][0]["embedding"]
-        except Exception as e:
-            print(f"[Embedding] 调用异常: {type(e).__name__}: {e}")
-            return None
-
-    # Gemini 原生格式
-    model = ecfg["model"]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent?key={ecfg['api_key']}"
-    body = {"content": {"parts": [{"text": text}]}}
-    try:
-        resp = await _get_embedding_client(proxy).post(url, json=body)
-        resp.raise_for_status()
-        return resp.json()["embedding"]["values"]
-    except Exception:
-        return None
-
-
-async def close_embedding_client() -> None:
-    _embedding_cache.clear()
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if loop is not None:
-        inflight = _embedding_inflight.pop(loop, None)
-        if inflight:
-            pending = [entry[0] for entry in inflight.values() if not entry[0].done()]
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-    clients = tuple(_embedding_clients.values())
-    _embedding_clients.clear()
-    for client in clients:
-        await client.aclose()
-
-
-@timed("embedding")
 async def get_embedding(text: str, *, timeout: float | None = None) -> list[float] | None:
     """聊天召回可指定总等待上限；后台写入沿用客户端的 30 秒超时。"""
-    ecfg = get_embedding_config()
-    if not ecfg["api_key"]:
-        return None
-
-    proxy = None if ecfg["use_openai"] else _native_gemini_proxy()
-    cache_key = _embedding_cache_key(ecfg, text, proxy)
-    cached = _embedding_cache.get(cache_key)
-    if cached is not None:
-        ts, vec = cached
-        if time.monotonic() - ts <= _EMBEDDING_CACHE_TTL_SECONDS:
-            _embedding_cache.move_to_end(cache_key)
-            return list(vec)
-        _embedding_cache.pop(cache_key, None)
-
-    loop = asyncio.get_running_loop()
-    loop_inflight = _embedding_inflight.setdefault(loop, {})
-    entry = loop_inflight.get(cache_key)
-    if entry is None or entry[0].done():
-        task = asyncio.create_task(_fetch_embedding_once(ecfg, text, proxy))
-        entry = [task, 0]
-        loop_inflight[cache_key] = entry
-
-    task = entry[0]
-    entry[1] += 1
-    try:
-        if timeout is not None:
-            result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-        else:
-            result = await asyncio.shield(task)
-    except (TimeoutError, asyncio.TimeoutError) as e:
-        if ecfg["use_openai"]:
-            print(f"[Embedding] 调用异常: {type(e).__name__}: {e}")
-        return None
-    finally:
-        entry[1] -= 1
-        if entry[1] <= 0:
-            if loop_inflight.get(cache_key) is entry:
-                loop_inflight.pop(cache_key, None)
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await asyncio.gather(task, return_exceptions=True)
-        elif task.done() and loop_inflight.get(cache_key) is entry:
-            loop_inflight.pop(cache_key, None)
-
-    if isinstance(result, list) and result:
-        _embedding_cache[cache_key] = (time.monotonic(), tuple(result))
-        _embedding_cache.move_to_end(cache_key)
-        while len(_embedding_cache) > _EMBEDDING_CACHE_MAX:
-            _embedding_cache.popitem(last=False)
-        return list(result)
-    return None
+    return await _mv_get_embedding(
+        text,
+        timeout=timeout,
+        get_config=get_embedding_config,
+        httpx_module=httpx,
+    )
 
 
 # ── 关键词匹配与去重辅助 ──────────────────────
@@ -2283,6 +2065,7 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
         for item in memory_items:
             vec = await get_embedding(item["content"])
             emb_blob = _pack_embedding(vec) if vec else None
+            emb_model = current_embedding_model_key() if vec else ""
             mem_id = f"mem_{int(time.time()*1000)}_{abs(hash(item['content'])) % 10000}"
             keywords_json = json.dumps(item["keywords"], ensure_ascii=False)
             source_json = (
@@ -2291,18 +2074,26 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
             )
             try:
                 async with get_db() as db:
+                    cols = await _mv_table_columns(db, "memories")
+                    insert_cols = [
+                        "id", "content", "type", "created_at", "source_conv", "embedding", "keywords", "importance",
+                        "source_start_ts", "source_end_ts", "unresolved", "source_msg_id", "evidence_summary", "evidence_detail_level",
+                    ]
+                    insert_vals = [
+                        mem_id, item["content"], item["memory_type"], now, None,
+                        emb_blob, keywords_json, item["importance"],
+                        item["source_start_ts"], item["source_end_ts"], item["unresolved"],
+                        source_json, item["evidence_summary"], "summary",
+                    ]
+                    if "embedding_model" in cols:
+                        insert_cols.append("embedding_model")
+                        insert_vals.append(emb_model)
                     await db.execute(
-                        "INSERT INTO memories ("
-                        "id, content, type, created_at, source_conv, embedding, keywords, importance, "
-                        "source_start_ts, source_end_ts, unresolved, source_msg_id, evidence_summary, evidence_detail_level"
-                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            mem_id, item["content"], item["memory_type"], now, None,
-                            emb_blob, keywords_json, item["importance"],
-                            item["source_start_ts"], item["source_end_ts"], item["unresolved"],
-                            source_json, item["evidence_summary"], "summary",
-                        ),
+                        f"INSERT INTO memories ({', '.join(insert_cols)}) VALUES ({','.join('?' for _ in insert_cols)})",
+                        tuple(insert_vals),
                     )
+                    if not vec:
+                        await record_pending_vector(db, "main", mem_id, "write_time_unavailable")
                     await db.commit()
             except Exception as e:
                 print(f"[digest] 记忆写入失败，保留锚点等待重试: {type(e).__name__}: {e}")
@@ -2652,6 +2443,7 @@ async def rebuild_embeddings() -> dict:
     success = 0
     failed = 0
     total = 0
+    model_key = current_embedding_model_key()
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         # 主聊天记忆表
@@ -2661,12 +2453,11 @@ async def rebuild_embeddings() -> dict:
         for row in rows:
             emb = await get_embedding(row["content"][:2000])
             if emb:
-                await db.execute(
-                    "UPDATE memories SET embedding = ? WHERE id = ?",
-                    (_pack_embedding(emb), row["id"])
-                )
+                await update_memory_embedding(db, "memories", row["id"], emb, model_key=model_key)
+                await clear_pending_vector(db, "main", row["id"])
                 success += 1
             else:
+                await record_pending_vector(db, "main", row["id"], "rebuild_unavailable")
                 failed += 1
             if success % 5 == 0:
                 await db.commit()
@@ -2680,12 +2471,11 @@ async def rebuild_embeddings() -> dict:
             for row in cr_rows:
                 emb = await get_embedding(row["content"][:2000])
                 if emb:
-                    await db.execute(
-                        "UPDATE chatroom_memories SET embedding = ? WHERE id = ?",
-                        (_pack_embedding(emb), row["id"])
-                    )
+                    await update_memory_embedding(db, "chatroom_memories", row["id"], emb, model_key=model_key)
+                    await clear_pending_vector(db, "chatroom", row["id"])
                     success += 1
                 else:
+                    await record_pending_vector(db, "chatroom", row["id"], "rebuild_unavailable")
                     failed += 1
                 if success % 5 == 0:
                     await db.commit()

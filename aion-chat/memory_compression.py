@@ -20,6 +20,7 @@ import aiosqlite
 from ai_providers import simple_ai_call
 from config import MODELS, is_model_deprecated, load_worldbook
 from database import get_db
+from memory_vectors import table_columns
 from memory_write_policy import LONG_TERM_MEMORY_VOICE
 
 
@@ -808,8 +809,15 @@ async def _insert_output(
     raw_embedding: bytes | None = None,
 ) -> None:
     from memory import _pack_embedding
+    from memory_vectors import current_embedding_model_key
 
     packed = raw_embedding if raw_embedding is not None else (_pack_embedding(embedding) if embedding else None)
+    emb_model = ""
+    if packed is not None:
+        if raw_embedding is not None:
+            emb_model = str((template_row or {}).get("embedding_model") or "")
+        else:
+            emb_model = current_embedding_model_key()
     parents = item.get("source_memory_ids")
     if parents is not None:
         if not isinstance(parents, list) or not parents or any(
@@ -838,72 +846,84 @@ async def _insert_output(
             if kept_original
             else "calendar_memory_compression"
         )
+        cols = await table_columns(db, "memories")
+        insert_cols = [
+            "id", "content", "type", "created_at", "source_conv", "embedding", "keywords", "importance",
+            "source_start_ts", "source_end_ts", "unresolved", "source_msg_id", "compression_stage",
+            "evidence_summary", "evidence_detail_level", "archive_state", "period_kind",
+            "period_start_ts", "period_end_ts", "compression_batch_id", "source_memory_ids",
+        ]
+        insert_vals = [
+            memory_id,
+            item["content"],
+            "important" if durable else "daily",
+            period_start_ts or now,
+            source_conv_val,
+            packed,
+            json.dumps(item["keywords"], ensure_ascii=False),
+            item["importance"],
+            actual_start,
+            actual_end,
+            unresolved_val,
+            json.dumps([], ensure_ascii=False),
+            0 if durable else stage,
+            evidence_summary_val,
+            evidence_detail_val,
+            "active",
+            "fact" if durable else period_kind,
+            period_start_ts,
+            period_end_ts,
+            batch_id,
+            json.dumps(parents) if parents is not None else None,
+        ]
+        if "embedding_model" in cols:
+            insert_cols.append("embedding_model")
+            insert_vals.append(emb_model)
         await db.execute(
-            "INSERT INTO memories ("
-            "id, content, type, created_at, source_conv, embedding, keywords, importance, "
-            "source_start_ts, source_end_ts, unresolved, source_msg_id, compression_stage, "
-            "evidence_summary, evidence_detail_level, archive_state, period_kind, "
-            "period_start_ts, period_end_ts, compression_batch_id, source_memory_ids"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                memory_id,
-                item["content"],
-                "important" if durable else "daily",
-                period_start_ts or now,
-                source_conv_val,
-                packed,
-                json.dumps(item["keywords"], ensure_ascii=False),
-                item["importance"],
-                actual_start,
-                actual_end,
-                unresolved_val,
-                json.dumps([], ensure_ascii=False),
-                0 if durable else stage,
-                evidence_summary_val,
-                evidence_detail_val,
-                "active",
-                "fact" if durable else period_kind,
-                period_start_ts,
-                period_end_ts,
-                batch_id,
-                json.dumps(parents) if parents is not None else None,
-            ),
+            f"INSERT INTO memories ({', '.join(insert_cols)}) VALUES ({','.join('?' for _ in insert_cols)})",
+            tuple(insert_vals),
         )
     else:
         template_row = template_row or {}
         if template_row.get("scope") and template_row.get("scope") != "connor":
             raise ValueError("Compression output has disallowed chatroom scope")
+        cols = await table_columns(db, "chatroom_memories")
+        insert_cols = [
+            "id", "room_id", "scope", "content", "keywords", "importance", "embedding", "source_start_ts",
+            "source_end_ts", "created_at", "unresolved", "source_msg_id", "memory_kind", "compression_stage",
+            "evidence_summary", "evidence_detail_level", "archive_state", "period_kind",
+            "period_start_ts", "period_end_ts", "compression_batch_id", "source_memory_ids",
+        ]
+        insert_vals = [
+            memory_id,
+            template_row.get("room_id") or "connor_unified",
+            "connor",
+            item["content"],
+            ",".join(item["keywords"]),
+            item["importance"],
+            packed,
+            actual_start,
+            actual_end,
+            period_start_ts or now,
+            unresolved_val,
+            json.dumps([], ensure_ascii=False),
+            "long_term" if durable else "daily",
+            0 if durable else stage,
+            evidence_summary_val,
+            evidence_detail_val,
+            "active",
+            "fact" if durable else period_kind,
+            period_start_ts,
+            period_end_ts,
+            batch_id,
+            json.dumps(parents) if parents is not None else None,
+        ]
+        if "embedding_model" in cols:
+            insert_cols.append("embedding_model")
+            insert_vals.append(emb_model)
         await db.execute(
-            "INSERT INTO chatroom_memories ("
-            "id, room_id, scope, content, keywords, importance, embedding, source_start_ts, "
-            "source_end_ts, created_at, unresolved, source_msg_id, memory_kind, compression_stage, "
-            "evidence_summary, evidence_detail_level, archive_state, period_kind, "
-            "period_start_ts, period_end_ts, compression_batch_id, source_memory_ids"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                memory_id,
-                template_row.get("room_id") or "connor_unified",
-                "connor",
-                item["content"],
-                ",".join(item["keywords"]),
-                item["importance"],
-                packed,
-                actual_start,
-                actual_end,
-                period_start_ts or now,
-                unresolved_val,
-                json.dumps([], ensure_ascii=False),
-                "long_term" if durable else "daily",
-                0 if durable else stage,
-                evidence_summary_val,
-                evidence_detail_val,
-                "active",
-                "fact" if durable else period_kind,
-                period_start_ts,
-                period_end_ts,
-                batch_id,
-                json.dumps(parents) if parents is not None else None,
-            ),
+            f"INSERT INTO chatroom_memories ({', '.join(insert_cols)}) VALUES ({','.join('?' for _ in insert_cols)})",
+            tuple(insert_vals),
         )
 
 
@@ -1259,8 +1279,10 @@ async def _run_calendar_compression(
                 placeholders = ",".join("?" for _ in input_ids)
                 table = "memories" if target == "main" else "chatroom_memories"
                 scope_sql = " AND scope='connor'" if target == "chatroom" else ""
+                table_cols = await table_columns(db, table)
+                model_clear = ", embedding_model=''" if "embedding_model" in table_cols else ""
                 await db.execute(
-                    f"UPDATE {table} SET archive_state='cold', archived_at=?, embedding=NULL "
+                    f"UPDATE {table} SET archive_state='cold', archived_at=?, embedding=NULL{model_clear} "
                     f"WHERE id IN ({placeholders}){scope_sql} AND COALESCE(archive_state,'active')='active'",
                     (time.time(), *input_ids),
                 )

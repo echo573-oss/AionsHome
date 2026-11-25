@@ -98,8 +98,10 @@ async def bring_home(actor, content, *, platform, channel, message_id, occurred_
 
 async def index_memory(actor, mem_id):
     """Optional enrichment, separate from the durable save and never a second LLM call."""
-    from memory import get_embedding, _pack_embedding
+    from memory import get_embedding
+    from memory_vectors import clear_pending_vector, current_embedding_model_key, update_memory_embedding
     table = _table(actor)
+    store = "main" if actor == "aion" else "chatroom"
     async with get_db() as db:
         row = await (await db.execute(f'SELECT content FROM {table} WHERE id=? AND embedding IS NULL', (mem_id,))).fetchone()
     if not row:
@@ -108,7 +110,12 @@ async def index_memory(actor, mem_id):
         vector = await asyncio.wait_for(get_embedding(row[0]), 12)
         if vector:
             async with get_db() as db:
-                await db.execute(f'UPDATE {table} SET embedding=? WHERE id=? AND content=?', (_pack_embedding(vector), mem_id, row[0]))
+                await update_memory_embedding(
+                    db, table, mem_id, vector,
+                    expected_content=row[0],
+                    model_key=current_embedding_model_key(),
+                )
+                await clear_pending_vector(db, store, mem_id)
                 await db.commit()
     except (TimeoutError, OSError, ValueError):
         pass

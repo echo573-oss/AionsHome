@@ -899,21 +899,32 @@ async def save_chatroom_memory(
     """保存一条聊天室记忆"""
     emb = await get_embedding(content)
     emb_blob = _pack_embedding(emb) if emb else None
+    from memory_vectors import current_embedding_model_key, record_pending_vector
+
+    emb_model = current_embedding_model_key() if emb else ""
     mem_id = f"crm_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
     now = float(created_at) if created_at else time.time()
     kind = memory_kind if memory_kind in ('daily', 'friend', 'lumi_thought') else 'long_term'
     async with get_db() as db:
+        cols = await _table_columns(db, "chatroom_memories")
+        insert_cols = [
+            "id", "room_id", "scope", "content", "keywords", "importance", "embedding", "source_start_ts", "source_end_ts",
+            "created_at", "unresolved", "source_msg_id", "memory_kind", "compression_stage", "evidence_summary", "evidence_detail_level",
+        ]
+        insert_vals = [
+            mem_id, room_id, scope, content, keywords, importance, emb_blob,
+            source_start_ts, source_end_ts, now, unresolved, source_msg_id, kind, compression_stage,
+            evidence_summary or "", evidence_detail_level or "summary",
+        ]
+        if "embedding_model" in cols:
+            insert_cols.append("embedding_model")
+            insert_vals.append(emb_model)
         await db.execute(
-            "INSERT INTO chatroom_memories "
-            "(id, room_id, scope, content, keywords, importance, embedding, source_start_ts, source_end_ts, "
-            "created_at, unresolved, source_msg_id, memory_kind, compression_stage, evidence_summary, evidence_detail_level) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                mem_id, room_id, scope, content, keywords, importance, emb_blob,
-                source_start_ts, source_end_ts, now, unresolved, source_msg_id, kind, compression_stage,
-                evidence_summary or "", evidence_detail_level or "summary",
-            ),
+            f"INSERT INTO chatroom_memories ({', '.join(insert_cols)}) VALUES ({','.join('?' for _ in insert_cols)})",
+            tuple(insert_vals),
         )
+        if not emb:
+            await record_pending_vector(db, "chatroom", mem_id, "write_time_unavailable")
         await db.commit()
     return mem_id
 

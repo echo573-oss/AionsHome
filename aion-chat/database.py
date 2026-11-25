@@ -10,7 +10,7 @@ from message_dedup import ensure_message_ingress_dedupe_table
 # 数据库结构版本。写在 SQLite 的 PRAGMA user_version 里，
 # 以后新增迁移时按版本号顺序推进，而不是继续堆裸 ALTER TABLE。
 # 现有表结构都是「幂等迁移」写出来的，改结构时顺手把这里往上加一。
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 async def _read_schema_version(db) -> int:
@@ -204,6 +204,8 @@ async def init_db():
             ("review_state", "TEXT DEFAULT ''"),
             ("reviewed_at", "REAL"),
             ("thought_edit_times", "TEXT DEFAULT '[]'"),
+            ("embedding_model", "TEXT DEFAULT ''"),
+            ("superseded_by", "TEXT DEFAULT ''"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE memories ADD COLUMN {col} {defn}")
@@ -215,6 +217,7 @@ async def init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_memories_source_conv ON memories(source_conv)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_memories_unresolved ON memories(unresolved)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_memories_superseded ON memories(superseded_by)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS daily_memory_compress_reviews (
                 id TEXT PRIMARY KEY,
@@ -890,11 +893,14 @@ async def init_db():
             ("review_state", "TEXT DEFAULT ''"),
             ("reviewed_at", "REAL"),
             ("thought_edit_times", "TEXT DEFAULT '[]'"),
+            ("embedding_model", "TEXT DEFAULT ''"),
+            ("superseded_by", "TEXT DEFAULT ''"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE chatroom_memories ADD COLUMN {col} {defn}")
             except:
                 pass
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_mem_superseded ON chatroom_memories(superseded_by)")
         await db.execute(
             "UPDATE chatroom_memories SET memory_kind='daily' "
             "WHERE (memory_kind IS NULL OR memory_kind='' OR memory_kind='long_term') "
@@ -1180,8 +1186,215 @@ async def init_db():
         await ensure_window_toc_schema(db)
         from chatroom_image_retry import init_storage as init_image_retries
         await init_image_retries(db)
+        await _ensure_memory_governance_schema(db)
         await db.commit()
         await _stamp_schema_version(db)
+
+
+async def _ensure_memory_governance_schema(db) -> None:
+    """记忆索引代际、向量缺口审计与原生 FTS5 同步基础设施。"""
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_index_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_index_generations (
+            key TEXT PRIMARY KEY,
+            gen INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_pending_vectors (
+            store TEXT NOT NULL,
+            memory_id TEXT NOT NULL,
+            reason TEXT DEFAULT '',
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at REAL NOT NULL,
+            PRIMARY KEY (store, memory_id)
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_fts_dirty (
+            source_table TEXT NOT NULL,
+            row_id TEXT NOT NULL,
+            op TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (source_table, row_id)
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_fts_docmap (
+            source_table TEXT NOT NULL,
+            row_id TEXT NOT NULL,
+            fts_rowid INTEGER NOT NULL,
+            PRIMARY KEY (source_table, row_id)
+        )
+    """)
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_fts_docmap_fts ON memory_fts_docmap(source_table, fts_rowid)"
+    )
+
+    try:
+        await db.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_messages USING fts5(
+                source_kind UNINDEXED,
+                raw_id UNINDEXED,
+                window_id UNINDEXED,
+                speaker UNINDEXED,
+                body
+            )
+        """)
+        await db.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_records USING fts5(
+                store UNINDEXED,
+                memory_id UNINDEXED,
+                body
+            )
+        """)
+    except Exception:
+        pass
+
+    triggers = [
+        ("trg_memories_insert", """
+        CREATE TRIGGER trg_memories_insert AFTER INSERT ON memories
+        BEGIN
+            INSERT INTO memory_index_generations(key, gen) VALUES ('main', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_memories_gen_update", """
+        CREATE TRIGGER trg_memories_gen_update AFTER UPDATE ON memories
+        BEGIN
+            INSERT INTO memory_index_generations(key, gen) VALUES ('main', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+        END
+        """),
+        ("trg_memories_fts_update", """
+        CREATE TRIGGER trg_memories_fts_update AFTER UPDATE ON memories
+        WHEN OLD.content IS NOT NEW.content
+          OR COALESCE(OLD.keywords,'') IS NOT COALESCE(NEW.keywords,'')
+          OR COALESCE(OLD.archive_state,'active') IS NOT COALESCE(NEW.archive_state,'active')
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_memories_delete", """
+        CREATE TRIGGER trg_memories_delete AFTER DELETE ON memories
+        BEGIN
+            INSERT INTO memory_index_generations(key, gen) VALUES ('main', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('memories', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_chatroom_memories_insert", """
+        CREATE TRIGGER trg_chatroom_memories_insert AFTER INSERT ON chatroom_memories
+        BEGIN
+            INSERT INTO memory_index_generations(key, gen) VALUES ('chatroom', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('chatroom_memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_chatroom_memories_gen_update", """
+        CREATE TRIGGER trg_chatroom_memories_gen_update AFTER UPDATE ON chatroom_memories
+        BEGIN
+            INSERT INTO memory_index_generations(key, gen) VALUES ('chatroom', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+        END
+        """),
+        ("trg_chatroom_memories_fts_update", """
+        CREATE TRIGGER trg_chatroom_memories_fts_update AFTER UPDATE ON chatroom_memories
+        WHEN OLD.content IS NOT NEW.content
+          OR COALESCE(OLD.keywords,'') IS NOT COALESCE(NEW.keywords,'')
+          OR COALESCE(OLD.archive_state,'active') IS NOT COALESCE(NEW.archive_state,'active')
+          OR COALESCE(OLD.scope,'') IS NOT COALESCE(NEW.scope,'')
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('chatroom_memories', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_chatroom_memories_delete", """
+        CREATE TRIGGER trg_chatroom_memories_delete AFTER DELETE ON chatroom_memories
+        BEGIN
+            INSERT INTO memory_index_generations(key, gen) VALUES ('chatroom', 1)
+            ON CONFLICT(key) DO UPDATE SET gen = gen + 1;
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('chatroom_memories', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_messages_fts_insert", """
+        CREATE TRIGGER trg_messages_fts_insert AFTER INSERT ON messages
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_messages_fts_update", """
+        CREATE TRIGGER trg_messages_fts_update AFTER UPDATE OF content ON messages
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_messages_fts_delete", """
+        CREATE TRIGGER trg_messages_fts_delete AFTER DELETE ON messages
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('messages', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_conversations_fts_delete", """
+        CREATE TRIGGER trg_conversations_fts_delete BEFORE DELETE ON conversations
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            SELECT 'messages', COALESCE(id, '__rowid:' || rowid), 'delete', CAST(strftime('%s','now') AS REAL)
+            FROM messages WHERE conv_id = OLD.id
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_chatroom_messages_fts_insert", """
+        CREATE TRIGGER trg_chatroom_messages_fts_insert AFTER INSERT ON chatroom_messages
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('chatroom_messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_chatroom_messages_fts_update", """
+        CREATE TRIGGER trg_chatroom_messages_fts_update AFTER UPDATE OF content ON chatroom_messages
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('chatroom_messages', COALESCE(NEW.id, '__rowid:' || NEW.rowid), 'upsert', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='upsert', updated_at=excluded.updated_at;
+        END
+        """),
+        ("trg_chatroom_messages_fts_delete", """
+        CREATE TRIGGER trg_chatroom_messages_fts_delete AFTER DELETE ON chatroom_messages
+        BEGIN
+            INSERT INTO memory_fts_dirty(source_table, row_id, op, updated_at)
+            VALUES ('chatroom_messages', COALESCE(OLD.id, '__rowid:' || OLD.rowid), 'delete', CAST(strftime('%s','now') AS REAL))
+            ON CONFLICT(source_table, row_id) DO UPDATE SET op='delete', updated_at=excluded.updated_at;
+        END
+        """),
+    ]
+    for name, ddl in triggers:
+        await db.execute(f"DROP TRIGGER IF EXISTS {name}")
+        await db.execute(ddl)
 
 
 def get_db():
