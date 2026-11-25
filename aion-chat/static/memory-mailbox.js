@@ -466,6 +466,9 @@
     state.supersedeStore = state.store;
     state.supersedePool = new Map();
     state.supersedePicked = new Set();
+    state.supersedeActiveQuery = '';
+    state.supersedeAutoLoading = false;
+    state.supersedeAutoError = '';
     const btn = $('saveSupersedeBtn');
     if (btn) btn.disabled = false;
     const errEl = $('supersedeError');
@@ -481,11 +484,14 @@
   async function openSupersedeDialog(item, itemStore) {
     const targetStore = itemStore || item._store || state.store;
     const token = state.supersedeToken = (state.supersedeToken || 0) + 1;
-    const loadSeq = state.supersedeSearchSeq = (state.supersedeSearchSeq || 0) + 1;
+    state.supersedeSearchSeq = (state.supersedeSearchSeq || 0) + 1;
     state.supersedeTarget = { ...item, _store: targetStore };
     state.supersedeStore = targetStore;
     state.supersedePool = new Map();
     state.supersedePicked = new Set();
+    state.supersedeActiveQuery = '';
+    state.supersedeAutoLoading = true;
+    state.supersedeAutoError = '';
     if ($('saveSupersedeBtn')) $('saveSupersedeBtn').disabled = false;
     $('supersedeNewPreview').textContent = item.content || '';
     $('supersedeSearchInput').value = '';
@@ -495,13 +501,20 @@
     $('supersedeDialog').showModal();
     try {
       const data = await api(`/api/memory-library/${targetStore}/${encodeURIComponent(item.id)}/supersede-candidates`);
-      if (!isSupersedeActive(token, item.id, targetStore) || state.supersedeSearchSeq !== loadSeq) return;
+      if (!isSupersedeActive(token, item.id, targetStore)) return;
+      state.supersedeAutoLoading = false;
+      state.supersedeAutoError = '';
       (data.candidates || []).forEach(c => state.supersedePool.set(c.id, c));
+      if (state.supersedeActiveQuery) return;
       renderSupersedeCandidates([...state.supersedePool.values()]);
+      if ($('supersedeError')) $('supersedeError').textContent = '';
     } catch (err) {
-      if (!isSupersedeActive(token, item.id, targetStore) || state.supersedeSearchSeq !== loadSeq) return;
+      if (!isSupersedeActive(token, item.id, targetStore)) return;
+      state.supersedeAutoLoading = false;
+      state.supersedeAutoError = err.message || '';
+      if (state.supersedeActiveQuery) return;
       if ($('supersedeError')) $('supersedeError').textContent = err.message;
-      $('supersedeList').innerHTML = '';
+      if (state.supersedePool.size === 0) $('supersedeList').innerHTML = '';
     }
   }
 
@@ -511,12 +524,21 @@
     const token = state.supersedeToken || 0;
     const targetStore = state.supersedeStore || state.store;
     const targetId = item.id;
-    const seq = state.supersedeSearchSeq = (state.supersedeSearchSeq || 0) + 1;
     const q = ($('supersedeSearchInput').value || '').trim();
+    state.supersedeActiveQuery = q;
+    const seq = state.supersedeSearchSeq = (state.supersedeSearchSeq || 0) + 1;
     if (!q) {
       if (!isSupersedeActive(token, targetId, targetStore)) return;
-      renderSupersedeCandidates([...state.supersedePool.values()]);
-      if ($('supersedeError')) $('supersedeError').textContent = '';
+      if (state.supersedeAutoLoading && state.supersedePool.size === 0) {
+        $('supersedeList').innerHTML = '<div class="note">正在查找可能被替代的旧记忆…</div>';
+        if ($('supersedeError')) $('supersedeError').textContent = '';
+      } else if (!state.supersedeAutoLoading && state.supersedeAutoError && state.supersedePool.size === 0) {
+        if ($('supersedeError')) $('supersedeError').textContent = state.supersedeAutoError;
+        $('supersedeList').innerHTML = '';
+      } else {
+        renderSupersedeCandidates([...state.supersedePool.values()]);
+        if ($('supersedeError')) $('supersedeError').textContent = '';
+      }
       return;
     }
     try {

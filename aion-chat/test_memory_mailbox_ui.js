@@ -488,6 +488,10 @@ test('mailbox supersede dialog isolates late searches, errors, and submits acros
   await openD;
   assert.ok(getEl('supersedeList').innerHTML.includes('手动结果D'));
   assert.ok(!getEl('supersedeList').innerHTML.includes('初始候选D'));
+  // Subcase 6c: Clearing search input afterwards immediately surfaces the cached auto-candidate
+  getEl('supersedeSearchInput').value = '';
+  await ctx.searchSupersedeCandidates();
+  assert.ok(getEl('supersedeList').innerHTML.includes('初始候选D'));
 
   // Even late initial candidate rejection must NOT wipe current manual search results
   const openE = ctx.openSupersedeDialog({ id: 'card-e', content: '新卡E', review_state: 'pending' }, 'main');
@@ -512,4 +516,40 @@ test('mailbox supersede dialog isolates late searches, errors, and submits acros
     dlg.listeners.close();
   }
   assert.equal(ctx.state.supersedeTarget.id, 'card-e');
+
+  // 6a) Empty search submitted while initial /supersede-candidates is still in flight still renders auto-candidates on resolve
+  const openF = ctx.openSupersedeDialog({ id: 'card-f', content: '新卡F', review_state: 'pending' }, 'main');
+  const idxLoadF = pendingRequests.length - 1;
+  getEl('supersedeSearchInput').value = '';
+  await ctx.searchSupersedeCandidates();
+  assert.ok(getEl('supersedeList').innerHTML.includes('正在查找'));
+  pendingRequests[idxLoadF].resolve({
+    ok: true,
+    json: async () => ({ candidates: [{ id: 'init-f', content: '自动候选F', match_reason: '高度相似', created_at: 1700000000 }] }),
+  });
+  await openF;
+  assert.ok(getEl('supersedeList').innerHTML.includes('自动候选F'));
+  assert.equal(getEl('supersedeError').textContent, '');
+
+  // 6b) Non-empty search followed by clearing back to empty while initial GET is in flight renders auto-candidates & ignores late non-empty result
+  const openG = ctx.openSupersedeDialog({ id: 'card-g', content: '新卡G', review_state: 'pending' }, 'main');
+  const idxLoadG = pendingRequests.length - 1;
+  getEl('supersedeSearchInput').value = '临时词';
+  const searchG = ctx.searchSupersedeCandidates();
+  const idxSearchG = pendingRequests.length - 1;
+  getEl('supersedeSearchInput').value = '';
+  await ctx.searchSupersedeCandidates();
+  pendingRequests[idxLoadG].resolve({
+    ok: true,
+    json: async () => ({ candidates: [{ id: 'init-g', content: '自动候选G', match_reason: '主题接近', created_at: 1700000000 }] }),
+  });
+  await openG;
+  assert.ok(getEl('supersedeList').innerHTML.includes('自动候选G'));
+  pendingRequests[idxSearchG].resolve({
+    ok: true,
+    json: async () => ({ items: [{ id: 'late-g', content: '迟到临时词G', archive_state: 'active', created_at: 1700000000 }] }),
+  });
+  await searchG;
+  assert.ok(getEl('supersedeList').innerHTML.includes('自动候选G'));
+  assert.ok(!getEl('supersedeList').innerHTML.includes('迟到临时词G'));
 });
