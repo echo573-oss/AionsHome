@@ -433,6 +433,7 @@ async def search_actor_memories(
                         item.hit_reasons.append("冷档案命中")
                 if any(request.include_detail for request in limited):
                     await _attach_source_details(cold_direct[:3], actor, limited)
+                await _annotate_superseded_cold_results(cold_direct, actor=actor, table_name=table_name)
                 return cold_direct[:MAX_RESULTS]
         # No reliable summary: search original conversations, including never-summarized details.
         history = await search_chat_history(actor, limited, now=now)
@@ -441,6 +442,59 @@ async def search_actor_memories(
     if any(request.include_detail for request in limited) or (results and not results[0].direct):
         await _attach_source_details(results[:3], actor, limited)
     return results
+
+
+async def _annotate_superseded_cold_results(
+    results: Sequence[MemorySearchResult],
+    *,
+    actor: Literal["aion", "connor"],
+    table_name: str,
+) -> None:
+    """为命中的已冷藏旧记忆标注替代链，防止 AI 把过期偏好或旧状态当成现状。"""
+    superseded_items = [item for item in results if str(item.raw.get("superseded_by") or "").strip()]
+    if not superseded_items:
+        return
+    scope_sql = " AND scope='connor'" if actor == "connor" else ""
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cols = await table_columns(db, table_name)
+        has_sup_col = "superseded_by" in cols
+        sel_cols = "id, content, created_at, source_start_ts, source_end_ts" + (
+            ", superseded_by" if has_sup_col else ""
+        )
+        for item in superseded_items:
+            item.raw["superseded"] = True
+            item.hit_reasons = ["已被新记忆替代（仅作过往历史）"] + [
+                r for r in item.hit_reasons if r != "已被新记忆替代（仅作过往历史）"
+            ]
+            if not has_sup_col:
+                continue
+            cur_id = str(item.raw.get("superseded_by") or "").strip()
+            visited = {item.memory_id}
+            latest_row = None
+            for _ in range(3):
+                if not cur_id or cur_id in visited:
+                    break
+                visited.add(cur_id)
+                row = await (await db.execute(
+                    f"SELECT {sel_cols} FROM {table_name} WHERE id=?{scope_sql}",
+                    (cur_id,),
+                )).fetchone()
+                if not row:
+                    break
+                latest_row = dict(row)
+                next_id = str(latest_row.get("superseded_by") or "").strip()
+                if not next_id:
+                    break
+                cur_id = next_id
+            if latest_row:
+                tinfo = _memory_time_payload(latest_row)
+                latest_ts = float(tinfo.get("memory_time") or latest_row.get("created_at") or 0)
+                line = (
+                    f"最新替代事实（memory:{latest_row['id']}｜{_format_time(latest_ts)}）："
+                    f"{_excerpt(latest_row.get('content') or '', '', SUMMARY_LIMIT)}"
+                )
+                item.sources = [line] + [s for s in item.sources if s != line][:max(0, MAX_SOURCES - 1)]
 
 
 async def _attach_source_details(
@@ -805,7 +859,11 @@ def format_memory_search_context(
     summary_lines: list[str] = []
     per_summary = max(80, (SUMMARY_SOFT_LIMIT - len(header)) // min(len(results), MAX_RESULTS) - 1)
     for index, result in enumerate(results[:MAX_RESULTS], 1):
-        label = "直接事件候选" if result.direct else "关联背景"
+        label = (
+            "已过期旧事实"
+            if result.raw.get("superseded")
+            else ("直接事件候选" if result.direct else "关联背景")
+        )
         content = _SPACE_RE.sub(" ", result.content).strip()
         reasons = "、".join(result.hit_reasons[:3]) or "语义相关"
         source_id = result.memory_id if result.raw.get('history') else f'memory:{result.memory_id}'

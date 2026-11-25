@@ -11,10 +11,21 @@ from pydantic import BaseModel, Field, field_validator
 
 from database import get_db
 from memory import (
-    get_embedding, _pack_embedding, _memory_time_payload,
-    memory_kind_for_type, _source_ids_for_memory,
+    get_embedding, _pack_embedding, _unpack_embedding, _memory_time_payload,
+    memory_kind_for_type, _source_ids_for_memory, batch_cosine_similarities,
 )
 from memory_compression import normalize_downgraded_fact, resolve_source_memories
+from memory_fts import search_records_fts
+from memory_ranking import (
+    _CHATROOM_SELF_EN_TOKENS,
+    _MAIN_SELF_EN_TOKENS,
+    _build_keyword_df,
+    _keyword_match_score,
+    _parse_memory_keywords,
+    memories_content_overlap,
+    sanitize_fts_query_for_recall,
+)
+from memory_vectors import clear_pending_vector, current_embedding_model_key, embedding_model_compatible
 from memory_write_policy import long_term_memory_sql, long_term_promotion_review
 
 router = APIRouter(prefix='/api/memory-library')
@@ -23,7 +34,7 @@ OCCURRED = 'COALESCE(source_end_ts,source_start_ts,created_at)'
 FIELDS = ('id,content,keywords,importance,created_at,source_start_ts,source_end_ts,'
           'source_msg_id,unresolved,evidence_summary,evidence_detail_level,archive_state,'
           'compression_stage,compression_batch_id,source_memory_ids,period_kind,'
-          'review_state,reviewed_at,thought_edit_times')
+          'review_state,reviewed_at,thought_edit_times,superseded_by,archived_at')
 
 _MAILBOX_CATEGORY_LABELS = {
     'week': '周卡',
@@ -124,6 +135,7 @@ def _item(row, store):
     item['memory_kind'] = memory_kind_for_type(item.get('type')) if store == 'main' else item.get('memory_kind') or 'long_term'
     item['is_atom'] = not item.get('compression_batch_id') and not item.get('compression_stage') and not _list(item.get('source_memory_ids'))
     item['review_state'] = str(item.get('review_state') or '')
+    item['superseded_by'] = str(item.get('superseded_by') or '')
     cat = _mailbox_category(item, store)
     item['mailbox_category'] = cat
     item['mailbox_category_label'] = _MAILBOX_CATEGORY_LABELS.get(cat, '')
@@ -182,6 +194,11 @@ class MemoryWrite(BaseModel):
 
 class MailboxAction(BaseModel):
     action: Literal['confirm', 'downgrade_daily', 'cold_archive']
+
+
+class SupersedeRequest(BaseModel):
+    old_ids: list[str] = Field(min_length=1, max_length=20)
+    confirm_new: bool = False
 
 
 @router.get('/mailbox/unread')
@@ -323,15 +340,192 @@ async def mailbox_action(store: Store, mem_id: str, body: MailboxAction):
     return {'ok': True, 'item': item}
 
 
+@router.get('/{store}/{mem_id}/supersede-candidates')
+async def supersede_candidates(store: Store, mem_id: str):
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
+        new_item = await _get(db, store, mem_id)
+        emb_row = await (await db.execute(
+            f'SELECT embedding, embedding_model FROM {_table(store)} WHERE id=? AND {_scope(store)}',
+            (mem_id,),
+        )).fetchone()
+        rows = await (await db.execute(
+            f"SELECT {_fields(store)}, embedding, embedding_model FROM {_table(store)} "
+            f"WHERE id != ? AND {_scope(store)} AND COALESCE(archive_state,'active')='active'",
+            (mem_id,),
+        )).fetchall()
+        exclude_en = _MAIN_SELF_EN_TOKENS if store == 'main' else _CHATROOM_SELF_EN_TOKENS
+        new_kws = _parse_memory_keywords(new_item.get('keywords') or '')
+        fts_query = sanitize_fts_query_for_recall(
+            str(new_item.get('content') or '')[:160],
+            new_kws,
+            exclude_en_tokens=exclude_en,
+        )
+        fts_scores: dict[str, float] = {}
+        if fts_query and rows:
+            try:
+                fts_scores = await search_records_fts(
+                    db, store, fts_query, archive_state='active', limit=40, sync_budget_s=0.4
+                )
+            except Exception:
+                fts_scores = {}
+
+    if not rows:
+        return {'item': new_item, 'candidates': []}
+
+    model_key = current_embedding_model_key()
+    new_vec = None
+    if emb_row and emb_row['embedding'] and embedding_model_compatible(emb_row['embedding_model'], model_key):
+        new_vec = _unpack_embedding(emb_row['embedding'])
+    if not new_vec and new_item.get('content'):
+        try:
+            new_vec = await get_embedding(new_item['content'], timeout=2)
+        except Exception:
+            new_vec = None
+
+    compat_blobs = [
+        row['embedding'] if embedding_model_compatible(row['embedding_model'], model_key) else None
+        for row in rows
+    ]
+    vec_sims = batch_cosine_similarities(new_vec, compat_blobs) if new_vec else [0.0] * len(rows)
+    row_dicts = [dict(r) for r in rows]
+    corpus_size, kw_df = _build_keyword_df(row_dicts)
+
+    scored_candidates: list[dict] = []
+    for idx, row in enumerate(rows):
+        vec_sim = max(0.0, float(vec_sims[idx]))
+        kw_score = _keyword_match_score(
+            new_kws,
+            row['keywords'] or '',
+            query_text=new_item.get('content') or '',
+            mem_content=row['content'] or '',
+            exclude_en_tokens=exclude_en,
+            kw_df=kw_df,
+            corpus_size=corpus_size,
+        )
+        fts_score = float(fts_scores.get(row['id'], 0.0))
+        lex = max(kw_score, fts_score * 0.85)
+        overlap = memories_content_overlap(new_item.get('content') or '', row['content'] or '')
+        score = max(vec_sim * 0.72 + lex * 0.28, lex * 0.85, overlap * 0.90)
+        if score < 0.28:
+            continue
+        if overlap >= 0.35:
+            reason = '内容高度相似'
+        elif vec_sim >= 0.50 and lex >= 0.30:
+            reason = '主题与关键词重合'
+        elif lex >= 0.35:
+            reason = '关键词／主题命中'
+        else:
+            reason = '语义接近'
+        cand = _item(row, store)
+        cand['candidate_score'] = round(score, 4)
+        cand['match_reason'] = reason
+        scored_candidates.append(cand)
+
+    scored_candidates.sort(key=lambda c: c['candidate_score'], reverse=True)
+    return {'item': new_item, 'candidates': scored_candidates[:8]}
+
+
+@router.post('/{store}/{mem_id}/supersede')
+async def supersede_memories(store: Store, mem_id: str, body: SupersedeRequest):
+    clean_old_ids = list(dict.fromkeys(str(oid).strip() for oid in body.old_ids if str(oid or '').strip()))
+    if not clean_old_ids:
+        raise HTTPException(400, '请至少选择一条要替代的旧记忆')
+    if mem_id in clean_old_ids:
+        raise HTTPException(400, '不能把记忆标成替代自己')
+
+    now = time.time()
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
+        await db.execute('BEGIN IMMEDIATE')
+        try:
+            new_item = await _get(db, store, mem_id)
+            if new_item.get('archive_state') == 'cold':
+                raise HTTPException(409, '已归档的记忆不能作为新事实去替代其他记忆')
+            for old_id in clean_old_ids:
+                await _get(db, store, old_id)
+
+            # 顺着新记忆已有的 superseded_by 链检查，防止形成 A -> B -> A 循环替代
+            cur_sup = str(new_item.get('superseded_by') or '').strip()
+            visited = {mem_id}
+            for _ in range(10):
+                if not cur_sup or cur_sup in visited:
+                    break
+                if cur_sup in clean_old_ids:
+                    raise HTTPException(409, '检测到循环替代关系，已取消操作')
+                visited.add(cur_sup)
+                hop = await (await db.execute(
+                    f'SELECT superseded_by FROM {_table(store)} WHERE id=? AND {_scope(store)}',
+                    (cur_sup,),
+                )).fetchone()
+                cur_sup = str(hop['superseded_by'] or '').strip() if hop else ''
+
+            for old_id in clean_old_ids:
+                await db.execute(
+                    f"UPDATE {_table(store)} SET archive_state='cold', superseded_by=?, unresolved=0, "
+                    "embedding=NULL, embedding_model='', archived_at=COALESCE(archived_at, ?), "
+                    "review_state=CASE WHEN review_state='pending' THEN 'confirmed' ELSE review_state END, "
+                    "reviewed_at=CASE WHEN review_state='pending' THEN COALESCE(reviewed_at, ?) ELSE reviewed_at END "
+                    f'WHERE id=? AND {_scope(store)}',
+                    (mem_id, now, now, old_id),
+                )
+                await clear_pending_vector(db, store, old_id)
+
+            if body.confirm_new:
+                await db.execute(
+                    f"UPDATE {_table(store)} SET review_state='confirmed', reviewed_at=? "
+                    f'WHERE id=? AND {_scope(store)}',
+                    (now, mem_id),
+                )
+
+            updated_new = await _get(db, store, mem_id)
+            archived_items = [await _get(db, store, oid) for oid in clean_old_ids]
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    await _broadcast(store, 'memory_updated', updated_new)
+    for arch in archived_items:
+        await _broadcast(store, 'memory_updated', arch)
+    return {
+        'ok': True,
+        'item': updated_new,
+        'superseded_ids': clean_old_ids,
+        'archived': archived_items,
+    }
+
+
 @router.get('/{store}/{mem_id}')
 async def memory_detail(store: Store, mem_id: str):
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         item = await _get(db, store, mem_id)
         related = await _related(db, store, mem_id)
+        sup_id = str(item.get('superseded_by') or '').strip()
+        superseded_by_item = None
+        if sup_id:
+            sup_row = await (await db.execute(
+                f'SELECT {_fields(store)} FROM {_table(store)} WHERE id=? AND {_scope(store)}',
+                (sup_id,),
+            )).fetchone()
+            superseded_by_item = _item(sup_row, store) if sup_row else None
+        sup_rows = await (await db.execute(
+            f'SELECT {_fields(store)} FROM {_table(store)} '
+            f'WHERE superseded_by=? AND {_scope(store)} ORDER BY {OCCURRED} DESC, id DESC',
+            (mem_id,),
+        )).fetchall()
+        supersedes = [_item(row, store) for row in sup_rows]
     originals = await resolve_source_memories(store, mem_id) if not item['is_atom'] else []
-    return {'item': item, 'related': related,
-            'originals': [{**_item(row, store), 'lineage_exact': row.get('lineage_exact', True)} for row in originals]}
+    return {
+        'item': item,
+        'related': related,
+        'originals': [{**_item(row, store), 'lineage_exact': row.get('lineage_exact', True)} for row in originals],
+        'superseded_by_item': superseded_by_item,
+        'supersedes': supersedes,
+    }
 
 
 @router.post('/{store}')
@@ -478,6 +672,7 @@ async def update_memory(store: Store, mem_id: str, body: MemoryWrite):
 async def delete_memory(store: Store, mem_id: str, confirm_related: bool = False):
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
         await db.execute('BEGIN IMMEDIATE')
         await _get(db, store, mem_id)
         related = await _related(db, store, mem_id)
@@ -487,6 +682,10 @@ async def delete_memory(store: Store, mem_id: str, confirm_related: bool = False
             if row['source_memory_ids'] is not None:
                 parents = [p for p in _list(row['source_memory_ids']) if p != mem_id]
                 await db.execute(f'UPDATE {_table(store)} SET source_memory_ids=? WHERE id=?', (json.dumps(parents), row['id']))
+        await db.execute(
+            f"UPDATE {_table(store)} SET superseded_by='' WHERE superseded_by=? AND {_scope(store)}",
+            (mem_id,),
+        )
         await db.execute('DELETE FROM memory_compression_batch_inputs WHERE store=? AND memory_id=?', (store, mem_id))
         await db.execute(f'DELETE FROM {_table(store)} WHERE id=? AND {_scope(store)}', (mem_id,))
         await db.commit()

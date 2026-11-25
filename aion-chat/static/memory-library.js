@@ -43,7 +43,7 @@
     el('prev').disabled = state.page <= 1;
     el('next').disabled = state.page >= pages;
     el('list').innerHTML = state.items.length ? state.items.map(m => `<article class="entry ${m.id === state.selected ? 'selected' : ''}" data-id="${esc(m.id)}">
-      <button class="entry-open"><div class="entry-head"><time>${esc(day(m.source_start_ts || m.created_at).replaceAll('-','.'))}</time><span class="pill ${m.memory_kind === 'daily' ? 'green' : ''}">${kindLabel(m)}</span><span class="end">${m.unresolved ? '未完成 · ' : ''}${state.view === 'atoms' ? (m.archive_state === 'cold' ? '<span class="pill gray">已归档</span>' : '<i class="dot"></i>活跃') : periodLabel(m)}</span></div>${entryText(m.content)}</button>
+      <button class="entry-open"><div class="entry-head"><time>${esc(day(m.source_start_ts || m.created_at).replaceAll('-','.'))}</time><span class="pill ${m.memory_kind === 'daily' ? 'green' : ''}">${kindLabel(m)}</span><span class="end">${m.unresolved ? '未完成 · ' : ''}${state.view === 'atoms' ? (m.archive_state === 'cold' ? `<span class="pill gray">${m.superseded_by ? '已过期' : '已归档'}</span>` : '<i class="dot"></i>活跃') : (m.archive_state === 'cold' && m.superseded_by ? '<span class="pill gray">已过期</span>' : periodLabel(m))}</span></div>${entryText(m.content)}</button>
       <div class="entry-foot"><span class="entry-keywords" title="${esc(keywords(m.keywords))}">${esc(keywords(m.keywords) || '无关键词')}</span><div class="entry-actions"><button data-action="source">原文</button><button data-action="edit">编辑</button><button class="danger" data-action="delete">删除</button></div></div></article>`).join('') : '<div class="empty">没有找到匹配的记忆<br><small>试试其他关键词，或新增一条记忆</small></div>';
   }
   function refreshBlocked() {
@@ -159,13 +159,25 @@
     } catch (e) { if (serial === detailRequest) el('detailBody').innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`; }
   }
   function renderDetail() {
-    const {item:m, related, originals} = state.detail;
+    const {item:m, related, originals, superseded_by_item:supersededBy = null, supersedes = []} = state.detail;
+    const statusText = m.archive_state === 'cold'
+      ? (m.superseded_by ? '已过期 · 已被新记忆替代' : '已归档 · 保留来源')
+      : '活跃 · 参与召回';
+    const supNotice = supersededBy
+      ? `<button class="related" data-related="${esc(supersededBy.id)}"><small>已被最新记忆替代 · 点此查看</small>${esc(supersededBy.content)}</button>`
+      : (m.superseded_by ? `<p class="note">曾标记为被新记忆（${esc(m.superseded_by)}）替代。</p>` : '');
+    const supAction = m.archive_state !== 'cold'
+      ? `<div style="margin-top:10px"><button class="secondary" data-supersede="${esc(m.id)}">⇄ 标记替代旧记忆…</button></div>`
+      : '';
+    const relCount = related.length + originals.length + (supersededBy ? 1 : 0) + supersedes.length;
     el('detailBody').innerHTML = `<div class="eyebrow">${esc(names[state.store])} · ${m.is_atom ? '原子记忆' : periodLabel(m)}</div><p class="detail-text">${esc(m.content)}</p>
-      <div class="kv"><div><label>发生时间</label>${esc(m.memory_time_label || stamp(m.source_start_ts || m.created_at))}</div><div><label>状态</label>${m.archive_state === 'cold' ? '已归档 · 保留来源' : '活跃 · 参与召回'}</div><div><label>分类</label>${kindLabel(m)}${m.unresolved ? ' · 当前未完成' : ''}</div><div><label>关键词</label>${esc(keywords(m.keywords) || '无')}</div></div>
-      <div class="detail-tabs"><button data-pane="source" class="${state.pane === 'source' ? 'active' : ''}">聊天原文</button><button data-pane="related" class="${state.pane === 'related' ? 'active' : ''}">关联记忆${related.length + originals.length ? ` · ${related.length + originals.length}` : ''}</button></div><div id="detailPane"></div>`;
+      <div class="kv"><div><label>发生时间</label>${esc(m.memory_time_label || stamp(m.source_start_ts || m.created_at))}</div><div><label>状态</label>${statusText}</div><div><label>分类</label>${kindLabel(m)}${m.unresolved ? ' · 当前未完成' : ''}</div><div><label>关键词</label>${esc(keywords(m.keywords) || '无')}</div></div>
+      ${supNotice}${supAction}
+      <div class="detail-tabs"><button data-pane="source" class="${state.pane === 'source' ? 'active' : ''}">聊天原文</button><button data-pane="related" class="${state.pane === 'related' ? 'active' : ''}">关联记忆${relCount ? ` · ${relCount}` : ''}</button></div><div id="detailPane"></div>`;
     if (state.pane === 'related') {
-      const links = (rows, title) => rows.length ? `<p class="note">${title}</p>` + rows.map(r => `<button class="related" data-related="${esc(r.id)}"><small>${r.lineage_exact ? '' : '同批次候选 · '}${kindLabel(r)} · ${esc(day(r.source_start_ts || r.created_at))}${r.archive_state === 'cold' ? ' · 已归档' : ''}</small>${esc(r.content)}</button>`).join('') : '';
-      el('detailPane').innerHTML = links(related, '引用这条记忆的摘要／事实') + links(originals, '这条摘要的原始记忆') || '<p class="note">没有找到关联记忆。</p>';
+      const links = (rows, title) => rows.length ? `<p class="note">${title}</p>` + rows.map(r => `<button class="related" data-related="${esc(r.id)}"><small>${r.lineage_exact === false ? '同批次候选 · ' : ''}${kindLabel(r)} · ${esc(day(r.source_start_ts || r.created_at))}${r.archive_state === 'cold' ? (r.superseded_by ? ' · 已过期' : ' · 已归档') : ''}</small>${esc(r.content)}</button>`).join('') : '';
+      const supList = supersededBy ? [supersededBy] : [];
+      el('detailPane').innerHTML = links(supList, '替代这条记忆的最新事实') + links(supersedes, '被这条记忆替代的旧记忆') + links(related, '引用这条记忆的摘要／事实') + links(originals, '这条摘要的原始记忆') || '<p class="note">没有找到关联记忆。</p>';
     }
   }
   async function loadSources(more = false) {
@@ -286,6 +298,53 @@
       });
     } catch (e) { if (el('dialog').open && ticket === dialogRequest) el('dialogError').textContent = e.message; }
   }
+  async function openSupersede(id) {
+    const store = state.store;
+    const ticket = modal('标记替代旧记忆', '<p class="note">正在查找可能被这条记忆替代的旧记录…</p>');
+    const picked = new Map();
+    const renderCandidates = rows => {
+      const box = el('supersedeList');
+      if (!box) return;
+      if (!rows.length) {
+        box.innerHTML = '<p class="note">没有匹配到候选记忆；可以输入关键词手动搜索补选。</p>';
+        return;
+      }
+      box.innerHTML = rows.map(c => `<label class="related" style="display:flex;gap:8px;align-items:flex-start;cursor:pointer"><input type="checkbox" data-sup-id="${esc(c.id)}" ${picked.has(c.id) ? 'checked' : ''} style="margin-top:3px"><span><small>${esc(c.match_reason || kindLabel(c))} · ${esc(day(c.source_start_ts || c.created_at))}</small>${esc(c.content)}</span></label>`).join('');
+    };
+    try {
+      const data = await request('GET', `${endpoint(id, store)}/supersede-candidates`);
+      if (!el('dialog').open || ticket !== dialogRequest) return;
+      const newItem = data.item;
+      const pool = new Map((data.candidates || []).map(c => [c.id, c]));
+      modal('标记替代旧记忆', `<p class="note">被勾选的旧记忆会移入「已归档（已过期）」并停止主动向量召回，仍可在需要时回溯历史。</p><p class="detail-text" style="font-size:13px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">${esc(newItem.content)}</p><div class="searchrow" style="margin-bottom:8px"><input id="supersedeSearchInput" type="search" placeholder="搜其他活跃记忆补选…" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;background:var(--bg);color:var(--text)"><button class="secondary" type="button" id="supersedeSearchBtn">搜索</button></div><div id="supersedeList" style="max-height:240px;overflow:auto"></div>`, '<button class="secondary" id="cancelSupersede">取消</button><button class="primary" id="confirmSupersede">标记已替代</button>');
+      renderCandidates([...pool.values()]);
+      el('supersedeList').onchange = ev => {
+        const cb = ev.target.closest('[data-sup-id]');
+        if (!cb) return;
+        if (cb.checked) picked.set(cb.dataset.supId, true);
+        else picked.delete(cb.dataset.supId);
+      };
+      const doSearch = async () => {
+        const q = (el('supersedeSearchInput').value || '').trim();
+        if (!q) { renderCandidates([...pool.values()]); return; }
+        const res = await request('GET', `${base(store)}?view=memories&limit=8&q=${encodeURIComponent(q)}`);
+        if (!el('dialog').open || ticket !== dialogRequest) return;
+        const found = (res.items || []).filter(r => r.id !== id && r.archive_state !== 'cold');
+        found.forEach(r => { if (!pool.has(r.id)) pool.set(r.id, r); });
+        renderCandidates(found);
+      };
+      el('supersedeSearchBtn').onclick = () => { doSearch().catch(e => { el('dialogError').textContent = e.message; }); };
+      el('cancelSupersede').onclick = dismissDialog;
+      el('confirmSupersede').onclick = () => submitDialog(el('confirmSupersede'), async () => {
+        const oldIds = [...picked.keys()];
+        if (!oldIds.length) throw new Error('请先勾选至少一条要替代的旧记忆');
+        await request('POST', `${endpoint(id, store)}/supersede`, {old_ids: oldIds, confirm_new: false});
+        el('dialog').close();
+        notify(`已将 ${oldIds.length} 条旧记忆标为已过期`);
+        if (store === state.store) { await loadList({keepPosition:true}); openDetail(id); }
+      });
+    } catch (e) { if (el('dialog').open && ticket === dialogRequest) el('dialogError').textContent = e.message; }
+  }
 
   function navigate(url) {
     if (window.parent !== window && typeof window.parent.openSubPage === 'function') window.parent.openSubPage(url);
@@ -360,6 +419,8 @@ if (state.store === 'main' && state.filter === 'lumi_thought') state.filter = 'a
   };
   el('detailBody').onclick = e => {
     state.detailReading = true;
+    const supBtn = e.target.closest('[data-supersede]');
+    if (supBtn) { openSupersede(supBtn.dataset.supersede); return; }
     const related = e.target.closest('[data-related]');
     if (related) { openDetail(related.dataset.related); return; }
     if (e.target.closest('[data-source-retry]')) { loadSources(); return; }

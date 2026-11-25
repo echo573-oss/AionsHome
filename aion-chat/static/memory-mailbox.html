@@ -44,6 +44,13 @@ body[data-theme=dark] .mailbox-cat.important{color:#e38c94;border-color:#e38c944
 .mailbox-source-body{font-size:12px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
 .header-link{font-size:12px;text-decoration:none;display:inline-flex;align-items:center;padding:5px 10px;min-height:32px}
 .forward-targets{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+#supersedeDialog{width:min(640px,calc(100% - 16px));max-width:none}
+.sup-preview{padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:13px;line-height:1.6;margin:6px 0 10px;white-space:pre-wrap}
+.sup-list{max-height:240px;overflow:auto;display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.sup-item{display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);cursor:pointer;font-size:12px}
+.sup-item input{margin-top:3px;flex:none}
+.sup-item-meta{font-size:11px;color:var(--text2);margin-bottom:3px}
+.sup-item-body{font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 #editDialog{width:min(760px,calc(100% - 16px));max-width:none}
 #editForm{display:flex;flex-direction:column;max-height:calc(var(--dialog-height,100dvh) - 18px)}
 #editContent{height:clamp(180px,34dvh,340px);max-height:none;font-size:15px;line-height:1.65}
@@ -168,8 +175,36 @@ body[data-theme=dark] .mailbox-cat.important{color:#e38c94;border-color:#e38c944
   </div>
 </dialog>
 
+<dialog id="supersedeDialog">
+  <form method="dialog" id="supersedeForm">
+    <div class="dialog-head">
+      <strong>标记替代旧记忆</strong>
+      <button class="icon" type="button" id="closeSupersedeDialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="note">被勾选的旧记忆会冷藏标为「已过期」并停止参与主动向量召回，仍可在需要时回溯历史。</div>
+      <div class="sup-preview" id="supersedeNewPreview"></div>
+      <div class="searchrow" style="margin-bottom:6px">
+        <label class="search">
+          <input id="supersedeSearchInput" type="search" placeholder="搜其他活跃记忆补选…" autocomplete="off">
+        </label>
+        <button class="secondary" type="button" id="supersedeSearchBtn">搜索</button>
+      </div>
+      <div class="sup-list" id="supersedeList"></div>
+      <label class="field inline" style="margin-top:10px">
+        <input id="supersedeConfirmNew" type="checkbox"> 同时签收当前新记忆
+      </label>
+      <div class="dialog-error" id="supersedeError"></div>
+    </div>
+    <div class="dialog-actions">
+      <button class="secondary" type="button" id="cancelSupersedeBtn">取消</button>
+      <button class="primary" type="submit" id="saveSupersedeBtn">确认替代并冷藏旧记录</button>
+    </div>
+  </form>
+</dialog>
+
 <div class="toast" id="toast" hidden></div>
 
-<script src="/static/memory-mailbox.js?v=20261121-8c4405"></script>
+<script src="/static/memory-mailbox.js?v=20261125-63a2a3"></script>
 </body>
 </html>

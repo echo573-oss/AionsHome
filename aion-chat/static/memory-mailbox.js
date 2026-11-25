@@ -19,6 +19,10 @@
     counts: { week: 0, month: 0, fact: 0, important: 0 },
     editingItem: null,
     forwardingItem: null,
+    supersedeTarget: null,
+    supersedeStore: 'main',
+    supersedePool: new Map(),
+    supersedePicked: new Set(),
     sourcesCache: new Map(),
     expandedSources: new Set(),
     requestSeq: 0,
@@ -205,6 +209,7 @@
             <button class="mb-btn" type="button" data-action="edit" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">✎ 修改</button>
             <button class="mb-btn" type="button" data-action="downgrade_daily" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">↓ 降为日常</button>
             <button class="mb-btn" type="button" data-action="cold_archive" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">❄ 冷藏</button>
+            <button class="mb-btn" type="button" data-action="supersede" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">⇄ 替代旧记忆</button>
             <button class="mb-btn" type="button" data-action="forward" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">💬 转发聊天</button>
             <button class="mb-btn sources" type="button" data-action="sources" data-id="${esc(item.id)}" data-store="${esc(itemStore)}">${sourceOpen ? '收起来源' : '查看来源'}</button>
           </div>
@@ -295,6 +300,11 @@
 
     if (action === 'forward') {
       openForwardDialog(item);
+      return;
+    }
+
+    if (action === 'supersede') {
+      openSupersedeDialog(item, itemStore);
       return;
     }
 
@@ -421,6 +431,93 @@
     location.href = target === 'chat' ? '/chat' : '/chatroom';
   }
 
+  function renderSupersedeCandidates(rows) {
+    const listEl = $('supersedeList');
+    if (!listEl) return;
+    if (!rows.length) {
+      listEl.innerHTML = '<div class="note">暂无匹配候选，可输入关键词搜索其他活跃记忆。</div>';
+      return;
+    }
+    listEl.innerHTML = rows.map(c => `
+      <label class="sup-item">
+        <input type="checkbox" data-sup-id="${esc(c.id)}" ${state.supersedePicked.has(c.id) ? 'checked' : ''}>
+        <div>
+          <div class="sup-item-meta">${esc(c.match_reason || '活跃记忆')} · ${esc(formatTime(c))}</div>
+          <div class="sup-item-body">${esc(c.content || '')}</div>
+        </div>
+      </label>
+    `).join('');
+  }
+
+  async function openSupersedeDialog(item, itemStore) {
+    const targetStore = itemStore || item._store || state.store;
+    state.supersedeTarget = { ...item, _store: targetStore };
+    state.supersedeStore = targetStore;
+    state.supersedePool = new Map();
+    state.supersedePicked = new Set();
+    $('supersedeNewPreview').textContent = item.content || '';
+    $('supersedeSearchInput').value = '';
+    $('supersedeConfirmNew').checked = item.review_state === 'pending';
+    $('supersedeError').textContent = '';
+    $('supersedeList').innerHTML = '<div class="note">正在查找可能被替代的旧记忆…</div>';
+    $('supersedeDialog').showModal();
+    try {
+      const data = await api(`/api/memory-library/${targetStore}/${encodeURIComponent(item.id)}/supersede-candidates`);
+      if (state.supersedeTarget?.id !== item.id) return;
+      (data.candidates || []).forEach(c => state.supersedePool.set(c.id, c));
+      renderSupersedeCandidates([...state.supersedePool.values()]);
+    } catch (err) {
+      if ($('supersedeError')) $('supersedeError').textContent = err.message;
+      $('supersedeList').innerHTML = '';
+    }
+  }
+
+  async function searchSupersedeCandidates() {
+    const item = state.supersedeTarget;
+    if (!item) return;
+    const q = ($('supersedeSearchInput').value || '').trim();
+    if (!q) {
+      renderSupersedeCandidates([...state.supersedePool.values()]);
+      return;
+    }
+    const targetStore = state.supersedeStore || state.store;
+    const res = await api(`/api/memory-library/${targetStore}?view=memories&limit=8&q=${encodeURIComponent(q)}`);
+    const rows = (res.items || []).filter(r => r.id !== item.id && r.archive_state !== 'cold');
+    rows.forEach(r => { if (!state.supersedePool.has(r.id)) state.supersedePool.set(r.id, r); });
+    renderSupersedeCandidates(rows);
+  }
+
+  async function submitSupersede() {
+    const item = state.supersedeTarget;
+    if (!item) return;
+    const oldIds = [...state.supersedePicked];
+    if (!oldIds.length) {
+      $('supersedeError').textContent = '请先勾选至少一条要替代的旧记忆';
+      return;
+    }
+    const btn = $('saveSupersedeBtn');
+    if (btn) btn.disabled = true;
+    $('supersedeError').textContent = '';
+    try {
+      const targetStore = state.supersedeStore || state.store;
+      await api(`/api/memory-library/${targetStore}/${encodeURIComponent(item.id)}/supersede`, {
+        method: 'POST',
+        body: JSON.stringify({
+          old_ids: oldIds,
+          confirm_new: Boolean($('supersedeConfirmNew')?.checked),
+        }),
+      });
+      $('supersedeDialog').close();
+      state.sourcesCache.delete(`${targetStore}:${item.id}`);
+      showToast(`已将 ${oldIds.length} 条旧记忆标为已过期`);
+      await loadMailbox();
+    } catch (err) {
+      $('supersedeError').textContent = err.message;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   $('back').addEventListener('click', () => {
     if (history.length > 1) {
       history.back();
@@ -498,6 +595,21 @@
   $('closeEditDialog').addEventListener('click', () => $('editDialog').close());
   $('cancelEditBtn').addEventListener('click', () => $('editDialog').close());
   $('closeForwardDialog').addEventListener('click', () => $('forwardDialog').close());
+  $('closeSupersedeDialog').addEventListener('click', () => $('supersedeDialog').close());
+  $('cancelSupersedeBtn').addEventListener('click', () => $('supersedeDialog').close());
+  $('supersedeSearchBtn').addEventListener('click', () => {
+    searchSupersedeCandidates().catch(err => { $('supersedeError').textContent = err.message; });
+  });
+  $('supersedeList').addEventListener('change', ev => {
+    const cb = ev.target.closest('[data-sup-id]');
+    if (!cb) return;
+    if (cb.checked) state.supersedePicked.add(cb.dataset.supId);
+    else state.supersedePicked.delete(cb.dataset.supId);
+  });
+  $('supersedeForm').addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitSupersede();
+  });
 
   $('forwardDialog').addEventListener('click', ev => {
     const btn = ev.target.closest('[data-forward-target]');
