@@ -100,10 +100,18 @@ async def ensure_persona_micro_anchor_tables(db) -> None:
             raw_response TEXT NOT NULL DEFAULT '',
             error TEXT NOT NULL DEFAULT '',
             input_fingerprint TEXT NOT NULL DEFAULT '',
+            before_version INTEGER,
+            after_version INTEGER,
             created_at REAL NOT NULL,
             rolled_back_at REAL
         )
     """)
+    run_cols_cur = await db.execute("PRAGMA table_info(persona_micro_anchor_runs)")
+    run_cols = {row[1] for row in await run_cols_cur.fetchall()}
+    if "before_version" not in run_cols:
+        await db.execute("ALTER TABLE persona_micro_anchor_runs ADD COLUMN before_version INTEGER")
+    if "after_version" not in run_cols:
+        await db.execute("ALTER TABLE persona_micro_anchor_runs ADD COLUMN after_version INTEGER")
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_actor_created "
         "ON persona_micro_anchor_runs(actor, created_at DESC)"
@@ -209,7 +217,7 @@ async def _upsert_micro_anchor(
     reason: str,
     now: float,
     expected_version: int | None = None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, int]:
     clean = normalize_micro_anchor(content)
     short_reason = _safe_short(reason, 600)
     if expected_version is not None:
@@ -219,13 +227,15 @@ async def _upsert_micro_anchor(
                 "VALUES(?,?,?,?,?,1) ON CONFLICT(actor) DO NOTHING",
                 (actor, clean, updated_by, short_reason, now),
             )
-            return int(cur.rowcount or 0) == 1, clean
+            ok = int(cur.rowcount or 0) == 1
+            return ok, clean, 1 if ok else 0
         cur = await db.execute(
             "UPDATE persona_micro_anchors SET content=?, updated_by=?, last_reason=?, updated_at=?, version=version+1 "
             "WHERE actor=? AND version=?",
             (clean, updated_by, short_reason, now, actor, expected_version),
         )
-        return int(cur.rowcount or 0) == 1, clean
+        ok = int(cur.rowcount or 0) == 1
+        return ok, clean, (expected_version + 1) if ok else expected_version
 
     await db.execute(
         "INSERT INTO persona_micro_anchors(actor, content, updated_by, last_reason, updated_at, version) "
@@ -235,7 +245,8 @@ async def _upsert_micro_anchor(
         "version=COALESCE(persona_micro_anchors.version, 0) + 1",
         (actor, clean, updated_by, short_reason, now),
     )
-    return True, clean
+    live = await _read_anchor_row(db, actor)
+    return True, clean, int(live.get("version") or 1)
 
 
 async def save_manual_micro_anchor(actor: str, content: str, *, reason: str = "手动编辑") -> dict:
@@ -251,7 +262,8 @@ async def save_manual_micro_anchor(actor: str, content: str, *, reason: str = "�
             now = time.time()
             live = await _read_anchor_row(db, actor)
             before = live["content"]
-            await _upsert_micro_anchor(
+            before_version = int(live["version"] or 0) if live["exists"] else 0
+            _, _, after_version = await _upsert_micro_anchor(
                 db, actor, clean_after, updated_by="manual", reason=reason, now=now,
             )
             if before != clean_after:
@@ -259,8 +271,8 @@ async def save_manual_micro_anchor(actor: str, content: str, *, reason: str = "�
                     "INSERT INTO persona_micro_anchor_runs ("
                     "id, actor, trigger, status, model, window_start_ts, window_end_ts, window_label, "
                     "summary_count, feedback_count, before_content, after_content, reason, user_message, "
-                    "raw_response, error, input_fingerprint, created_at"
-                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "raw_response, error, input_fingerprint, before_version, after_version, created_at"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         run_id,
                         actor,
@@ -279,6 +291,8 @@ async def save_manual_micro_anchor(actor: str, content: str, *, reason: str = "�
                         "",
                         "",
                         "",
+                        before_version,
+                        after_version,
                         now,
                     ),
                 )
@@ -338,29 +352,43 @@ async def delete_micro_anchor_run(actor: str, run_id: str) -> dict:
 
 
 async def rollback_micro_anchor_run(actor: str, run_id: str) -> dict:
-    """将微锚点回退到某条记录修改前的内容（若之后已有更新则拒绝覆盖）。"""
+    """将微锚点回退到某条记录修改前的内容（同一事务内按写入版本号与内容双重校验，无版本旧记录保守拒绝）。"""
     actor = normalize_actor(actor)
     now = time.time()
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await ensure_persona_micro_anchor_tables(db)
-        cur = await db.execute(
-            "SELECT * FROM persona_micro_anchor_runs WHERE actor=? AND id=? LIMIT 1",
-            (actor, run_id),
-        )
-        row = await cur.fetchone()
-        if not row:
-            return {"ok": False, "message": "记录不存在或已删除。"}
-        if row["rolled_back_at"]:
-            return {"ok": False, "message": "这条记录已经回退过了。"}
-        if row["status"] != "applied":
-            return {"ok": False, "message": "这条记录没有实际改动微锚点，无需回退。"}
-        before_content = normalize_micro_anchor(row["before_content"])
-        expected_after = normalize_micro_anchor(row["after_content"])
         await db.execute("BEGIN IMMEDIATE")
         try:
+            cur = await db.execute(
+                "SELECT * FROM persona_micro_anchor_runs WHERE actor=? AND id=? LIMIT 1",
+                (actor, run_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                await db.rollback()
+                return {"ok": False, "message": "记录不存在或已删除。"}
+            if row["rolled_back_at"]:
+                await db.rollback()
+                return {"ok": False, "message": "这条记录已经回退过了。"}
+            if row["status"] != "applied":
+                await db.rollback()
+                return {"ok": False, "message": "这条记录没有实际改动微锚点，无需回退。"}
+            before_content = normalize_micro_anchor(row["before_content"])
+            expected_after = normalize_micro_anchor(row["after_content"])
+            raw_after_version = row["after_version"] if "after_version" in row.keys() else None
             live = await _read_anchor_row(db, actor)
-            if live["content"] != expected_after:
+            if raw_after_version is None:
+                await db.rollback()
+                return {
+                    "ok": False,
+                    "status": "conflict",
+                    "conflict": True,
+                    "message": "无法安全回退：该历史记录缺少写入版本号，不能仅凭文本一致确认未被后续修改。",
+                    "micro_anchor": _anchor_payload(actor, live),
+                }
+            expected_version = int(raw_after_version)
+            if not live["exists"] or int(live["version"]) != expected_version or live["content"] != expected_after:
                 await db.rollback()
                 return {
                     "ok": False,
@@ -369,14 +397,25 @@ async def rollback_micro_anchor_run(actor: str, run_id: str) -> dict:
                     "message": "无法安全回退：微锚点在这条记录之后已被修改过，为保留最新内容已取消回退。",
                     "micro_anchor": _anchor_payload(actor, live),
                 }
-            await _upsert_micro_anchor(
+            ok_cas, _, _ = await _upsert_micro_anchor(
                 db,
                 actor,
                 before_content,
                 updated_by="rollback",
                 reason=f"回退记录 {run_id}",
                 now=now,
+                expected_version=expected_version,
             )
+            if not ok_cas:
+                live = await _read_anchor_row(db, actor)
+                await db.rollback()
+                return {
+                    "ok": False,
+                    "status": "conflict",
+                    "conflict": True,
+                    "message": "无法安全回退：微锚点版本已变化，为保留最新内容已取消回退。",
+                    "micro_anchor": _anchor_payload(actor, live),
+                }
             upd = await db.execute(
                 "UPDATE persona_micro_anchor_runs SET rolled_back_at=? "
                 "WHERE actor=? AND id=? AND rolled_back_at IS NULL",
@@ -729,6 +768,8 @@ async def run_micro_anchor_review(
             run_after = candidate if want_update else before_content
             status = "applied" if want_update else "unchanged"
             error_msg = ""
+            run_before_version: int | None = before_version if want_update else None
+            run_after_version: int | None = None
 
             async with get_db() as db:
                 db.row_factory = aiosqlite.Row
@@ -753,9 +794,11 @@ async def run_micro_anchor_review(
                                 status = "conflict"
                                 run_before = live_content
                                 run_after = candidate
+                                run_before_version = int(live["version"] or 0)
+                                run_after_version = None
                                 error_msg = "等待回顾期间微锚点已有新保存，已保留当前内容，未覆盖。"
                             else:
-                                ok_cas, saved_content = await _upsert_micro_anchor(
+                                ok_cas, saved_content, saved_version = await _upsert_micro_anchor(
                                     db,
                                     actor,
                                     candidate,
@@ -771,22 +814,28 @@ async def run_micro_anchor_review(
                                     live_content = live["content"]
                                     run_before = live_content
                                     run_after = candidate
+                                    run_before_version = int(live["version"] or 0)
+                                    run_after_version = None
                                     error_msg = "等待回顾期间微锚点已有新保存，已保留当前内容，未覆盖。"
                                 else:
                                     status = "applied"
                                     run_before = before_content
                                     run_after = saved_content
+                                    run_before_version = before_version if live["exists"] else 0
+                                    run_after_version = saved_version
                         else:
                             status = "unchanged"
                             run_before = live_content
                             run_after = live_content
+                            run_before_version = int(live["version"] or 0)
+                            run_after_version = None
 
                         await db.execute(
                             "INSERT INTO persona_micro_anchor_runs ("
                             "id, actor, trigger, status, model, window_start_ts, window_end_ts, window_label, "
                             "summary_count, feedback_count, before_content, after_content, reason, user_message, "
-                            "raw_response, error, input_fingerprint, created_at"
-                            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "raw_response, error, input_fingerprint, before_version, after_version, created_at"
+                            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (
                                 run_id,
                                 actor,
@@ -805,6 +854,8 @@ async def run_micro_anchor_review(
                                 raw_response,
                                 error_msg,
                                 fingerprint,
+                                run_before_version,
+                                run_after_version,
                                 commit_now,
                             ),
                         )

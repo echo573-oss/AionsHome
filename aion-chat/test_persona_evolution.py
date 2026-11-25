@@ -685,6 +685,59 @@ class TodayClosedWindowAndReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(conflict_rb["ok"])
         self.assertEqual((await get_micro_anchor(ACTOR_MAIN_AI))["content"], "等待期间保存的新手改微锚点。")
 
+    async def test_micro_anchor_rollback_rejects_aba_stale_run_and_unversioned_legacy_run(self):
+        from database import get_db
+        from persona_micro_anchor import (
+            get_micro_anchor,
+            list_micro_anchor_runs,
+            rollback_micro_anchor_run,
+            save_manual_micro_anchor,
+        )
+
+        # ABA 场景：A(v1) -> B(v2, run_ab) -> C(v3) -> 再次手工保存 B(v4)
+        await save_manual_micro_anchor(ACTOR_MAIN_AI, "微锚点 A")
+        await save_manual_micro_anchor(ACTOR_MAIN_AI, "微锚点 B")
+        runs_after_b1 = await list_micro_anchor_runs(ACTOR_MAIN_AI, limit=10)
+        run_ab = next(r for r in runs_after_b1 if r["after_content"] == "微锚点 B")
+        self.assertEqual(run_ab["after_version"], 2)
+
+        await save_manual_micro_anchor(ACTOR_MAIN_AI, "微锚点 C")
+        await save_manual_micro_anchor(ACTOR_MAIN_AI, "微锚点 B")
+        latest = await get_micro_anchor(ACTOR_MAIN_AI)
+        self.assertEqual(latest["version"], 4)
+        self.assertEqual(latest["content"], "微锚点 B")
+
+        # 回退第一条 A->B：尽管当前文本恰好也是 B，但当前 version=4 != 2，必须报冲突且现值保持 B(v4)
+        rb_aba = await rollback_micro_anchor_run(ACTOR_MAIN_AI, run_ab["id"])
+        self.assertFalse(rb_aba["ok"])
+        self.assertTrue(rb_aba.get("conflict"))
+        self.assertEqual(rb_aba.get("status"), "conflict")
+        after_aba = await get_micro_anchor(ACTOR_MAIN_AI)
+        self.assertEqual(after_aba["content"], "微锚点 B")
+        self.assertEqual(after_aba["version"], 4)
+
+        # 回退最新一条 C->B（after_version=4）可正常成功并原子标记 rolled_back_at
+        runs_latest = await list_micro_anchor_runs(ACTOR_MAIN_AI, limit=10)
+        run_cb = runs_latest[0]
+        rb_ok = await rollback_micro_anchor_run(ACTOR_MAIN_AI, run_cb["id"])
+        self.assertTrue(rb_ok["ok"])
+        self.assertEqual((await get_micro_anchor(ACTOR_MAIN_AI))["content"], "微锚点 C")
+
+        # 缺失 after_version 的旧历史记录不得仅凭文本相同就放行回退
+        await save_manual_micro_anchor(ACTOR_MAIN_AI, "旧版本兼容内容")
+        runs_now = await list_micro_anchor_runs(ACTOR_MAIN_AI, limit=10)
+        legacy_run_id = runs_now[0]["id"]
+        async with get_db() as db:
+            await db.execute(
+                "UPDATE persona_micro_anchor_runs SET after_version=NULL WHERE actor=? AND id=?",
+                (ACTOR_MAIN_AI, legacy_run_id),
+            )
+            await db.commit()
+        rb_legacy = await rollback_micro_anchor_run(ACTOR_MAIN_AI, legacy_run_id)
+        self.assertFalse(rb_legacy["ok"])
+        self.assertTrue(rb_legacy.get("conflict"))
+        self.assertEqual((await get_micro_anchor(ACTOR_MAIN_AI))["content"], "旧版本兼容内容")
+
     async def test_concurrent_manual_and_scheduled_reviews_do_not_double_apply(self):
         import json
         from unittest.mock import patch
