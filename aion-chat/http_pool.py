@@ -32,6 +32,16 @@ _PROXY_ENV_KEYS = (
 _POOLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, httpx.AsyncClient]] = (
     weakref.WeakKeyDictionary()
 )
+_CLOSED_LOOPS: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+
+
+def reopen_http_pool() -> None:
+    """在服务启动或新生命周期开始时解除当前事件循环的连接池停机封锁。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _CLOSED_LOOPS.discard(loop)
 
 
 class _TimeoutBoundClient:
@@ -117,6 +127,8 @@ async def acquire_http_client(
     pool_key = (pool_proxy, pool_trust_env, pool_follow_redirects, env_sig)
 
     loop = asyncio.get_running_loop()
+    if loop in _CLOSED_LOOPS:
+        raise RuntimeError("HTTP connection pool is closed during shutdown")
     loop_pool = _POOLS.setdefault(loop, {})
     client = loop_pool.get(pool_key)
     if client is None or client.is_closed:
@@ -133,12 +145,14 @@ async def acquire_http_client(
     yield client if timeout is _UNSET else _TimeoutBoundClient(client, timeout)
 
 
-async def close_all_http_clients() -> None:
-    """关闭当前事件循环内已缓存的所有连接池客户端（供服务退出或测试清理调用）。"""
+async def close_all_http_clients(*, for_shutdown: bool = False) -> None:
+    """关闭当前事件循环内已缓存的所有连接池客户端；停机阶段可封锁后续残余任务重建连接池。"""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
+    if for_shutdown:
+        _CLOSED_LOOPS.add(loop)
     loop_pool = _POOLS.pop(loop, None)
     if not loop_pool:
         return

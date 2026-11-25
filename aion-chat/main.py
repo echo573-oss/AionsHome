@@ -188,13 +188,17 @@ async def _auto_digest_loop():
 
 
 class LifespanShutdownManager:
-    """隔离 lifespan 停机步骤：先取消/等待后台任务，再逐一停止生产者，最后释放共享依赖。"""
+    """隔离 lifespan 停机步骤：按真实硬截止时间收尾任务/同步阻塞/协程停止，并隔离残余任务与已关闭依赖。"""
 
     def __init__(self, logger: logging.Logger | None = None):
         self._logger = logger or logging.getLogger("lifespan")
         self._tasks: list[tuple[str, asyncio.Task]] = []
         self._producers: list[tuple[str, object, float]] = []
         self._dependencies: list[tuple[str, object, float]] = []
+        self.shutting_down: asyncio.Event | None = None
+        self.timed_out_steps: list[str] = []
+        self.lingering_tasks: dict[str, asyncio.Task] = {}
+        self.lingering_threads: dict[str, object] = {}
 
     def register_task(self, name: str, task: asyncio.Task) -> asyncio.Task:
         self._tasks.append((name, task))
@@ -206,44 +210,183 @@ class LifespanShutdownManager:
     def register_dependency(self, name: str, fn, *, timeout: float = 10.0) -> None:
         self._dependencies.append((name, fn, timeout))
 
-    async def _run_step(self, name: str, fn, timeout: float) -> bool:
-        try:
-            res = fn()
-            if inspect.isawaitable(res):
-                await asyncio.wait_for(res, timeout=timeout)
+    def _record_timeout(self, key: str) -> None:
+        if key not in self.timed_out_steps:
+            self.timed_out_steps.append(key)
+
+    def _reap_lingering_task(self, key: str, task: asyncio.Task) -> None:
+        def _on_done(t: asyncio.Task) -> None:
+            self.lingering_tasks.pop(key, None)
+            if t.cancelled():
+                return
+            try:
+                exc = t.exception()
+            except BaseException:
+                return
+            if exc is not None:
+                self._logger.warning("Lifespan lingering task %s finished late with %s", key, type(exc).__name__)
+
+        task.add_done_callback(_on_done)
+
+    @staticmethod
+    def _is_async_callable(fn) -> bool:
+        import functools
+
+        target = fn
+        while isinstance(target, functools.partial):
+            target = target.func
+        if inspect.iscoroutinefunction(target):
             return True
-        except (Exception, asyncio.CancelledError):
-            self._logger.exception("Lifespan shutdown step failed: %s", name)
+        call = getattr(target, "__call__", None)
+        return bool(call is not None and inspect.iscoroutinefunction(call))
+
+    async def _await_task_hard_deadline(self, key: str, task: asyncio.Task, timeout: float) -> bool:
+        done, _ = await asyncio.wait({task}, timeout=max(0.0, float(timeout)))
+        if task not in done:
+            try:
+                task.cancel()
+            except Exception:
+                pass
+            self.lingering_tasks[key] = task
+            self._record_timeout(key)
+            self._reap_lingering_task(key, task)
+            self._logger.warning(
+                "Lifespan shutdown step timed out after %.3fs; isolating lingering task: %s",
+                timeout,
+                key,
+            )
             return False
+        if task.cancelled():
+            self._logger.warning("Lifespan shutdown step cancelled: %s", key)
+            return False
+        exc = task.exception()
+        if exc is not None:
+            self._logger.error(
+                "Lifespan shutdown step failed: %s",
+                key,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+            return False
+        return True
+
+    async def _run_step(self, name: str, fn, timeout: float) -> bool:
+        import threading
+        import time
+
+        budget = max(0.0, float(timeout))
+        deadline = time.monotonic() + budget
+        loop = asyncio.get_running_loop()
+
+        if self._is_async_callable(fn):
+            try:
+                coro = fn()
+                task = loop.create_task(coro)
+            except (Exception, asyncio.CancelledError):
+                self._logger.exception("Lifespan shutdown step failed: %s", name)
+                return False
+            return await self._await_task_hard_deadline(name, task, budget)
+
+        # 同步关闭钩子放入守护线程限时等待：真实超时后立即隔离继续停机，不阻塞事件循环与后续依赖清理
+        fut: asyncio.Future = loop.create_future()
+
+        def _deliver(kind: str, payload) -> None:
+            if not fut.done():
+                fut.set_result((kind, payload))
+
+        def _worker() -> None:
+            try:
+                res = fn()
+                try:
+                    loop.call_soon_threadsafe(_deliver, "ok", res)
+                except RuntimeError:
+                    pass
+            except BaseException as exc:
+                err_info = (type(exc), exc, exc.__traceback__)
+                try:
+                    loop.call_soon_threadsafe(_deliver, "err", err_info)
+                except RuntimeError:
+                    pass
+            finally:
+                self.lingering_threads.pop(name, None)
+
+        worker = threading.Thread(target=_worker, name=f"shutdown-{name}", daemon=True)
+        worker.start()
+        done, _ = await asyncio.wait({fut}, timeout=budget)
+        if fut not in done:
+            self.lingering_threads[name] = worker
+            self._record_timeout(name)
+            self._logger.warning(
+                "Lifespan sync shutdown step timed out after %.3fs; isolating lingering daemon thread: %s",
+                timeout,
+                name,
+            )
+            return False
+        kind, payload = fut.result()
+        if kind == "err":
+            self._logger.error("Lifespan shutdown step failed: %s", name, exc_info=payload)
+            return False
+        if inspect.isawaitable(payload):
+            rem = max(0.001, deadline - time.monotonic())
+            task = asyncio.ensure_future(payload)
+            return await self._await_task_hard_deadline(name, task, rem)
+        return True
 
     async def run(self, *, task_timeout: float = 5.0) -> list[str]:
+        if self.shutting_down is None:
+            self.shutting_down = asyncio.Event()
+        self.shutting_down.set()
         failed: list[str] = []
-        # 1. 先取消并等待所有后台协程任务
+
+        # 1. 先向全部后台任务发取消信号，并按真实硬截止时间等待；超时任务立即转入隔离态
+        task_map: dict[asyncio.Task, str] = {}
         for name, task in self._tasks:
+            task_map[task] = name
             try:
                 task.cancel()
             except (Exception, asyncio.CancelledError):
                 self._logger.exception("Lifespan task cancel failed: %s", name)
                 failed.append(f"task:{name}")
         if self._tasks:
-            try:
-                results = await asyncio.wait_for(
-                    asyncio.gather(*(t for _, t in self._tasks), return_exceptions=True),
-                    timeout=task_timeout,
-                )
-                for (name, _), outcome in zip(self._tasks, results):
-                    if isinstance(outcome, Exception) and not isinstance(outcome, asyncio.CancelledError):
-                        self._logger.warning("Lifespan task %s exited with %s", name, type(outcome).__name__)
-            except asyncio.TimeoutError:
-                self._logger.warning("Timed out waiting for lifespan background tasks")
-                failed.append("tasks:timeout")
+            done, pending = await asyncio.wait(
+                [t for _, t in self._tasks],
+                timeout=max(0.0, float(task_timeout)),
+            )
+            for name, task in self._tasks:
+                key = f"task:{name}"
+                if task in pending:
+                    self.lingering_tasks[key] = task
+                    self._record_timeout(key)
+                    self._reap_lingering_task(key, task)
+                    failed.append(key)
+                    self._logger.warning(
+                        "Lifespan background task timed out after %.3fs and was isolated: %s",
+                        task_timeout,
+                        name,
+                    )
+                elif task in done and not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        self._logger.warning("Lifespan task %s exited with %s", name, type(exc).__name__)
 
-        # 2. 按逆序逐个停止生产者，单项异常绝不跳过后续停止
+        # 2. 按逆序逐个停止生产者，单项超时或异常绝不拖延或跳过后续步骤
         for name, fn, timeout in reversed(self._producers):
             if not await self._run_step(name, fn, timeout):
                 failed.append(name)
 
-        # 3. 最后逐个关闭共享池/会话/客户端依赖
+        # 3. 关闭共享依赖前再次取消残余任务并留痕，依赖关闭后残余任务若再调用将被快速拒绝
+        if self.lingering_tasks:
+            lingering_names = list(self.lingering_tasks.keys())
+            for task in self.lingering_tasks.values():
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+            self._logger.warning(
+                "Proceeding to dependency shutdown while %d task(s) remain lingering %s; dependencies enter closed fail-fast state",
+                len(lingering_names),
+                lingering_names,
+            )
+
         for name, fn, timeout in self._dependencies:
             if not await self._run_step(name, fn, timeout):
                 failed.append(name)
@@ -252,9 +395,13 @@ class LifespanShutdownManager:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import functools
+    from http_pool import reopen_http_pool
+
+    reopen_http_pool()
     shutdown = LifespanShutdownManager()
     await init_db()
-    shutdown.register_dependency("archive_worker", lambda: asyncio.to_thread(stop_archive_worker, 5.0), timeout=7.0)
+    shutdown.register_dependency("archive_worker", functools.partial(stop_archive_worker, 5.0), timeout=7.0)
     try:
         archive_init = await asyncio.to_thread(init_and_migrate_archive)
         if archive_init.get("newly_migrated") or archive_init.get("total_archived"):
@@ -278,7 +425,7 @@ async def lifespan(app: FastAPI):
 
         async def _close_http():
             from http_pool import close_all_http_clients
-            await close_all_http_clients()
+            await close_all_http_clients(for_shutdown=True)
 
         shutdown.register_dependency("codex_sessions", _close_codex)
         shutdown.register_dependency("antigravity_sessions", _close_agy)

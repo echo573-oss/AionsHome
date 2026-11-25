@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import threading
+import time
 import unittest
 
 from main import LifespanShutdownManager
@@ -78,6 +80,75 @@ class LifespanShutdownTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(failed, ["hung", "sync_broken", "kitchen", "embedding"])
+
+    async def test_hard_deadlines_isolate_sync_block_slow_cancel_hook_and_cancel_resistant_task(self):
+        import http_pool
+
+        http_pool.reopen_http_pool()
+        mgr = LifespanShutdownManager(logger=logging.getLogger("test_lifespan_hard_deadline"))
+
+        sync_gate = threading.Event()
+        task_gate = asyncio.Event()
+        dep_called = asyncio.Event()
+        lingering_acquire_error: list[str] = []
+
+        async def cancel_resistant_bg():
+            while True:
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    if task_gate.is_set():
+                        raise
+
+        async def slow_cancel_stop():
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.20)
+
+        def sync_blocking_stop():
+            sync_gate.wait(timeout=2.0)
+
+        async def close_http_dep():
+            await http_pool.close_all_http_clients(for_shutdown=True)
+            dep_called.set()
+
+        bg_task = asyncio.create_task(cancel_resistant_bg())
+        await asyncio.sleep(0)
+        mgr.register_task("stubborn_bg", bg_task)
+        mgr.register_producer("slow_cancel_stop", slow_cancel_stop, timeout=0.025)
+        mgr.register_producer("sync_blocking_stop", sync_blocking_stop, timeout=0.025)
+        mgr.register_dependency("http_clients", close_http_dep, timeout=0.5)
+
+        started = time.monotonic()
+        try:
+            failed = await mgr.run(task_timeout=0.025)
+            elapsed = time.monotonic() - started
+
+            self.assertLess(elapsed, 0.25)
+            self.assertTrue(dep_called.is_set())
+            self.assertIn("task:stubborn_bg", failed)
+            self.assertIn("slow_cancel_stop", failed)
+            self.assertIn("sync_blocking_stop", failed)
+            self.assertIn("task:stubborn_bg", mgr.timed_out_steps)
+            self.assertIn("slow_cancel_stop", mgr.timed_out_steps)
+            self.assertIn("sync_blocking_stop", mgr.timed_out_steps)
+            self.assertIn("task:stubborn_bg", mgr.lingering_tasks)
+            self.assertIn("sync_blocking_stop", mgr.lingering_threads)
+
+            # 依赖关闭后，残余任务再尝试获取连接池必须快速失败而不是新建孤儿连接池
+            try:
+                async with http_pool.acquire_http_client():
+                    pass
+            except RuntimeError as exc:
+                lingering_acquire_error.append(str(exc))
+            self.assertEqual(len(lingering_acquire_error), 1)
+        finally:
+            sync_gate.set()
+            task_gate.set()
+            bg_task.cancel()
+            await asyncio.gather(bg_task, *mgr.lingering_tasks.values(), return_exceptions=True)
+            http_pool.reopen_http_pool()
 
 
 if __name__ == "__main__":
