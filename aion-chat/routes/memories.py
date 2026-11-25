@@ -375,49 +375,65 @@ async def update_memory(mem_id: str, body: MemoryUpdate):
     pre_model = current_embedding_model_key()
     vec = await get_embedding(body.content)
     emb_model = embedding_model_of(vec, pre_model) if vec else ""
+    packed = _pack_embedding(vec) if vec else None
     async with get_db() as db:
         cols = await table_columns(db, "memories")
-        is_active = await _row_is_active_for_store(db, "main", mem_id)
-        fields = ["content=?", "embedding=?"]
-        params = [body.content, (_pack_embedding(vec) if (vec and is_active) else None)]
-        if "embedding_model" in cols:
-            fields.append("embedding_model=?")
-            params.append(emb_model if (vec and is_active) else "")
-        if body.type is not None:
-            fields.append("type=?")
-            params.append(body.type)
-            if body.type.strip().lower() == 'important':
-                await db.execute('BEGIN IMMEDIATE')
-                review = await long_term_promotion_review(db, 'memories', mem_id)
-                fields.extend(f"{name}=?" for name in review)
-                params.extend(review.values())
-        if body.keywords is not None:
-            fields.append("keywords=?")
-            params.append(body.keywords)
-        if body.importance is not None:
-            fields.append("importance=?")
-            params.append(body.importance)
-        if body.unresolved is not None:
-            fields.append("unresolved=?")
-            params.append(1 if body.unresolved else 0)
-        if body.evidence_summary is not None:
-            fields.append("evidence_summary=?")
-            params.append(str(body.evidence_summary or "").strip())
-        params.append(mem_id)
-        await db.execute(f"UPDATE memories SET {', '.join(fields)} WHERE id=?", params)
-        if not is_active or vec:
-            await clear_pending_vector(db, "main", mem_id)
-        else:
-            await record_pending_vector(db, "main", mem_id, "write_time_unavailable")
-        if body.type is not None and memory_kind_for_type(body.type) == "daily":
-            await normalize_downgraded_fact(db, "memories", mem_id)
-        event_data = {"id": mem_id, **body.model_dump(exclude_none=True)}
-        if body.type is not None:
-            event_data["memory_kind"] = memory_kind_for_type(body.type)
-            event_data["memory_kind_label"] = memory_kind_label(body.type)
-        event = {"type": "memory_updated", "data": event_data}
-        seq = await append_sync_event(db, event)
-        await db.commit()
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            is_active = await _row_is_active_for_store(db, "main", mem_id)
+            has_arch = "archive_state" in cols
+            fields = ["content=?"]
+            params = [body.content]
+            if has_arch:
+                fields.append("embedding=CASE WHEN COALESCE(archive_state,'active')='active' THEN ? ELSE NULL END")
+                params.append(packed)
+                if "embedding_model" in cols:
+                    fields.append("embedding_model=CASE WHEN COALESCE(archive_state,'active')='active' THEN ? ELSE '' END")
+                    params.append(emb_model if vec else "")
+            else:
+                fields.append("embedding=?")
+                params.append(packed if is_active else None)
+                if "embedding_model" in cols:
+                    fields.append("embedding_model=?")
+                    params.append(emb_model if (vec and is_active) else "")
+            if body.type is not None:
+                fields.append("type=?")
+                params.append(body.type)
+                if body.type.strip().lower() == 'important':
+                    review = await long_term_promotion_review(db, 'memories', mem_id)
+                    fields.extend(f"{name}=?" for name in review)
+                    params.extend(review.values())
+            if body.keywords is not None:
+                fields.append("keywords=?")
+                params.append(body.keywords)
+            if body.importance is not None:
+                fields.append("importance=?")
+                params.append(body.importance)
+            if body.unresolved is not None:
+                fields.append("unresolved=?")
+                params.append(1 if body.unresolved else 0)
+            if body.evidence_summary is not None:
+                fields.append("evidence_summary=?")
+                params.append(str(body.evidence_summary or "").strip())
+            params.append(mem_id)
+            await db.execute(f"UPDATE memories SET {', '.join(fields)} WHERE id=?", params)
+            if not is_active or vec:
+                await clear_pending_vector(db, "main", mem_id)
+            else:
+                await record_pending_vector(db, "main", mem_id, "write_time_unavailable", require_active=True)
+            if body.type is not None and memory_kind_for_type(body.type) == "daily":
+                await normalize_downgraded_fact(db, "memories", mem_id)
+            event_data = {"id": mem_id, **body.model_dump(exclude_none=True)}
+            if body.type is not None:
+                event_data["memory_kind"] = memory_kind_for_type(body.type)
+                event_data["memory_kind_label"] = memory_kind_label(body.type)
+            event = {"type": "memory_updated", "data": event_data}
+            seq = await append_sync_event(db, event)
+            await db.commit()
+        except Exception:
+            if getattr(db, "in_transaction", False):
+                await db.rollback()
+            raise
     await manager.broadcast(attach_sync_seq(event, seq))
     return {"ok": True, **event_data}
 

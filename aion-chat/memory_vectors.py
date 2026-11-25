@@ -296,7 +296,7 @@ def _normalize_openai_endpoint(raw_base: str) -> str:
         host_part = host
     segments = [seg for seg in (parsed.path or "").split("/") if seg]
     norm_path = ("/" + "/".join(segments)) if segments else ""
-    return f"{host_part}{norm_path}".lower()
+    return f"{host_part}{norm_path}"
 
 
 @timed("embedding")
@@ -448,11 +448,37 @@ async def _row_is_active_for_store(db, store: Literal["main", "chatroom"], mem_i
 
 
 async def record_pending_vector(
-    db, store: str, memory_id: str, reason: str, *, now: float | None = None
-) -> None:
-    """记录某条记忆算向量失败的原因与次数，不阻碍写入主流程。"""
+    db,
+    store: str,
+    memory_id: str,
+    reason: str,
+    *,
+    now: float | None = None,
+    require_active: bool = True,
+) -> bool:
+    """原子校验活跃状态后记录算向量失败原因；非活跃／已删记录绝不写入孤儿 pending。"""
     stamp = time.time() if now is None else float(now)
+    reason_str = str(reason or "")[:120]
     try:
+        if require_active and store in ("main", "chatroom"):
+            table, scope_sql = _store_table_and_scope(store)
+            cols = await table_columns(db, table)
+            if cols:
+                arch_sql = " AND COALESCE(archive_state,'active')='active'" if "archive_state" in cols else ""
+                cur = await db.execute(
+                    "INSERT INTO memory_pending_vectors(store, memory_id, reason, retry_count, last_attempt_at) "
+                    "SELECT ?, ?, ?, 1, ? "
+                    f"WHERE EXISTS (SELECT 1 FROM {table} WHERE id=? AND {scope_sql}{arch_sql}) "
+                    "ON CONFLICT(store, memory_id) DO UPDATE SET "
+                    "reason=excluded.reason, "
+                    "retry_count=memory_pending_vectors.retry_count+1, "
+                    "last_attempt_at=excluded.last_attempt_at",
+                    (store, memory_id, reason_str, stamp, memory_id),
+                )
+                if max(0, int(getattr(cur, "rowcount", 0) or 0)) == 0:
+                    await clear_pending_vector(db, store, memory_id)
+                    return False
+                return True
         await db.execute(
             "INSERT INTO memory_pending_vectors(store, memory_id, reason, retry_count, last_attempt_at) "
             "VALUES (?,?,?,1,?) "
@@ -460,10 +486,11 @@ async def record_pending_vector(
             "reason=excluded.reason, "
             "retry_count=memory_pending_vectors.retry_count+1, "
             "last_attempt_at=excluded.last_attempt_at",
-            (store, memory_id, str(reason or "")[:120], stamp),
+            (store, memory_id, reason_str, stamp),
         )
+        return True
     except Exception:
-        pass
+        return False
 
 
 async def clear_pending_vector(db, store: str, memory_id: str) -> None:
@@ -582,38 +609,41 @@ async def backfill_missing_vectors(
         try:
             async with db_getter() as db:
                 async with _temporary_busy_timeout(db, write_timeout_ms):
-                    if vec:
-                        updated = await update_memory_embedding(
-                            db,
-                            table,
-                            item["id"],
-                            vec,
-                            expected_content=item["content"],
-                            model_key=actual_model,
-                            require_active=True,
-                            required_scope=req_scope,
-                        )
-                        if updated:
-                            await clear_pending_vector(db, store, item["id"])
-                            filled += 1
-                        else:
-                            if await _row_is_active_for_store(db, store, item["id"]):
-                                row_chk = await (
-                                    await db.execute(f"SELECT embedding, embedding_model FROM {table} WHERE id=?", (item["id"],))
-                                ).fetchone()
-                                if row_chk and row_chk[0] and embedding_model_compatible(row_chk[1], actual_model):
-                                    await clear_pending_vector(db, store, item["id"])
-                                else:
-                                    await record_pending_vector(db, store, item["id"], "content_changed")
-                            else:
+                    await db.execute("BEGIN IMMEDIATE")
+                    try:
+                        if vec:
+                            updated = await update_memory_embedding(
+                                db,
+                                table,
+                                item["id"],
+                                vec,
+                                expected_content=item["content"],
+                                model_key=actual_model,
+                                require_active=True,
+                                required_scope=req_scope,
+                            )
+                            if updated:
                                 await clear_pending_vector(db, store, item["id"])
-                    else:
-                        if await _row_is_active_for_store(db, store, item["id"]):
-                            await record_pending_vector(db, store, item["id"], reason)
-                            failed += 1
+                                filled += 1
+                            else:
+                                if await _row_is_active_for_store(db, store, item["id"]):
+                                    row_chk = await (
+                                        await db.execute(f"SELECT embedding, embedding_model FROM {table} WHERE id=?", (item["id"],))
+                                    ).fetchone()
+                                    if row_chk and row_chk[0] and embedding_model_compatible(row_chk[1], actual_model):
+                                        await clear_pending_vector(db, store, item["id"])
+                                    else:
+                                        await record_pending_vector(db, store, item["id"], "content_changed", require_active=True)
+                                else:
+                                    await clear_pending_vector(db, store, item["id"])
                         else:
-                            await clear_pending_vector(db, store, item["id"])
-                    await db.commit()
+                            if await record_pending_vector(db, store, item["id"], reason, require_active=True):
+                                failed += 1
+                        await db.commit()
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            await db.rollback()
+                        raise
         except Exception:
             failed += 1
     return {"checked": len(missing), "filled": filled, "failed": failed}

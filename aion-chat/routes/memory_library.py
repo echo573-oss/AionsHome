@@ -510,6 +510,7 @@ async def memory_detail(store: Store, mem_id: str):
     scope_sql = " AND scope='connor'" if store == 'chatroom' else ''
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        await _ensure_review_columns(db, _table(store))
         item = await _get(db, store, mem_id)
         related = await _related(db, store, mem_id)
         sup_id = str(item.get('superseded_by') or '').strip()
@@ -518,11 +519,25 @@ async def memory_detail(store: Store, mem_id: str):
         )
         superseded_by_item = None
         if sup_info['status'] == 'resolved' and sup_info['latest_id']:
-            sup_row = await (await db.execute(
-                f'SELECT {_fields(store)} FROM {_table(store)} WHERE id=? AND {_scope(store)}',
-                (sup_info['latest_id'],),
-            )).fetchone()
-            superseded_by_item = _item(sup_row, store) if sup_row else None
+            for _attempt in range(3):
+                sup_row = await (await db.execute(
+                    f'SELECT {_fields(store)} FROM {_table(store)} WHERE id=? AND {_scope(store)}',
+                    (sup_info['latest_id'],),
+                )).fetchone()
+                if (
+                    sup_row
+                    and str(sup_row['archive_state'] or 'active') == 'active'
+                    and not str(sup_row['superseded_by'] or '').strip()
+                ):
+                    superseded_by_item = _item(sup_row, store)
+                    break
+                sup_info = await resolve_supersede_chain(
+                    db, _table(store), mem_id, sup_id, scope_sql=scope_sql,
+                )
+                if sup_info['status'] != 'resolved' or not sup_info['latest_id']:
+                    break
+            if superseded_by_item is None and sup_info['status'] == 'resolved':
+                sup_info = {**sup_info, 'status': 'archived_end', 'latest_row': None, 'latest_id': ''}
         sup_rows = await (await db.execute(
             f'SELECT {_fields(store)} FROM {_table(store)} '
             f'WHERE superseded_by=? AND {_scope(store)} ORDER BY {OCCURRED} DESC, id DESC',
@@ -879,26 +894,27 @@ async def rebuild(store: Store):
     for mem_id, content in rows:
         pre_model = current_embedding_model_key()
         vec = await get_embedding(content)
-        if vec:
-            actual_model = embedding_model_of(vec, pre_model)
-            async with get_db() as db:
-                # An edit made while rebuilding must not receive the old content's vector, nor write back a cold card.
-                updated = await update_memory_embedding(
-                    db, _table(store), mem_id, vec,
-                    expected_content=content,
-                    model_key=actual_model,
-                    require_active=True,
-                    required_scope=req_scope,
-                )
-                if updated or not await _row_is_active_for_store(db, store, mem_id):
-                    await clear_pending_vector(db, store, mem_id)
-                await db.commit()
-                success += updated
-        else:
-            async with get_db() as db:
-                if await _row_is_active_for_store(db, store, mem_id):
-                    await record_pending_vector(db, store, mem_id, 'rebuild_unavailable')
+        async with get_db() as db:
+            await db.execute('BEGIN IMMEDIATE')
+            try:
+                if vec:
+                    actual_model = embedding_model_of(vec, pre_model)
+                    # An edit made while rebuilding must not receive the old content's vector, nor write back a cold card.
+                    updated = await update_memory_embedding(
+                        db, _table(store), mem_id, vec,
+                        expected_content=content,
+                        model_key=actual_model,
+                        require_active=True,
+                        required_scope=req_scope,
+                    )
+                    if updated or not await _row_is_active_for_store(db, store, mem_id):
+                        await clear_pending_vector(db, store, mem_id)
+                    success += updated
                 else:
-                    await clear_pending_vector(db, store, mem_id)
+                    await record_pending_vector(db, store, mem_id, 'rebuild_unavailable', require_active=True)
                 await db.commit()
+            except Exception:
+                if getattr(db, 'in_transaction', False):
+                    await db.rollback()
+                raise
     return {'ok': True, 'total': len(rows), 'success': success, 'failed': len(rows)-success}
