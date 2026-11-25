@@ -10,7 +10,7 @@
       "id": "AH-20261125-01",
       "title": "FTS 并发同步会覆盖新内容并吞掉脏队列更新",
       "severity": "high",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_fts.py",
       "line": 374,
       "trigger": "新消息首次建索引时，另一个连接在同步器读完源行、开始写 FTS 前提交编辑；同类窗口也存在于读取脏 op 与开启写事务之间。",
@@ -18,9 +18,15 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "每块在读取脏队列前取得写事务，或给脏项分配单调版本并条件删除；测试首次索引与编辑、删后重建并发。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
-        "result": "FTS_RACE (processed=1, remaining=0); 新词“长白山”无命中；旧词“冰川”匹配 race_new、返回新正文“长白山天池”。"
+        "verification": "mutation-tested",
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' before 01; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' after 01; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_fts_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_fts_edges.py' after; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' before upgrade-seed 'D:\\Temp\\ah_mg_verify_crkeawzc\\migration'; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' after upgrade-check 'D:\\Temp\\ah_mg_verify_crkeawzc\\migration'",
+        "result": "初建索引取源行后并发编辑，修前旧/新词=1/0 且脏队列 0，修后=0/1 且脏队列 0。修后再交错删除同 ID 重插、版本失配重建与在途同步，及两 worker 同时读同一脏代次后再编辑，均最终只有新词。主动用 d7d8e13 真旧 schema 造库后用新 init_db 升级，确认重建触发器的新脏序号非零。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+          "result": "FTS_RACE (processed=1, remaining=0); 新词“长白山”无命中；旧词“冰川”匹配 race_new、返回新正文“长白山天池”。"
+        }
       },
       "commit": "7d5c4b0",
       "fix_note": "为 memory_fts_dirty 增加触发器单调递增 dirty_seq；sync_dirty_fts 采用锁外读取分词 + BEGIN IMMEDIATE 复核 dirty_seq 条件写入与条件删除的两阶段 CAS，并支持跳过项重试；回归 commit c9e0c5a（test_memory_governance 16/16 通过）。",
@@ -30,7 +36,7 @@
       "id": "AH-20261125-02",
       "title": "召回热路径的 FTS 写入不受降级时间预算约束",
       "severity": "high",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_fts.py",
       "line": 469,
       "trigger": "Embedding 用完 4 秒等待，FTS 尚有脏项；另一连接持有 SQLite 写锁。版本重建也发生在预算之外。",
@@ -38,9 +44,15 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "将 FTS 写入、全量入队和向量补算移出召回路径；以统一 deadline、短 busy timeout 做只读检索，超时直接退出到关键词。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
-        "result": "FTS_TIMING 5.453s；模拟 Embedding 恰在 4s 返回 None、真实 SQLite 写锁短暂竞争，实际召回 >5s。"
+        "verification": "mutation-tested",
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' before 02; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' after 02",
+        "result": "模拟 Embedding 实际等待 4s，独立 aiosqlite 连接持有真实 BEGIN IMMEDIATE，分别测试普通脏队列和旧 FTS 版本。修前主库/Connor 约 5.55–5.69s 且无结果；修后两者约 4.03s 返回正确卡。独立验证后台补算写竞争：修前 1.218s 等到锁放开才写，修后 0.265s 在锁仍持有时返回、不写入；后者证明写等待有界，不宣称整个后台任务硬卡 160ms。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+          "result": "FTS_TIMING 5.453s；模拟 Embedding 恰在 4s 返回 None、真实 SQLite 写锁短暂竞争，实际召回 >5s。"
+        }
       },
       "commit": "7d5c4b0",
       "fix_note": "将 FTS 重建/同步与前台向量补算移出私聊及聊天室召回热路径，改由 warmup_fts_background 巡检维护；新增短 busy_timeout 只读检索 search_records_fts_readonly 及内存词法兜底，按预算约束写入超时（4s 超时 + 1.6s 写锁下主库/聊天室均约 4.05s 返回；test_memory_governance 16/16 通过）。",
@@ -59,11 +71,17 @@
       "fix_hint": "统一所有输出路径的过期解析；只把确认存在、未再被替代且可作为当前事实的终点称为最新，截断/断链时保留过期警告；删除需要保留可识别的过期状态或在事务中重接有效替代链。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
-        "result": "正常 POST 建 chain0→…→chain4；回执称 chain3 最新，显式打开 chain0 未标过期；删除 chain4 后查询命中 chain3 也未标过期。"
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' before 03; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' after 03; node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_detail.cjs'",
+        "result": "常规五节点、memory: 显式打开、两条删卡接口的中间重接与末端删除、断链、环、冷终点、跨库/跨 scope、17 跳均走正确口径。但 routes/memory_library.py:519–525 在解析到活跃终点后无一致读快照再次取该行；在两次读取间通过真实 supersede 接口替代该终点，详情 status=resolved 并回传 archive_state=cold 的 race_terminal，新搜索回执却认到 race_latest。用真实 renderDetail VM 确认详情仍把冷中间卡标成「最新事实」。应保证链与返回项同一快照，或末次严谨复核且不能暴露已冷终点。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+          "result": "正常 POST 建 chain0→…→chain4；回执称 chain3 最新，显式打开 chain0 未标过期；删除 chain4 后查询命中 chain3 也未标过期。"
+        }
       },
-      "commit": "20b4146",
-      "fix_note": "统一 resolve_supersede_chain（16 跳、同 store/scope 校验、仅活跃且无后续的终点算 resolved）；open_memory_source 与主动搜索统一标注过期告警及未找到最新事实提示；删卡重接有效后继或写 __deleted__ 哨兵保留过期态；详情接口与前端 renderDetail 同步（另 507e72a 调整 supersede_memories 校验顺序、d1a62d8 升 ?v=、c9e0c5a 补 5 跳与跨库回归；test_memory_library 17/17、test_memory_governance 16/16 通过）。",
+      "commit": "10c5ec8",
+      "fix_note": "统一 resolve_supersede_chain（16 跳、同 store/scope 校验、仅活跃且无后续的终点算 resolved）；open_memory_source 与主动搜索统一标注过期告警及未找到最新事实提示；删卡重接有效后继或写 __deleted__ 哨兵保留过期态；详情接口与前端 renderDetail 同步（另 507e72a 调整 supersede_memories 校验顺序、d1a62d8 升 ?v=、c9e0c5a 补 5 跳与跨库回归；test_memory_library 17/17、test_memory_governance 16/16 通过）。 【二轮补修 10c5ec8/aafba6f/4f90ca9】routes/memory_library.py::memory_detail 增加最多 3 次末次读活跃复检与冷终点 archived_end 降级，且不持跨 await 的 BEGIN 读锁避免 DELETE 模式阻塞；memory-library.js::renderDetail 增加活跃终态兜底并升 ?v=20261125-4d65f8；test_memory_governance 补并发替代终点回归（18/18）。",
       "locked_digest": "50184b86002c61d0"
     },
     {
@@ -79,18 +97,24 @@
       "fix_hint": "保存不含凭据、但包含规范化路由路径的模型身份；每次请求用同一配置快照生成并返回向量及其模型身份，覆盖单次写入、批量重建、补算和查询比较。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
-        "result": "MODEL_ROUTE_KEYS：两个不同路径生成同一个 key。MODEL_RACE：请求用 same-alias，模拟换配置后数据库把返回向量标成 new-space。"
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' before 04; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' after 04",
+        "result": "常规路由不同、非默认端口、默认端口等价、去用户信息/query/片段通过。合成 provider 实证新增/编辑/重建/补算/压缩输出以及召回/主动搜索绑定实际请求键；无指纹旧向量仍可读且未重写。但 memory_vectors.py:298–299 对整条规范端点 lower()，会把区分大小写的 /Route 与 /route 合并。以两个真实不同路径配置的合成向量空间复测，主动搜索与召回均错误选中仅属于另一条路径的 case_other。应只将 hostname 小写，保留有语义的路径字符/边界。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+          "result": "MODEL_ROUTE_KEYS：两个不同路径生成同一个 key。MODEL_RACE：请求用 same-alias，模拟换配置后数据库把返回向量标成 new-space。"
+        }
       },
-      "commit": "507e72a",
-      "fix_note": "current_embedding_model_key 提取不含凭据与 query 的 host[:port]/norm_path；get_embedding 缓存与返回绑定 TaggedEmbedding(model_key)；写入、编辑、压缩、重建、补算及查询比较统一绑定当次请求配置快照并保留空指纹旧向量兼容（test_embedding_client 8/8、test_memory_governance 16/16 通过）。",
+      "commit": "10c5ec8",
+      "fix_note": "current_embedding_model_key 提取不含凭据与 query 的 host[:port]/norm_path；get_embedding 缓存与返回绑定 TaggedEmbedding(model_key)；写入、编辑、压缩、重建、补算及查询比较统一绑定当次请求配置快照并保留空指纹旧向量兼容（test_embedding_client 8/8、test_memory_governance 16/16 通过）。 【二轮补修 10c5ec8/4f90ca9】memory_vectors.py::_normalize_openai_endpoint 仅规范小写 hostname、保留规范路径大小写以区分 /Route 与 /route；test_memory_governance 补大小写路径隔离与请求中途切配置回归（18/18）。",
       "locked_digest": "04526409f4acab14"
     },
     {
       "id": "AH-20261125-05",
       "title": "只要有任一 FTS 命中，历史查询就漏掉不可索引的精确命中",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/active_memory_search.py",
       "line": 725,
       "trigger": "同一查询既命中普通消息，也精确命中旧 NULL ID 行，或命中超过前 2500 字的长消息后段。",
@@ -98,9 +122,15 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "NULL ID 使用真实 rowid 回表并生成可稳定重开的来源 ID；长文分片索引，或合并现有精确扫描结果。短语索引应保留重复词元及正确的段落边界。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_history_coverage.py",
-        "result": "同一组三条合成历史：基线命中 private:None、private:head、private:tail，新提交只剩 private:head。附测重复 bigram：哈哈哈哈的 phrase 自匹配失败。"
+        "verification": "mutation-tested",
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' before 05-07; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' after 05-07",
+        "result": "两库分别造普通命中、NULL id、8000 字以后才命中的文本。在普通 FTS 命中并存时，修前漏返回 NULL id 和尾段，修后两类均有命中；哈哈哈哈普通文本与尾段都能搜回，private:__rowid: 与 chatroom:__rowid: 均用 open_memory_source 重开原文，Connor 结果不串私聊。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_history_coverage.py",
+          "result": "同一组三条合成历史：基线命中 private:None、private:head、private:tail，新提交只剩 private:head。附测重复 bigram：哈哈哈哈的 phrase 自匹配失败。"
+        }
       },
       "commit": "7d5c4b0",
       "fix_note": "FTS 消息索引上限升至 20 万字并保留有序重复 bigram 与段落边界占位符，search_messages_fts 兼容 id 与 __rowid:<N> 回表且生成可被 open_memory_source 打开的 __rowid: 来源 ID，并在有普通 FTS 命中时合并超限正文及脏行定向精确补充命中（test_memory_search_evidence 7/7、test_memory_governance 16/16 通过）。",
@@ -110,7 +140,7 @@
       "id": "AH-20261125-06",
       "title": "降级时两字 DF 守卫误杀明确的两字查询",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_ranking.py",
       "line": 663,
       "trigger": "至少 15 张卡，用户查询恰好是两字实体；两个有正文精确命中的卡超过 8% DF，且没有标签替它们兜底，Embedding 不可用。",
@@ -118,9 +148,15 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "对短查询全文等价的确切命中保留词法通道，保留对长句中偶然撞上一个高频双字的惩罚；添加正文无关键词的 20 卡回归。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
-        "result": "两张护照记录的 FTS 分 0.6554/0.6751，被压成 0.24，查询「护照」结果为空。"
+        "verification": "mutation-tested",
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' before 06-12; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' after 06-12",
+        "result": "20 张正文无标签卡、Embedding 置空，修前两字「护照」无返回，修后只返回两张护照卡。同一批卡上长句偶撞、通用词「我们」与单字「护」「哈」均未带出误命中。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+          "result": "两张护照记录的 FTS 分 0.6554/0.6751，被压成 0.24，查询「护照」结果为空。"
+        }
       },
       "commit": "ba8e494",
       "fix_note": "score_and_rank_memories 对非通用词的明确短查询全词命中跳过 8% DF 截断，保留长句单字偶撞高频词与通用词防噪惩罚（test_memory_governance 20 卡无标签「护照」回归通过；test_active_memory_recall 14/15，唯一失败为 HEAD 既有组群上下文设备状态用例）。",
@@ -130,7 +166,7 @@
       "id": "AH-20261125-07",
       "title": "只改日期不会更新记忆 FTS 日期词元",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/database.py",
       "line": 1278,
       "trigger": "已建索引后通过记忆库只调整卡片日期，source_start_ts/source_end_ts 变化而正文、关键词、归档状态不变。",
@@ -138,9 +174,15 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "触发器覆盖实际用来生成 date tokens 的字段，至少比较新旧有效取值；升级已有索引版本并补纯日期编辑回归。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
-        "result": "把日期从 2024-05-07 改为 2025-06-08，FTS 精确日期词元旧/新命中为 (1,0)，dirty=0。"
+        "verification": "mutation-tested",
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' before 05-07; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' after 05-07; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_fts_edges.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_fts_edges.py' after; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' before upgrade-seed 'D:\\Temp\\ah_mg_verify_crkeawzc\\migration'; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_core.py' after upgrade-check 'D:\\Temp\\ah_mg_verify_crkeawzc\\migration'",
+        "result": "主库/聊天室仅改日期，修前旧/新日期词元=1/0，修后=0/1；另分别只改 start 或只改 end，四种修前新词均 0、修后均 1。真实旧 schema → 新代码初始化并重建已验证。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_core.py",
+          "result": "把日期从 2024-05-07 改为 2025-06-08，FTS 精确日期词元旧/新命中为 (1,0)，dirty=0。"
+        }
       },
       "commit": "7d5c4b0",
       "fix_note": "memories 与 chatroom_memories 更新触发器纳入 source_start_ts、source_end_ts、created_at 比较，FTS body 写入起止日日期词元并升级 FTS_VERSION 自动重建（test_memory_governance 双库纯改日期回归通过）。",
@@ -159,18 +201,24 @@
       "fix_hint": "在写时原子重验活跃状态、scope、正文与所需模型；同样在记 pending 前验行状态，归档或删卡统一清理 pending。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
-        "result": "BACKFILL_COLD checked=1 filled=1 failed=0；实际行 archive_state=cold，embedding_model 非空、向量 [0,1]。"
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' before 08; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' after 08; $env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR=$null; Set-Location 'D:\\Temp\\ah_mg_verify_crkeawzc\\after\\aion-chat'; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' -m unittest -v test_calendar_memory_compression.CalendarCompressionRunTests.test_valid_run_archives_inputs_and_records_precise_lineage test_calendar_memory_compression.LedgerRegressionTests.test_concurrent_cold_archive_or_edit_during_model_call_aborts_writeback",
+        "result": "原补算等待中被替代：修前给 cold 卡写向量，修后不写；修后重建时删卡保持行和 pending 都不存在，压缩两项回归通过。仍有两处分离检查：memory_vectors.py:611–612 活跃查询后、pending INSERT 前用真实删卡路由删卡，结果已删卡重新留下 pending=empty；routes/memories.py:380–411 旧编辑接口活跃查询后、普通 UPDATE 前执行替代，已冷卡重新有非空 embedding 与 model。应把条件放进写入 SQL 或同一短写事务，且统一所有入口。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+          "result": "BACKFILL_COLD checked=1 filled=1 failed=0；实际行 archive_state=cold，embedding_model 非空、向量 [0,1]。"
+        }
       },
-      "commit": "507e72a",
-      "fix_note": "update_memory_embedding 增加 require_active、required_scope 与 expected_content 原子条件，backfill_missing_vectors／rebuild／update_memory／compression 冷藏及删卡统一在写库前后校验活跃与归档状态并清理无效 pending（test_calendar_memory_compression 33/33、test_memory_governance 16/16 通过）。",
+      "commit": "10c5ec8",
+      "fix_note": "update_memory_embedding 增加 require_active、required_scope 与 expected_content 原子条件，backfill_missing_vectors／rebuild／update_memory／compression 冷藏及删卡统一在写库前后校验活跃与归档状态并清理无效 pending（test_calendar_memory_compression 33/33、test_memory_governance 16/16 通过）。 【二轮补修 10c5ec8/4f90ca9】record_pending_vector 默认用单条 SQL WHERE EXISTS 原子校验活跃状态；backfill_missing_vectors、routes/memories.py::update_memory、routes/memory_library.py::rebuild 与 memory.py::rebuild_embeddings 统一收拢到短 BEGIN IMMEDIATE 写事务与 SQL archive_state 守卫；test_memory_governance 补补算前删卡与旧编辑接口并发替代回归（18/18、test_memory_library 17/17、test_calendar_memory_compression 33/33）。",
       "locked_digest": "a34d097838a5810d"
     },
     {
       "id": "AH-20261125-09",
       "title": "记忆库替代弹窗的手动搜索成功响应全被丢弃",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/memory-library.js",
       "line": 331,
       "trigger": "打开替代弹窗后搜索自动候选中没有的旧卡。",
@@ -178,9 +226,15 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "使用渲染第二次 modal 返回的票据；为每次查询另设序号，防晚响应或错误污染别的弹窗。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
-        "result": "VM 执行原函数：两个 GET 都成功，手动匹配项 matched_visible=false。"
+        "verification": "mutation-tested",
+        "cmd": "node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' before; node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' after",
+        "result": "真实 openSupersede 的 VM 修前手动补选结果被丢掉、旧报错回填；修后新结果保留且旧报错未串入。memory.html 版本后缀 628ea7 与 Windows 隔离快照的 CRLF JS 字节吻合；Git 存储的规范 LF 为 5aa464，报告区分换行口径。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
+          "result": "VM 执行原函数：两个 GET 都成功，手动匹配项 matched_visible=false。"
+        }
       },
       "commit": "d1a62d8",
       "fix_note": "memory-library.js::openSupersede 改用第二次 modal() 返回票据并增加 searchSeq 序号保护，手动搜索成功响应与异常均按当前弹窗票据与最新查询过滤，同步更新 memory.html ?v=20261125-628ea7（test_memory_editor_ui 7/7、test_static_version_consistency 4/4、test_asset_manifest 7/7 通过）。",
@@ -199,11 +253,17 @@
       "fix_hint": "每次打开/关闭递增弹窗令牌，并分别保护加载、搜索、成功/异常和提交收尾；查询结果只能写回它自己的目标与库。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
-        "result": "VM 先查 main:first，再打开 chatroom:second；先前的 main 搜索返回后，当前弹窗 old_visible=true。"
+        "cmd": "node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' before; node 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_ui.cjs' after",
+        "result": "原跨库旧搜索/旧报错覆盖已修，旧提交成功也不会关闭新弹窗。但 static/memory-mailbox.js:497–504 初始候选不受搜索序号保护：先完成手动搜索，再让旧初始加载成功会把未匹配候选混进当前视图；若初始加载失败则清空当前搜索结果。651–653 原生 close 延后至重开后触发的 VM 场景还会清空新 target。应对初始加载共享渲染序号，并忽略弹窗已重新打开时的迟到 close。memory-mailbox.html 的 681350 与 Git LF blob 相符，Windows CRLF 原始字节 f4b242，不是同一哈希口径。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\verify_ui.py",
+          "result": "VM 先查 main:first，再打开 chatroom:second；先前的 main 搜索返回后，当前弹窗 old_visible=true。"
+        }
       },
-      "commit": "d1a62d8",
-      "fix_note": "memory-mailbox.js 为替代弹窗增加 supersedeToken、supersedeSearchSeq 与 closeSupersedeDialog，加载、搜索、报错、提交与切库关闭全链路校验目标 ID 与 store，同步更新 memory-mailbox.html ?v=20261125-681350（test_memory_mailbox_ui 中全部 4 项邮箱/替代弹窗用例通过，1 项 HEAD 既有首页角标用例缺 isDesktopHome 失败）。",
+      "commit": "aafba6f",
+      "fix_note": "memory-mailbox.js 为替代弹窗增加 supersedeToken、supersedeSearchSeq 与 closeSupersedeDialog，加载、搜索、报错、提交与切库关闭全链路校验目标 ID 与 store，同步更新 memory-mailbox.html ?v=20261125-681350（test_memory_mailbox_ui 中全部 4 项邮箱/替代弹窗用例通过，1 项 HEAD 既有首页角标用例缺 isDesktopHome 失败）。 【二轮补修 aafba6f】memory-mailbox.js::openSupersedeDialog 为初始候选加载绑定 loadSeq 序号，屏蔽迟到初始候选/报错污染后续手动搜索；supersedeDialog close 监听在 dlg.open 为真时忽略迟到原生 close；统一 Windows CRLF 并更新 memory-mailbox.html ?v=20261125-7ac717 与 test_memory_mailbox_ui.js 回归（4/5 通过，唯一失败为 HEAD 既有首页角标用例缺 isDesktopHome）。",
       "locked_digest": "683dd9c9108b2dec"
     },
     {
@@ -219,20 +279,26 @@
       "fix_hint": "只在独立入口首次导入前选隔离目录；普通 discovery 复用已安全隔离的配置，每个测试再用 fixture patch 三路径、恢复环境；加两模块组合运行。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "python -m unittest -v test_active_memory_search test_memory_governance",
-        "result": "组合执行在第 37 行导入失败；config.DATA_DIR 已在 D:\\Temp 但不是重新创建的 _BOOT_TMP。单独跑 7/7 通过。",
-        "discovery": "unittest discover -q -s . -p test_*memory*.py：目标 189 项发现同一导入错误；另有一项依赖共享测试库的向量排序失败。",
-        "companion_observation": "最小组合：python -m unittest -q test_delete_conversation_memory_cleanup test_memory_vector_accel.MemoryVectorRecallIntegrationTests.test_recall_and_surfacing_preserve_expected_ranking。基线 3/3，目标 2/3；绝对排序被前一个测试遗留的 mem_del_1_* 影响，新召回会补算共享夹具数据。向量用例单独跑通过。"
+        "cmd": "$env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR=$null; Set-Location 'D:\\Temp\\ah_mg_verify_crkeawzc\\after\\aion-chat'; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' -m unittest -v test_memory_governance; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' -m unittest -v test_active_memory_search test_memory_governance; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' -m unittest -v test_delete_conversation_memory_cleanup test_memory_vector_accel.MemoryVectorRecallIntegrationTests.test_recall_and_surfacing_preserve_expected_ranking; Set-Location ..; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' -m unittest discover -s aion-chat -p 'test_memory_governance.py'; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_test_deadline.py' before; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_test_deadline.py' after",
+        "result": "导入污染确实修复：修前组合导入断言失败，修后可以加载并跑完；向量排序组合修前 2/3（污染卡排第一），修后 3/3，原排名断言未放宽。串行单跑 16/16、discovery 16/16；但无预设环境的两模块组合连续两轮均一项错误，修后 29/30：test_memory_governance.py:372 对合法的 FTS 降级 None 直接迭代。用合成时钟模拟成功准备但累计已花 700ms，修前得到命中，修后按统一 600ms 期限返回 None，复现了测试不稳定所依赖的边界；不建议放宽业务时限。应先显式铺好索引或给纯正确性断言独立测试预算，将超时降级用例分开。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "python -m unittest -v test_active_memory_search test_memory_governance",
+          "result": "组合执行在第 37 行导入失败；config.DATA_DIR 已在 D:\\Temp 但不是重新创建的 _BOOT_TMP。单独跑 7/7 通过。",
+          "discovery": "unittest discover -q -s . -p test_*memory*.py：目标 189 项发现同一导入错误；另有一项依赖共享测试库的向量排序失败。",
+          "companion_observation": "最小组合：python -m unittest -q test_delete_conversation_memory_cleanup test_memory_vector_accel.MemoryVectorRecallIntegrationTests.test_recall_and_surfacing_preserve_expected_ranking。基线 3/3，目标 2/3；绝对排序被前一个测试遗留的 mem_del_1_* 影响，新召回会补算共享夹具数据。向量用例单独跑通过。"
+        }
       },
-      "commit": "c9e0c5a",
-      "fix_note": "test_memory_governance.py 与 eval_memory_ruler.py 改为仅在未加载 config 且未设 AIONSHOME_DATA_DIR 时创建引导临时目录，_IsolatedDbMixin 保存恢复环境并断言三路径隔离；test_memory_vector_accel.MemoryVectorRecallIntegrationTests 改为独立临时库（单跑 16/16、无预设组合跑 30/30、unittest discover 16/16、清理后接向量排序组合跑 3/3 均通过）。",
+      "commit": "4f90ca9",
+      "fix_note": "test_memory_governance.py 与 eval_memory_ruler.py 改为仅在未加载 config 且未设 AIONSHOME_DATA_DIR 时创建引导临时目录，_IsolatedDbMixin 保存恢复环境并断言三路径隔离；test_memory_vector_accel.MemoryVectorRecallIntegrationTests 改为独立临时库（单跑 16/16、无预设组合跑 30/30、unittest discover 16/16、清理后接向量排序组合跑 3/3 均通过）。 【二轮补修 4f90ca9】不放宽生产时限：将 test_fts_tokenization_triggers_cascade_delete_and_version_rebuild 显式给出 5.0s 索引准备预算以解耦超时降级，另增限定作用域于 memory_fts.py 的合成时钟超时返回 None 回归（单跑 18/18、无预设环境 test_active_memory_search+test_memory_governance 连续两轮 32/32、unittest discover 18/18、清理+排序组合 3/3 均全绿）。",
       "locked_digest": "eab613a8ade56776"
     },
     {
       "id": "AH-20261125-12",
       "title": "矩阵缓存保留单个超额快照，配置的上限并非硬上限",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_vectors.py",
       "line": 692,
       "trigger": "单个记忆空间的矩阵比预算大；或者文本缓存本身内存大但未计入 bytes_used。",
@@ -240,9 +306,15 @@
       "found_by": "独立 Code Review（d85ae12..d7d8e13）",
       "fix_hint": "大于预算的快照不入缓存，保留较小的既有空间；区分向量字节与文本/对象估算，单测单空间超限。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
-        "result": "把预算设为 4 字节只加载一个 8 字节向量，_total_bytes 持续为 8。"
+        "verification": "mutation-tested",
+        "cmd": "& 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' before 06-12; & 'D:\\AionsHome\\.venv\\Scripts\\python.exe' 'D:\\Temp\\ah_mg_verify_crkeawzc\\verify_vectors.py' after 06-12",
+        "result": "4 字节预算下，修前缓存留下 8 字节，修后留下 0，首轮仍正确评分。1000 字节预算下已缓存较小 main 空间（360 字节，含元数据）；随后加载含 2000 中文字符的大快照，修后只保留 main、总估算仍 360，且大空间当轮评分正确。验证的是常驻缓存估算口径，不是进程瞬时峰值。",
+        "reviewed_commit": "7f19540d97a5485309784da48e66ebea135df094",
+        "initial_audit": {
+          "verification": "reproduced",
+          "cmd": "D:\\AionsHome\\.venv\\Scripts\\python.exe D:\\Temp\\ah_mg_b0331f30\\repro_vectors_ranking.py",
+          "result": "把预算设为 4 字节只加载一个 8 字节向量，_total_bytes 持续为 8。"
+        }
       },
       "commit": "507e72a",
       "fix_note": "MemoryVectorIndex 将行元数据估算计入 bytes_used，淘汰规则移除 len(_spaces) > 1 豁免，大于 budget_bytes 的超限快照不入缓存并保留较小既有空间（test_memory_vector_accel 3/3、test_memory_governance 16/16 通过）。",
