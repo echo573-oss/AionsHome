@@ -144,6 +144,13 @@ test('library detail renders unresolved supersede warning when target deleted (A
   assert.ok(html.includes('已过期 · 已被新记忆替代'));
   assert.ok(html.includes('未找到当前有效的最新替代记忆'));
   assert.ok(!html.includes('data-supersede='));
+
+  // Defensive guard: even if superseded_by_item unexpectedly arrives as cold/superseded, do not render it as latest.
+  ctx.state.detail.superseded_by_item = { id: 'cold-mid', content: '冷中间卡', archive_state: 'cold', superseded_by: 'real-new', created_at: 1700000001 };
+  ctx.renderDetail();
+  const coldGuardedHtml = el('detailBody').innerHTML;
+  assert.ok(!coldGuardedHtml.includes('冷中间卡'));
+  assert.ok(coldGuardedHtml.includes('未找到当前有效的最新替代记忆'));
 });
 
 test('chatroom entry opens the shared manager and retains the current room', () => {

@@ -160,24 +160,25 @@
   }
   function renderDetail() {
     const {item:m, related, originals, superseded_by_item:supersededBy = null, supersedes = [], is_superseded:detailSuperseded} = state.detail;
+    const validLatest = (supersededBy && supersededBy.archive_state !== 'cold' && !supersededBy.superseded_by) ? supersededBy : null;
     const isSuperseded = Boolean(detailSuperseded ?? m.superseded_by);
     const statusText = m.archive_state === 'cold'
       ? (isSuperseded ? '已过期 · 已被新记忆替代' : '已归档 · 保留来源')
       : (isSuperseded ? '已过期 · 已被新记忆替代' : '活跃 · 参与召回');
-    const supNotice = supersededBy
-      ? `<button class="related" data-related="${esc(supersededBy.id)}"><small>已被最新记忆替代 · 点此查看</small>${esc(supersededBy.content)}</button>`
+    const supNotice = validLatest
+      ? `<button class="related" data-related="${esc(validLatest.id)}"><small>已被最新记忆替代 · 点此查看</small>${esc(validLatest.content)}</button>`
       : (isSuperseded ? `<p class="note">已过期：未找到当前有效的最新替代记忆（原替代记忆已删除、归档或链路中断），请勿将本条当作现状。</p>` : '');
     const supAction = (m.archive_state !== 'cold' && !isSuperseded)
       ? `<div style="margin-top:10px"><button class="secondary" data-supersede="${esc(m.id)}">⇄ 标记替代旧记忆…</button></div>`
       : '';
-    const relCount = related.length + originals.length + (supersededBy ? 1 : 0) + supersedes.length;
+    const relCount = related.length + originals.length + (validLatest ? 1 : 0) + supersedes.length;
     el('detailBody').innerHTML = `<div class="eyebrow">${esc(names[state.store])} · ${m.is_atom ? '原子记忆' : periodLabel(m)}</div><p class="detail-text">${esc(m.content)}</p>
       <div class="kv"><div><label>发生时间</label>${esc(m.memory_time_label || stamp(m.source_start_ts || m.created_at))}</div><div><label>状态</label>${statusText}</div><div><label>分类</label>${kindLabel(m)}${m.unresolved ? ' · 当前未完成' : ''}</div><div><label>关键词</label>${esc(keywords(m.keywords) || '无')}</div></div>
       ${supNotice}${supAction}
       <div class="detail-tabs"><button data-pane="source" class="${state.pane === 'source' ? 'active' : ''}">聊天原文</button><button data-pane="related" class="${state.pane === 'related' ? 'active' : ''}">关联记忆${relCount ? ` · ${relCount}` : ''}</button></div><div id="detailPane"></div>`;
     if (state.pane === 'related') {
       const links = (rows, title) => rows.length ? `<p class="note">${title}</p>` + rows.map(r => `<button class="related" data-related="${esc(r.id)}"><small>${r.lineage_exact === false ? '同批次候选 · ' : ''}${kindLabel(r)} · ${esc(day(r.source_start_ts || r.created_at))}${r.archive_state === 'cold' ? (r.superseded_by ? ' · 已过期' : ' · 已归档') : ''}</small>${esc(r.content)}</button>`).join('') : '';
-      const supList = supersededBy ? [supersededBy] : [];
+      const supList = validLatest ? [validLatest] : [];
       el('detailPane').innerHTML = links(supList, '替代这条记忆的最新事实') + links(supersedes, '被这条记忆替代的旧记忆') + links(related, '引用这条记忆的摘要／事实') + links(originals, '这条摘要的原始记忆') || '<p class="note">没有找到关联记忆。</p>';
     }
   }

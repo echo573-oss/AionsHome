@@ -467,4 +467,49 @@ test('mailbox supersede dialog isolates late searches, errors, and submits acros
   assert.equal(getEl('supersedeError').textContent, '');
   assert.equal(getEl('supersedeDialog').open, true);
   assert.equal(ctx.state.supersedeTarget.id, 'card-c');
+
+  // 4) Late initial /supersede-candidates settle after manual search must NOT mix or clear search results (AH-20261125-10)
+  const openD = ctx.openSupersedeDialog({ id: 'card-d', content: '新卡D', review_state: 'pending' }, 'main');
+  const idxLoadD = pendingRequests.length - 1;
+  getEl('supersedeSearchInput').value = '手动匹配D';
+  const searchD = ctx.searchSupersedeCandidates();
+  const idxSearchD = pendingRequests.length - 1;
+  pendingRequests[idxSearchD].resolve({
+    ok: true,
+    json: async () => ({ items: [{ id: 'manual-d', content: '手动结果D', archive_state: 'active', created_at: 1700000000 }] }),
+  });
+  await searchD;
+  assert.ok(getEl('supersedeList').innerHTML.includes('手动结果D'));
+
+  pendingRequests[idxLoadD].resolve({
+    ok: true,
+    json: async () => ({ candidates: [{ id: 'init-d', content: '初始候选D', match_reason: '旧', created_at: 1700000000 }] }),
+  });
+  await openD;
+  assert.ok(getEl('supersedeList').innerHTML.includes('手动结果D'));
+  assert.ok(!getEl('supersedeList').innerHTML.includes('初始候选D'));
+
+  // Even late initial candidate rejection must NOT wipe current manual search results
+  const openE = ctx.openSupersedeDialog({ id: 'card-e', content: '新卡E', review_state: 'pending' }, 'main');
+  const idxLoadE = pendingRequests.length - 1;
+  getEl('supersedeSearchInput').value = '手动匹配E';
+  const searchE = ctx.searchSupersedeCandidates();
+  const idxSearchE = pendingRequests.length - 1;
+  pendingRequests[idxSearchE].resolve({
+    ok: true,
+    json: async () => ({ items: [{ id: 'manual-e', content: '手动结果E', archive_state: 'active', created_at: 1700000000 }] }),
+  });
+  await searchE;
+  pendingRequests[idxLoadE].reject(new Error('初始候选加载超时'));
+  await openE;
+  assert.ok(getEl('supersedeList').innerHTML.includes('手动结果E'));
+  assert.equal(getEl('supersedeError').textContent, '');
+
+  // 5) Late native dialog 'close' event arriving after dialog reopened (open===true) must NOT wipe current target
+  const dlg = getEl('supersedeDialog');
+  assert.equal(dlg.open, true);
+  if (dlg.listeners && typeof dlg.listeners.close === 'function') {
+    dlg.listeners.close();
+  }
+  assert.equal(ctx.state.supersedeTarget.id, 'card-e');
 });

@@ -481,7 +481,7 @@
   async function openSupersedeDialog(item, itemStore) {
     const targetStore = itemStore || item._store || state.store;
     const token = state.supersedeToken = (state.supersedeToken || 0) + 1;
-    state.supersedeSearchSeq = (state.supersedeSearchSeq || 0) + 1;
+    const loadSeq = state.supersedeSearchSeq = (state.supersedeSearchSeq || 0) + 1;
     state.supersedeTarget = { ...item, _store: targetStore };
     state.supersedeStore = targetStore;
     state.supersedePool = new Map();
@@ -495,11 +495,11 @@
     $('supersedeDialog').showModal();
     try {
       const data = await api(`/api/memory-library/${targetStore}/${encodeURIComponent(item.id)}/supersede-candidates`);
-      if (!isSupersedeActive(token, item.id, targetStore)) return;
+      if (!isSupersedeActive(token, item.id, targetStore) || state.supersedeSearchSeq !== loadSeq) return;
       (data.candidates || []).forEach(c => state.supersedePool.set(c.id, c));
       renderSupersedeCandidates([...state.supersedePool.values()]);
     } catch (err) {
-      if (!isSupersedeActive(token, item.id, targetStore)) return;
+      if (!isSupersedeActive(token, item.id, targetStore) || state.supersedeSearchSeq !== loadSeq) return;
       if ($('supersedeError')) $('supersedeError').textContent = err.message;
       $('supersedeList').innerHTML = '';
     }
@@ -649,6 +649,8 @@
   $('closeSupersedeDialog').addEventListener('click', closeSupersedeDialog);
   $('cancelSupersedeBtn').addEventListener('click', closeSupersedeDialog);
   $('supersedeDialog').addEventListener('close', () => {
+    const dlg = $('supersedeDialog');
+    if (dlg && dlg.open) return;
     if (state.supersedeTarget) resetSupersedeDialogState();
   });
   $('supersedeSearchBtn').addEventListener('click', () => {
