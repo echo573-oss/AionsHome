@@ -29,7 +29,11 @@ public class LocationPushServiceGuardTest {
         assertTrue(postMethod.contains("\"sampled_at\""));
         assertTrue(postMethod.contains("\"sent_at\""));
         assertTrue(postMethod.contains("\"step_sampled_at\""));
+        assertTrue(postMethod.contains("getReportableTodaySteps("));
+        assertTrue(postMethod.contains("beginRetryRestoreIfNeeded("));
         assertTrue(source.contains("new StepCounterTracker("));
+        assertTrue(source.contains("callTimeout(StepCounterTracker.RESTORE_HTTP_TIMEOUT_MS"));
+        assertTrue(source.contains("readTimeout(StepCounterTracker.RESTORE_HTTP_TIMEOUT_MS"));
 
         String syncCase = source.substring(
                 source.indexOf("case \"request_location_sync\":"),

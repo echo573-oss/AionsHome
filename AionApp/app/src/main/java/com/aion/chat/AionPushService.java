@@ -1134,9 +1134,13 @@ public class AionPushService extends Service {
                 body.put("sampled_at", loc.getTime() / 1000.0);
             }
 
-            // 搭载步数数据（原子读取当前逻辑日与步数；恢复在途返回 -1，不上报假零）
+            // 搭载步数数据（恢复在途或未确认均返回 -1，严禁用本地未确认 0 覆盖服务端当天步数）
             String logicalDate = getLogicalDate();
-            int steps = getTodayStepsForDate(logicalDate, nowMs);
+            StepCounterTracker tracker = getStepTracker();
+            if (tracker.beginRetryRestoreIfNeeded(logicalDate, nowMs)) {
+                restoreStepStateFromServer();
+            }
+            int steps = latestStepCounter < 0 ? -1 : tracker.getReportableTodaySteps(logicalDate, nowMs);
             if (steps >= 0) {
                 body.put("steps", steps);
                 body.put("step_logical_date", logicalDate);
@@ -1145,10 +1149,11 @@ public class AionPushService extends Service {
             // 传感器诊断信息一并上报，方便服务端排查
             boolean hasPerm = ContextCompat.checkSelfPermission(this,
                     Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED;
-            StepCounterTracker tracker = getStepTracker();
             String stepDiag = "steps=" + steps
+                    + " localSteps=" + getTodayStepsForDate(logicalDate, nowMs)
                     + " sensorVal=" + latestStepCounter
                     + " restorePending=" + tracker.isRestorePending()
+                    + " restoreUnconfirmed=" + tracker.isRestoreUnconfirmed()
                     + " sensorObj=" + (stepSensor != null)
                     + " perm=" + hasPerm;
             body.put("step_diag", stepDiag);
@@ -4480,7 +4485,12 @@ public class AionPushService extends Service {
                         .replace("/ws", "");
                 String apiUrl = httpBase + "/api/location/step-state";
                 Request req = new Request.Builder().url(apiUrl).get().build();
-                try (Response resp = client.newCall(req).execute()) {
+                OkHttpClient restoreClient = client.newBuilder()
+                        .connectTimeout(10, TimeUnit.SECONDS)
+                        .readTimeout(StepCounterTracker.RESTORE_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .callTimeout(StepCounterTracker.RESTORE_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .build();
+                try (Response resp = restoreClient.newCall(req).execute()) {
                     if (resp.isSuccessful()) {
                         String body = resp.body() != null ? resp.body().string() : "";
                         JSONObject json = new JSONObject(body);
