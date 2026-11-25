@@ -50,10 +50,14 @@ _IMAGE_PLACEHOLDER_RE = re.compile(r"\[\[image:[^\]]+\]\]")
 _FTS_NOISE_PHRASES_RE = re.compile(
     r"(?:你们|他们|我们|大家|跟岚|和岚|对岚|跟知|和知|对知|"
     r"今天|明天|昨天|前天|前几天|这几天|最近|现在|以前|以后|"
+    r"今晚|昨晚|明晚|早上|上午|中午|下午|晚上|晚安|早安|午安|好梦|早睡|"
+    r"开心|难过|无聊|天气|随便|问问|请问|哈哈+|"
     r"怎么样|怎么|什么|为什么|哪些|哪个|哪里|好像|觉得|喜欢|时候|记得|"
     r"聊天|闲聊|日常|陪伴|感受|感觉|东西|地方|因为|所以|但是|不过|如果|就是|还是|已经|可以|应该)"
 )
 _FTS_PUNCT_SPLIT_RE = re.compile(r"[，。！？、；：“”‘’\"'（）()\[\]【】~～!?,.;:/\\]+")
+_FTS_CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]+")
+_FTS_ASCII_SEQ_RE = re.compile(r"[a-z0-9]+")
 
 _EXPLICIT_YMD_RE = re.compile(r"(?<!\d)(20\d{2})[-年/.](\d{1,2})[-月/.](\d{1,2})日?(?!\d)")
 _EXPLICIT_MD_RE = re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})[日号]?(?!\d)")
@@ -560,6 +564,25 @@ def _default_row_to_item(row: dict) -> dict:
     }
 
 
+def _extract_fts_eval_tokens(fts_query: str) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    low = str(fts_query or "").lower()
+    for seg in _FTS_CJK_SEQ_RE.findall(low):
+        if len(seg) < 2:
+            continue
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if bg not in seen:
+                seen.add(bg)
+                tokens.append(bg)
+    for tok in _FTS_ASCII_SEQ_RE.findall(low):
+        if len(tok) >= 2 and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens
+
+
 def score_and_rank_memories(
     rows: list[dict],
     *,
@@ -568,6 +591,7 @@ def score_and_rank_memories(
     query_vec: list[float] | None = None,
     vec_sims: list[float] | None = None,
     fts_scores: dict[str, float] | None = None,
+    fts_query: str = "",
     exclude_en_tokens: set[str] | frozenset[str] | None = None,
     threshold: float = DEFAULT_RECALL_THRESHOLD,
     time_payload_fn: Callable[[dict], dict] | None = None,
@@ -593,6 +617,20 @@ def score_and_rank_memories(
     q_start, q_end = extract_query_time_window(clean_query, now=now)
     builder = row_to_item_fn or _default_row_to_item
 
+    eff_fts_query = fts_query or (
+        sanitize_fts_query_for_recall(clean_query, q_kws, exclude_en_tokens=exclude_en_tokens)
+        if fts_map
+        else ""
+    )
+    fts_tokens = _extract_fts_eval_tokens(eff_fts_query) if fts_map else []
+    fts_df: dict[str, int] = {}
+    if fts_tokens and fts_map:
+        for row in rows:
+            hay = (str(row.get("content") or "") + "\n" + str(row.get("keywords") or "")).lower()
+            for tok in fts_tokens:
+                if tok in hay:
+                    fts_df[tok] = fts_df.get(tok, 0) + 1
+
     entries: list[dict] = []
     for row_idx, row in enumerate(rows):
         row_id = str(row.get("id") or "")
@@ -614,7 +652,25 @@ def score_and_rank_memories(
             corpus_size=corpus_size,
         )
         fts_score = float(fts_map.get(row_id, 0.0))
-        lexical = max(kw_score, fts_score * 0.85)
+        if fts_score > 0.0 and fts_tokens:
+            hay = (str(row.get("content") or "") + "\n" + str(row.get("keywords") or "")).lower()
+            matched_tokens = [tok for tok in fts_tokens if tok in hay]
+            if not matched_tokens:
+                fts_eff = 0.0
+            elif len(matched_tokens) == 1:
+                tok = matched_tokens[0]
+                tok_df_ratio = fts_df.get(tok, 1) / max(1, corpus_size)
+                if len(tok) == 2 and corpus_size >= 15 and tok_df_ratio > 0.08:
+                    fts_eff = min(fts_score * 0.45, 0.24)
+                elif len(tok) == 2 and not q_kws and len(clean_query) > 10 and len(fts_tokens) >= 4:
+                    fts_eff = min(fts_score * 0.55, 0.30)
+                else:
+                    fts_eff = fts_score * 0.85
+            else:
+                fts_eff = fts_score * 0.85
+        else:
+            fts_eff = fts_score * 0.85
+        lexical = max(kw_score, fts_eff)
         item = builder(row)
         item.pop("embedding", None)
         item.pop("_has_vector", None)
@@ -633,6 +689,7 @@ def score_and_rank_memories(
             "has_vec": has_vec,
             "kw_score": kw_score,
             "fts_score": fts_score,
+            "fts_eff": fts_eff,
             "lexical": lexical,
             "importance": importance,
             "time_match": time_match,
@@ -651,7 +708,7 @@ def score_and_rank_memories(
         lex_ranked = [
             e["id"]
             for e in sorted(
-                (e for e in entries if e["lexical"] > 0.0 and e["id"]),
+                (e for e in entries if (e["kw_score"] > 0.0 or e["fts_eff"] >= 0.32) and e["id"]),
                 key=lambda x: x["lexical"],
                 reverse=True,
             )
@@ -667,6 +724,7 @@ def score_and_rank_memories(
         vec_sim = entry["vec_sim"]
         kw_score = entry["kw_score"]
         fts_score = entry["fts_score"]
+        fts_eff = entry["fts_eff"]
         lexical = entry["lexical"]
         importance = entry["importance"]
         time_match = entry["time_match"]
@@ -690,7 +748,7 @@ def score_and_rank_memories(
             else:
                 final = min(0.45, lexical * 0.70 + importance * 0.04)
         else:
-            if vec_sim > 0.25 and lexical > 0.0:
+            if vec_sim > 0.25 and (kw_score > 0.0 or fts_eff >= 0.32):
                 rrf_boost = min(0.08, (rrf_raw.get(row_id, 0.0) / max_rrf) * 0.08)
             if time_match:
                 if lexical > 0.0 or vec_sim >= 0.70:
