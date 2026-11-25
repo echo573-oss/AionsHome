@@ -75,12 +75,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 - 新接口放 `routes/`，不要继续往 `main.py` 堆。
 - 改业务行为默认配测试。
 - **改了 `static/` 下的 js / css，要顺手 bump 引用处的 `?v=` 版本号**（`YYYYMMDD-<sha256[:6]>`，可参考 `scripts/bump-static-versions.py`）：不 bump 会导致浏览器与 Android WebView 继续吃旧缓存。Android 端仅 `common.js` / `common.css` / `video-call.js` 有本地副本，`chat.js` / `chatroom.js` 等走服务端，bump `?v=` 即可生效。
+- **巨型核心文件渐进式拆分与整合**：`static/chatroom.js`（~357 KB）、`static/chat.js`（~302 KB）、`routes/chatroom.py`（~241 KB）、`routes/chat.py`（~235 KB）以及超过 100 KB 的 `window_toc.py`、`autonomy.py`、`ai_providers.py`、`memory.py` 严禁做冒险的“一次性整文件重写”，但在日常改功能或修 bug 时应顺带观察是否触及清晰可复用的模块边界（如私聊/聊天室共用逻辑、纯算法/存储/索引核与路由/WS 壳分离）；若正好涉及，优先把对应职责渐进抽离或整合到独立小模块，并在原模块保留向后兼容导出，避免继续往大文件堆代码。同时注意 `aion-chat/_ondemand_tts_backup/` 为旧版本备份副本，排查和搜索时勿误改。
 - **汇报用大白话**：每次更新完向用户汇报时简短说明「改了什么效果、需不需要重启/怎么用、测试结果」，少堆冗长术语。
 
 ## 已知结构陷阱（动手前先确认路径）
 
 1. **29 对同名模块**：`aion-chat/X.py` 与 `aion-chat/routes/X.py` 并存（如 `chatroom`、`kitchen`、`schedule`、`voice`、`xhs_lite`），通常业务逻辑在根目录、路由在 `routes/`。
-2. **巨型核心文件保持局部修改**：`routes/chat.py`、`routes/chatroom.py`、`static/chat.js`、`static/chatroom.js` 均超过 230–350 KB，勿顺手整文件重构；行数与 `innerHTML` 计数也不应单独作为重构依据。
+2. **巨型核心文件勿做整文件重写**：`routes/chat.py`、`routes/chatroom.py`、`static/chat.js`、`static/chatroom.js` 及百 KB 级核心文件应保持局部修改或按清晰边界渐进拆分，勿为了美化代码一次性推倒重写；行数与 `innerHTML` 计数也不应单独作为重构依据。`aion-chat/_ondemand_tts_backup/` 为旧版备份目录，勿误当现行代码修改或纳入索引。
 3. **并行会话写入主工作区（严禁 `git add -A`）**：仓库同时存在设计与其它会话工作树，主工作区常有他人未提交产物。提交前必须 `git status` 逐文件核对，**按路径显式 `git add`**；推送前用 `git add -A --dry-run` 核对。
 
 ## 当前不要做的三件事
