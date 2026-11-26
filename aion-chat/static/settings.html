@@ -577,15 +577,21 @@ body[data-theme="light"] .transport-mode-btn.is-active {
     <section class="settings-card" id="messageSoundSettings" style="padding:20px;margin-bottom:16px" hidden>
       <strong>🔔 新消息铃声</strong>
       <div id="browserMessageSoundControls" hidden>
-        <p class="hint">打开首页、聊天或聊天室时，收到新消息会响铃。不补响离线期间的消息；设置只在当前浏览器生效。如果浏览器拦截自动播放，先点击页面一次。</p>
-        <label for="messageSoundChoice">提示音</label>
-        <select id="messageSoundChoice" class="form-input">
-          <option value="standard">默认提示音</option>
-          <option value="bell">铃音</option>
-          <option value="off">静音</option>
-        </select>
-        <button type="button" id="previewMessageSound" class="action-btn secondary">试听</button>
-        <span id="messageSoundStatus" class="hint" role="status"></span>
+        <p class="hint">主私聊和聊天室可以各选一种，也可以单独静音。选择后立即保存，只在当前浏览器生效；不补响离线期间的消息。如果浏览器拦截自动播放，先点击页面一次。</p>
+        <div class="settings-grid">
+          <div class="field" data-message-sound="chat">
+            <label class="form-label" for="privateMessageSoundChoice">主私聊</label>
+            <select id="privateMessageSoundChoice" class="form-input"></select>
+            <button type="button" class="action-btn secondary" aria-label="试听主私聊铃声">试听</button>
+            <span class="hint" role="status"></span>
+          </div>
+          <div class="field" data-message-sound="chatroom">
+            <label class="form-label" for="roomMessageSoundChoice">聊天室</label>
+            <select id="roomMessageSoundChoice" class="form-input"></select>
+            <button type="button" class="action-btn secondary" aria-label="试听聊天室铃声">试听</button>
+            <span class="hint" role="status"></span>
+          </div>
+        </div>
       </div>
       <p class="hint" id="androidMessageSoundHint" hidden>安卓 App 的铃声由系统通知管理。到系统设置里的本 App 通知页，打开名称带「消息横幅」的通知类别，即可更换铃声或设为静音。</p>
     </section>
@@ -1080,32 +1086,9 @@ body[data-theme="light"] .transport-mode-btn.is-active {
 <script src="/static/local-voice.js?v=20261025-8bdcec"></script>
 <script src="/static/image-anchors.js?v=20261106-0da830"></script>
 <script src="/static/tts-loudness-settings.js?v=20260920-4094e9"></script>
-<script src="/static/message-notifications.js?v=20261126-c66e25"></script>
+<script src="/static/message-notifications.js?v=20261126-6ebf32"></script>
 <script>
-(() => {
-  const notifications = window.AionMessageNotifications;
-  if (!notifications) return;
-  const $ = id => document.getElementById(id);
-  $('messageSoundSettings').hidden = false;
-  if (notifications.nativeApp) {
-    $('androidMessageSoundHint').hidden = false;
-    return;
-  }
-  $('browserMessageSoundControls').hidden = false;
-  const choice = $('messageSoundChoice');
-  const preview = $('previewMessageSound');
-  const status = $('messageSoundStatus');
-  choice.value = notifications.getSound();
-  preview.disabled = choice.value === 'off';
-  choice.addEventListener('change', () => {
-    notifications.setSound(choice.value);
-    preview.disabled = choice.value === 'off';
-    status.textContent = '已保存';
-  });
-  preview.addEventListener('click', async () => {
-    status.textContent = (await notifications.playSound(choice.value)) ? '' : '没能播放，请检查浏览器的声音权限。';
-  });
-})();
+window.AionMessageNotifications?.mountSoundSettings(document.getElementById('messageSoundSettings'));
 </script>
 <script>
 connectCommonWS();

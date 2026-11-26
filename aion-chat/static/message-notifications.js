@@ -2,19 +2,25 @@
 ((root) => {
   const prefix = 'aion_incoming_v1:';
   const baselineKey = prefix + 'baseline';
-  const soundKey = prefix + 'sound';
+  const sharedSoundKey = prefix + 'sound';
   const playedKey = prefix + 'played';
-  const sounds = { standard: '/public/收到消息.mp3', bell: '/public/ringbell1.mp3' };
+  const sounds = {
+    glass: { label: '小玻璃瓶碎', url: '/public/message-vial-shatter.wav' },
+    ceramic: { label: '瓷杯轻碰', url: '/public/message-ceramic-tink.wav' },
+    standard: { label: '默认提示音', url: '/public/收到消息.mp3' },
+    bell: { label: '长铃音', url: '/public/ringbell1.mp3' },
+    off: { label: '静音', url: '' },
+  };
+  const recommended = { chat: 'glass', chatroom: 'ceramic' };
   const nativeApp = /AionChatApp/.test(root.navigator.userAgent);
   const listeners = new Set();
   const fallbackStore = new Map();
   const playing = new Set();
+  const players = new Map();
   let latest = [];
   let earliestLive = Infinity;
   let refreshPromise;
   let refreshTimer;
-  let audio;
-  let audioChoice;
 
   function read(key) {
     try { return fallbackStore.has(key) ? fallbackStore.get(key) : JSON.parse(root.localStorage.getItem(key)); }
@@ -136,37 +142,44 @@
     return trigger;
   }
 
-  function getSound() {
-    const value = read(soundKey);
-    return value === 'off' || Object.hasOwn(sounds, value) ? value : 'standard';
+  function soundKey(kind) { return `${sharedSoundKey}:${kind}`; }
+
+  function getSound(kind) {
+    if (!Object.hasOwn(recommended, kind)) return 'off';
+    const value = read(soundKey(kind));
+    if (Object.hasOwn(sounds, value)) return value;
+    // 用户在旧版全局静音时，拆分设置也不自行恢复响铃。
+    return read(sharedSoundKey) === 'off' ? 'off' : recommended[kind];
   }
 
-  function setSound(value) {
-    if (value === 'off' || Object.hasOwn(sounds, value)) write(soundKey, value);
+  function setSound(kind, value) {
+    if (Object.hasOwn(recommended, kind) && Object.hasOwn(sounds, value)) write(soundKey(kind), value);
   }
 
-  async function playSound(choice = getSound()) {
-    if (!Object.hasOwn(sounds, choice)) return false;
+  async function playSound(choice, slot) {
+    if (!Object.hasOwn(sounds, choice) || !sounds[choice].url) return false;
     try {
-      if (!audio || audioChoice !== choice) {
-        audio?.pause();
-        audio = new root.Audio(sounds[choice]);
-        audioChoice = choice;
+      let player = players.get(slot);
+      if (player?.choice !== choice) {
+        player?.audio.pause();
+        player = { choice, audio: new root.Audio(sounds[choice].url) };
+        players.set(slot, player);
       }
-      audio.currentTime = 0;
-      await audio.play();
+      player.audio.currentTime = 0;
+      await player.audio.play();
       return true;
     } catch (_) { return false; }
   }
 
-  function ring(key) {
+  function ring(kind, id) {
+    const key = `${kind}:${id}`;
     // 安卓由现有系统通知频道负责响铃；嵌入的首页/聊天室也不和外层聊天页抢响。
-    if (nativeApp || root.parent !== root || getSound() === 'off' || playing.has(key)) return;
+    if (nativeApp || root.parent !== root || getSound(kind) === 'off' || playing.has(key)) return;
     playing.add(key);
     const playOnce = async () => {
       const recent = read(playedKey) || [];
       if (recent.includes(key)) return;
-      if (await playSound()) write(playedKey, [...(read(playedKey) || []), key].slice(-80));
+      if (await playSound(getSound(kind), kind)) write(playedKey, [...(read(playedKey) || []), key].slice(-80));
     };
     const work = root.navigator.locks
       ? root.navigator.locks.request(prefix + key, playOnce) : playOnce();
@@ -186,7 +199,7 @@
     if (!kind || !scope || !isIncoming(kind, message) || !cursor(message)) return;
     if (read(baselineKey) == null) earliestLive = Math.min(earliestLive, message.created_at);
     if (listeners.size || read(baselineKey) == null) queueRefresh();
-    ring(`${kind}:${message.id}`);
+    ring(kind, message.id);
   }
 
   function watchHome(listener) {
@@ -200,8 +213,43 @@
     });
   }
 
+  function mountSoundSettings(section) {
+    if (!section) return;
+    section.hidden = false;
+    if (nativeApp) {
+      section.querySelector('#androidMessageSoundHint').hidden = false;
+      return;
+    }
+    section.querySelector('#browserMessageSoundControls').hidden = false;
+    for (const row of section.querySelectorAll('[data-message-sound]')) {
+      const kind = row.dataset.messageSound;
+      const choice = row.querySelector('select');
+      const preview = row.querySelector('button');
+      const status = row.querySelector('[role="status"]');
+      for (const [value, sound] of Object.entries(sounds)) {
+        choice.add(new root.Option(sound.label, value));
+      }
+      const sync = () => {
+        choice.value = getSound(kind);
+        preview.disabled = choice.value === 'off';
+      };
+      sync();
+      choice.addEventListener('change', () => {
+        setSound(kind, choice.value);
+        sync();
+        status.textContent = '已保存';
+      });
+      preview.addEventListener('click', async () => {
+        status.textContent = (await playSound(choice.value, 'preview')) ? '' : '没能播放，请检查浏览器的声音权限。';
+      });
+      root.addEventListener('storage', event => {
+        if (event.key === null || event.key === soundKey(kind) || event.key === sharedSoundKey) sync();
+      });
+    }
+  }
+
   root.AionMessageNotifications = {
-    onLiveEvent, refresh, watchHome, watchConversation, getSound, setSound, playSound, nativeApp,
+    onLiveEvent, refresh, watchHome, watchConversation, getSound, setSound, mountSoundSettings,
     initBaseline: () => { if (read(baselineKey) == null) refresh(); },
   };
 })(window);

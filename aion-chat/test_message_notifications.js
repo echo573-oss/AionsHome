@@ -120,18 +120,36 @@ test('实时铃声不响应自己的消息、系统消息、重播或重复广�
   await flush();
   page.api.onLiveEvent(valid);
   await flush();
-  assert.deepEqual(page.sounds, ['/public/收到消息.mp3']);
-  page.api.setSound('bell');
+  assert.deepEqual(page.sounds, ['/public/message-vial-shatter.wav']);
   const roomEvent = { type: 'chatroom_msg_created', data: { room_id: 'room', sender: 'connor', id: 'reply', created_at: 106 } };
   page.api.onLiveEvent(roomEvent);
   await flush();
-  assert.deepEqual(page.sounds, ['/public/收到消息.mp3', '/public/ringbell1.mp3']);
-  page.api.setSound('off');
+  assert.deepEqual(page.sounds, ['/public/message-vial-shatter.wav', '/public/message-ceramic-tink.wav']);
+  page.api.setSound('chat', 'off');
+  page.api.setSound('chatroom', 'standard');
   page.api.onLiveEvent(event(chat('mute', 107)));
-  assert.equal(page.sounds.length, 2);
+  page.api.onLiveEvent({ ...roomEvent, data: { ...roomEvent.data, id: 'another', created_at: 108 } });
+  await flush();
+  assert.deepEqual(page.sounds.slice(2), ['/public/收到消息.mp3']);
+  const reopened = fakePage({ store: page.store });
+  assert.equal(reopened.api.getSound('chat'), 'off');
+  assert.equal(reopened.api.getSound('chatroom'), 'standard');
   for (const options of [{ native: true }, { embedded: true }]) {
     const other = fakePage(options);
     other.api.onLiveEvent(roomEvent);
     assert.deepEqual(other.sounds, []);
   }
+});
+
+test('全局静音保留，恢复一种铃声不取消另一种的静音', async () => {
+  const store = new Map([['aion_incoming_v1:sound', '"off"']]);
+  const page = fakePage({ store });
+  assert.equal(page.api.getSound('chat'), 'off');
+  assert.equal(page.api.getSound('chatroom'), 'off');
+  page.api.setSound('chat', 'glass');
+  page.api.setSound('chatroom', 'invalid');
+  page.api.onLiveEvent(event(chat('private-only', 105)));
+  page.api.onLiveEvent({ type: 'chatroom_msg_created', data: { room_id: 'room', sender: 'aion', id: 'muted', created_at: 106 } });
+  await flush();
+  assert.deepEqual(page.sounds, ['/public/message-vial-shatter.wav']);
 });
