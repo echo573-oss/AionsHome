@@ -322,7 +322,7 @@ function connectCommonWS(extraHandler, options = {}) {
   }
 }
 
-const _homePopups = import('/static/home-popups.js?v=20260926-8642f4').then(() => window.AionHomePopups);
+const _homePopups = import('/static/home-popups.js?v=20261126-4281db').then(() => window.AionHomePopups);
 function showAlarmPopup(data) {
   _homePopups.then(ui => ui.handleEvent({ type: 'schedule_alarm', data }));
 }

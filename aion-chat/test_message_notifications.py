@@ -1,0 +1,73 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class MessageNotificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_returns_only_latest_incoming_cursor_from_each_existing_scope(self):
+        if __name__ != "__main__":
+            result = subprocess.run([sys.executable, __file__], capture_output=True, text=True, timeout=40)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return
+        with tempfile.TemporaryDirectory() as isolated:
+            previous = os.environ.get("AIONSHOME_DATA_DIR")
+            os.environ["AIONSHOME_DATA_DIR"] = isolated
+            try:
+                import config
+                import database
+                from fastapi import FastAPI
+                from fastapi.testclient import TestClient
+                from routes.message_notifications import router
+
+                root = Path(isolated).resolve()
+                for path in (config.DATA_DIR, config.DB_PATH, database.DB_PATH):
+                    self.assertTrue(Path(path).resolve().is_relative_to(root), path)
+                await database.init_db()
+                async with database.get_db() as db:
+                    await db.executemany(
+                        "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, 1, 1)",
+                        [("direct", "直接聊天"), ("user-only", "无收到消息")],
+                    )
+                    await db.executemany(
+                        "INSERT INTO messages (id, conv_id, role, created_at, content) VALUES (?, ?, ?, ?, '私密正文')",
+                        [("older", "direct", "assistant", 10), ("a", "direct", "assistant", 11),
+                         ("b", "direct", "assistant", 11), ("own", "direct", "user", 12),
+                         ("notice", "direct", "system", 13), ("own2", "user-only", "user", 14)],
+                    )
+                    await db.executemany(
+                        "INSERT INTO chatroom_rooms (id, title, created_at, updated_at) VALUES (?, ?, 1, 1)",
+                        [("group", "群聊"), ("other", "另一间屋子")],
+                    )
+                    await db.executemany(
+                        "INSERT INTO chatroom_messages (id, room_id, sender, created_at, content) VALUES (?, ?, ?, ?, '私密正文')",
+                        [("aion", "group", "aion", 20), ("connor", "group", "connor", 21),
+                         ("user", "group", "user", 22), ("system", "group", "system", 23),
+                         ("blank", "group", "", 24), ("independent", "other", "aion", 25)],
+                    )
+                    await db.commit()
+                app = FastAPI()
+                app.include_router(router)
+                with TestClient(app) as client:
+                    response = client.get("/api/message-notifications/latest")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assertNotIn("私密正文", response.text)
+                snapshot = response.json()
+                self.assertGreater(snapshot["as_of"], 25)
+                self.assertCountEqual(snapshot["latest"], [
+                    dict(kind="chat", scope_id="direct", id="b", created_at=11),
+                    dict(kind="chatroom", scope_id="group", id="connor", created_at=21),
+                    dict(kind="chatroom", scope_id="other", id="independent", created_at=25),
+                ])
+            finally:
+                if previous is not None:
+                    os.environ["AIONSHOME_DATA_DIR"] = previous
+                else:
+                    os.environ.pop("AIONSHOME_DATA_DIR", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

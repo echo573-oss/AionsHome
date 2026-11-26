@@ -241,6 +241,7 @@
   }
   function resume() {
     if (!homeVisible()) return;
+    window.AionMessageNotifications?.refresh();
     showNextAlarm();
     if (!_giftShowing) _presentNextGift();
     checkPendingGifts();
@@ -256,8 +257,15 @@
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(proto + '//' + location.host + '/ws');
-    socket.onopen = checkPendingGifts;
-    socket.onmessage = event => handleEvent(JSON.parse(event.data));
+    socket.onopen = () => {
+      checkPendingGifts();
+      if (homeVisible()) window.AionMessageNotifications?.refresh();
+    };
+    socket.onmessage = event => {
+      const message = JSON.parse(event.data);
+      window.AionMessageNotifications?.onLiveEvent(message);
+      handleEvent(message);
+    };
     socket.onclose = () => setTimeout(connect, 2000);
     socket.onerror = () => socket.close();
   }

@@ -1,0 +1,207 @@
+/* 首页未读按会话保存，提示音只响应实时到达的消息。 */
+((root) => {
+  const prefix = 'aion_incoming_v1:';
+  const baselineKey = prefix + 'baseline';
+  const soundKey = prefix + 'sound';
+  const playedKey = prefix + 'played';
+  const sounds = { standard: '/public/收到消息.mp3', bell: '/public/ringbell1.mp3' };
+  const nativeApp = /AionChatApp/.test(root.navigator.userAgent);
+  const listeners = new Set();
+  const fallbackStore = new Map();
+  const playing = new Set();
+  let latest = [];
+  let earliestLive = Infinity;
+  let refreshPromise;
+  let refreshTimer;
+  let audio;
+  let audioChoice;
+
+  function read(key) {
+    try { return fallbackStore.has(key) ? fallbackStore.get(key) : JSON.parse(root.localStorage.getItem(key)); }
+    catch (_) { return fallbackStore.get(key); }
+  }
+
+  function write(key, value) {
+    try {
+      root.localStorage.setItem(key, JSON.stringify(value));
+      fallbackStore.delete(key);
+    } catch (_) { fallbackStore.set(key, value); }
+  }
+
+  function cursor(message) {
+    if (typeof message?.id !== 'string' || !message.id || !Number.isFinite(message.created_at)) return null;
+    return [message.created_at, message.id];
+  }
+
+  function newer(a, b) {
+    return a && (!b || a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]));
+  }
+
+  function isIncoming(kind, message) {
+    return kind === 'chat' ? message?.role === 'assistant'
+      : kind === 'chatroom' && !!message?.sender && !['user', 'system'].includes(message.sender);
+  }
+
+  function readKey(kind, scope) { return `${prefix}read:${kind}:${scope}`; }
+
+  function publish() {
+    if (!listeners.size) return;
+    const badges = { chat: false, chatroom: false };
+    const baseline = read(baselineKey);
+    for (const item of latest) {
+      if (item.kind !== 'chat' && item.kind !== 'chatroom') continue;
+      if (item.created_at >= baseline && newer(cursor(item), read(readKey(item.kind, item.scope_id)))) {
+        badges[item.kind] = true;
+      }
+    }
+    listeners.forEach(listener => listener(badges));
+  }
+
+  function refresh() {
+    if (refreshPromise) return refreshPromise;
+    refreshPromise = (async () => {
+      const response = await root.fetch('/api/message-notifications/latest', { cache: 'no-store' });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!Array.isArray(data.latest) || !Number.isFinite(data.as_of)) return;
+      if (read(baselineKey) == null) write(baselineKey, Math.min(earliestLive, data.as_of));
+      latest = data.latest;
+      publish();
+    })().catch(() => {}).finally(() => { refreshPromise = null; });
+    return refreshPromise;
+  }
+
+  function queueRefresh() {
+    if (refreshTimer) return;
+    refreshTimer = root.setTimeout(async () => {
+      if (refreshPromise) await refreshPromise;
+      refreshTimer = null;
+      refresh();
+    }, 80);
+  }
+
+  function markRead(kind, scope, messages) {
+    const key = readKey(kind, scope);
+    const previous = read(key);
+    let through = previous;
+    for (const message of messages) {
+      if (!isIncoming(kind, message)) continue;
+      const point = cursor(message);
+      if (newer(point, through)) through = point;
+    }
+    if (through !== previous) {
+      write(key, through);
+      publish();
+    }
+  }
+
+  function pageVisible() {
+    return !root.document.hidden && root.frameElement?.dataset?.aionSubPageVisible !== '0';
+  }
+
+  function watchConversation(kind, container, getConversation) {
+    if (!container) return;
+    let pending = false;
+    // Android 会主动转发前后台状态，避免后台 WebView 误把消息读掉。
+    let foreground = !nativeApp;
+    const trigger = () => {
+      if (pending) return;
+      pending = true;
+      root.requestAnimationFrame(() => {
+        pending = false;
+        if (!foreground || !pageVisible() || !container.clientHeight
+            || container.scrollHeight - container.scrollTop - container.clientHeight > 48) return;
+        const view = getConversation();
+        if (!view?.id) return;
+        const rendered = new Set(Array.from(container.querySelectorAll('[data-msg-id]'), row => row.dataset.msgId));
+        markRead(kind, view.id, view.messages.filter(message => rendered.has(message.id)));
+      });
+    };
+    const previousForeground = root.onAionAppForegroundChanged;
+    root.onAionAppForegroundChanged = active => {
+      previousForeground?.(active);
+      foreground = !!active;
+      trigger();
+    };
+    const previousVisibility = root.onAionSubPageVisibilityChanged;
+    root.onAionSubPageVisibilityChanged = visible => {
+      previousVisibility?.(visible);
+      if (visible) trigger();
+    };
+    new root.MutationObserver(trigger).observe(container, { childList: true });
+    container.addEventListener('scroll', trigger, { passive: true });
+    root.document.addEventListener('visibilitychange', trigger);
+    ['focus', 'pageshow'].forEach(event => root.addEventListener(event, trigger));
+    trigger();
+    return trigger;
+  }
+
+  function getSound() {
+    const value = read(soundKey);
+    return value === 'off' || Object.hasOwn(sounds, value) ? value : 'standard';
+  }
+
+  function setSound(value) {
+    if (value === 'off' || Object.hasOwn(sounds, value)) write(soundKey, value);
+  }
+
+  async function playSound(choice = getSound()) {
+    if (!Object.hasOwn(sounds, choice)) return false;
+    try {
+      if (!audio || audioChoice !== choice) {
+        audio?.pause();
+        audio = new root.Audio(sounds[choice]);
+        audioChoice = choice;
+      }
+      audio.currentTime = 0;
+      await audio.play();
+      return true;
+    } catch (_) { return false; }
+  }
+
+  function ring(key) {
+    // 安卓由现有系统通知频道负责响铃；嵌入的首页/聊天室也不和外层聊天页抢响。
+    if (nativeApp || root.parent !== root || getSound() === 'off' || playing.has(key)) return;
+    playing.add(key);
+    const playOnce = async () => {
+      const recent = read(playedKey) || [];
+      if (recent.includes(key)) return;
+      if (await playSound()) write(playedKey, [...(read(playedKey) || []), key].slice(-80));
+    };
+    const work = root.navigator.locks
+      ? root.navigator.locks.request(prefix + key, playOnce) : playOnce();
+    void work.catch(() => {}).finally(() => playing.delete(key));
+  }
+
+  function onLiveEvent(event) {
+    if (event?.sync_event) return;
+    if (['msg_deleted', 'chatroom_msg_deleted', 'conv_deleted', 'chatroom_room_deleted'].includes(event?.type)) {
+      if (listeners.size) queueRefresh();
+      return;
+    }
+    const kind = event?.type === 'msg_created' ? 'chat'
+      : event?.type === 'chatroom_msg_created' ? 'chatroom' : null;
+    const message = event?.data;
+    const scope = kind === 'chat' ? message?.conv_id : message?.room_id;
+    if (!kind || !scope || !isIncoming(kind, message) || !cursor(message)) return;
+    if (read(baselineKey) == null) earliestLive = Math.min(earliestLive, message.created_at);
+    if (listeners.size || read(baselineKey) == null) queueRefresh();
+    ring(`${kind}:${message.id}`);
+  }
+
+  function watchHome(listener) {
+    listeners.add(listener);
+    refresh();
+    root.setInterval(() => { if (pageVisible()) refresh(); }, 30000);
+    ['focus', 'pageshow'].forEach(event => root.addEventListener(event, () => { if (pageVisible()) refresh(); }));
+    root.document.addEventListener('visibilitychange', () => { if (pageVisible()) refresh(); });
+    root.addEventListener('storage', event => {
+      if (event.key === null || event.key.startsWith(prefix + 'read:') || event.key === baselineKey) publish();
+    });
+  }
+
+  root.AionMessageNotifications = {
+    onLiveEvent, refresh, watchHome, watchConversation, getSound, setSound, playSound, nativeApp,
+    initBaseline: () => { if (read(baselineKey) == null) refresh(); },
+  };
+})(window);

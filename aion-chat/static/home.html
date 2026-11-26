@@ -695,7 +695,7 @@ let pageCount = 1;
 let visiblePages = [0];
 let pendingFocusPage = null;
 let currentPage = 0;
-const _homeBadgeState = { moments: false, diary: false, 'memory-mailbox': false };
+const _homeBadgeState = { chat: false, chatroom: false, moments: false, diary: false, 'memory-mailbox': false };
 let localLayoutFromStorage = false;
 let layoutSaveTimer = null;
 let layoutRevision = 0;
@@ -1085,7 +1085,7 @@ function appCellHTML(cell, cellIndex) {
 
 function appHTML(app, options = {}) {
   const disabled = !app.url && !app.storage;
-  const badgeId = app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : app.id === 'diary' ? 'id="roomsBadge"' : app.id === 'memory-mailbox' ? 'id="memoryMailboxBadge"' : '';
+  const badgeId = app.id === 'chat' ? 'id="chatBadge"' : app.id === 'chatroom' ? 'id="chatroomBadge"' : app.id === 'moments' ? 'id="momentsBadge"' : app.id === 'kitchen' ? 'id="kitchenBadge"' : app.id === 'diary' ? 'id="roomsBadge"' : app.id === 'memory-mailbox' ? 'id="memoryMailboxBadge"' : '';
   const badgeShow = Boolean(_homeBadgeState[app.id]);
   const skinKey = app.url === '/lounge-board' ? 'lounge-board' : app.id;
   const iconSrc = window.AionSkin ? window.AionSkin.getHomeIcon(skinKey, app.icon) : app.icon;
@@ -1098,7 +1098,7 @@ function appHTML(app, options = {}) {
        data-grid-app="${options.grid ? '1' : '0'}"
        ${options.grid ? `data-cell="${options.cell}"` : ''}
        ${app.storage ? 'aria-haspopup="dialog" aria-controls="homeAppStorageDialog"' : ''}
-       aria-label="${escapeAttr(app.name)}">
+       aria-label="${escapeAttr(app.name + (badgeShow && (app.id === 'chat' || app.id === 'chatroom') ? '，有未读消息' : ''))}">
       <div class="icon-img"><img class="${isSvg ? 'is-svg-icon' : ''}" src="${escapeAttr(iconSrc)}" alt="${escapeAttr(app.name)}" draggable="false"><div class="badge-dot${badgeShow ? ' show' : ''}" ${badgeId}></div></div>
       <span class="icon-label">${app.name}</span>
     </button>`;
@@ -1668,7 +1668,18 @@ document.addEventListener('visibilitychange', () => {
 });
 </script>
 <script>if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');</script>
-<script src="/static/home-popups.js?v=20260926-8642f4"></script>
+<script src="/static/message-notifications.js?v=20261126-c66e25"></script>
+<script>
+window.AionMessageNotifications?.watchHome(badges => {
+  for (const [kind, label] of [['chat', '聊天'], ['chatroom', '聊天室']]) {
+    const unread = _homeBadgeState[kind] = badges[kind];
+    const badge = document.getElementById(kind + 'Badge');
+    badge?.classList.toggle('show', unread);
+    badge?.closest('button')?.setAttribute('aria-label', label + (unread ? '，有未读消息' : ''));
+  }
+});
+</script>
+<script src="/static/home-popups.js?v=20261126-4281db"></script>
 <script src="/static/kitchen-cards.js?v=20261106-75cf44"></script>
 <script>setInterval(() => window.KitchenCards?.refreshBadge(), 60000); window.addEventListener('focus', () => window.KitchenCards?.refreshBadge());</script>
 <script src="/lounge-board/assets/home_board_notice.js?v=20260925"></script>

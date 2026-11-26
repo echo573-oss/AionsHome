@@ -83,26 +83,21 @@ window.addEventListener('aion-client-update-ready', () => {
 
 // ── 收发消息音效 ──
 const sndSend = new Audio('/public/发送消息.mp3');
-const sndRecv = new Audio('/public/收到消息.mp3');
 sndSend.preload = 'auto';
-sndRecv.preload = 'auto';
 // 在首次用户交互时解锁音频（部分浏览器/WebView 要求）
 let _audioUnlocked = false;
 function _unlockAudio() {
   if (_audioUnlocked) return;
   _audioUnlocked = true;
   sndSend.load();
-  sndRecv.load();
   // 播放静音片段解锁
   sndSend.volume = 0; sndSend.play().then(() => { sndSend.pause(); sndSend.currentTime = 0; sndSend.volume = 1; }).catch(() => { sndSend.volume = 1; });
-  sndRecv.volume = 0; sndRecv.play().then(() => { sndRecv.pause(); sndRecv.currentTime = 0; sndRecv.volume = 1; }).catch(() => { sndRecv.volume = 1; });
   document.removeEventListener('click', _unlockAudio);
   document.removeEventListener('touchstart', _unlockAudio);
 }
 document.addEventListener('click', _unlockAudio);
 document.addEventListener('touchstart', _unlockAudio);
 function playSend() { sndSend.currentTime = 0; sndSend.play().catch(() => {}); }
-function playRecv() { sndRecv.currentTime = 0; sndRecv.play().catch(() => {}); }
 
 function applyAionTheme(theme) {
   const next = theme === 'light' ? 'light' : 'dark';
@@ -1719,7 +1714,7 @@ function _playReplayChunk(btn, token = replayToken) {
 
 
 // ── 日程管理 → 已拆分为独立页面 ──
-const _homePopups = import('/static/home-popups.js?v=20260926-8642f4').then(() => window.AionHomePopups);
+const _homePopups = import('/static/home-popups.js?v=20261126-4281db').then(() => window.AionHomePopups);
 function showAlarmPopup(data) {
   _homePopups.then(ui => ui.handleEvent({ type: 'schedule_alarm', data }));
 }
@@ -1849,6 +1844,7 @@ function connectWS() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(`${proto}//${location.host}/ws`);
   ws.onopen = () => {
+    window.AionMessageNotifications?.initBaseline();
     ws.send(JSON.stringify({type:'register_client',client_id:_clientId}));
     _sendTTSState();
     reconcilePrivateSync();
@@ -1856,6 +1852,7 @@ function connectWS() {
   };
   ws.onmessage = e => {
     const msg = JSON.parse(e.data);
+    window.AionMessageNotifications?.onLiveEvent(msg);
     if (msg.type === 'security_alert') {
       _securityAlertUi.then(ui => ui?.handleMessage(msg));
       return;
@@ -1946,7 +1943,6 @@ function handleSync(msg) {
       // 其他端发来的新消息（含 Core 主动发言 / 语音唤醒）
       else if (!currentMessages.find(m => m.id === data.id)) {
         upsertCurrentMessage(data);
-        playRecv();
         // CAM_CHECK 响应到达：收到 assistant 消息时关闭「正在查看监控」提示
         if (data.role === 'assistant' && camCheckMsgId) dismissCamCheckIndicator();
         if (data.role === 'assistant' && poiSearchMsgId) dismissPoiSearchIndicator();
@@ -4399,7 +4395,6 @@ async function _processSSEStream(res) {
     }
     _flushPrivateStreamingRender();
     if (aiMsgId) finishTTSForMsg(aiMsgId);
-    if (aiMsgId && !aiFinalAlreadyReceived) playRecv();
     if ((voiceInCall || (typeof videoCall !== 'undefined' && videoCall.active)) && !ttsEnabled) {
       notifyVoiceAiSpeaking(false);
     }
@@ -7132,6 +7127,7 @@ function closeSubPage(skipReload = false) {
   const ov = $('subPageOverlay');
   if (!ov.classList.contains('show')) return;
   ov.classList.remove('show');
+  privateMessageReadCheck?.();
   ov.classList.remove('home-subpage');
   ov.classList.remove('immersive-subpage');
   ov.classList.remove('desktop-flush-subpage');
@@ -7316,6 +7312,11 @@ function ensurePrivateTocMounted() {
   });
 }
 ensurePrivateTocMounted();
+const privateMessageReadCheck = window.AionMessageNotifications?.watchConversation('chat', $('messages'), () => {
+  if ($('subPageOverlay')?.classList.contains('show')) return null;
+  if (typeof privateHistoryPager !== 'undefined' && (privateHistoryPager?.jumping || privateHistoryPager?.hasNewer)) return null;
+  return { id: currentConvId, messages: currentMessages.filter(message => message.conv_id === currentConvId) };
+});
 startChatApp();
 
 let expressiveReplaySequence = 0;

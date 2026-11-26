@@ -213,9 +213,7 @@ function applyChatroomNames(cfg = {}) {
 
 // ── 音效 ──
 const sndSend = new Audio('/public/发送消息.mp3');
-const sndRecv = new Audio('/public/收到消息.mp3');
 function playSend() { sndSend.currentTime = 0; sndSend.play().catch(() => {}); }
-function playRecv() { sndRecv.currentTime = 0; sndRecv.play().catch(() => {}); }
 
 // ── TTS 语音合成（统一从服务端加载配置，init 时拉取）──
 let crTtsEnabled = false;
@@ -5098,7 +5096,6 @@ function handleSSE(data) {
       }
       if (data.message?.id) crRememberTTSMsgSender(data.message.id, 'aion');
       endStreamingBubble(data.message);
-      playRecv();
       break;
     case 'connor_start':
       crRememberTTSMsgSender(data.id, 'connor');
@@ -5142,7 +5139,6 @@ function handleSSE(data) {
           && !document.querySelector(`[data-msg-id="${data.message.id}"]`)) {
         appendMessage(data.message);
       }
-      playRecv();
       break;
     case 'round_start':
       appendAiChatStatus(`AI 互聊 第 ${data.round}/${data.total} 轮`);
@@ -6506,6 +6502,7 @@ function connectWS() {
   crWs = ws;
 
   ws.onopen = () => {
+    window.AionMessageNotifications?.initBaseline();
     ws.send(JSON.stringify({ type: 'register_client', client_id: crAmbientClientId }));
     crSendTTSState();
     ws.send(JSON.stringify({ type: 'ping' }));
@@ -6517,6 +6514,7 @@ function connectWS() {
     if (crWs !== ws) return;
     try {
       const data = JSON.parse(e.data);
+      window.AionMessageNotifications?.onLiveEvent(data);
       if (crNativeMessages?.observe(data) === false) return;
       if (data.type === 'generation_stopped') { _crControl.remoteStop(data.data); return; }
       if (data.type === 'skin_changed') { window.AionSkin?.apply(data.data, { broadcast: false }); return; }
@@ -8372,3 +8370,9 @@ window.ExpressiveVoice?.configure((url, text) => {
   crEnqueueTTSChunk(id, 0, url, now, crAmbientClientId, text, true);
   crFinishTTSForMsg(id, now, crAmbientClientId);
 }, { audio: _ttsEngine.audio, isPlaying: () => _ttsEngine.playing, stop: crStopTTS });
+
+window.AionMessageNotifications?.watchConversation('chatroom', messagesEl, () => {
+  if (crRenderedRoomId !== currentRoom?.id) return null;
+  if (typeof crHistoryPager !== 'undefined' && (crHistoryPager?.jumping || crHistoryPager?.hasNewer)) return null;
+  return { id: currentRoom?.id, messages: Object.values(crMessagesById) };
+});

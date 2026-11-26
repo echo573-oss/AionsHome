@@ -115,6 +115,7 @@ from routes import capabilities as capabilities_routes
 from routes import english_corner as english_corner_routes
 from routes import wechat as wechat_routes
 from routes import sync as sync_routes
+from routes import message_notifications as message_notification_routes
 from routes import app_supervision as app_supervision_routes
 from routes import homecoming as homecoming_routes
 from routes import lounge_friends as lounge_friends_routes
@@ -757,6 +758,7 @@ app.include_router(hearttree_routes.router)
 app.include_router(qq_social_routes.router)
 app.include_router(window_toc_routes.router)
 app.include_router(sync_routes.router)
+app.include_router(message_notification_routes.router)
 app.include_router(app_supervision_routes.router)
 app.include_router(homecoming_routes.router)
 app.include_router(lounge_friends_routes.router)

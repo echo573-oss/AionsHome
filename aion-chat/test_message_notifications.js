@@ -1,0 +1,137 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const src = fs.readFileSync(path.join(__dirname, 'static/message-notifications.js'), 'utf8');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function fakePage({ store = new Map(), native = false, embedded = false } = {}) {
+  const snapshot = { as_of: 100, latest: [] };
+  const sounds = [];
+  const frames = [];
+  const timers = [];
+  const listeners = {};
+  let attempts = 0;
+  let observer;
+  const window = {
+    navigator: { userAgent: native ? 'AionChatApp' : 'browser' },
+    localStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) },
+    fetch: async () => { attempts++; return { ok: true, json: async () => snapshot }; },
+    setTimeout: work => timers.push(work),
+    setInterval() {},
+    addEventListener(event, callback) { listeners[event] = callback; },
+    requestAnimationFrame: work => frames.push(work),
+    document: { hidden: false, addEventListener() {} },
+    MutationObserver: class { constructor(callback) { observer = callback; } observe() {} },
+    Audio: class { constructor(url) { this.url = url; } pause() {} async play() { sounds.push(this.url); } },
+  };
+  window.parent = embedded ? {} : window;
+  if (embedded) window.frameElement = { dataset: { aionSubPageVisible: '1' } };
+  vm.runInNewContext(src, { window });
+  return { window, api: window.AionMessageNotifications, snapshot, store, sounds, listeners,
+    get attempts() { return attempts; }, draw: () => frames.splice(0).forEach(f => f()),
+    observe: () => observer(), runTimers: () => timers.splice(0).forEach(f => f()) };
+}
+
+const cursor = (kind, scope_id, id, created_at) => ({ kind, scope_id, id, created_at });
+const chat = (id, created_at, role = 'assistant') => ({ id, created_at, role, conv_id: 'direct' });
+const event = message => ({ type: 'msg_created', data: message });
+
+test('首页以旧历史为基线，断线回来能补红点而不补响', async () => {
+  const page = fakePage();
+  let shown;
+  page.snapshot.latest = [cursor('chat', 'direct', 'history', 99)];
+  page.api.watchHome(badges => { shown = [badges.chat, badges.chatroom]; });
+  await flush();
+  assert.deepEqual(shown, [false, false]);
+  page.snapshot.latest = [cursor('chat', 'direct', 'missed', 101), cursor('chatroom', 'group', 'room1', 102)];
+  await page.api.refresh();
+  assert.deepEqual(shown, [true, true]);
+  assert.deepEqual(page.sounds, []);
+  const reopened = fakePage({ store: page.store });
+  reopened.snapshot.as_of = 500;
+  reopened.snapshot.latest = page.snapshot.latest;
+  reopened.api.watchHome(badges => { shown = [badges.chat, badges.chatroom]; });
+  await flush();
+  assert.deepEqual(shown, [true, true]);
+});
+
+test('第一轮刷新的竞态不能把刚收到的消息当成旧历史', async () => {
+  const page = fakePage();
+  let unread;
+  page.snapshot.as_of = 105;
+  page.snapshot.latest = [cursor('chat', 'direct', 'arrived', 104)];
+  page.api.watchHome(badges => { unread = badges.chat; });
+  page.api.onLiveEvent(event(chat('arrived', 104)));
+  await flush();
+  assert.equal(unread, true);
+  assert.equal(page.sounds.length, 1);
+});
+
+test('只清掉当前可见会话已渲染到的消息，其他会话和另一个图标保留', async () => {
+  const page = fakePage();
+  let shown;
+  page.api.watchHome(badges => { shown = [badges.chat, badges.chatroom]; });
+  await flush();
+  page.snapshot.latest = [cursor('chat', 'direct', 'm2', 103), cursor('chat', 'other', 'm3', 104), cursor('chatroom', 'room', 'r1', 105)];
+  await page.api.refresh();
+  let id = 'direct';
+  let rendered = ['m1'];
+  let messages = [chat('m1', 102), chat('m2', 103)];
+  const container = { scrollHeight: 800, scrollTop: 400, clientHeight: 400, addEventListener() {},
+    querySelectorAll: () => rendered.map(msgId => ({ dataset: { msgId } })) };
+  page.api.watchConversation('chat', container, () => ({ id, messages }));
+  page.draw();
+  assert.deepEqual(shown, [true, true]);
+  assert.equal(page.store.get('aion_incoming_v1:read:chat:direct'), '[102,"m1"]');
+  rendered = ['m1', 'm2'];
+  container.scrollTop = 150;
+  page.observe(); page.draw();
+  assert.equal(page.store.get('aion_incoming_v1:read:chat:direct'), '[102,"m1"]');
+  container.scrollTop = 400;
+  page.observe(); page.draw();
+  assert.deepEqual(shown, [true, true]);
+  assert.equal(page.store.get('aion_incoming_v1:read:chat:direct'), '[103,"m2"]');
+  id = 'other';
+  messages = [chat('m3', 104)];
+  rendered = ['m3'];
+  page.window.document.hidden = true;
+  page.observe(); page.draw();
+  assert.deepEqual(shown, [true, true]);
+  page.window.document.hidden = false;
+  page.listeners.focus(); page.draw();
+  assert.deepEqual(shown, [false, true]);
+  page.store.set('aion_incoming_v1:read:chatroom:room', '[105,"r1"]');
+  page.listeners.storage({ key: 'aion_incoming_v1:read:chatroom:room' });
+  assert.deepEqual(shown, [false, false]);
+});
+
+test('实时铃声不响应自己的消息、系统消息、重播或重复广播，并支持选择和静音', async () => {
+  const page = fakePage();
+  const valid = event(chat('received', 105));
+  page.api.onLiveEvent(event(chat('sent', 104, 'user')));
+  page.api.onLiveEvent(event(chat('system', 105, 'system')));
+  page.api.onLiveEvent({ ...valid, sync_event: true });
+  assert.deepEqual(page.sounds, []);
+  page.api.onLiveEvent(valid);
+  page.api.onLiveEvent(valid);
+  await flush();
+  page.api.onLiveEvent(valid);
+  await flush();
+  assert.deepEqual(page.sounds, ['/public/收到消息.mp3']);
+  page.api.setSound('bell');
+  const roomEvent = { type: 'chatroom_msg_created', data: { room_id: 'room', sender: 'connor', id: 'reply', created_at: 106 } };
+  page.api.onLiveEvent(roomEvent);
+  await flush();
+  assert.deepEqual(page.sounds, ['/public/收到消息.mp3', '/public/ringbell1.mp3']);
+  page.api.setSound('off');
+  page.api.onLiveEvent(event(chat('mute', 107)));
+  assert.equal(page.sounds.length, 2);
+  for (const options of [{ native: true }, { embedded: true }]) {
+    const other = fakePage(options);
+    other.api.onLiveEvent(roomEvent);
+    assert.deepEqual(other.sounds, []);
+  }
+});
