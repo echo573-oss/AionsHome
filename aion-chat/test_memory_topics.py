@@ -1,0 +1,391 @@
+"""主题记忆整理 M1 回归测试：5 张共享新表、双库强隔离、日历压缩顺手分流、历史只读回溯、纯折叠与一键撤销。"""
+from __future__ import annotations
+
+import asyncio
+import atexit
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import AsyncMock, patch
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+_BOOT_TMP = None
+if "config" not in sys.modules and not os.environ.get("AIONSHOME_DATA_DIR"):
+    _BOOT_TMP = tempfile.TemporaryDirectory(prefix="aion_topics_boot_")
+    atexit.register(_BOOT_TMP.cleanup)
+    os.environ["AIONSHOME_DATA_DIR"] = _BOOT_TMP.name
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import config
+import database
+import memory
+import memory_compression
+import memory_coverage
+import memory_store
+import memory_topics
+from routes import memory_library, memory_topics as memory_topics_routes
+
+
+class _IsolatedDbMixin:
+    async def asyncSetUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aion_topics_test_")
+        self._prev_env = os.environ.get("AIONSHOME_DATA_DIR")
+        os.environ["AIONSHOME_DATA_DIR"] = self._tmp.name
+        self._orig_paths = (
+            config.DATA_DIR,
+            config.DB_PATH,
+            database.DB_PATH,
+        )
+        new_dir = Path(self._tmp.name)
+        new_db = new_dir / "chat.db"
+        config.DATA_DIR = new_dir
+        config.DB_PATH = new_db
+        database.DB_PATH = new_db
+
+        # 断言全部路径处于临时隔离目录，绝不碰真实 data/
+        tmp_resolved = str(new_dir.resolve())
+        assert str(config.DATA_DIR.resolve()).startswith(tmp_resolved)
+        assert str(config.DB_PATH.resolve()).startswith(tmp_resolved)
+        assert str(database.DB_PATH.resolve()).startswith(tmp_resolved)
+
+        await database.init_db()
+        await memory_compression.ensure_calendar_compression_schema()
+
+    async def asyncTearDown(self):
+        config.DATA_DIR, config.DB_PATH, database.DB_PATH = self._orig_paths
+        if self._prev_env is None:
+            os.environ.pop("AIONSHOME_DATA_DIR", None)
+        else:
+            os.environ["AIONSHOME_DATA_DIR"] = self._prev_env
+        try:
+            self._tmp.cleanup()
+        except Exception:
+            pass
+
+
+class MemoryTopicsInfrastructureTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_five_new_tables_created_and_store_isolation_strict(self):
+        async with database.get_db() as db:
+            tables = {
+                row[0]
+                for row in await (await db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )).fetchall()
+            }
+            for expected in (
+                "memory_topics",
+                "memory_topic_cards",
+                "memory_thought_nodes",
+                "memory_thought_edges",
+                "memory_topic_links",
+            ):
+                self.assertIn(expected, tables)
+
+        with self.assertRaises(ValueError):
+            memory_store.require_store("")
+        with self.assertRaises(ValueError):
+            memory_store.require_store("invalid")
+        with self.assertRaises(ValueError):
+            await memory_topics.list_topics(store="unknown")
+
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, archive_state) "
+                "VALUES ('m_only', 'important', '主库专属记忆', '[\"测试\"]', 0.8, ?, 'active')",
+                (now,),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id, room_id, scope, memory_kind, content, keywords, importance, created_at, archive_state) "
+                "VALUES ('c_connor', 'r1', 'connor', 'long_term', 'Connor专属记忆', '[\"测试\"]', 0.8, ?, 'active')",
+                (now,),
+            )
+            await db.execute(
+                "INSERT INTO chatroom_memories (id, room_id, scope, memory_kind, content, keywords, importance, created_at, archive_state) "
+                "VALUES ('c_other', 'r1', 'other_actor', 'long_term', '非Connor作用域记忆', '[\"测试\"]', 0.8, ?, 'active')",
+                (now,),
+            )
+            await db.commit()
+
+            m_rows = await memory_store.list_active_memories_for_scan(db, "main")
+            c_rows = await memory_store.list_active_memories_for_scan(db, "chatroom")
+            self.assertEqual([r["id"] for r in m_rows], ["m_only"])
+            self.assertEqual([r["id"] for r in c_rows], ["c_connor"])
+
+    async def test_shared_topic_crud_and_cross_store_scoping(self):
+        shared = await memory_topics.create_topic(
+            name="一起读过的书",
+            mode="collection",
+            scope_mode="shared_per_store",
+            description="收聊过的书名、书评与想读书单",
+        )
+        main_only = await memory_topics.create_topic(
+            name="和岚的相处指南",
+            mode="collection",
+            scope_mode="main",
+            description="只属于主记忆库",
+        )
+        chatroom_only = await memory_topics.create_topic(
+            name="Lumi的咖啡笔记",
+            mode="collection",
+            scope_mode="chatroom",
+            description="只属于聊天室记忆库",
+        )
+
+        main_topics = await memory_topics.list_topics(store="main", enabled_only=True)
+        cr_topics = await memory_topics.list_topics(store="chatroom", enabled_only=True)
+        self.assertEqual({t["id"] for t in main_topics}, {shared["id"], main_only["id"]})
+        self.assertEqual({t["id"] for t in cr_topics}, {shared["id"], chatroom_only["id"]})
+
+        updated = await memory_topics.update_topic(shared["id"], description="更新后的读书说明", compression_enabled=False)
+        self.assertEqual(updated["description"], "更新后的读书说明")
+        self.assertFalse(updated["compression_enabled"])
+        self.assertEqual(await memory_topics.list_compression_topics_for_store("chatroom"), [
+            {"id": chatroom_only["id"], "name": chatroom_only["name"], "mode": "collection", "description": chatroom_only["description"]}
+        ])
+
+        await memory_topics.delete_topic(main_only["id"])
+        self.assertNotIn(main_only["id"], {t["id"] for t in await memory_topics.list_topics(store="main", enabled_only=True)})
+
+
+class DailyCompressionSplitAndBackfillTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_daily_compression_splits_topic_extracts_with_tolerance_and_no_coverage(self):
+        topic = await memory_topics.create_topic(
+            name="一起读过的书",
+            mode="collection",
+            scope_mode="shared_per_store",
+            description="聊过的书名与书评细节",
+        )
+        old_day = (time.time() - 86400 * 10)
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, source_msg_id, archive_state, compression_stage) "
+                "VALUES ('d_book_1', 'daily', '今天泡茶时聊了《三体》，特别喜欢第二部黑暗森林法则的压迫感。', '[\"三体\"]', 0.6, ?, ?, ?, '[\"private:msg_b1\"]', 'active', 0)",
+                (old_day, old_day, old_day),
+            )
+            await db.commit()
+
+        model_payload = {
+            "periods": [{
+                "period": memory_compression.memory_day_for_ts(old_day),
+                "memories": [{
+                    "content": "这天泡茶时一起聊起《三体》，聊得很投入。",
+                    "keywords": ["三体", "读书"],
+                    "importance": 0.5,
+                    "source_memory_ids": ["M1"],
+                }],
+                "keep_ids": [],
+            }],
+            "durable_facts": [],
+            "topic_extracts": [
+                {
+                    "topic_id": topic["id"],
+                    "content": "《三体》：偏爱第二部黑暗森林法则带来的宇宙社会学压迫感。",
+                    "keywords": ["三体", "黑暗森林"],
+                    "source_memory_ids": ["M1"],
+                },
+                # 故意塞一条畸形条目（无效 topic_id）和一条空正文，验证不阻断整批压缩
+                {"topic_id": "nonexistent_topic", "content": "无效主题", "source_memory_ids": ["M1"]},
+                {"topic_id": topic["id"], "content": "   ", "source_memory_ids": ["M1"]},
+            ],
+            "reflection": "那天茶都快凉了还在聊三体。",
+        }
+
+        with (
+            patch.object(memory_compression, "MODELS", {"mock-model": {"provider": "test"}}),
+            patch.object(memory_compression, "_call_compression_model", AsyncMock(return_value=model_payload)),
+            patch.object(memory_compression, "_embedding_for_content", AsyncMock(return_value=None)),
+            patch.object(memory_compression, "_notify_compression_completed", AsyncMock()),
+        ):
+            res = await memory_compression.run_calendar_compression("main", "daily", "mock-model")
+
+        self.assertTrue(res["ok"], msg=res)
+        self.assertEqual(res["topic_extract_count"], 1)
+
+        inbox = await memory_topics.list_topic_inbox(topic["id"], "main")
+        self.assertEqual(len(inbox), 1)
+        self.assertIn("黑暗森林", inbox[0]["content"])
+        self.assertEqual(inbox[0]["source_memory_ids"], ["d_book_1"])
+
+        # 绝不误写入 memory_message_coverage，也不在 chatroom 泄露
+        self.assertEqual(await memory_topics.list_topic_inbox(topic["id"], "chatroom"), [])
+        async with database.get_db() as db:
+            await memory_coverage.ensure_coverage_schema(db)
+            cov_rows = await (await db.execute("SELECT * FROM memory_message_coverage")).fetchall()
+            self.assertEqual(cov_rows, [])
+
+    async def test_historical_backfill_pure_fold_volume_rollover_and_undo(self):
+        topic = await memory_topics.create_topic(
+            name="一起读过的书",
+            mode="collection",
+            scope_mode="shared_per_store",
+            description="记录聊过的书名、书评与阅读体验",
+        )
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, period_kind) "
+                "VALUES ('lt_book', 'important', '一起读完了《三体》，觉得第二部最精彩。', '[\"三体\",\"一起读过的书\"]', 0.85, ?, ?, ?, 'active', '')",
+                (now - 3600, now - 3600, now - 3600),
+            )
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, period_kind) "
+                "VALUES ('wk_book', 'daily', '上周晚上在读《三体》，聊得很深，生活节奏很放松。', '[\"三体\"]', 0.6, ?, ?, ?, 'active', 'week')",
+                (now - 7200, now - 7200, now - 7200),
+            )
+            await db.commit()
+
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            scan = await memory_topics.scan_historical_candidates(topic["id"], "main", query="三体")
+        self.assertEqual([c["id"] for c in scan["standalone_candidates"]], ["lt_book"])
+        self.assertEqual([c["id"] for c in scan["calendar_candidates"]], ["wk_book"])
+        self.assertTrue(scan["calendar_candidates"][0]["read_only_excerpt"])
+
+        preview = await memory_topics.preview_topic_consolidation(
+            topic["id"], "main", memory_ids=["lt_book", "wk_book"]
+        )
+        self.assertEqual(len(preview["members"]), 2)
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=[1.0, 0.0])):
+            card1 = await memory_topics.commit_topic_consolidation(
+                topic["id"],
+                "main",
+                title=preview["title"],
+                summary="《三体》：第二部最精彩（含周卡摘录）。",
+                keywords=preview["keywords"],
+                memory_ids=["lt_book", "wk_book"],
+                target_card_id=preview["target_card_id"],
+            )
+        self.assertEqual(card1["volume_index"], 1)
+
+        # 纯折叠不改动原有单卡与日历周卡的任何状态或正文
+        async with database.get_db() as db:
+            db.row_factory = sqlite3.Row
+            rows = await (await db.execute("SELECT id, content, archive_state, superseded_by FROM memories WHERE id IN ('lt_book', 'wk_book')")).fetchall()
+            by_id = {r[0]: r for r in rows}
+            self.assertEqual(by_id["lt_book"][2], "active")
+            self.assertEqual(by_id["lt_book"][3] or "", "")
+            self.assertEqual(by_id["wk_book"][2], "active")
+            self.assertEqual(by_id["wk_book"][1], "上周晚上在读《三体》，聊得很深，生活节奏很放松。")
+
+        # 第二次扫描不再重复出现已经合并/扫描过的卡片
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            rescan = await memory_topics.scan_historical_candidates(topic["id"], "main", query="三体")
+        self.assertEqual(rescan["standalone_candidates"], [])
+        self.assertEqual(rescan["calendar_candidates"], [])
+
+        # 超出单卷阈值时自动开第 2 卷防向量稀释
+        big_text = "超长书评细节" * 260
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, archive_state) "
+                "VALUES ('lt_book_2', 'important', ?, '[\"百年孤独\"]', 0.8, ?, 'active')",
+                (big_text, now - 100),
+            )
+            await db.commit()
+        preview2 = await memory_topics.preview_topic_consolidation(topic["id"], "main", memory_ids=["lt_book_2"])
+        self.assertTrue(preview2["will_roll_volume"])
+        self.assertEqual(preview2["volume_index"], 2)
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=[0.0, 1.0])):
+            card2 = await memory_topics.commit_topic_consolidation(
+                topic["id"],
+                "main",
+                title=preview2["title"],
+                summary=preview2["summary"],
+                keywords=preview2["keywords"],
+                memory_ids=["lt_book_2"],
+                target_card_id=preview2["target_card_id"],
+            )
+        self.assertEqual(card2["volume_index"], 2)
+
+        # 测试从日历分流碎片合并 + 一键撤销恢复碎片
+        async with database.get_db() as db:
+            saved = await memory_topics.save_compression_topic_extracts(
+                db,
+                store="main",
+                batch_id="mcb_test_undo",
+                extracts=[{"topic_id": topic["id"], "content": "《基地》读书碎片", "keywords": ["基地"], "source_memory_ids": ["lt_book"]}],
+                valid_topic_ids={topic["id"]},
+                valid_source_ids={"lt_book"},
+            )
+            await db.commit()
+            self.assertEqual(saved, 1)
+        inbox = await memory_topics.list_topic_inbox(topic["id"], "main")
+        self.assertEqual(len(inbox), 1)
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=[0.5, 0.5])):
+            card3 = await memory_topics.commit_topic_consolidation(
+                topic["id"],
+                "main",
+                title="一起读过的书（第3卷）",
+                summary="《基地》读书记录",
+                keywords=["基地"],
+                inbox_link_ids=[inbox[0]["link_id"]],
+            )
+        self.assertEqual(await memory_topics.list_topic_inbox(topic["id"], "main"), [])
+        undo_res = await memory_topics.undo_topic_card(card3["id"], "main")
+        self.assertEqual(undo_res["restored_inbox"], 1)
+        self.assertEqual(len(await memory_topics.list_topic_inbox(topic["id"], "main")), 1)
+
+
+class MemoryTopicsApiRoutesTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        app = FastAPI()
+        app.include_router(memory_library.router)
+        app.include_router(memory_topics_routes.router)
+        self.client = TestClient(app)
+
+    async def test_http_topics_and_library_linked_topics_badge(self):
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, period_kind) "
+                "VALUES ('wk_api', 'daily', '上周聊过《局外人》。', '[\"局外人\"]', 0.6, ?, ?, ?, 'active', 'week')",
+                (now, now, now),
+            )
+            await db.commit()
+
+        created = self.client.post("/api/memory-topics", json={
+            "name": "书单档案",
+            "mode": "collection",
+            "scope_mode": "shared_per_store",
+            "description": "一起聊过的书",
+        })
+        self.assertEqual(created.status_code, 200)
+        topic_id = created.json()["topic"]["id"]
+
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            scan = self.client.post(f"/api/memory-topics/{topic_id}/scan-history", json={"store": "main", "query": "局外人"})
+            self.assertEqual(scan.status_code, 200)
+            self.assertEqual([c["id"] for c in scan.json()["calendar_candidates"]], ["wk_api"])
+
+            con = self.client.post(f"/api/memory-topics/{topic_id}/consolidate", json={
+                "store": "main",
+                "title": "书单档案",
+                "summary": "《局外人》讨论摘录。",
+                "keywords": ["局外人"],
+                "memory_ids": ["wk_api"],
+            })
+            self.assertEqual(con.status_code, 200)
+
+        # 验证周卡详情与列表均带出 linked_topics，且 chatroom 完全隔离
+        lib_list = self.client.get("/api/memory-library/main").json()
+        self.assertEqual(lib_list["items"][0]["linked_topics"][0]["topic_id"], topic_id)
+        detail = self.client.get("/api/memory-library/main/wk_api").json()
+        self.assertEqual(detail["linked_topics"][0]["name"], "书单档案")
+
+        cr_detail = self.client.get(f"/api/memory-topics/{topic_id}/detail?store=chatroom").json()
+        self.assertEqual(cr_detail["cards"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

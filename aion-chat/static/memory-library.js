@@ -5,10 +5,11 @@
   const params = new URLSearchParams(location.search);
   const names = {main:'主AI', chatroom:'第二AI'};
   const state = {store:params.get('store') === 'chatroom' || params.get('store') === 'second' ? 'chatroom' : 'main',
-    view:params.get('view') === 'unresolved' ? 'unresolved' : 'memories', filter:['friend','lan_thought','lumi_thought','unresolved'].includes(params.get('kind')) ? params.get('kind') : 'all', page:1, limit:20, total:0, items:[], selected:null, detail:null,
+    view:['unresolved','atoms','topics'].includes(params.get('view')) ? params.get('view') : 'memories', filter:['friend','lan_thought','lumi_thought','unresolved'].includes(params.get('kind')) ? params.get('kind') : 'all', page:1, limit:20, total:0, items:[], selected:null, detail:null,
     pane:'source', sources:[], sourcePage:0, sourceTotal:0, sourceExact:true, sourceMore:false};
   let listRequest = 0, detailRequest = 0, sourceRequest = 0, dialogRequest = 0, searchTimer, dialogBusy = false, refreshPending = false;
   let initialDraft = null;
+  let topicsController = null;
   const base = (store = state.store) => `/api/memory-library/${store}`;
   const endpoint = (id, store = state.store) => `${base(store)}/${encodeURIComponent(id)}`;
   const request = (method, url, data, timeoutMs = 45000) => api(method, url, data, {timeoutMs});
@@ -24,8 +25,10 @@
   function renderControls() {
     document.querySelectorAll('[data-store]').forEach(b => b.setAttribute('aria-pressed', b.dataset.store === state.store));
     document.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-selected', b.dataset.view === state.view));
-    el('viewHelp').textContent = state.view === 'atoms' ? '活跃与归档原文' : state.view === 'unresolved' || state.filter === 'unresolved' ? '含已归档的未完成记忆' : '当前参与召回';
-    const filters = state.view === 'atoms' ? [['all','全部'],['active','活跃'],['cold','已归档']] : [['all','全部'],['daily','日常'],['long_term','长期重要'],['friend','朋友记忆'],...(state.store === 'main' ? [['lan_thought','岚的想法']] : [['lumi_thought','Lumi的想法']]),...(state.view === 'memories' ? [['unresolved','当前未完成']] : [])];
+    el('viewHelp').textContent = state.view === 'topics' ? '按主题折叠归拢，不改时间线原文' : state.view === 'atoms' ? '活跃与归档原文' : state.view === 'unresolved' || state.filter === 'unresolved' ? '含已归档的未完成记忆' : '当前参与召回';
+    const filters = state.view === 'topics'
+      ? [['all','全部主题'],['collection','收集活卡'],['thought','思想话题']]
+      : (state.view === 'atoms' ? [['all','全部'],['active','活跃'],['cold','已归档']] : [['all','全部'],['daily','日常'],['long_term','长期重要'],['friend','朋友记忆'],...(state.store === 'main' ? [['lan_thought','岚的想法']] : [['lumi_thought','Lumi的想法']]),...(state.view === 'memories' ? [['unresolved','当前未完成']] : [])]);
     el('chips').innerHTML = filters.map(([id,label]) => `<button class="chip" data-filter="${id}" aria-pressed="${state.filter === id}">${label}</button>`).join('');
   }
   function entryText(content) {
@@ -79,6 +82,37 @@
     loadList();
   }
   async function loadList({keepDetail = false, quiet = false, keepPosition = false} = {}) {
+    if (typeof document !== 'undefined' && document.querySelector) {
+      const isTopics = state.view === 'topics';
+      const searchRow = document.querySelector('.searchrow');
+      const pagingEl = document.querySelector('.paging');
+      if (searchRow) searchRow.hidden = isTopics;
+      if (isTopics) el('filters').hidden = true;
+      if (pagingEl) pagingEl.hidden = isTopics;
+    }
+    if (state.view === 'topics' && typeof window !== 'undefined' && window.MemoryTopicsView) {
+      if (!topicsController) {
+        topicsController = window.MemoryTopicsView.createTopicsView({
+          el, esc, request, notify, modal, dismissDialog, submitDialog, day,
+          getStore: () => state.store,
+          getFilter: () => state.filter,
+          isMobile: () => innerWidth < 750,
+          openDrawer: focusBtn => {
+            el('detail').classList.add('open');
+            if (innerWidth < 750) { el('scrim').classList.add('show'); el('detail').setAttribute('role','dialog'); el('detail').setAttribute('aria-modal','true'); if (focusBtn) el('closeDetail').focus(); }
+          },
+          openMemoryDetail: memId => {
+            state.view = 'memories'; state.filter = 'all'; renderControls();
+            const sr = document.querySelector('.searchrow'); const pg = document.querySelector('.paging');
+            if (sr) sr.hidden = false; if (pg) pg.hidden = false;
+            openDetail(memId);
+          },
+        });
+      }
+      renderControls();
+      await topicsController.loadList(params.get('topic') || null);
+      return;
+    }
     if (quiet && refreshBlocked()) { refreshPending = true; return; }
     refreshPending = false;
     clearTimeout(searchTimer);
@@ -159,7 +193,7 @@
     } catch (e) { if (serial === detailRequest) el('detailBody').innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`; }
   }
   function renderDetail() {
-    const {item:m, related, originals, superseded_by_item:supersededBy = null, supersedes = [], is_superseded:detailSuperseded} = state.detail;
+    const {item:m, related, originals, superseded_by_item:supersededBy = null, supersedes = [], is_superseded:detailSuperseded, linked_topics:linkedTopics = []} = state.detail;
     const validLatest = (supersededBy && supersededBy.archive_state !== 'cold' && !supersededBy.superseded_by) ? supersededBy : null;
     const isSuperseded = Boolean(detailSuperseded ?? m.superseded_by);
     const statusText = m.archive_state === 'cold'
@@ -171,10 +205,13 @@
     const supAction = (m.archive_state !== 'cold' && !isSuperseded)
       ? `<div style="margin-top:10px"><button class="secondary" data-supersede="${esc(m.id)}">⇄ 标记替代旧记忆…</button></div>`
       : '';
+    const topicBadges = linkedTopics.length
+      ? `<div class="topic-link-pills">${linkedTopics.map(t => `<button class="topic-link-pill" data-jump-topic="${esc(t.topic_id)}">📚 ${esc(t.name)} ↗</button>`).join('')}</div>`
+      : '';
     const relCount = related.length + originals.length + (validLatest ? 1 : 0) + supersedes.length;
     el('detailBody').innerHTML = `<div class="eyebrow">${esc(names[state.store])} · ${m.is_atom ? '原子记忆' : periodLabel(m)}</div><p class="detail-text">${esc(m.content)}</p>
       <div class="kv"><div><label>发生时间</label>${esc(m.memory_time_label || stamp(m.source_start_ts || m.created_at))}</div><div><label>状态</label>${statusText}</div><div><label>分类</label>${kindLabel(m)}${m.unresolved ? ' · 当前未完成' : ''}</div><div><label>关键词</label>${esc(keywords(m.keywords) || '无')}</div></div>
-      ${supNotice}${supAction}
+      ${topicBadges}${supNotice}${supAction}
       <div class="detail-tabs"><button data-pane="source" class="${state.pane === 'source' ? 'active' : ''}">聊天原文</button><button data-pane="related" class="${state.pane === 'related' ? 'active' : ''}">关联记忆${relCount ? ` · ${relCount}` : ''}</button></div><div id="detailPane"></div>`;
     if (state.pane === 'related') {
       const links = (rows, title) => rows.length ? `<p class="note">${title}</p>` + rows.map(r => `<button class="related" data-related="${esc(r.id)}"><small>${r.lineage_exact === false ? '同批次候选 · ' : ''}${kindLabel(r)} · ${esc(day(r.source_start_ts || r.created_at))}${r.archive_state === 'cold' ? (r.superseded_by ? ' · 已过期' : ' · 已归档') : ''}</small>${esc(r.content)}</button>`).join('') : '';
@@ -438,6 +475,14 @@ if (state.store === 'main' && state.filter === 'lumi_thought') state.filter = 'a
   };
   el('detailBody').onclick = e => {
     state.detailReading = true;
+    const topicJump = e.target.closest('[data-jump-topic]');
+    if (topicJump) {
+      params.set('topic', topicJump.dataset.jumpTopic);
+      state.view = 'topics';
+      state.filter = 'all';
+      loadList();
+      return;
+    }
     const supBtn = e.target.closest('[data-supersede]');
     if (supBtn) { openSupersede(supBtn.dataset.supersede); return; }
     const related = e.target.closest('[data-related]');
