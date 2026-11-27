@@ -5,7 +5,7 @@
   function createTopicsView(host) {
     const {
       el, esc, request, notify, modal, dismissDialog, submitDialog,
-      day, getStore, getFilter, isMobile, openDrawer, openMemoryDetail,
+      day, getStore, getFilter, isDialogTicketActive, isMobile, openDrawer, openMemoryDetail,
       onTopicsReloaded,
     } = host;
 
@@ -14,6 +14,8 @@
       detailReq: 0,
       scanReq: 0,
       previewReq: 0,
+      modalSeq: 0,
+      lastHostTicket: null,
       topics: [],
       selectedId: null,
       detail: null,
@@ -21,6 +23,31 @@
       scanPicked: new Set(),
       lastScan: null,
     };
+
+    function openTopicModal(title, body, actions) {
+      ++local.scanReq;
+      ++local.previewReq;
+      ++local.modalSeq;
+      const ticket = modal(title, body, actions);
+      local.lastHostTicket = ticket;
+      return { hostTicket: ticket, modalSeq: local.modalSeq };
+    }
+
+    function isModalCurrent(handle) {
+      if (!handle) return false;
+      const dlg = el('dialog');
+      if (!dlg || !dlg.open) return false;
+      if (handle.modalSeq !== local.modalSeq) return false;
+      if (typeof isDialogTicketActive === 'function') {
+        return Boolean(isDialogTicketActive(handle.hostTicket));
+      }
+      return handle.hostTicket === local.lastHostTicket;
+    }
+
+    function cancelPending() {
+      ++local.topicsReq;
+      ++local.detailReq;
+    }
 
     const modeLabel = mode => (mode === 'thought' ? '思想话题' : '收集活卡');
     const scopeLabel = s => ({
@@ -242,7 +269,7 @@
     function openTopicEditor(topic) {
       const isEdit = Boolean(topic);
       const t = topic || { name: '', mode: 'collection', scope_mode: 'shared_per_store', description: '', compression_enabled: true };
-      modal(
+      openTopicModal(
         isEdit ? '编辑主题' : '新建主题',
         `<label class="field">主题名称<input id="topName" maxlength="80" value="${esc(t.name)}" placeholder="例如：一起读过的书"></label>
          ${isEdit ? '' : `<label class="field">整理模式<select id="topMode"><option value="collection" ${t.mode === 'collection' ? 'selected' : ''}>收集活卡（合并清单／经验）</option><option value="thought" ${t.mode === 'thought' ? 'selected' : ''}>思想话题（保留演进脉络）</option></select></label>`}
@@ -279,7 +306,7 @@
       const store = getStore();
       local.scanPicked = new Set();
       local.lastScan = null;
-      const ticket = modal(
+      const modalHandle = openTopicModal(
         `回溯历史旧卡 · ${topic.name}`,
         `<div class="searchrow" style="margin-bottom:8px">
            <label class="search"><input id="scanQueryInput" value="" placeholder="可选关键词过滤（默认按主题自动匹配）"></label>
@@ -289,24 +316,29 @@
          <div id="scanResultsWrap"><p class="note">正在查找历史候选…</p></div>`,
         '<button class="secondary" id="scanMarkDoneBtn">只标记已看</button><button class="primary" id="scanNextBtn" disabled>预览归拢</button>',
       );
-      const runScan = async () => {
+      const runScan = async (beforeTs = null) => {
         const scanTicket = ++local.scanReq;
-        el('scanResultsWrap').innerHTML = '<p class="note">正在筛选历史记忆…</p>';
-        el('scanNextBtn').disabled = true;
+        const wrap = el('scanResultsWrap');
+        const nextBtn = el('scanNextBtn');
+        if (wrap) wrap.innerHTML = '<p class="note">正在筛选历史记忆…</p>';
+        if (nextBtn) nextBtn.disabled = true;
         try {
           const data = await request('POST', `${TOPIC_BASE}/${encodeURIComponent(topic.id)}/scan-history`, {
             store,
             query: el('scanQueryInput')?.value?.trim() || '',
             limit: 30,
+            before_ts: beforeTs,
           });
-          if (scanTicket !== local.scanReq || !el('dialog').open) return;
+          if (scanTicket !== local.scanReq || !isModalCurrent(modalHandle)) return;
           local.lastScan = data;
-          renderScanResults(data);
+          renderScanResults(data, runScan);
         } catch (e) {
-          if (scanTicket === local.scanReq) el('scanResultsWrap').innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`;
+          if (scanTicket !== local.scanReq || !isModalCurrent(modalHandle)) return;
+          const errWrap = el('scanResultsWrap');
+          if (errWrap) errWrap.innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`;
         }
       };
-      el('scanRunBtn').onclick = runScan;
+      el('scanRunBtn').onclick = () => runScan(null);
       el('scanMarkDoneBtn').onclick = async () => {
         const allIds = [
           ...(local.lastScan?.standalone_candidates || []).map(c => c.id),
@@ -324,15 +356,20 @@
         if (!chosen.length) return;
         openPreviewModal(topic, { memoryIds: chosen, inboxLinkIds: [] });
       };
-      void ticket;
-      await runScan();
+      await runScan(null);
     }
 
-    function renderScanResults(data) {
+    function renderScanResults(data, runScanFn) {
+      const wrap = el('scanResultsWrap');
+      if (!wrap) return;
       const sList = data.standalone_candidates || [];
       const cList = data.calendar_candidates || [];
+      const moreHtml = (data.has_more_history && data.next_before_ts)
+        ? `<div style="margin-top:8px"><button class="secondary" id="scanOlderBtn">继续查更早历史</button></div>`
+        : '';
       if (!sList.length && !cList.length) {
-        el('scanResultsWrap').innerHTML = '<p class="note">没有找到尚未扫描过的新增相关历史卡。可换个关键词重试。</p>';
+        wrap.innerHTML = `<p class="note">当前范围没有找到尚未扫描过的新增相关历史卡。可换个关键词或继续翻更早历史。</p>${moreHtml}`;
+        if (el('scanOlderBtn') && runScanFn) el('scanOlderBtn').onclick = () => runScanFn(data.next_before_ts);
         return;
       }
       const groupHtml = (rows, heading) => rows.length
@@ -345,39 +382,45 @@
               </div>
             </label>`).join('')
         : '';
-      el('scanResultsWrap').innerHTML = `<div class="topic-scan-list">${groupHtml(sList, '散落单卡')}${groupHtml(cList, '已有日历卡（只读摘录）')}</div>`;
-      el('scanResultsWrap').querySelectorAll('[data-scan-id]').forEach(cb => {
+      wrap.innerHTML = `<div class="topic-scan-list">${groupHtml(sList, '散落单卡')}${groupHtml(cList, '已有日历卡（只读摘录）')}</div>${moreHtml}`;
+      if (el('scanOlderBtn') && runScanFn) el('scanOlderBtn').onclick = () => runScanFn(data.next_before_ts);
+      wrap.querySelectorAll('[data-scan-id]').forEach(cb => {
         cb.onchange = () => {
           if (cb.checked) local.scanPicked.add(cb.dataset.scanId);
           else local.scanPicked.delete(cb.dataset.scanId);
-          el('scanNextBtn').disabled = local.scanPicked.size === 0;
+          if (el('scanNextBtn')) el('scanNextBtn').disabled = local.scanPicked.size === 0;
         };
       });
     }
 
     async function openPreviewModal(topic, { memoryIds = [], inboxLinkIds = [] }) {
       const store = getStore();
-      const pTicket = ++local.previewReq;
-      const ticket = modal(
+      const modalHandle = openTopicModal(
         `预览并归拢 · ${topic.name}`,
         '<p class="note">正在生成预览…</p>',
         '<button class="secondary" id="cancelPreview">取消</button><button class="primary" id="commitPreview" disabled>确认写入</button>',
       );
+      const pTicket = local.previewReq;
       el('cancelPreview').onclick = dismissDialog;
       try {
         const prev = await request('POST', `${TOPIC_BASE}/${encodeURIComponent(topic.id)}/preview`, {
           store, memory_ids: memoryIds, inbox_link_ids: inboxLinkIds,
         });
-        if (pTicket !== local.previewReq || !el('dialog').open) return;
+        if (pTicket !== local.previewReq || !isModalCurrent(modalHandle)) return;
         const body = `
           ${prev.will_roll_volume ? `<p class="note" style="color:var(--accent)">当前卷将超字数上限，自动开新卷（第 ${prev.volume_index} 卷）避免向量稀释。</p>` : ''}
           <label class="field">卡片标题<input id="prevTitle" maxlength="120" value="${esc(prev.title)}"></label>
           <label class="field">汇总摘要正文（可自由删改润色）<textarea id="prevSummary" rows="7" maxlength="12000">${esc(prev.summary)}</textarea></label>
           <label class="field">关键词（逗号分隔）<input id="prevKeywords" value="${esc((prev.keywords || []).join(', '))}"></label>
           <p class="note">将保留并关联 ${(prev.members || []).length} 条原记忆 / ${(prev.inbox_items || []).length} 条碎片（纯折叠，不修改原有日历或单卡状态）。</p>`;
-        modal(`预览并归拢 · ${topic.name}`, body, '<button class="secondary" id="cancelPreview">取消</button><button class="primary" id="commitPreview">确认归拢</button>');
+        const commitHandle = openTopicModal(
+          `预览并归拢 · ${topic.name}`,
+          body,
+          '<button class="secondary" id="cancelPreview">取消</button><button class="primary" id="commitPreview">确认归拢</button>',
+        );
         el('cancelPreview').onclick = dismissDialog;
         el('commitPreview').onclick = () => submitDialog(el('commitPreview'), async () => {
+          if (!isModalCurrent(commitHandle)) return;
           const title = el('prevTitle').value.trim();
           const summary = el('prevSummary').value.trim();
           const keywords = el('prevKeywords').value.split(/[,，、]+/).map(s => s.trim()).filter(Boolean);
@@ -389,21 +432,25 @@
             memory_ids: memoryIds,
             inbox_link_ids: inboxLinkIds,
             target_card_id: prev.target_card_id || null,
+            expected_card_version: prev.expected_card_version ?? null,
+            base_card_id: prev.base_card_id || null,
+            base_card_version: prev.base_card_version ?? null,
           });
           el('dialog').close();
           notify('已归拢进主题活卡');
           await loadList(topic.id);
         });
       } catch (e) {
+        if (pTicket !== local.previewReq || !isModalCurrent(modalHandle)) return;
         if (el('dialogError')) el('dialogError').textContent = e.message;
       }
-      void ticket;
     }
 
     return {
       loadList,
       openTopicDetail,
       renderTopicList,
+      cancelPending,
       local,
     };
   }

@@ -32,6 +32,7 @@ function mountTopicsHarness() {
 
   let store = 'main';
   let filter = 'all';
+  let dialogTicket = 0;
   const requests = [];
   const notices = [];
   const jumped = [];
@@ -53,13 +54,15 @@ function mountTopicsHarness() {
     }),
     notify: msg => notices.push(msg),
     modal: (title, body, actions) => {
+      dialogTicket += 1;
       el('dialogTitle').textContent = title;
-      el('dialogBody').innerHTML = body;
+      el('dialogBody').innerHTML = body + '<p id="dialogError" class="dialog-error"></p>';
       el('dialogActions').innerHTML = actions || '';
       el('dialog').open = true;
-      return 1;
+      return dialogTicket;
     },
-    dismissDialog: () => { el('dialog').open = false; },
+    isDialogTicketActive: t => Boolean(el('dialog').open && t === dialogTicket),
+    dismissDialog: () => { dialogTicket += 1; el('dialog').open = false; },
     submitDialog: (_, fn) => fn(),
     day: () => '2026-11-27',
     getStore: () => store,
@@ -202,4 +205,177 @@ test('library renderDetail displays clickable linked_topics badges', () => {
   const html = el('detailBody').innerHTML;
   assert.ok(html.includes('data-jump-topic="top_books"'));
   assert.ok(html.includes('一起读过的书'));
+});
+
+test('same-store switch from memories to topics ignores late timeline list response (AH-20261127-04)', async () => {
+  const nodes = new Map();
+  const el = id => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        hidden: false,
+        open: false,
+        disabled: false,
+        classList: { add() {}, remove() {} },
+        setAttribute() {},
+        removeAttribute() {},
+        querySelectorAll() { return []; },
+        querySelector() { return null; },
+        close() { this.open = false; },
+        showModal() { this.open = true; },
+      });
+    }
+    return nodes.get(id);
+  };
+  const pending = [];
+  const win = {};
+  vm.runInContext(topicsSource, vm.createContext({ window: win, URLSearchParams, encodeURIComponent, confirm: () => true, el }));
+  const ctx = vm.createContext({
+    state: { store: 'main', view: 'memories', filter: 'all', page: 1, limit: 20, selected: null, detail: null },
+    listRequest: 0,
+    detailRequest: 0,
+    sourceRequest: 0,
+    dialogRequest: 0,
+    searchTimer: null,
+    topicsController: null,
+    innerWidth: 1024,
+    URLSearchParams,
+    params: new URLSearchParams(),
+    window: win,
+    el,
+    esc: s => String(s ?? ''),
+    base: () => '/api/memory-library/main',
+    endpoint: id => `/api/memory-library/main/${id}`,
+    request: (method, url) => new Promise((resolve, reject) => pending.push({ method, url, resolve, reject })),
+    clearTimeout() {},
+    renderControls() {},
+    restoreSnapshot: () => false,
+    saveSnapshot() {},
+    renderList() { el('list').innerHTML = 'TIMELINE_LIST'; },
+    closeDetail() {},
+    openDetail(id) { pending.push({ url: `/detail/${id}` }); },
+    notify() {},
+    modal: (title, body, actions) => { el('dialogTitle').textContent = title; el('dialogBody').innerHTML = body; el('dialogActions').innerHTML = actions || ''; el('dialog').open = true; return ++ctx.dialogRequest; },
+    dismissDialog() {},
+    submitDialog() {},
+    day: () => '2026-11-27',
+    status() {},
+  });
+  vm.runInContext(
+    librarySource.slice(
+      librarySource.indexOf('  async function loadList('),
+      librarySource.indexOf('  function closeDetail()'),
+    ),
+    ctx,
+  );
+
+  // Start slow timeline fetch in memories view, then switch same store to topics
+  const memLoad = ctx.loadList();
+  ctx.state.view = 'topics';
+  const topicsLoad = ctx.loadList();
+  await new Promise(r => setImmediate(r));
+  pending[1].resolve({ items: [{ id: 'top_live', name: '实时主题', mode: 'collection', scope_mode: 'shared_per_store', enabled: true }] });
+  await new Promise(r => setImmediate(r));
+  pending[2].resolve({ topic: { id: 'top_live', name: '实时主题', mode: 'collection', scope_mode: 'shared_per_store' }, cards: [], inbox: [] });
+  await topicsLoad;
+  assert.ok(el('list').innerHTML.includes('实时主题'));
+
+  // Late timeline list arrives now — must NOT overwrite topics list or open /detail/old
+  const reqCountBeforeLate = pending.length;
+  pending[0].resolve({ items: [{ id: 'old_mem_1', content: '陈旧时间线' }], total: 1, page: 1 });
+  await memLoad;
+  assert.ok(el('list').innerHTML.includes('实时主题'));
+  assert.ok(!el('list').innerHTML.includes('TIMELINE_LIST'));
+  assert.equal(pending.length, reqCountBeforeLate);
+});
+
+test('cancelling preview/scan and opening topic editor ignores late responses & errors (AH-20261127-05)', async () => {
+  const h = mountTopicsHarness();
+  const load = h.view.loadList();
+  h.requests[0].resolve({
+    items: [{ id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store', enabled: true }],
+  });
+  await new Promise(r => setImmediate(r));
+  h.requests[1].resolve({
+    topic: { id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store' },
+    store: 'main',
+    cards: [],
+    inbox: [],
+  });
+  await load;
+
+  // Trigger scan modal, capture handle/requests[2], then simulate opening topic editor (replacing dialog + deleting scan DOM)
+  const scanBtn = {};
+  const topicEditBtn = {};
+  // Invoke preview directly via topics hook or trigger UI by mocking el('scanResultsWrap') removal
+  const win = {};
+  const nodes = new Map();
+  const el = id => nodes.get(id) || null;
+  const ensure = id => {
+    if (!nodes.has(id)) nodes.set(id, { innerHTML: '', textContent: '', value: '', open: false, disabled: false, setAttribute() {}, querySelectorAll() { return []; }, querySelector() { return null; }, close() { this.open = false; }, showModal() { this.open = true; } });
+    return nodes.get(id);
+  };
+  ['list', 'count', 'detailBody', 'detailTitle', 'edit', 'delete', 'dialog', 'dialogTitle', 'dialogBody', 'dialogActions', 'dialogError', 'topicScanBtn', 'topicEditBtn', 'topicDisableBtn', 'topicMergeInbox', 'topicDismissInbox', 'scanRunBtn', 'scanMarkDoneBtn', 'scanNextBtn', 'scanResultsWrap', 'scanQueryInput', 'cancelPreview', 'commitPreview', 'cancelTopicEdit', 'saveTopicEdit'].forEach(ensure);
+
+  let ticket = 0;
+  const reqs = [];
+  vm.runInContext(topicsSource, vm.createContext({ window: win, URLSearchParams, encodeURIComponent, confirm: () => true, el }));
+  const v = win.MemoryTopicsView.createTopicsView({
+    el,
+    esc: s => String(s ?? ''),
+    request: (m, u) => new Promise((resolve, reject) => reqs.push({ m, u, resolve, reject })),
+    notify() {},
+    modal: (title, body, actions) => {
+      ticket += 1;
+      ensure('dialogTitle').textContent = title;
+      ensure('dialogBody').innerHTML = body;
+      ensure('dialogActions').innerHTML = actions || '';
+      ensure('dialogError').textContent = '';
+      ensure('dialog').open = true;
+      return ticket;
+    },
+    isDialogTicketActive: t => Boolean(ensure('dialog').open && t === ticket),
+    dismissDialog: () => { ticket += 1; ensure('dialog').open = false; },
+    submitDialog: (_, fn) => fn(),
+    day: () => '2026-11-27',
+    getStore: () => 'main',
+    getFilter: () => 'all',
+    isMobile: () => false,
+    openDrawer() {},
+    openMemoryDetail() {},
+  });
+
+  const pLoad = v.loadList();
+  reqs[0].resolve({ items: [{ id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store', enabled: true }] });
+  await new Promise(r => setImmediate(r));
+  reqs[1].resolve({ topic: { id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store' }, store: 'main', cards: [], inbox: [{ link_id: 'lnk_1', content: '碎片1', keywords: [] }] });
+  await pLoad;
+
+  // Open scan modal -> simulate switching to editor (which replaces scan DOM nodes and deletes scanResultsWrap)
+  const scanModalPromise = ensure('topicScanBtn').onclick();
+  nodes.delete('scanResultsWrap');
+  ensure('topicEditBtn').onclick();
+  assert.equal(ensure('dialogTitle').textContent, '编辑主题');
+
+  // Late scan failure/success must NOT throw on missing scanResultsWrap or change editor
+  reqs[2].reject(new Error('过期扫描超时'));
+  await scanModalPromise;
+  assert.equal(ensure('dialogTitle').textContent, '编辑主题');
+  assert.equal(ensure('dialogError').textContent, '');
+
+  // Open preview modal -> switch to topic editor -> late preview resolve & reject must NOT overwrite editor or dialogError
+  const prevOkPromise = ensure('topicMergeInbox').onclick();
+  ensure('topicEditBtn').onclick();
+  reqs[3].resolve({ title: '过期预览标题', summary: '过期预览正文', keywords: [], members: [], inbox_items: [] });
+  await prevOkPromise;
+  assert.equal(ensure('dialogTitle').textContent, '编辑主题');
+
+  const prevErrPromise = ensure('topicMergeInbox').onclick();
+  ensure('topicEditBtn').onclick();
+  reqs[4].reject(new Error('过期预览报错'));
+  await prevErrPromise;
+  assert.equal(ensure('dialogTitle').textContent, '编辑主题');
+  assert.equal(ensure('dialogError').textContent, '');
 });

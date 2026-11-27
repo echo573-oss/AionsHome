@@ -82,6 +82,10 @@
     loadList();
   }
   async function loadList({keepDetail = false, quiet = false, keepPosition = false} = {}) {
+    clearTimeout(searchTimer);
+    const serial = ++listRequest;
+    const reqStore = state.store;
+    const reqView = state.view;
     if (typeof document !== 'undefined' && document.querySelector) {
       const isTopics = state.view === 'topics';
       const searchRow = document.querySelector('.searchrow');
@@ -91,11 +95,14 @@
       if (pagingEl) pagingEl.hidden = isTopics;
     }
     if (state.view === 'topics' && typeof window !== 'undefined' && window.MemoryTopicsView) {
+      if (typeof detailRequest === 'number') ++detailRequest;
+      if (typeof sourceRequest === 'number') ++sourceRequest;
       if (!topicsController) {
         topicsController = window.MemoryTopicsView.createTopicsView({
           el, esc, request, notify, modal, dismissDialog, submitDialog, day,
           getStore: () => state.store,
           getFilter: () => state.filter,
+          isDialogTicketActive: t => Boolean(el('dialog')?.open && t === dialogRequest),
           isMobile: () => innerWidth < 750,
           openDrawer: focusBtn => {
             el('detail').classList.add('open');
@@ -116,10 +123,9 @@
       await topicsController.loadList(jumpTopic);
       return;
     }
+    if (typeof topicsController !== 'undefined' && topicsController?.cancelPending) topicsController.cancelPending();
     if (quiet && refreshBlocked()) { refreshPending = true; return; }
     refreshPending = false;
-    clearTimeout(searchTimer);
-    const serial = ++listRequest;
     const previousPage = state.page;
     renderControls();
     el('list').setAttribute('aria-busy', 'true');
@@ -136,7 +142,7 @@
     if (el('to').value) q.set('end', el('to').value);
     try {
       const result = await request('GET', `${base()}?${q}`);
-      if (serial !== listRequest) return;
+      if (serial !== listRequest || state.store !== reqStore || state.view !== reqView) return;
       if (quiet && refreshBlocked()) { refreshPending = true; return; }
       Object.assign(state, {items:result.items,total:result.total,page:result.page});
       saveSnapshot(result);
@@ -151,7 +157,7 @@
         if (innerWidth >= 750 && state.items.length) openDetail(state.items[0].id, {passive:true});
       }
     } catch (e) {
-      if (serial !== listRequest) return;
+      if (serial !== listRequest || state.store !== reqStore || state.view !== reqView) return;
       if (cached || inPlace) {
         status(`暂未更新：${e.message}。当前显示上次读取的记忆。`);
         el('status').insertAdjacentHTML('beforeend',' <button class="secondary" id="refreshLibrary">刷新列表</button>');
@@ -160,7 +166,7 @@
       el('count').textContent = '读取失败';
       el('list').innerHTML = `<div class="empty">${esc(e.message)}<br><button class="secondary" data-retry>重新加载</button></div>`;
     } finally {
-      if (serial === listRequest) {
+      if (serial === listRequest && state.store === reqStore && state.view === reqView) {
         el('list').setAttribute('aria-busy', 'false');
         el('pageInput').disabled = el('jump').disabled = false;
         if (inPlace || cached) { el('prev').disabled = state.page <= 1; el('next').disabled = state.page >= Math.ceil(state.total/state.limit); }
@@ -176,6 +182,7 @@
   }
   async function openDetail(id, {passive = false} = {}) {
     const serial = ++detailRequest;
+    const reqStore = state.store;
     ++sourceRequest;
     state.selected = id; state.pane = 'source'; state.detail = null;
     state.detailReading = !passive;
@@ -186,14 +193,14 @@
     renderList();
     try {
       const result = await request('GET', endpoint(id));
-      if (serial !== detailRequest) return;
+      if (serial !== detailRequest || state.store !== reqStore || state.view === 'topics') return;
       state.detail = result;
       el('detailTitle').textContent = result.item.is_atom ? '原子记忆详情' : '记忆详情';
       el('edit').disabled = el('delete').disabled = false;
       renderDetail();
       if (innerWidth < 750) el('closeDetail').focus();
       loadSources();
-    } catch (e) { if (serial === detailRequest) el('detailBody').innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`; }
+    } catch (e) { if (serial === detailRequest && state.store === reqStore && state.view !== 'topics') el('detailBody').innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`; }
   }
   function renderDetail() {
     const {item:m, related, originals, superseded_by_item:supersededBy = null, supersedes = [], is_superseded:detailSuperseded, linked_topics:linkedTopics = []} = state.detail;
@@ -512,7 +519,7 @@ if (state.store === 'main' && state.filter === 'lumi_thought') state.filter = 'a
   };
   el('closeDialog').onclick = dismissDialog;
   el('dialog').addEventListener('cancel', e => { e.preventDefault(); dismissDialog(); });
-  el('dialog').addEventListener('close', () => { if (refreshPending) loadList({keepPosition:true}); });
+  el('dialog').addEventListener('close', () => { ++dialogRequest; if (refreshPending) loadList({keepPosition:true}); });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !el('dialog').open) closeDetail();
     if (e.key === 'Tab' && innerWidth < 750 && el('detail').classList.contains('open') && !el('dialog').open) {
