@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -7,13 +8,15 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import antigravity_acp as acp
+import ai_providers
 import config
+from context_builder import render_merged_timeline
 from ai_providers import call_antigravity_acp
 from system_logs import _extract_entry_token_counts
 
 
 class _Wire:
-    def __init__(self, number):
+    def __init__(self, number, *, accepts_images=True):
         self.number = number
         self.session_id = f"session-{number}"
         self.stdout = asyncio.StreamReader()
@@ -23,6 +26,7 @@ class _Wire:
         self.requests = []
         self.model = "initial"
         self.effort = "high"
+        self.accepts_images = accepts_images
 
     def _message(self, **message):
         self.stdout.feed_data((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -39,7 +43,7 @@ class _Wire:
         params = request.get("params") or {}
         method = request.get("method")
         if method == "initialize":
-            result = {"protocolVersion": 1}
+            result = {"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": self.accepts_images}}}
         elif method == "session/new":
             self._update(sessionUpdate="available_commands_update", availableCommands=[])
             result = {"sessionId": self.session_id, "configOptions": self._options()}
@@ -85,11 +89,13 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         box = self.enterContext(TemporaryDirectory())
         stack = self.enterContext(ExitStack())
         self.wires = []
+        self.box = Path(box)
+        self.accepts_images = True
 
         async def spawn(*args, **kwargs):
             assert "--include-default-customizations=false" in args
             assert "--dangerously-skip-permissions" not in args
-            wire = _Wire(len(self.wires))
+            wire = _Wire(len(self.wires), accepts_images=self.accepts_images)
             self.wires.append(wire)
             return wire
 
@@ -163,7 +169,8 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(config.MODELS[hydrogen]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["model"], "gemini-4-argon")
-            self.assertFalse(config.MODELS[argon]["vision"])
+            self.assertTrue(config.MODELS[argon]["vision"])
+            self.assertFalse(config.MODELS[argon]["audio"])
             config.refresh_custom_models()
             self.assertIn(argon, config.MODELS)
             config.replace_antigravity_models({config.DEFAULT_MODEL: normal})
@@ -192,3 +199,58 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(meta["raw"]["prompt_tokens"], expected[0])
                 self.assertEqual(meta["raw"]["inputTokens"], wire_usage["inputTokens"])
                 self.assertEqual(meta["total_tokens"], expected[0] + wire_usage["outputTokens"])
+
+    async def test_native_image_keeps_hot_followup_and_expires_without_sentinel(self):
+        uploads = self.box / "uploads"
+        uploads.mkdir()
+        image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pekAAAAASUVORK5CYII=")
+        (uploads / "fixture.png").write_bytes(image)
+        # 伪造上传路径不得把目录外的图片加入原生请求。
+        (self.box / "outside.png").write_bytes(image)
+        model = "AGY ACP · 实验（Argon）"
+        config_entry = {"provider": "antigravity_acp", "model": "gemini-4-argon", "vision": True}
+        for surface in ("private", "group"):
+            with self.subTest(surface=surface):
+                timeline = []
+                first_wire = len(self.wires)
+                with patch.dict(config.MODELS, {model: config_entry}), patch.object(ai_providers, "UPLOADS_DIR", uploads), patch.object(
+                    ai_providers, "_sentinel_describe_images", new_callable=AsyncMock,
+                ) as sentinel, patch.object(ai_providers, "update_runtime_info") as log:
+                    for turn in range(1, 6):
+                        atts = ["/uploads/fixture.png", "/uploads/../outside.png"] if turn == 2 else []
+                        timeline.append({"id": f"u{turn}", "source": surface, "sender": "user",
+                                         "content": f"第 {turn} 条", "created_at": turn * 10, "attachments": atts})
+                        meta = {"_conv_id": "image-test"} if surface == "private" else {
+                            "_room_log": {"room_id": "image-test", "actor": "aion"},
+                        }
+                        chunks = [chunk async for chunk in ai_providers.stream_ai(
+                            render_merged_timeline(timeline, "aion"), model, meta, include_device_context=False,
+                        )]
+                        self.assertIn("正文", chunks)
+                        timeline.append({"id": f"a{turn}", "source": surface, "sender": "aion",
+                                         "content": "正文", "created_at": turn * 10 + 1})
+                    sentinel.assert_not_awaited()
+                    stats = [call.args[0]["environment"] for call in log.call_args_list
+                             if "session_reuse" in call.args[0]["environment"]]
+                    self.assertEqual([row["session_reuse"] for row in stats], [False, True, True, False, True])
+                    self.assertEqual(stats[3]["cache_miss_reason"], "图片已离开上下文")
+                self.assertEqual(len(self.wires), first_wire + 2)
+                first, fresh = self.wires[first_wire:]
+                self.assertIsNotNone(first.returncode)
+                contents = [[r["params"]["prompt"] for r in wire.requests if r.get("method") == "session/prompt"]
+                            for wire in (first, fresh)]
+                self.assertEqual([[sum(block["type"] == "image" for block in turn) for turn in wire]
+                                  for wire in contents], [[0, 1, 0], [0, 0]])
+                picture_turn = contents[0][1]
+                self.assertEqual(base64.b64decode(picture_turn[-1]["data"]), image)
+                self.assertEqual(picture_turn[-1]["mimeType"], "image/png")
+                self.assertIn(picture_turn[-2]["text"].removeprefix("附件："), picture_turn[0]["text"])
+                self.assertNotIn("fixture.png", picture_turn[0]["text"])
+
+    async def test_no_native_image_if_peer_does_not_advertise_support(self):
+        self.accepts_images = False
+        with self.assertRaisesRegex(acp.agy.AntigravityError, "不支持原图"):
+            [event async for event in acp.stream("看图", "gemini-4-argon", "low", timeout=3,
+                                                 image_paths=(str(self.box / "not-read.png"),))]
+        self.assertFalse(any(r.get("method") == "session/prompt" for r in self.wires[0].requests))
+        self.assertIsNotNone(self.wires[0].returncode)

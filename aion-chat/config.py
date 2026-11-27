@@ -679,14 +679,14 @@ AGY_ACP_EXPERIMENT_MODELS = {
 
 
 def _sync_agy_acp_experiment() -> None:
-    """镜像官方目录中已有的实验型号，不改变默认值或给媒体声明支持。"""
+    """镜像官方目录中已有的实验型号，不改变默认值。"""
     available_slugs = {config["model"] for config in ANTIGRAVITY_MODELS.values()}
     for key, slug in AGY_ACP_EXPERIMENT_MODELS.items():
         MODELS.pop(key, None)
         if slug in available_slugs:
             MODELS[key] = {
                 "provider": "antigravity_acp", "model": slug,
-                "vision": False, "audio": False, "video": False,
+                "vision": True, "audio": False, "video": False,
             }
 
 

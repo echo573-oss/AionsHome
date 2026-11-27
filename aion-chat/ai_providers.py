@@ -1732,16 +1732,28 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
 
 @logged_ai_call("antigravity_acp")
 async def call_antigravity_acp(messages: list, model: str, meta: dict | None = None):
-    """文字试验线路：正文和思考事件分流，沿用现有窗口级上下文判定。"""
+    """正文和思考事件分流；原图按现有时间线保留边界随会话续用。"""
     effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").lower()
-    prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
+    image_roots = tuple(path.resolve() for path in (
+        UPLOADS_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, SCREENSHOTS_DIR, DATA_DIR / "qq_social" / "media",
+    ))
+    image_paths = tuple(path for path in _collect_cli_image_paths(messages)
+                        if any(Path(path).is_relative_to(root) for root in image_roots))
+    allowed_images = set(image_paths)
+    prompt_messages = []
+    for message in messages:
+        labels = [antigravity_acp.image_label(path) for path in _collect_cli_image_paths([message])
+                  if path in allowed_images] if allowed_images else []
+        if labels:
+            message = {**message, "content": str(message.get("content") or "") + "\n（随这条消息附：" + "、".join(labels) + "）"}
+        prompt_messages.append(message)
+    prompt = _build_cli_prompt(prompt_messages, include_image_refs=False, include_audio_refs=False)
     resolver = None
     scope = None
-    if _should_use_persistent_cli_session(meta) and not has_media_in_current_turn(
-        messages, collect_media_fn=_collect_cli_media_paths, include_audio=True,
-    ):
+    if _should_use_persistent_cli_session(meta):
         resolver = _build_agy_session_resolver(
-            messages, full_prompt=prompt, model=model, effort=effort, agent=antigravity_cli.AGENT_NAME,
+            prompt_messages, full_prompt=prompt, model=model, effort=effort, agent=antigravity_cli.AGENT_NAME,
+            allow_delta_images=True,
         )
         if resolver is not None:
             surface = "private" if meta.get("_conv_id") or meta.get("conv_id") else "room"
@@ -1754,7 +1766,7 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
     try:
         events = antigravity_acp.stream(
             prompt, model, effort, timeout=antigravity_cli._timeout_seconds(_antigravity_print_timeout(meta)),
-            scope=scope, resolve_turn=resolver, priority=(meta or {}).get("_agy_priority"),
+            scope=scope, resolve_turn=resolver, priority=(meta or {}).get("_agy_priority"), image_paths=image_paths,
         )
         async with aclosing(own_stream(events)) as events:
             async for kind, data in events:
@@ -2835,8 +2847,9 @@ def _build_agy_session_resolver(
     model: str,
     effort: str,
     agent: str,
+    allow_delta_images: bool = False,
 ):
-    """为无图 AGY CLI 聊天构建同会话增量续写解析器，由 agy_session_cache 开关控制。"""
+    """构建 AGY 增量续写解析器；旧线路仍禁止在文本热会话内发送原图。"""
     return _build_cli_session_resolver(
         messages,
         capability_name="agy_session_cache",
@@ -2844,7 +2857,7 @@ def _build_agy_session_resolver(
         full_prompt=full_prompt,
         full_image_paths=(),
         sig_extra={"model": model, "effort": effort, "agent": agent},
-        allow_delta_images=False,
+        allow_delta_images=allow_delta_images,
     )
 
 

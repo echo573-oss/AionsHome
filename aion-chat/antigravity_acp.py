@@ -1,8 +1,12 @@
-"""试验性 AGY ACP 纯文字线路；只复用通过小家上下文校验的会话。"""
+"""AGY ACP 文字与原图线路；只复用通过小家上下文校验的会话。"""
 
 import asyncio
+import base64
 from contextlib import aclosing, suppress
+import hashlib
 import json
+import mimetypes
+from pathlib import Path
 import time
 
 import antigravity_cli as agy
@@ -17,6 +21,11 @@ _HANDSHAKE_TIMEOUT = 30
 _COMPANION_COMMANDS = {"plan", "grill-me", "learn"}
 
 
+def image_label(path: str) -> str:
+    """用稳定的图片编号对齐消息与图片块，不把磁盘路径发给模型。"""
+    return "图片 " + hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
+
+
 class _Session:
     def __init__(self, process):
         self.process = process
@@ -26,6 +35,8 @@ class _Session:
         self.commands = {}
         self.last_used = time.monotonic()
         self.state = None
+        self.accepts_images = False
+        self.image_paths: tuple[str, ...] = ()
 
     async def close(self):
         self.state = None
@@ -100,6 +111,7 @@ class _Session:
         })
         if init.get("protocolVersion") != 1:
             raise agy.AntigravityError("ACP 协议版本不兼容")
+        self.accepts_images = init.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image") is True
         result = await self._rpc("session/new", {"cwd": str(workspace), "mcpServers": []})
         self.session_id = result["sessionId"]
         options = result["configOptions"]
@@ -120,11 +132,21 @@ class _Session:
         while self.session_id not in self.commands:
             await self._read()
 
-    async def reply(self, prompt, timeout):
+    async def reply(self, prompt, timeout, image_paths=()):
+        if image_paths and not self.accepts_images:
+            raise agy.AntigravityError("当前 AGY ACP 不支持原图，请改用普通 AGY 识图")
+        blocks = [{"type": "text", "text": prompt}]
+        for filename in image_paths:
+            path = Path(filename)
+            blocks.extend((
+                {"type": "text", "text": f"附件：{image_label(filename)}"},
+                {"type": "image", "mimeType": mimetypes.guess_type(path.name)[0],
+                 "data": base64.b64encode(path.read_bytes()).decode("ascii")},
+            ))
         deadline = asyncio.get_running_loop().time() + timeout
         async with asyncio.timeout_at(deadline):
             request_id = await self._request("session/prompt", {
-                "sessionId": self.session_id, "prompt": [{"type": "text", "text": prompt}],
+                "sessionId": self.session_id, "prompt": blocks,
             })
         text = []
         while True:
@@ -155,7 +177,7 @@ async def close_sessions():
     await asyncio.gather(*(session.close() for session in sessions), return_exceptions=True)
 
 
-async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=None, priority=None):
+async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=None, priority=None, image_paths=()):
     """持久会话沿用 AGY 的优先级队列；未完成时销毁，不自动重放。"""
     binary = agy.find_binary()
     if not binary:
@@ -173,11 +195,17 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
         try:
             stats = {"full_prompt_chars": len(prompt), "sent_prompt_chars": len(prompt)}
             reuse = False
+            # ACP 会话仍保有先前传过的原图；原图离开上下文时不能继续使用旧会话。
+            image_expired = bool(session and set(session.image_paths).difference(image_paths))
             if resolve_turn:
-                prompt, _, reuse, stats = resolve_turn(session.state if session else None)
+                prompt, _, reuse, stats = resolve_turn(session.state if session and not image_expired else None)
+                if image_expired:
+                    stats = {**stats, "cache_miss_reason": "图片已离开上下文"}
             if not reuse and session:
                 await session.close()
                 session = None
+            already_sent = set(session.image_paths) if reuse else set()
+            outgoing_images = tuple(path for path in image_paths if path not in already_sent)
             await record_cli_prompt(prompt, instructions_file=workspace / ".agents" / "agents" / f"{agy.AGENT_NAME}.md")
             yield "session", (reuse, stats)
             if session is None:
@@ -190,7 +218,7 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
                 session = _Session(process)
                 async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
                     await session.configure(workspace, model, effort)
-            async with aclosing(session.reply(prompt, timeout)) as events:
+            async with aclosing(session.reply(prompt, timeout, outgoing_images)) as events:
                 async for kind, data in events:
                     if kind == "done":
                         reply, usage = data
@@ -199,6 +227,7 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
                                 oldest = min(_sessions, key=lambda key: _sessions[key].last_used)
                                 await _sessions.pop(oldest).close()
                             session.state = {**stats, "last_reply_text": reply}
+                            session.image_paths = tuple(image_paths)
                             session.last_used = time.monotonic()
                             _sessions[scope] = session
                             completed = True
