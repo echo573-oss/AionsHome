@@ -1,0 +1,243 @@
+{
+  "title": "主题记忆整理 M1 独立审阅",
+  "mode": "audit",
+  "before_commit": "dfba017c9da44f8358ece10cd35ec78e30e2d4bd",
+  "after_commit": "12952b794ac5c2b883aad66996f46928dd06d1c9",
+  "review_source": "固定提交的离线独立复现；UI 修复对照另用 46f0828。",
+  "issues": [
+    {
+      "id": "AH-20261127-01",
+      "title": "畸形主题字段中断原有日历压缩",
+      "severity": "high",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 705,
+      "trigger": "已启用主题，模型给出合法的日压缩结果，但把可选 topic_extracts 写成单个 JSON 对象。",
+      "impact": "批次抛 TypeError，旧卡仍活跃且没有日摘要；原有日压缩被本应容错的附属字段阻断。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "先校验 topic_extracts 确为列表，再逐条校验；给非空对象等合法 JSON 错类型补整批回归。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "$env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' before malformed; $env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' after malformed; $env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' after valid",
+        "result": "dfba017 同样的模型回包正常生成 1 张 day 卡、原卡转 cold；12952b7 抛 TypeError: unhashable type: 'slice'，无输出、原卡 active；12952b7 用正确数组生成 1 张 day 卡和 1 条碎片。",
+        "log": "before-malformed.log; after-malformed.log; after-valid.log"
+      },
+      "locked_digest": "3ccf6d4dfc46c4e4"
+    },
+    {
+      "id": "AH-20261127-02",
+      "title": "过期预览可覆盖已保存的主题摘要，撤销后还能重建旧内容",
+      "severity": "high",
+      "status": "open",
+      "file": "aion-chat/memory_topics.py",
+      "line": 728,
+      "trigger": "两页基于同一张活卡预览不同来源；第一份提交时编辑摘要，第二份未刷新即确认。或预览后在另一页撤销目标卡再确认。",
+      "impact": "两次均返回 200；第一次已保存且原记忆没有的人工润色消失，只剩折叠链接。已撤销的标题/摘要也能通过过期预览进入新卷，原有来源链接却没有恢复。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "预览返回目标卡版本并纳入提交请求；事务中校验作用域、活跃状态与版本。目标失效或版本变化返回冲突，要求重新预览，不应把查无目标视为主动开新卷。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "$env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' after stale",
+        "result": "首次追加返回的摘要含人工润色；第二次 200 后人工润色和 B 摘要消失，但 A/B/C 仍是成员；撤销后用较早预览确认再次 200，新卡含 A/C/D 文字，实际只链接 D。",
+        "log": "after-stale.log"
+      },
+      "locked_digest": "6dd28bcad40b1991"
+    },
+    {
+      "id": "AH-20261127-03",
+      "title": "“只标记已看”返回成功但扫描标记未提交",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_topics.py",
+      "line": 533,
+      "trigger": "历史回溯得到候选，点“只标记已看”，随后再次回溯同一主题。",
+      "impact": "接口称成功、网页会提示以后不再出现，但连接退出后未提交，候选重复出现。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "独立 mark-scanned 入口成功后明确提交；加入真实数据库回读以及重复请求返回 marked=0 的测试。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "$env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' after mark",
+        "result": "回溯 A/B/C → POST 200、marked=1 → 仍有 A/B/C；重复 POST 仍 marked=1；另开连接查询 scan_mark 为零行。",
+        "log": "after-mark.log"
+      },
+      "locked_digest": "d052e9e59f2c7b5c"
+    },
+    {
+      "id": "AH-20261127-04",
+      "title": "同库切换视图时，迟到的时间线请求可覆盖主题页",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/static/memory-library.js",
+      "line": 93,
+      "trigger": "普通时间线列表请求尚未完成，切到按主题；主题列表与详情先完成，再返回原时间线请求。",
+      "impact": "按主题仍是选中页签，列表却被时间线覆盖，应用还发起旧记忆详情请求。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "用统一的视图加载代次，或对列表与详情成功和失败回包同时检查请求序号、当前 store 和 view；切入与切出主题视图时使旧请求失效。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics_ui.cjs' after same-store-race",
+        "result": "运行两个提交态前端脚本，在 VM 模拟按真实点击路径切换；先断言看到主题列表，放行旧响应后列表出现旧时间线内容，并发送 /main/old。",
+        "log": "ui-after-same-store-race.log"
+      },
+      "locked_digest": "b8a2ed9ac92e47af"
+    },
+    {
+      "id": "AH-20261127-05",
+      "title": "关闭主题预览或回溯后，迟到响应可污染新的弹窗",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/static/memory-topics.js",
+      "line": 371,
+      "trigger": "启动预览后取消，改开主题编辑，再收到旧预览成功或失败；或关闭回溯改开编辑，再收到旧扫描结果。",
+      "impact": "旧预览成功覆盖编辑弹窗；失败把旧错误写进编辑弹窗。旧回溯的响应可操作已不存在的元素，产生未处理的异常。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "使用宿主 modal 返回的实例代次，关闭、替换弹窗即失效；预览、回溯的成功和失败分支都校验代次，避免只判断 dialog.open。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "node 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics_ui.cjs' pre-ui-fix preview-order; node 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics_ui.cjs' after preview-order; node 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics_ui.cjs' after dialog-identity",
+        "result": "46f0828 两个预览 A 后返回会覆盖 B；12952b7 这条已挡住。但取消 A 再开编辑，A 的成功仍覆盖编辑，失败仍污染错误区；过期回溯响应亦可因 DOM 节点不存在而拒绝。",
+        "log": "ui-pre-ui-fix-preview-order.log; ui-after-preview-order.log; ui-after-dialog-identity.log"
+      },
+      "locked_digest": "0715761465de4372"
+    },
+    {
+      "id": "AH-20261127-06",
+      "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_topics.py",
+      "line": 459,
+      "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
+      "impact": "按时间先截断再排行，即使 FTS 有命中，也无法把池外旧卡带回。扩大返回条数无效，界面也没提示仅覆盖近期。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "将同库同作用域的 FTS 命中作为独立候选并集，再按扫描状态排除；对于无全文索引或长历史，支持可推进的时间范围或分页而非固定前缀。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "$env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' after scan-cap",
+        "result": "同一个关键词、同一旧周卡正文：卡在最近 600 条外时结果为空；只把它的发生时间改到池内后，精确查询立即返回 A。",
+        "log": "after-scan-cap.log"
+      },
+      "locked_digest": "10ef3b8901456f84"
+    },
+    {
+      "id": "AH-20261127-07",
+      "title": "模型显式给出无效引用时，单源批次仍被标成有效出处",
+      "severity": "medium",
+      "status": "open",
+      "file": "aion-chat/memory_compression.py",
+      "line": 720,
+      "trigger": "日压缩批次仅有一张输入卡；模型给主题碎片显式引用不存在的 M99。",
+      "impact": "错误引用被改挂到唯一输入卡，仍写入主库收件箱，可能把模型写错的内容显示成可追溯的真实出处。不是跨库泄露。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "区分未给引用和显式给错引用；显式引用无法解析时跳过摘录，不要补挂到唯一来源，日历压缩照常完成。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "$env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' after wrong_ref",
+        "result": "显式引用 M99 后仍生成 1 张日卡和 1 条主题碎片；碎片记录的 source_memory_ids 为 ['daily_a']。",
+        "log": "after-wrong_ref.log"
+      },
+      "locked_digest": "4db87dcd5680a859"
+    },
+    {
+      "id": "AH-20261127-08",
+      "title": "主题改为仅第二库后，主库仍显示已无效的关联徽标",
+      "severity": "low",
+      "status": "open",
+      "file": "aion-chat/memory_topics.py",
+      "line": 941,
+      "trigger": "主库周卡已归入共享主题，然后在编辑主题把适用范围改为仅第二记忆库。",
+      "impact": "主库周卡仍提供关联跳转，但主题列表已排除该主题，直接读详情返回 400，跳转不能打开所指向的主题。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "为关联主题查询应用与列表/详情一致的 scope_mode 条件，并为主题改范围后的既有链接加回归。",
+      "evidence": {
+        "verification": "reproduced",
+        "cmd": "$env:TEMP='D:\\Temp'; $env:TMP='D:\\Temp'; $env:AIONSHOME_DATA_DIR='D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\isolated'; & .\\.venv\\Scripts\\python.exe -B 'D:\\Temp\\codex-review-20261127-123436-4d703d\\verify\\audit_topics.py' after badge",
+        "result": "改范围前后主库周卡徽标数量均为 1；改后主库主题列表为 0 项，GET 主题详情返回 400。",
+        "log": "after-badge.log"
+      },
+      "locked_digest": "e426371584d312bb"
+    }
+  ],
+  "_locked_snapshot": {
+    "AH-20261127-01": {
+      "title": "畸形主题字段中断原有日历压缩",
+      "severity": "high",
+      "file": "aion-chat/memory_compression.py",
+      "line": 705,
+      "trigger": "已启用主题，模型给出合法的日压缩结果，但把可选 topic_extracts 写成单个 JSON 对象。",
+      "impact": "批次抛 TypeError，旧卡仍活跃且没有日摘要；原有日压缩被本应容错的附属字段阻断。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "先校验 topic_extracts 确为列表，再逐条校验；给非空对象等合法 JSON 错类型补整批回归。"
+    },
+    "AH-20261127-02": {
+      "title": "过期预览可覆盖已保存的主题摘要，撤销后还能重建旧内容",
+      "severity": "high",
+      "file": "aion-chat/memory_topics.py",
+      "line": 728,
+      "trigger": "两页基于同一张活卡预览不同来源；第一份提交时编辑摘要，第二份未刷新即确认。或预览后在另一页撤销目标卡再确认。",
+      "impact": "两次均返回 200；第一次已保存且原记忆没有的人工润色消失，只剩折叠链接。已撤销的标题/摘要也能通过过期预览进入新卷，原有来源链接却没有恢复。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "预览返回目标卡版本并纳入提交请求；事务中校验作用域、活跃状态与版本。目标失效或版本变化返回冲突，要求重新预览，不应把查无目标视为主动开新卷。"
+    },
+    "AH-20261127-03": {
+      "title": "“只标记已看”返回成功但扫描标记未提交",
+      "severity": "medium",
+      "file": "aion-chat/memory_topics.py",
+      "line": 533,
+      "trigger": "历史回溯得到候选，点“只标记已看”，随后再次回溯同一主题。",
+      "impact": "接口称成功、网页会提示以后不再出现，但连接退出后未提交，候选重复出现。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "独立 mark-scanned 入口成功后明确提交；加入真实数据库回读以及重复请求返回 marked=0 的测试。"
+    },
+    "AH-20261127-04": {
+      "title": "同库切换视图时，迟到的时间线请求可覆盖主题页",
+      "severity": "medium",
+      "file": "aion-chat/static/memory-library.js",
+      "line": 93,
+      "trigger": "普通时间线列表请求尚未完成，切到按主题；主题列表与详情先完成，再返回原时间线请求。",
+      "impact": "按主题仍是选中页签，列表却被时间线覆盖，应用还发起旧记忆详情请求。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "用统一的视图加载代次，或对列表与详情成功和失败回包同时检查请求序号、当前 store 和 view；切入与切出主题视图时使旧请求失效。"
+    },
+    "AH-20261127-05": {
+      "title": "关闭主题预览或回溯后，迟到响应可污染新的弹窗",
+      "severity": "medium",
+      "file": "aion-chat/static/memory-topics.js",
+      "line": 371,
+      "trigger": "启动预览后取消，改开主题编辑，再收到旧预览成功或失败；或关闭回溯改开编辑，再收到旧扫描结果。",
+      "impact": "旧预览成功覆盖编辑弹窗；失败把旧错误写进编辑弹窗。旧回溯的响应可操作已不存在的元素，产生未处理的异常。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "使用宿主 modal 返回的实例代次，关闭、替换弹窗即失效；预览、回溯的成功和失败分支都校验代次，避免只判断 dialog.open。"
+    },
+    "AH-20261127-06": {
+      "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
+      "severity": "medium",
+      "file": "aion-chat/memory_topics.py",
+      "line": 459,
+      "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
+      "impact": "按时间先截断再排行，即使 FTS 有命中，也无法把池外旧卡带回。扩大返回条数无效，界面也没提示仅覆盖近期。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "将同库同作用域的 FTS 命中作为独立候选并集，再按扫描状态排除；对于无全文索引或长历史，支持可推进的时间范围或分页而非固定前缀。"
+    },
+    "AH-20261127-07": {
+      "title": "模型显式给出无效引用时，单源批次仍被标成有效出处",
+      "severity": "medium",
+      "file": "aion-chat/memory_compression.py",
+      "line": 720,
+      "trigger": "日压缩批次仅有一张输入卡；模型给主题碎片显式引用不存在的 M99。",
+      "impact": "错误引用被改挂到唯一输入卡，仍写入主库收件箱，可能把模型写错的内容显示成可追溯的真实出处。不是跨库泄露。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "区分未给引用和显式给错引用；显式引用无法解析时跳过摘录，不要补挂到唯一来源，日历压缩照常完成。"
+    },
+    "AH-20261127-08": {
+      "title": "主题改为仅第二库后，主库仍显示已无效的关联徽标",
+      "severity": "low",
+      "file": "aion-chat/memory_topics.py",
+      "line": 941,
+      "trigger": "主库周卡已归入共享主题，然后在编辑主题把适用范围改为仅第二记忆库。",
+      "impact": "主库周卡仍提供关联跳转，但主题列表已排除该主题，直接读详情返回 400，跳转不能打开所指向的主题。",
+      "found_by": "Codex 独立审阅",
+      "fix_hint": "为关联主题查询应用与列表/详情一致的 scope_mode 条件，并为主题改范围后的既有链接加回归。"
+    }
+  }
+}
