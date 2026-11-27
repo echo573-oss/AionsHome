@@ -114,7 +114,7 @@
       "id": "AH-20261127-06",
       "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_topics.py",
       "line": 459,
       "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
@@ -128,8 +128,8 @@
         "log": "after-scan-cap.log"
       },
       "locked_digest": "10ef3b8901456f84",
-      "commit": "a5e9aaf",
-      "fix_note": "【a5e9aaf】memory_store.py::has_active_memories_before 与 routes/memory_topics.py::ScanHistoryRequest 支持 exclude_ids；memory_topics.py::scan_historical_candidates 游标严格停在已扫描 600 条窗口末尾（win_tail）不因跨窗口补入旧卡跳过中间候选，同时返回 next_exclude_ids 并用 exclude_ids 去重跨窗口已展示 ID（memory-topics.js 翻页自动透传），使 exact 与 gap/gaplex 均不漏卡也不重复（test_scan_history_cross_window_never_skips_gap_or_repeats 11/11 通过）。\\\n【独立复核：退回 open】单张中间卡漏扫已修，但 aion-chat/memory_topics.py:600-604 在页满时过早清掉尚未越过游标的旧周卡排除记录，导致默认每页 30 条的第 3 页重复。复现：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-150641-853e45\\verify\\run_verify.ps1\" after repro repeat literal（或将 literal 换成 fts）；实测去重断言失败，保留排除 ID 的对照请求通过。"
+      "commit": "2585b30",
+      "fix_note": "【2585b30】memory_topics.py::scan_historical_candidates 用共享闭包 _filter_pending_excludes(candidate_ids, cursor_ts, cursor_id) 按下一游标实际越过的 (occurred_ts, id) 清理排除 ID，不再按是否落入当前 600 条窗口过早移除，彻底消除第 3 页重复显示已展示旧周卡问题；test_memory_topics 新增三页 31 张中间卡回归覆盖纯词面与真实 FTS＋向量（12/12 通过）。"
     },
     {
       "id": "AH-20261127-07",
