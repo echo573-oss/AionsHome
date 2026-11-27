@@ -139,19 +139,58 @@ async def list_active_memories_for_scan(
     *,
     include_calendar: bool = True,
     limit: int = 500,
+    before_ts: float | None = None,
 ) -> list[dict]:
     """扫描当前库未冷藏、未被替代的活跃记忆，供历史只读回溯与候选筛选。"""
     checked = require_store(store)
     table, scope_sql = store_table_and_scope(checked)
     cols = store_select_columns(checked)
     cal_sql = "" if include_calendar else " AND COALESCE(period_kind,'') NOT IN ('day','week','month','year')"
+    params: list = []
+    before_sql = ""
+    if before_ts is not None:
+        before_sql = " AND COALESCE(source_end_ts,source_start_ts,created_at) < ?"
+        params.append(float(before_ts))
+    params.append(max(1, min(int(limit), 2000)))
     db.row_factory = aiosqlite.Row
     rows = await (await db.execute(
         f"SELECT {cols} FROM {table} "
         f"WHERE {scope_sql} AND COALESCE(archive_state,'active')='active' "
-        f"AND COALESCE(superseded_by,'')=''{cal_sql} "
+        f"AND COALESCE(superseded_by,'')=''{cal_sql}{before_sql} "
         "ORDER BY COALESCE(source_end_ts,source_start_ts,created_at) DESC, id DESC LIMIT ?",
-        (max(1, min(int(limit), 2000)),),
+        tuple(params),
+    )).fetchall()
+    return [normalize_memory_row(row, checked) for row in rows]
+
+
+async def search_active_memories_literal(
+    db,
+    store: str | None,
+    terms: Sequence[str],
+    *,
+    limit: int = 80,
+) -> list[dict]:
+    """在全库未冷藏活跃记录中按字面子串检索，兜底覆盖 600 条外未被最近窗口囊括的旧卡。"""
+    checked = require_store(store)
+    clean_terms = [str(t or "").strip() for t in terms if len(str(t or "").strip()) >= 2][:6]
+    if not clean_terms:
+        return []
+    table, scope_sql = store_table_and_scope(checked)
+    cols = store_select_columns(checked)
+    like_parts: list[str] = []
+    params: list = []
+    for term in clean_terms:
+        esc = "%" + term.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        like_parts.append("(LOWER(content) LIKE ? ESCAPE '!' OR LOWER(COALESCE(keywords,'')) LIKE ? ESCAPE '!')")
+        params.extend([esc, esc])
+    params.append(max(1, min(int(limit), 200)))
+    db.row_factory = aiosqlite.Row
+    rows = await (await db.execute(
+        f"SELECT {cols} FROM {table} "
+        f"WHERE {scope_sql} AND COALESCE(archive_state,'active')='active' "
+        f"AND COALESCE(superseded_by,'')='' AND ({' OR '.join(like_parts)}) "
+        "ORDER BY COALESCE(source_end_ts,source_start_ts,created_at) DESC, id DESC LIMIT ?",
+        tuple(params),
     )).fetchall()
     return [normalize_memory_row(row, checked) for row in rows]
 

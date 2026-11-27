@@ -698,25 +698,37 @@ def _normalize_topic_extracts(
     source_references: dict[str, str],
     allowed_source_ids: set[str],
 ) -> list[dict]:
-    """容错解析模型可选返回的主题碎片；任何畸形项只跳过，绝不阻断日历压缩。"""
+    """容错解析模型可选返回的主题碎片；任何畸形项或错误引用只跳过，绝不阻断日历压缩。"""
     if not valid_topic_ids or not isinstance(parsed, dict):
         return []
+    raw_extracts = parsed.get("topic_extracts")
+    if not isinstance(raw_extracts, list):
+        return []
     out: list[dict] = []
-    for item in (parsed.get("topic_extracts") or [])[:8]:
+    for item in raw_extracts[:8]:
         if not isinstance(item, dict):
             continue
         topic_id = str(item.get("topic_id") or "").strip()
         content = str(item.get("content") or "").strip()[:1200]
         if topic_id not in valid_topic_ids or not content:
             continue
-        refs = item.get("source_memory_ids")
-        resolved: list[str] = []
-        if isinstance(refs, list):
+        has_explicit_refs = "source_memory_ids" in item and item.get("source_memory_ids") is not None
+        if not has_explicit_refs:
+            resolved = list(allowed_source_ids) if len(allowed_source_ids) == 1 else []
+        else:
+            refs = item.get("source_memory_ids")
+            if not isinstance(refs, list) or not refs:
+                continue
+            resolved = []
+            bad_ref = False
             for ref in refs:
-                if isinstance(ref, str) and source_references.get(ref) in allowed_source_ids:
-                    resolved.append(source_references[ref])
-        if not resolved and len(allowed_source_ids) == 1:
-            resolved = list(allowed_source_ids)
+                mapped = source_references.get(ref) if isinstance(ref, str) else None
+                if not mapped or mapped not in allowed_source_ids:
+                    bad_ref = True
+                    break
+                resolved.append(mapped)
+            if bad_ref:
+                continue
         resolved = list(dict.fromkeys(resolved))
         if not resolved:
             continue

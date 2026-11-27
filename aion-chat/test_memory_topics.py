@@ -264,6 +264,9 @@ class DailyCompressionSplitAndBackfillTests(_IsolatedDbMixin, unittest.IsolatedA
                 keywords=preview["keywords"],
                 memory_ids=["lt_book", "wk_book"],
                 target_card_id=preview["target_card_id"],
+                expected_card_version=preview["expected_card_version"],
+                base_card_id=preview["base_card_id"],
+                base_card_version=preview["base_card_version"],
             )
         self.assertEqual(card1["volume_index"], 1)
 
@@ -304,6 +307,9 @@ class DailyCompressionSplitAndBackfillTests(_IsolatedDbMixin, unittest.IsolatedA
                 keywords=preview2["keywords"],
                 memory_ids=["lt_book_2"],
                 target_card_id=preview2["target_card_id"],
+                expected_card_version=preview2["expected_card_version"],
+                base_card_id=preview2["base_card_id"],
+                base_card_version=preview2["base_card_version"],
             )
         self.assertEqual(card2["volume_index"], 2)
 
@@ -385,6 +391,155 @@ class MemoryTopicsApiRoutesTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestC
 
         cr_detail = self.client.get(f"/api/memory-topics/{topic_id}/detail?store=chatroom").json()
         self.assertEqual(cr_detail["cards"], [])
+
+        # AH-20261127-08: 主题改为仅第二库后，主库周卡详情与列表均不再返回无效关联徽标
+        upd = self.client.put(f"/api/memory-topics/{topic_id}", json={"scope_mode": "chatroom"})
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(self.client.get("/api/memory-library/main").json()["items"][0]["linked_topics"], [])
+        self.assertEqual(self.client.get("/api/memory-library/main/wk_api").json()["linked_topics"], [])
+
+    async def test_malformed_topic_extracts_and_wrong_explicit_refs_in_daily_compression(self):
+        topic = await memory_topics.create_topic(
+            name="压缩容错主题", mode="collection", scope_mode="shared_per_store", description="测试"
+        )
+        old_day = time.time() - 86400 * 10
+        for idx, extra_payload in enumerate((
+            # AH-20261127-01: topic_extracts 为 JSON 对象而非数组
+            {"topic_id": topic["id"], "content": "单对象错误格式", "source_memory_ids": ["M1"]},
+            # AH-20261127-07: 单源批次显式给出不存在的 M99
+            [{"topic_id": topic["id"], "content": "错误引用摘录", "source_memory_ids": ["M99"]}],
+        )):
+            async with database.get_db() as db:
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, compression_stage) "
+                    "VALUES (?, 'daily', ?, '[\"测试\"]', 0.5, ?, ?, ?, 'active', 0)",
+                    (f"d_edge_{idx}", f"输入日常 {idx}", old_day - idx * 86400, old_day - idx * 86400, old_day - idx * 86400),
+                )
+                await db.commit()
+            payload = {
+                "periods": [{
+                    "period": memory_compression.memory_day_for_ts(old_day - idx * 86400),
+                    "memories": [{"content": f"正常日卡 {idx}", "keywords": ["测试"], "importance": 0.5, "source_memory_ids": ["M1"]}],
+                    "keep_ids": [],
+                }],
+                "durable_facts": [],
+                "topic_extracts": extra_payload,
+            }
+            with (
+                patch.object(memory_compression, "MODELS", {"mock-model": {"provider": "test"}}),
+                patch.object(memory_compression, "_call_compression_model", AsyncMock(return_value=payload)),
+                patch.object(memory_compression, "_embedding_for_content", AsyncMock(return_value=None)),
+                patch.object(memory_compression, "_notify_compression_completed", AsyncMock()),
+            ):
+                res = await memory_compression.run_calendar_compression("main", "daily", "mock-model")
+            self.assertTrue(res["ok"], msg=res)
+            self.assertEqual(res["topic_extract_count"], 0)
+            self.assertEqual(await memory_topics.list_topic_inbox(topic["id"], "main"), [])
+            # 确认前一日其余未压样本转为 cold，验证日压缩照常完成
+            async with database.get_db() as db:
+                st = (await (await db.execute("SELECT archive_state FROM memories WHERE id=?", (f"d_edge_{idx}",))).fetchone())[0]
+                self.assertEqual(st, "cold")
+
+    async def test_stale_preview_conflict_and_mark_scanned_and_beyond_600_scan(self):
+        topic = await memory_topics.create_topic(
+            name="并发与深历史测试", mode="collection", scope_mode="shared_per_store", description="读书"
+        )
+        now = time.time()
+        async with database.get_db() as db:
+            for i in range(605):
+                ts = now - i * 10
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                    "VALUES (?, 'important', ?, '[\"日常\"]', 0.5, ?, ?, ?, 'active')",
+                    (f"m_pad_{i}", f"较近记录 {i}", ts, ts, ts),
+                )
+            old_ts = now - 90000
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, period_kind) "
+                "VALUES ('wk_deep_601', 'daily', '很久以前聊过《卡拉马佐夫兄弟》的震撼片段。', '[\"卡拉马佐夫兄弟\"]', 0.7, ?, ?, ?, 'active', 'week')",
+                (old_ts, old_ts, old_ts),
+            )
+            await db.commit()
+
+        # AH-20261127-06: 超过 600 条仍能精确搜回旧周卡；空查询支持 next_before_ts 翻页
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            deep_scan = self.client.post(
+                f"/api/memory-topics/{topic['id']}/scan-history",
+                json={"store": "main", "query": "卡拉马佐夫兄弟"},
+            )
+            self.assertEqual(deep_scan.status_code, 200)
+            self.assertEqual([c["id"] for c in deep_scan.json()["calendar_candidates"]], ["wk_deep_601"])
+
+            page1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={"store": "main", "query": ""}).json()
+            self.assertTrue(page1["has_more_history"])
+            self.assertIsNotNone(page1["next_before_ts"])
+
+        # AH-20261127-03: mark-scanned 真正提交持久化且重复调用返回 marked=0
+        m1 = self.client.post(
+            f"/api/memory-topics/{topic['id']}/mark-scanned",
+            json={"store": "main", "source_ids": ["wk_deep_601"]},
+        )
+        self.assertEqual(m1.status_code, 200)
+        self.assertEqual(m1.json()["marked"], 1)
+        m2 = self.client.post(
+            f"/api/memory-topics/{topic['id']}/mark-scanned",
+            json={"store": "main", "source_ids": ["wk_deep_601"]},
+        )
+        self.assertEqual(m2.json()["marked"], 0)
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            after_mark = self.client.post(
+                f"/api/memory-topics/{topic['id']}/scan-history",
+                json={"store": "main", "query": "卡拉马佐夫兄弟"},
+            ).json()
+            self.assertEqual(after_mark["calendar_candidates"], [])
+
+        # AH-20261127-02: 双页并发预览版本冲突拒绝覆写 + 撤销后旧预览返回 409
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            r_init = self.client.post(f"/api/memory-topics/{topic['id']}/consolidate", json={
+                "store": "main", "title": "书单", "summary": "初版摘要", "keywords": ["书"], "memory_ids": ["m_pad_0"],
+            })
+            self.assertEqual(r_init.status_code, 200)
+            card_id = r_init.json()["card"]["id"]
+
+            prev_a = self.client.post(f"/api/memory-topics/{topic['id']}/preview", json={"store": "main", "memory_ids": ["m_pad_1"]}).json()
+            prev_b = self.client.post(f"/api/memory-topics/{topic['id']}/preview", json={"store": "main", "memory_ids": ["m_pad_2"]}).json()
+
+            ok_a = self.client.post(f"/api/memory-topics/{topic['id']}/consolidate", json={
+                "store": "main",
+                "title": prev_a["title"],
+                "summary": "人工润色 A",
+                "keywords": prev_a["keywords"],
+                "memory_ids": ["m_pad_1"],
+                "target_card_id": prev_a["target_card_id"],
+                "expected_card_version": prev_a["expected_card_version"],
+            })
+            self.assertEqual(ok_a.status_code, 200)
+
+            stale_b = self.client.post(f"/api/memory-topics/{topic['id']}/consolidate", json={
+                "store": "main",
+                "title": prev_b["title"],
+                "summary": "过期覆写 B",
+                "keywords": prev_b["keywords"],
+                "memory_ids": ["m_pad_2"],
+                "target_card_id": prev_b["target_card_id"],
+                "expected_card_version": prev_b["expected_card_version"],
+            })
+            self.assertEqual(stale_b.status_code, 409)
+            detail_now = self.client.get(f"/api/memory-topics/{topic['id']}/detail?store=main").json()
+            self.assertEqual(detail_now["cards"][0]["summary"], "人工润色 A")
+
+            prev_before_undo = self.client.post(f"/api/memory-topics/{topic['id']}/preview", json={"store": "main", "memory_ids": ["m_pad_3"]}).json()
+            self.assertEqual(self.client.post(f"/api/memory-topics/cards/{card_id}/undo", json={"store": "main"}).status_code, 200)
+            stale_after_undo = self.client.post(f"/api/memory-topics/{topic['id']}/consolidate", json={
+                "store": "main",
+                "title": prev_before_undo["title"],
+                "summary": prev_before_undo["summary"],
+                "keywords": prev_before_undo["keywords"],
+                "memory_ids": ["m_pad_3"],
+                "target_card_id": prev_before_undo["target_card_id"],
+                "expected_card_version": prev_before_undo["expected_card_version"],
+            })
+            self.assertEqual(stale_after_undo.status_code, 409)
 
 
 if __name__ == "__main__":

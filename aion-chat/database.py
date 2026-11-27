@@ -1216,6 +1216,7 @@ async def ensure_memory_topics_schema(db) -> None:
             topic_id TEXT NOT NULL,
             store TEXT NOT NULL,
             volume_index INTEGER NOT NULL DEFAULT 1,
+            version INTEGER NOT NULL DEFAULT 1,
             title TEXT NOT NULL,
             summary TEXT NOT NULL DEFAULT '',
             keywords_json TEXT NOT NULL DEFAULT '[]',
@@ -1227,6 +1228,12 @@ async def ensure_memory_topics_schema(db) -> None:
             updated_at REAL NOT NULL
         )
     """)
+    card_cols = {
+        row[1]
+        for row in await (await db.execute("PRAGMA table_info(memory_topic_cards)")).fetchall()
+    }
+    if card_cols and "version" not in card_cols:
+        await db.execute("ALTER TABLE memory_topic_cards ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_memory_topic_cards_lookup "
         "ON memory_topic_cards(topic_id, store, status, volume_index)"

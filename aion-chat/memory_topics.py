@@ -22,8 +22,13 @@ from memory_store import (
     fetch_memories_by_ids,
     list_active_memories_for_scan,
     require_store,
+    search_active_memories_literal,
     topic_applies_to_store,
 )
+
+
+class ConflictError(RuntimeError):
+    """乐观并发版本号或目标状态冲突异常（对应 HTTP 409）。"""
 
 TOPIC_MODES = frozenset({"collection", "thought"})
 TOPIC_SCOPE_MODES = frozenset({"shared_per_store", "main", "chatroom", "personal"})
@@ -85,6 +90,7 @@ def _row_to_card(row) -> dict:
         "topic_id": str(data["topic_id"]),
         "store": str(data["store"]),
         "volume_index": int(data["volume_index"] or 1),
+        "version": int(data.get("version") or 1),
         "title": str(data["title"]),
         "summary": str(data["summary"] or ""),
         "keywords": _parse_json_list(data.get("keywords_json")),
@@ -421,8 +427,9 @@ async def scan_historical_candidates(
     query: str = "",
     limit: int = 30,
     include_scanned: bool = False,
+    before_ts: float | None = None,
 ) -> dict:
-    """从已有长期单卡与日/周/月日历卡中只读回溯候选，绝不修改或冷藏任何日历卡。"""
+    """从已有长期单卡与日/周/月日历卡中只读回溯候选；同库全文/字面命中直接并入候选池，不受 600 条时间窗口限制。"""
     checked = require_store(store)
     topic = await get_topic(topic_id)
     if not topic:
@@ -430,7 +437,7 @@ async def scan_historical_candidates(
     if not topic_applies_to_store(topic, checked):
         raise ValueError("该主题不适用于当前记忆库")
 
-    from memory import _unpack_embedding, batch_cosine_similarities, get_embedding
+    from memory import batch_cosine_similarities, get_embedding
     from memory_ranking import _MAIN_SELF_EN_TOKENS, _CHATROOM_SELF_EN_TOKENS, sanitize_fts_query_for_recall
     from memory_vectors import current_embedding_model_key, embedding_model_compatible, embedding_model_of
 
@@ -456,24 +463,59 @@ async def scan_historical_candidates(
         )).fetchall()
         already_scanned = {str(r["source_id"]) for r in mark_rows}
 
-        rows = await list_active_memories_for_scan(db, checked, include_calendar=True, limit=600)
+        recent_raw = await list_active_memories_for_scan(
+            db, checked, include_calendar=True, limit=601, before_ts=before_ts
+        )
+        has_more_history = len(recent_raw) > 600
+        rows = recent_raw[:600]
+        next_before_ts = rows[-1]["occurred_ts"] if (has_more_history and rows) else None
+        rows_by_id = {r["id"]: r for r in rows}
+
         exclude_en = _MAIN_SELF_EN_TOKENS if checked == "main" else _CHATROOM_SELF_EN_TOKENS
         fts_query = sanitize_fts_query_for_recall(seed_text[:160], query_terms[:6], exclude_en_tokens=exclude_en)
         fts_scores: dict[str, float] = {}
-        if fts_query and rows:
+        if fts_query:
             try:
                 fts_scores = await search_records_fts(
-                    db, checked, fts_query, archive_state="active", limit=80, sync_budget_s=0.4
+                    db, checked, fts_query, archive_state="active", limit=120, sync_budget_s=0.6
                 ) or {}
             except Exception:
                 fts_scores = {}
+
+        # 同库全文命中独立并入候选池，突破最近 600 条截断
+        missing_fts_ids = [
+            mid for mid in fts_scores
+            if mid not in rows_by_id and mid not in already_linked and (include_scanned or mid not in already_scanned)
+        ]
+        if missing_fts_ids:
+            extra_fts = await fetch_memories_by_ids(db, checked, missing_fts_ids, include_cold=False)
+            for mid, erow in extra_fts.items():
+                if not erow["superseded_by"] and mid not in rows_by_id:
+                    rows.append(erow)
+                    rows_by_id[mid] = erow
+
+        # 有明确查询词时，再并入全库活跃记录字面匹配兜底（即使 FTS 未就绪/超短词也找得到）
+        if query.strip():
+            literal_terms = list(dict.fromkeys([query.strip(), *(t for t in re.split(r"[\s,，、;；。！？《》【】]+", query.strip()) if len(t) >= 2)]))
+            for lrow in await search_active_memories_literal(db, checked, literal_terms, limit=80):
+                lid = lrow["id"]
+                if lid not in rows_by_id and lid not in already_linked and (include_scanned or lid not in already_scanned):
+                    rows.append(lrow)
+                    rows_by_id[lid] = lrow
 
     pool = [
         r for r in rows
         if r["id"] not in already_linked and (include_scanned or r["id"] not in already_scanned)
     ]
     if not pool:
-        return {"topic": topic, "store": checked, "standalone_candidates": [], "calendar_candidates": []}
+        return {
+            "topic": topic,
+            "store": checked,
+            "standalone_candidates": [],
+            "calendar_candidates": [],
+            "has_more_history": has_more_history,
+            "next_before_ts": next_before_ts,
+        }
 
     model_key = current_embedding_model_key()
     q_vec = None
@@ -521,18 +563,27 @@ async def scan_historical_candidates(
         "store": checked,
         "standalone_candidates": [c for c in capped if not c["is_calendar"]],
         "calendar_candidates": [c for c in capped if c["is_calendar"]],
+        "has_more_history": has_more_history,
+        "next_before_ts": next_before_ts,
     }
 
 
 async def mark_historical_scanned(topic_id: str, store: str, source_ids: Sequence[str]) -> int:
     """登记历史卡片已扫过，下次点击回溯时自动跳过，避免重复打扰。"""
     checked = require_store(store)
+    topic = await get_topic(topic_id)
+    if not topic:
+        raise LookupError("主题不存在")
+    if not topic_applies_to_store(topic, checked):
+        raise ValueError("该主题不适用于当前记忆库")
     clean_ids = list(dict.fromkeys(str(sid or "").strip() for sid in source_ids if str(sid or "").strip()))
     if not clean_ids:
         return 0
     async with get_db() as db:
         await _ensure_schema(db)
-        return await _mark_scanned_in_tx(db, topic_id, checked, clean_ids)
+        inserted = await _mark_scanned_in_tx(db, topic["id"], checked, clean_ids)
+        await db.commit()
+        return inserted
 
 
 async def _mark_scanned_in_tx(db, topic_id: str, store: str, source_ids: Sequence[str], *, now: float | None = None) -> int:
@@ -646,10 +697,14 @@ async def preview_topic_consolidation(
     suggested_title = (title or "").strip() or (
         f"{topic['name']}（第{next_vol}卷）" if next_vol > 1 else topic["name"]
     )
+    target_card_id = None if will_roll_volume or not active_card else active_card["id"]
     return {
         "topic": topic,
         "store": checked,
-        "target_card_id": None if will_roll_volume or not active_card else active_card["id"],
+        "target_card_id": target_card_id,
+        "expected_card_version": active_card["version"] if target_card_id else (None if will_roll_volume else 0),
+        "base_card_id": active_card["id"] if active_card else None,
+        "base_card_version": active_card["version"] if active_card else 0,
         "will_roll_volume": will_roll_volume,
         "volume_index": next_vol,
         "title": suggested_title,
@@ -671,8 +726,11 @@ async def commit_topic_consolidation(
     inbox_link_ids: Sequence[str] = (),
     mark_scanned_ids: Sequence[str] = (),
     target_card_id: str | None = None,
+    expected_card_version: int | None = None,
+    base_card_id: str | None = None,
+    base_card_version: int | None = None,
 ) -> dict:
-    """确认生成或追加主题活卡：只写新表与纯折叠关联，绝不修改或冷藏原有记忆。"""
+    """确认生成或追加主题活卡：严格校验目标卡活跃状态与版本号，冲突拒绝写入，绝不修改或冷藏原有记忆。"""
     checked = require_store(store)
     clean_title = _clean_text(title, 120)
     clean_summary = _clean_text(summary, 12000)
@@ -728,9 +786,29 @@ async def commit_topic_consolidation(
             card_row = None
             if target_card_id:
                 card_row = await (await db.execute(
-                    "SELECT * FROM memory_topic_cards WHERE id=? AND topic_id=? AND store=? AND status='active'",
+                    "SELECT * FROM memory_topic_cards WHERE id=? AND topic_id=? AND store=?",
                     (target_card_id, topic["id"], checked),
                 )).fetchone()
+                if not card_row or str(card_row["status"] or "") != "active":
+                    raise ConflictError("目标主题卡已被撤销或归档，请刷新后重新预览")
+                if expected_card_version is None or int(card_row["version"] or 1) != int(expected_card_version):
+                    raise ConflictError("目标主题卡已被更新，请刷新后重新预览")
+            else:
+                latest_active = await (await db.execute(
+                    "SELECT id, version FROM memory_topic_cards WHERE topic_id=? AND store=? AND status='active' "
+                    "ORDER BY volume_index DESC, created_at DESC LIMIT 1",
+                    (topic["id"], checked),
+                )).fetchone()
+                if base_card_id:
+                    if (
+                        not latest_active
+                        or str(latest_active["id"]) != str(base_card_id)
+                        or int(latest_active["version"] or 1) != int(base_card_version or 0)
+                    ):
+                        raise ConflictError("原主题活卡已被修改或撤销，请刷新后重新预览")
+                elif expected_card_version is not None and int(expected_card_version) == 0 and latest_active is not None:
+                    raise ConflictError("该主题已有新生成的活卡，请刷新后重新预览")
+
             max_vol_row = await (await db.execute(
                 "SELECT COALESCE(MAX(volume_index), 0) AS max_v FROM memory_topic_cards WHERE topic_id=? AND store=?",
                 (topic["id"], checked),
@@ -740,16 +818,17 @@ async def commit_topic_consolidation(
             if card_row:
                 card_id = str(card_row["id"])
                 await db.execute(
-                    "UPDATE memory_topic_cards SET title=?, summary=?, keywords_json=?, embedding=?, embedding_model=?, updated_at=? WHERE id=?",
+                    "UPDATE memory_topic_cards SET title=?, summary=?, keywords_json=?, embedding=?, embedding_model=?, "
+                    "version=COALESCE(version,1)+1, updated_at=? WHERE id=?",
                     (clean_title, clean_summary, json.dumps(clean_kw, ensure_ascii=False), packed_vec, emb_model, now, card_id),
                 )
             else:
                 card_id = f"tc_{uuid.uuid4().hex[:12]}"
                 await db.execute(
                     "INSERT INTO memory_topic_cards "
-                    "(id, topic_id, store, volume_index, title, summary, keywords_json, status, embedding, embedding_model, allow_recall, created_at, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (card_id, topic["id"], checked, next_vol, clean_title, clean_summary, json.dumps(clean_kw, ensure_ascii=False), "active", packed_vec, emb_model, 1, now, now),
+                    "(id, topic_id, store, volume_index, version, title, summary, keywords_json, status, embedding, embedding_model, allow_recall, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (card_id, topic["id"], checked, next_vol, 1, clean_title, clean_summary, json.dumps(clean_kw, ensure_ascii=False), "active", packed_vec, emb_model, 1, now, now),
                 )
 
             existing_folded = {
@@ -820,7 +899,7 @@ async def undo_topic_card(card_id: str, store: str) -> dict:
             if not card:
                 raise LookupError("主题卡不存在或不属于当前记忆库")
             await db.execute(
-                "UPDATE memory_topic_cards SET status='archived', allow_recall=0, updated_at=? WHERE id=?",
+                "UPDATE memory_topic_cards SET status='archived', allow_recall=0, version=COALESCE(version,1)+1, updated_at=? WHERE id=?",
                 (now, cid),
             )
             cur_links = await db.execute(
@@ -939,9 +1018,9 @@ async def linked_topics_for_memories(db, store: str, memory_ids: Sequence[str]) 
             "JOIN memory_topics t ON t.id = l.topic_id "
             "JOIN memory_topic_cards c ON c.id = l.target_id AND c.store = l.source_store AND c.status = 'active' "
             f"WHERE l.source_store=? AND l.target_kind='topic_card' AND l.status='folded' "
-            f"AND t.enabled=1 AND l.source_id IN ({ph}) "
+            f"AND t.enabled=1 AND t.scope_mode IN ('shared_per_store','personal',?) AND l.source_id IN ({ph}) "
             "ORDER BY t.updated_at DESC",
-            (checked, *clean_ids),
+            (checked, checked, *clean_ids),
         )).fetchall()
     except Exception:
         return {}

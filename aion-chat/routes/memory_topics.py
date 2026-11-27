@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from memory_topics import (
+    ConflictError,
     commit_topic_consolidation,
     create_topic,
     delete_topic,
@@ -45,6 +46,7 @@ class ScanHistoryRequest(BaseModel):
     query: str = Field(default="", max_length=200)
     limit: int = Field(default=30, ge=1, le=40)
     include_scanned: bool = False
+    before_ts: float | None = None
 
 
 class MarkScannedRequest(BaseModel):
@@ -69,6 +71,9 @@ class CommitConsolidateRequest(BaseModel):
     inbox_link_ids: list[str] = Field(default_factory=list, max_length=60)
     mark_scanned_ids: list[str] = Field(default_factory=list, max_length=100)
     target_card_id: str | None = Field(default=None, max_length=64)
+    expected_card_version: int | None = None
+    base_card_id: str | None = Field(default=None, max_length=64)
+    base_card_version: int | None = None
 
 
 class StoreOnlyRequest(BaseModel):
@@ -81,6 +86,8 @@ class DismissInboxRequest(BaseModel):
 
 
 def _http_err(exc: Exception) -> HTTPException:
+    if isinstance(exc, ConflictError):
+        return HTTPException(409, str(exc))
     if isinstance(exc, LookupError):
         return HTTPException(404, str(exc))
     if isinstance(exc, ValueError):
@@ -158,6 +165,7 @@ async def api_scan_history(topic_id: str, body: ScanHistoryRequest):
             query=body.query,
             limit=body.limit,
             include_scanned=body.include_scanned,
+            before_ts=body.before_ts,
         )
     except Exception as exc:
         raise _http_err(exc)
@@ -200,6 +208,9 @@ async def api_commit_consolidate(topic_id: str, body: CommitConsolidateRequest):
             inbox_link_ids=body.inbox_link_ids,
             mark_scanned_ids=body.mark_scanned_ids,
             target_card_id=body.target_card_id,
+            expected_card_version=body.expected_card_version,
+            base_card_id=body.base_card_id,
+            base_card_version=body.base_card_version,
         )
         return {"ok": True, "card": card}
     except Exception as exc:
