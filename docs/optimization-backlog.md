@@ -43,6 +43,10 @@
 - **现状**：[aion-chat/memory_compression.py](../aion-chat/memory_compression.py) 的日历三级阶梯已上线运行，日记忆压缩已开始累积产物，但最早数据尚未跨过 90 天 / 365 天门槛，周压缩与月压缩尚未进入实战验证期。
 - **规划方向**：待首批周压缩（90 天）实际触发并产出后，抽查压缩质量与后续向量召回准确度，再微调提示词、重要性衰减与冷热分层权重。
 
+### 9. 主题记忆整理、个人思想发展史与 Obsidian 笔记接入
+- **定稿设计**：已完成与 Codex 双盲对审后的完整蓝图（共享适配底座 `memory_store.py` + 5 张独立共享新表 + 日历压缩顺手分流留锚点 + 历史旧卡只读回溯 + 个人思想脉络与自然召回），详见 [memory-topics-and-thought-graph-design.md](memory-topics-and-thought-graph-design.md)。
+- **Obsidian 后续待办**：第一阶段暂不接 Obsidian 笔记同步，待小家内主题与思想脉络跑稳后再按 [obsidian-thought-graph-backlog.md](obsidian-thought-graph-backlog.md) 分两期接入（手选段落导出/导入 → 白名单只读增量索引 + 可选收件箱导出），绝不改写已有手写笔记。
+
 ---
 
 ## 最近已完成的一批性能与稳定性基线（2026-11 归档记录）
