@@ -5,10 +5,11 @@
 
 import json, time, asyncio, uuid
 from datetime import datetime
-from typing import Optional, List
+from typing import Annotated, Literal, Optional, List
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from config import (
@@ -30,6 +31,7 @@ import theater_lore
 import theater_presets
 import theater_toc
 import theater_director
+import theater_export
 import theater_rp
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
 from stream_safety import (
@@ -973,6 +975,69 @@ async def delete_conversation(conv_id: str):
     )
     await manager.broadcast({"type": "theater_conv_deleted", "data": {"id": conv_id}})
     return {"ok": True}
+
+
+@router.get("/conversations/{conv_id}/export")
+async def export_conversation(
+    conv_id: str,
+    format: Literal["jsonl", "txt"] = "jsonl",
+    character_name: Annotated[str, Query(max_length=120)] = "",
+    user_name: Annotated[str, Query(max_length=120)] = "",
+    include_swipes: bool = True,
+    include_reasoning: bool = False,
+):
+    """Export a theater conversation as SillyTavern-compatible JSONL or plain TXT."""
+    import aiosqlite
+
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT id, title, persona_id, created_at FROM theater_conversations WHERE id=?",
+            (conv_id,),
+        )
+        conv = await cur.fetchone()
+        if not conv:
+            raise HTTPException(status_code=404, detail="剧场不存在")
+        default_char, default_user = _theater_names(_find_persona(conv["persona_id"] or ""), conv_id)
+        final_char = character_name.strip() or default_char
+        final_user = user_name.strip() or default_user
+
+        msg_cur = await db.execute(
+            "SELECT id, role, content, created_at, reasoning_content, variants, variant_index "
+            "FROM theater_messages WHERE conv_id=? AND role IN ('user', 'assistant') "
+            "ORDER BY created_at ASC, rowid ASC",
+            (conv_id,),
+        )
+        messages = [dict(r) for r in await msg_cur.fetchall()]
+
+    try:
+        data = await asyncio.to_thread(
+            theater_export.build_chat_export,
+            conv["title"],
+            messages,
+            format,
+            character_name=final_char,
+            user_name=final_user,
+            created_at=conv["created_at"],
+            include_swipes=include_swipes,
+            include_reasoning=include_reasoning,
+        )
+    except theater_export.ExportError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    title = str(conv["title"] or "").strip() or "小剧场对话"
+    base = f"{final_char} - {title}" if (format == "jsonl" and final_char and final_char.lower() not in title.lower()) else title
+    out_name = theater_export.filename(base, format)
+    media_type = "application/x-ndjson; charset=utf-8" if format == "jsonl" else "text/plain; charset=utf-8"
+    return Response(
+        data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(out_name)}",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # ══════════════════════════════════════════════════

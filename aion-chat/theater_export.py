@@ -1,5 +1,8 @@
-"""Portable novel exports; never include planning, prompts, annotations or chat history."""
+"""Portable novel and conversation exports; never include planning, prompts, annotations or chat history."""
+from datetime import datetime, timezone
 import io
+import json
+import math
 import re
 from pathlib import Path
 from urllib.parse import unquote
@@ -136,3 +139,132 @@ def build_export(title, chapters, format, include_drafts, roots):
     output = io.BytesIO()
     doc.save(output)
     return output.getvalue()
+
+
+def _iso_utc(ts) -> str:
+    """Convert Unix seconds to SillyTavern ISO-8601 UTC timestamp with millisecond precision."""
+    if ts is not None and not isinstance(ts, bool):
+        try:
+            val = float(ts)
+            if math.isfinite(val):
+                dt = datetime.fromtimestamp(val, tz=timezone.utc)
+                return f"{dt:%Y-%m-%dT%H:%M:%S}.{dt.microsecond // 1000:03d}Z"
+        except (TypeError, ValueError, OSError, OverflowError):
+            pass
+    dt = datetime.now(tz=timezone.utc)
+    return f"{dt:%Y-%m-%dT%H:%M:%S}.{dt.microsecond // 1000:03d}Z"
+
+
+def _parse_variants(raw) -> list[dict]:
+    """Safely normalize stored assistant variants JSON or list into a list of dicts."""
+    if isinstance(raw, list):
+        return [v for v in raw if isinstance(v, dict)]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return []
+        if isinstance(data, list):
+            return [v for v in data if isinstance(v, dict)]
+    return []
+
+
+def build_chat_export(
+    title,
+    messages,
+    format='jsonl',
+    *,
+    character_name='',
+    user_name='',
+    created_at=None,
+    include_swipes=True,
+    include_reasoning=False,
+) -> bytes:
+    """Serialize theater conversation messages into SillyTavern JSONL (no BOM) or plain TXT."""
+    if format not in ('jsonl', 'txt'):
+        raise ExportError('请选择酒馆 JSONL 或 TXT 格式')
+
+    char_name = str(character_name or '').strip() or '角色'
+    usr_name = str(user_name or '').strip() or '你'
+    safe_title = str(title or '').strip() or '小剧场对话'
+
+    exportable = []
+    for raw_msg in messages or ():
+        if not isinstance(raw_msg, dict):
+            continue
+        role = raw_msg.get('role')
+        if role not in ('user', 'assistant'):
+            continue
+        content = str(raw_msg.get('content') or '')
+        variants = _parse_variants(raw_msg.get('variants')) if (role == 'assistant' and include_swipes) else []
+        has_variant_text = any(str(v.get('content') or '').strip() for v in variants)
+        if not content.strip() and not has_variant_text:
+            continue
+        exportable.append((raw_msg, variants))
+
+    if not exportable:
+        raise ExportError('还没有可导出的对话正文')
+
+    if format == 'txt':
+        parts = [safe_title]
+        for msg, _ in exportable:
+            speaker = usr_name if msg.get('role') == 'user' else char_name
+            body = str(msg.get('content') or '').strip('\r\n')
+            parts.append(f'{speaker}：\n{body}')
+        return ('\n\n'.join(parts) + '\n').encode('utf-8-sig')
+
+    header = {
+        'user_name': usr_name,
+        'character_name': char_name,
+        'create_date': _iso_utc(created_at if created_at is not None else exportable[0][0].get('created_at')),
+        'chat_metadata': {},
+    }
+    lines = [header]
+
+    for msg, variants in exportable:
+        is_user = msg.get('role') == 'user'
+        content = str(msg.get('content') or '')
+        reasoning = str(msg.get('reasoning_content') or '')
+        send_date = _iso_utc(msg.get('created_at'))
+        extra = {}
+        if include_reasoning and not is_user and reasoning.strip():
+            extra['reasoning'] = reasoning
+            extra['reasoning_type'] = 'model'
+
+        entry = {
+            'name': usr_name if is_user else char_name,
+            'is_user': is_user,
+            'is_system': False,
+            'send_date': send_date,
+            'mes': content,
+            'extra': extra,
+        }
+
+        if include_swipes and not is_user and len(variants) > 1:
+            try:
+                raw_idx = int(msg.get('variant_index') or 0)
+            except (TypeError, ValueError):
+                raw_idx = 0
+            swipe_id = min(max(raw_idx, 0), len(variants) - 1)
+            swipes = [str(v.get('content') or '') for v in variants]
+            swipes[swipe_id] = content
+            swipe_info = []
+            for idx, v in enumerate(variants):
+                v_extra = {}
+                v_reasoning = reasoning if idx == swipe_id else str(v.get('reasoning_content') or '')
+                if include_reasoning and v_reasoning.strip():
+                    v_extra['reasoning'] = v_reasoning
+                    v_extra['reasoning_type'] = 'model'
+                swipe_info.append({
+                    'send_date': _iso_utc(v.get('created_at') or msg.get('created_at')),
+                    'extra': v_extra,
+                })
+            entry['swipe_id'] = swipe_id
+            entry['swipes'] = swipes
+            entry['swipe_info'] = swipe_info
+
+        lines.append(entry)
+
+    payload = '\n'.join(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) for obj in lines) + '\n'
+    return payload.encode('utf-8')
+

@@ -23,6 +23,9 @@ public final class RepairFileBridge {
     public boolean supportsTheaterExport() { return true; }
 
     @JavascriptInterface
+    public boolean supportsTheaterChatExport() { return true; }
+
+    @JavascriptInterface
     public boolean supportsSongDownload() { return true; }
 
     @JavascriptInterface
@@ -36,6 +39,7 @@ public final class RepairFileBridge {
                         || uri.getPath() == null
                         || !(uri.getPath().matches("/api/repair/files/[a-f0-9]{32}")
                              || uri.getPath().matches("/api/theater/studio/books/[A-Za-z0-9_-]+/export")
+                             || uri.getPath().matches("/api/theater/conversations/[A-Za-z0-9_-]+/export")
                              || uri.getPath().matches("/api/song-library/song_gen_[A-Za-z0-9_-]{1,80}\\.(mp3|wav|m4a)/download"))) {
                     throw new IllegalArgumentException("不是小家支持的下载地址");
                 }
