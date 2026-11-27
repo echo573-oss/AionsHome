@@ -316,7 +316,7 @@
          <div id="scanResultsWrap"><p class="note">正在查找历史候选…</p></div>`,
         '<button class="secondary" id="scanMarkDoneBtn" disabled>只标记已看</button><button class="primary" id="scanNextBtn" disabled>预览归拢</button>',
       );
-      const runScan = async (beforeTs = null, beforeId = null) => {
+      const runScan = async (beforeTs = null, beforeId = null, excludeIds = []) => {
         const scanTicket = ++local.scanReq;
         local.lastScan = null;
         local.scanPicked.clear();
@@ -333,6 +333,7 @@
             limit: 30,
             before_ts: beforeTs,
             before_id: beforeId,
+            exclude_ids: Array.isArray(excludeIds) ? excludeIds : [],
           });
           if (scanTicket !== local.scanReq || !isModalCurrent(modalHandle)) return;
           local.lastScan = data;
@@ -343,7 +344,7 @@
           if (errWrap) errWrap.innerHTML = `<p class="dialog-error">${esc(e.message)}</p>`;
         }
       };
-      el('scanRunBtn').onclick = () => runScan(null, null);
+      el('scanRunBtn').onclick = () => runScan(null, null, []);
       el('scanMarkDoneBtn').onclick = async () => {
         if (!isModalCurrent(modalHandle) || !local.lastScan) return;
         const allIds = [
@@ -371,7 +372,7 @@
         if (!chosen.length) return;
         openPreviewModal(topic, { memoryIds: chosen, inboxLinkIds: [] });
       };
-      await runScan(null, null);
+      await runScan(null, null, []);
     }
 
     function renderScanResults(data, runScanFn) {
@@ -386,7 +387,7 @@
         : '';
       if (!hasCandidates) {
         wrap.innerHTML = `<p class="note">当前范围没有找到尚未扫描过的新增相关历史卡。可换个关键词或继续翻更早历史。</p>${moreHtml}`;
-        if (el('scanOlderBtn') && runScanFn) el('scanOlderBtn').onclick = () => runScanFn(data.next_before_ts, data.next_before_id || null);
+        if (el('scanOlderBtn') && runScanFn) el('scanOlderBtn').onclick = () => runScanFn(data.next_before_ts, data.next_before_id || null, data.next_exclude_ids || []);
         return;
       }
       const groupHtml = (rows, heading) => rows.length
@@ -400,7 +401,7 @@
             </label>`).join('')
         : '';
       wrap.innerHTML = `<div class="topic-scan-list">${groupHtml(sList, '散落单卡')}${groupHtml(cList, '已有日历卡（只读摘录）')}</div>${moreHtml}`;
-      if (el('scanOlderBtn') && runScanFn) el('scanOlderBtn').onclick = () => runScanFn(data.next_before_ts, data.next_before_id || null);
+      if (el('scanOlderBtn') && runScanFn) el('scanOlderBtn').onclick = () => runScanFn(data.next_before_ts, data.next_before_id || null, data.next_exclude_ids || []);
       wrap.querySelectorAll('[data-scan-id]').forEach(cb => {
         cb.onchange = () => {
           if (cb.checked) local.scanPicked.add(cb.dataset.scanId);

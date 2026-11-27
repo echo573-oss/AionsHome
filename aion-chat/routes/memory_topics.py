@@ -48,6 +48,7 @@ class ScanHistoryRequest(BaseModel):
     include_scanned: bool = False
     before_ts: float | None = None
     before_id: str | None = Field(default=None, max_length=128)
+    exclude_ids: list[str] = Field(default_factory=list, max_length=200)
 
 
 class MarkScannedRequest(BaseModel):
@@ -168,6 +169,7 @@ async def api_scan_history(topic_id: str, body: ScanHistoryRequest):
             include_scanned=body.include_scanned,
             before_ts=body.before_ts,
             before_id=body.before_id,
+            exclude_ids=body.exclude_ids,
         )
     except Exception as exc:
         raise _http_err(exc)

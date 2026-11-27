@@ -443,6 +443,7 @@ async def scan_historical_candidates(
     include_scanned: bool = False,
     before_ts: float | None = None,
     before_id: str | None = None,
+    exclude_ids: Sequence[str] = (),
 ) -> dict:
     """从已有长期单卡与日/周/月日历卡中只读回溯候选；同库全文/字面命中直接并入候选池，不受 600 条时间窗口限制。"""
     checked = require_store(store)
@@ -485,12 +486,15 @@ async def scan_historical_candidates(
             (topic["id"], checked),
         )).fetchall()
         already_scanned = {str(r["source_id"]) for r in mark_rows}
+        clean_exclude_ids = list(dict.fromkeys(str(x or "").strip() for x in exclude_ids if str(x or "").strip()))[:200]
+        skip_ids = already_linked | (set() if include_scanned else already_scanned) | set(clean_exclude_ids)
 
         recent_raw = await list_active_memories_for_scan(
             db, checked, include_calendar=True, limit=601, before_ts=before_ts, before_id=before_id
         )
         has_more_in_window = len(recent_raw) > 600
         rows_window = recent_raw[:600]
+        window_id_set = {r["id"] for r in rows_window}
         win_tail = (rows_window[-1]["occurred_ts"], rows_window[-1]["id"]) if rows_window else None
         rows = list(rows_window)
         rows_by_id = {r["id"]: r for r in rows}
@@ -509,12 +513,12 @@ async def scan_historical_candidates(
         # 同库全文命中独立并入候选池，突破最近 600 条截断
         missing_fts_ids = [
             mid for mid in fts_scores
-            if mid not in rows_by_id and mid not in already_linked and (include_scanned or mid not in already_scanned)
+            if mid not in rows_by_id and mid not in skip_ids
         ]
         if missing_fts_ids:
             extra_fts = await fetch_memories_by_ids(db, checked, missing_fts_ids, include_cold=False)
             for mid, erow in extra_fts.items():
-                if not erow["superseded_by"] and mid not in rows_by_id and _within_cursor(erow, before_ts, before_id):
+                if not erow["superseded_by"] and mid not in rows_by_id and mid not in skip_ids and _within_cursor(erow, before_ts, before_id):
                     rows.append(erow)
                     rows_by_id[mid] = erow
 
@@ -525,24 +529,29 @@ async def scan_historical_candidates(
                 db, checked, literal_terms, limit=80, before_ts=before_ts, before_id=before_id
             ):
                 lid = lrow["id"]
-                if lid not in rows_by_id and lid not in already_linked and (include_scanned or lid not in already_scanned):
+                if lid not in rows_by_id and lid not in skip_ids:
                     rows.append(lrow)
                     rows_by_id[lid] = lrow
 
-    pool = [
-        r for r in rows
-        if r["id"] not in already_linked and (include_scanned or r["id"] not in already_scanned)
-    ]
-    if not pool:
-        return {
-            "topic": topic,
-            "store": checked,
-            "standalone_candidates": [],
-            "calendar_candidates": [],
-            "has_more_history": has_more_in_window,
-            "next_before_ts": win_tail[0] if (has_more_in_window and win_tail) else None,
-            "next_before_id": win_tail[1] if (has_more_in_window and win_tail) else None,
-        }
+        pool = [r for r in rows if r["id"] not in skip_ids]
+        if not pool:
+            if has_more_in_window and win_tail:
+                empty_more = await has_active_memories_before(
+                    db, checked, before_ts=win_tail[0], before_id=win_tail[1], exclude_ids=skip_ids
+                )
+            else:
+                empty_more = False
+            empty_excl = [eid for eid in clean_exclude_ids if eid not in window_id_set][:200] if empty_more else []
+            return {
+                "topic": topic,
+                "store": checked,
+                "standalone_candidates": [],
+                "calendar_candidates": [],
+                "has_more_history": empty_more,
+                "next_before_ts": win_tail[0] if empty_more else None,
+                "next_before_id": win_tail[1] if empty_more else None,
+                "next_exclude_ids": empty_excl,
+            }
 
     model_key = current_embedding_model_key()
     q_vec = None
@@ -586,25 +595,34 @@ async def scan_historical_candidates(
     scored.sort(key=lambda x: (float(x["occurred_ts"]), str(x["id"])), reverse=True)
     cap = max(1, min(int(limit), MAX_SCAN_CANDIDATES))
     capped = scored[:cap]
-    if len(scored) > cap:
+    in_window_scored = [x for x in scored if x["id"] in window_id_set]
+    capped_deep_ids = [x["id"] for x in capped if x["id"] not in window_id_set]
+    if len(in_window_scored) > cap:
         has_more_history = True
         next_before_ts = capped[-1]["occurred_ts"]
         next_before_id = capped[-1]["id"]
+        next_exclude_ids = [eid for eid in clean_exclude_ids if eid not in window_id_set][:200]
     elif not has_more_in_window or not win_tail:
         has_more_history = False
         next_before_ts = None
         next_before_id = None
-    elif capped and (float(capped[-1]["occurred_ts"]), str(capped[-1]["id"])) < (float(win_tail[0]), str(win_tail[1])):
-        frontier = (capped[-1]["occurred_ts"], capped[-1]["id"])
+        next_exclude_ids = []
+    else:
+        next_excl = list(dict.fromkeys([*(eid for eid in clean_exclude_ids if eid not in window_id_set), *capped_deep_ids]))[:200]
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
             has_more_history = await has_active_memories_before(
-                db, checked, before_ts=frontier[0], before_id=frontier[1]
+                db,
+                checked,
+                before_ts=win_tail[0],
+                before_id=win_tail[1],
+                exclude_ids=skip_ids | set(capped_deep_ids),
             )
-        next_before_ts, next_before_id = frontier if has_more_history else (None, None)
-    else:
-        has_more_history = True
-        next_before_ts, next_before_id = win_tail
+        if has_more_history:
+            next_before_ts, next_before_id = win_tail
+            next_exclude_ids = next_excl
+        else:
+            next_before_ts, next_before_id, next_exclude_ids = None, None, []
 
     return {
         "topic": topic,
@@ -614,6 +632,7 @@ async def scan_historical_candidates(
         "has_more_history": has_more_history,
         "next_before_ts": next_before_ts,
         "next_before_id": next_before_id,
+        "next_exclude_ids": next_exclude_ids,
     }
 
 

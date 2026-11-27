@@ -699,12 +699,105 @@ class MemoryTopicsApiRoutesTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestC
                 "limit": 2,
                 "before_ts": q1["next_before_ts"],
                 "before_id": q1["next_before_id"],
+                "exclude_ids": q1["next_exclude_ids"],
             }).json()
         q1_ids = {c["id"] for c in q1["standalone_candidates"]}
         q2_ids = {c["id"] for c in q2["standalone_candidates"]}
         self.assertEqual(q1_ids, {"m_tie_0600", "m_tie_0000"})
         self.assertEqual(q2_ids, {"m_tie_older"})
         self.assertTrue(q1_ids.isdisjoint(q2_ids))
+
+    async def test_scan_history_cross_window_never_skips_gap_or_repeats(self):
+        topic = await memory_topics.create_topic(
+            name="书单脉络", mode="collection", scope_mode="shared_per_store", description="读书思考"
+        )
+        base_ts = time.time() - 2000
+        async with database.get_db() as db:
+            # 600 张无关近卡构成第一窗口，win_tail 为 m_recent_001
+            for i in range(1, 601):
+                ts = base_ts + i * 10
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                    "VALUES (?, 'important', ?, '[\"日常\"]', 0.5, ?, ?, ?, 'active')",
+                    (f"m_recent_{i:03d}", f"普通日常记录 {i}", ts, ts, ts),
+                )
+            # 窗口外第 601 张：仅匹配部分词面/向量的中间卡（位于 win_tail 与精确旧周卡之间）
+            gap_ts = base_ts - 100
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                "VALUES ('m_gap_mid', 'important', '昨晚重温了关于读书的小记。', '[\"读书\"]', 0.7, ?, ?, ?, 'active')",
+                (gap_ts, gap_ts, gap_ts),
+            )
+            # 窗口外第 602 张（更早）：精确包含整句检索词的旧周卡
+            week_ts = base_ts - 200
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, period_kind) "
+                "VALUES ('wk_deep_exact', 'daily', '很久前聊过沉默读书那晚的体会。', '[\"沉默读书\"]', 0.8, ?, ?, ?, 'active', 'week')",
+                (week_ts, week_ts, week_ts),
+            )
+            # 窗口外第 603 张（更早）：无关噪音卡
+            tail_ts = base_ts - 300
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                "VALUES ('m_deep_noise', 'important', '今天买菜花了二十块。', '[\"买菜\"]', 0.4, ?, ?, ?, 'active')",
+                (tail_ts, tail_ts, tail_ts),
+            )
+            await db.commit()
+
+        # 1) 禁用 FTS 与向量（中文词面匹配，gaplex 场景）
+        with (
+            patch.object(memory, "get_embedding", AsyncMock(return_value=None)),
+            patch.object(memory_topics, "search_records_fts", AsyncMock(return_value={})),
+        ):
+            p1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main", "query": "沉默读书", "limit": 30,
+            }).json()
+            self.assertEqual([c["id"] for c in p1["calendar_candidates"]], ["wk_deep_exact"])
+            self.assertTrue(p1["has_more_history"])
+            # 游标必须停在第一窗口末尾，绝不能跳过 m_gap_mid 跳去 wk_deep_exact
+            self.assertEqual(p1["next_before_id"], "m_recent_001")
+            self.assertIn("wk_deep_exact", p1["next_exclude_ids"])
+
+            p2 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main",
+                "query": "沉默读书",
+                "limit": 30,
+                "before_ts": p1["next_before_ts"],
+                "before_id": p1["next_before_id"],
+                "exclude_ids": p1["next_exclude_ids"],
+            }).json()
+            self.assertEqual([c["id"] for c in p2["standalone_candidates"]], ["m_gap_mid"])
+            self.assertEqual(p2["calendar_candidates"], [])
+            self.assertFalse(p2["has_more_history"])
+
+        # 2) 开启真实 SQLite FTS + 向量（gap 场景）：向量仅命中 m_gap_mid，FTS 命中 wk_deep_exact
+        async with database.get_db() as db:
+            blob = memory._pack_embedding([1.0, 0.0])
+            await db.execute("UPDATE memories SET embedding=?, embedding_model='test-vec' WHERE id='m_gap_mid'", (blob,))
+            await db.commit()
+        with (
+            patch("memory_vectors.current_embedding_model_key", return_value="test-vec"),
+            patch("memory_vectors.embedding_model_of", return_value="test-vec"),
+            patch("memory_vectors.embedding_model_compatible", return_value=True),
+            patch.object(memory, "get_embedding", AsyncMock(return_value=[1.0, 0.0])),
+        ):
+            v1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main", "query": "沉默读书", "limit": 30,
+            }).json()
+            self.assertEqual([c["id"] for c in v1["calendar_candidates"]], ["wk_deep_exact"])
+            self.assertTrue(v1["has_more_history"])
+            self.assertEqual(v1["next_before_id"], "m_recent_001")
+            v2 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main",
+                "query": "沉默读书",
+                "limit": 30,
+                "before_ts": v1["next_before_ts"],
+                "before_id": v1["next_before_id"],
+                "exclude_ids": v1["next_exclude_ids"],
+            }).json()
+            self.assertEqual([c["id"] for c in v2["standalone_candidates"]], ["m_gap_mid"])
+            self.assertEqual(v2["calendar_candidates"], [])
+            self.assertFalse(v2["has_more_history"])
 
 
 if __name__ == "__main__":

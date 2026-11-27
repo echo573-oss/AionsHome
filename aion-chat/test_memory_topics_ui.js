@@ -544,18 +544,20 @@ test('scan-history pagination passes before_id and clears page-1 selections (AH-
     has_more_history: true,
     next_before_ts: 100,
     next_before_id: 'm_cursor_1',
+    next_exclude_ids: ['m_deep_page1'],
   });
   await scan1;
   cb1.onchange();
   assert.equal(el('scanNextBtn').disabled, false);
 
-  // Flip to page 2 -> sends before_id, clears page-1 selections, disables scanNextBtn
+  // Flip to page 2 -> sends before_id & exclude_ids, clears page-1 selections, disables scanNextBtn
   checkboxes.clear();
   const cb2 = { dataset: { scanId: 'm_page2_only' }, checked: true, onchange: null };
   checkboxes.set('m_page2_only', cb2);
   const scan2 = el('scanOlderBtn').onclick();
   assert.equal(reqs[3].b.before_ts, 100);
   assert.equal(reqs[3].b.before_id, 'm_cursor_1');
+  assert.deepEqual([...reqs[3].b.exclude_ids], ['m_deep_page1']);
   assert.equal(el('scanNextBtn').disabled, true);
   reqs[3].resolve({
     standalone_candidates: [{ id: 'm_page2_only', content: '第2页卡片', is_calendar: false, occurred_ts: 90, score: 0.8 }],

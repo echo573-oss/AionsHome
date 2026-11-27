@@ -180,19 +180,42 @@ async def has_active_memories_before(
     before_ts: float | None,
     before_id: str | None = None,
     include_calendar: bool = True,
+    exclude_ids: Sequence[str] = (),
 ) -> bool:
-    """检查游标之后是否仍有更早的活跃记忆，用于翻页边界判断。"""
+    """检查游标之后是否仍有更早的活跃记忆（可排除跨窗口已展示 ID），用于翻页边界判断。"""
     if before_ts is None:
         return False
-    rows = await list_active_memories_for_scan(
-        db,
-        store,
-        include_calendar=include_calendar,
-        limit=1,
-        before_ts=before_ts,
-        before_id=before_id,
-    )
-    return bool(rows)
+    checked = require_store(store)
+    table, scope_sql = store_table_and_scope(checked)
+    cal_sql = "" if include_calendar else " AND COALESCE(period_kind,'') NOT IN ('day','week','month','year')"
+    before_sql, params = _before_cursor_sql(before_ts, before_id)
+    excl = list(dict.fromkeys(str(x or "").strip() for x in exclude_ids if str(x or "").strip()))
+    excl_set = set(excl)
+    if not excl_set:
+        row = await (await db.execute(
+            f"SELECT 1 FROM {table} "
+            f"WHERE {scope_sql} AND COALESCE(archive_state,'active')='active' "
+            f"AND COALESCE(superseded_by,'')=''{cal_sql}{before_sql} LIMIT 1",
+            tuple(params),
+        )).fetchone()
+        return row is not None
+    if len(excl) <= 400:
+        ph = ",".join("?" for _ in excl)
+        row = await (await db.execute(
+            f"SELECT 1 FROM {table} "
+            f"WHERE {scope_sql} AND COALESCE(archive_state,'active')='active' "
+            f"AND COALESCE(superseded_by,'')=''{cal_sql}{before_sql} AND id NOT IN ({ph}) LIMIT 1",
+            (*params, *excl),
+        )).fetchone()
+        return row is not None
+    rows = await (await db.execute(
+        f"SELECT id FROM {table} "
+        f"WHERE {scope_sql} AND COALESCE(archive_state,'active')='active' "
+        f"AND COALESCE(superseded_by,'')=''{cal_sql}{before_sql} "
+        "ORDER BY COALESCE(source_end_ts,source_start_ts,created_at) DESC, id DESC LIMIT ?",
+        (*params, len(excl) + 1),
+    )).fetchall()
+    return any(str(r[0]) not in excl_set for r in rows)
 
 
 async def search_active_memories_literal(
