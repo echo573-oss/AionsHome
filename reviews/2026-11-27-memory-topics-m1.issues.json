@@ -72,7 +72,7 @@
       "id": "AH-20261127-04",
       "title": "同库切换视图时，迟到的时间线请求可覆盖主题页",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/memory-library.js",
       "line": 93,
       "trigger": "普通时间线列表请求尚未完成，切到按主题；主题列表与详情先完成，再返回原时间线请求。",
@@ -80,14 +80,14 @@
       "found_by": "Codex 独立审阅",
       "fix_hint": "用统一的视图加载代次，或对列表与详情成功和失败回包同时检查请求序号、当前 store 和 view；切入与切出主题视图时使旧请求失效。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before topicRefresh; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after topicRefresh",
-        "result": "同库双向切页拦住迟到响应；修前 memory_added 让在途第 2 页回包失效且忙状态/分页按钮卡住，修后第 2 页显示、控件恢复（1024/420 模拟视口亦验证）。新回归【中】【aion-chat/static/memory-library.js:85-86、125-131、525；aion-chat/static/memory-topics.js:132-135】主题页在编辑弹窗期间收到一次 memory_added，关闭弹窗后已刷新，再勾选待整理碎片、打开并取消另一编辑弹窗；没有第二次消息或保存，修后却再次拉列表、重载详情并清掉勾选。累计主题列表请求（弹窗期间/第一次关/第二次关）修前 2/2/2、勾选保留 → 修后 1/2/3、勾选丢失。建议实际发起主题列表刷新时消费 refreshPending，勿在后续普通关闭重刷。",
+        "verification": "mutation-tested",
+        "cmd": "node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before switch 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after switch 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before refresh 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after refresh 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before switch 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after switch 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before refresh 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after refresh 420",
+        "result": "独立复核 a9bf324 → 2f785cf：完整前端脚本＋模拟 DOM/网络，在 1024/420 两种视口均复现。迟到时间线成功包与主题失败包两版均拦截，没有额外旧记忆详情请求。一次 memory_added 在主题编辑弹窗中延迟，主题列表累计请求数（弹窗期间/第一次关/第二次关）1/2/3、详情重载清掉勾选 → 1/2/2、勾选保留；无新事件或保存。旧快照 refresh 退出 1，修后退出 0；修后增量 JS 9/9（含时间线分页过程中 quiet 刷新不锁住控件）。日志 ui-{before,after}-{switch,refresh}-{1024,420}.log、after-js-suite.log。",
         "log": "ui-after-same-store-race.log"
       },
       "locked_digest": "b8a2ed9ac92e47af",
       "commit": "66e54ab",
-      "fix_note": "【66e54ab】memory-library.js::loadList 将 refreshPending = false 移至 topics 早返回分支之前（quiet 暂缓检查之后），确保按主题页在关闭编辑弹窗实际刷新后消费挂起标记，后续打开/取消其他弹窗不再多余重载列表或清掉勾选碎片（test_memory_topics_ui 20/20 通过）。"
+      "fix_note": "【66e54ab】memory-library.js::loadList 将 refreshPending = false 移至 topics 早返回分支之前（quiet 暂缓检查之后），确保按主题页在关闭编辑弹窗实际刷新后消费挂起标记，后续打开/取消其他弹窗不再多余重载列表或清掉勾选碎片（test_memory_topics_ui 20/20 通过）。\n独立复核 verified：独立复核 a9bf324 → 2f785cf：完整前端脚本＋模拟 DOM/网络，在 1024/420 两种视口均复现。迟到时间线成功包与主题失败包两版均拦截，没有额外旧记忆详情请求。一次 memory_added 在主题编辑弹窗中延迟，主题列表累计请求数（弹窗期间/第一次关/第二次关）1/2/3、详情重载清掉勾选 → 1/2/2、勾选保留；无新事件或保存。旧快照 refresh 退出 1，修后退出 0；修后增量 JS 9/9（含时间线分页过程中 quiet 刷新不锁住控件）。日志 ui-{before,after}-{switch,refresh}-{1024,420}.log、after-js-suite.log。\n复现命令：node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before switch 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after switch 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before refresh 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after refresh 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before switch 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after switch 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before refresh 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after refresh 420"
     },
     {
       "id": "AH-20261127-05",
@@ -114,7 +114,7 @@
       "id": "AH-20261127-06",
       "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
       "severity": "medium",
-      "status": "fixed",
+      "status": "open",
       "file": "aion-chat/memory_topics.py",
       "line": 459,
       "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
@@ -123,13 +123,13 @@
       "fix_hint": "将同库同作用域的 FTS 命中作为独立候选并集，再按扫描状态排除；对于无全文索引或长历史，支持可推进的时间范围或分页而非固定前缀。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before pagination; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after pagination; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanMarkStale; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanMarkStale",
-        "result": "601 同秒活卡：禁用 FTS 时修前下一页漏掉 p0000、limit=1 重出 p0600；修后下一页找到 p0000，limit=1 第 1/2 页分别 p0600/p0000。UI 修前预览提交 PAGE1+PAGE2，修后传 before_id 且只提交 PAGE2。仍有【中】【aion-chat/memory_topics.py:480-518、577-578】带词、limit=40 时，修前第 1/2 页都是 p0600+p0000；修后 p0600+p0000 → p0000，旧卡在相邻两页重复（真实 SQLite FTS 和禁用 FTS 的字面兜底均复现）。建议让排序、游标与每一页已展示结果一致，或将全库命中结果和时间翻页单独呈现。另【中】【aion-chat/static/memory-topics.js:319-356】两版点「继续查更早历史」后延迟回包，页面已经显示加载提示却仍可点「只标记已看」；实际提交不可见的 PAGE1 并关闭弹窗。建议加载时清空 lastScan 并禁用标记，仅当前代次成功渲染且有候选才恢复。",
+        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before exact; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after exact; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before gap; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after gap; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before gaplex; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after gaplex; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before mark 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after mark 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before mark 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after mark 420",
+        "result": "独立复核 a9bf324 → 2f785cf。真实 ASGI 路由与临时 SQLite：601 张同秒卡，limit=40 时旧周卡重复 → 只显示一次且保留只读摘录；limit=1 逐页无重复；真实 SQLite FTS 和禁用 FTS 的字面兜底均验证。前端翻页等待时误标 PAGE1 并关窗 → 按钮禁用、不发标记；PAGE2 显示后只标 PAGE2，空页和失败仍禁用（1024/420）。仍不能收：【中】【aion-chat/memory_topics.py:597-604】600 张近卡后依次有应匹配的中间卡、全文精确命中的旧周卡、无关更早卡。第一屏借全文/字面拿到旧周卡；修前游标停在扫描窗尾，第二屏找回中间卡；修后游标跳到旧周卡，第二屏为空并结束，中间卡从未展示。同一接口从窗尾直接查，修前/修后都能命中中间卡。真实 FTS＋确定性向量以及禁用 FTS/向量的中文词面部分匹配分别复现。建议历史游标仅推进到已覆盖的时间边界，将库外补入候选单独呈现或按已展示 ID 去重，避免用补入旧卡的时间推进游标。日志 {before,after}-{exact,gap,gaplex}.log、ui-{before,after}-mark-{1024,420}.log。",
         "log": "after-scan-cap.log"
       },
       "locked_digest": "10ef3b8901456f84",
       "commit": "66e54ab",
-      "fix_note": "【66e54ab】memory_store.py 新增 has_active_memories_before；memory_topics.py::scan_historical_candidates 在有 query 时只用显式检索词避免主题名双字噪声干扰，改按 (occurred_ts, id) 统一时间游标边界与末尾检测，消除 limit=40/小页跨页重复；memory-topics.js 加载更早历史时清空 lastScan 并禁用 scanMarkDoneBtn，仅渲染到有效候选后才启用（后端/前端单测均通过）。"
+      "fix_note": "【66e54ab】memory_store.py 新增 has_active_memories_before；memory_topics.py::scan_historical_candidates 在有 query 时只用显式检索词避免主题名双字噪声干扰，改按 (occurred_ts, id) 统一时间游标边界与末尾检测，消除 limit=40/小页跨页重复；memory-topics.js 加载更早历史时清空 lastScan 并禁用 scanMarkDoneBtn，仅渲染到有效候选后才启用（后端/前端单测均通过）。\n独立复核 open：独立复核 a9bf324 → 2f785cf。真实 ASGI 路由与临时 SQLite：601 张同秒卡，limit=40 时旧周卡重复 → 只显示一次且保留只读摘录；limit=1 逐页无重复；真实 SQLite FTS 和禁用 FTS 的字面兜底均验证。前端翻页等待时误标 PAGE1 并关窗 → 按钮禁用、不发标记；PAGE2 显示后只标 PAGE2，空页和失败仍禁用（1024/420）。仍不能收：【中】【aion-chat/memory_topics.py:597-604】600 张近卡后依次有应匹配的中间卡、全文精确命中的旧周卡、无关更早卡。第一屏借全文/字面拿到旧周卡；修前游标停在扫描窗尾，第二屏找回中间卡；修后游标跳到旧周卡，第二屏为空并结束，中间卡从未展示。同一接口从窗尾直接查，修前/修后都能命中中间卡。真实 FTS＋确定性向量以及禁用 FTS/向量的中文词面部分匹配分别复现。建议历史游标仅推进到已覆盖的时间边界，将库外补入候选单独呈现或按已展示 ID 去重，避免用补入旧卡的时间推进游标。日志 {before,after}-{exact,gap,gaplex}.log、ui-{before,after}-mark-{1024,420}.log。\n复现命令：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before exact; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after exact; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before gap; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after gap; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before gaplex; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after gaplex; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before mark 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after mark 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before mark 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after mark 420"
     },
     {
       "id": "AH-20261127-07",
