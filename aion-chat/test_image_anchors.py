@@ -145,6 +145,42 @@ REAL_GENERATE = image_gen.generate_image
 
 
 class AnchorStorageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delete_anchor_unlinks_story_cast_without_deleting_photos_or_content(self):
+        import aiosqlite
+        import httpx
+        import image_anchors
+        import theater_studio as studio
+        from fastapi import FastAPI
+        from test_album import sample_image
+
+        app = FastAPI()
+        app.include_router(studio.router)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            connect = lambda: aiosqlite.connect(root/'test.db')
+            with patch.object(studio, 'get_db', connect), patch.object(image_anchors, 'get_db', connect), \
+                    patch.object(image_anchors, 'IMAGE_ANCHORS_DIR', root/'portraits'):
+                removed = await studio._save_anchor('one', studio.Anchor(name='月亮'), sample_image())
+                other = await studio.put_anchor('two', studio.Anchor(name='星星', image=removed['image']))
+                book = await studio.save(dict(id='book', kind='book', conv_id='book', outline='原大纲',
+                                              anchors=[other['id'], removed['id'], 'anchor_three', removed['id']]))
+                await studio.save(dict(id='book2', kind='book', conv_id='book2', anchors=[removed['id']]))
+                unrelated = await studio.save(dict(id='book3', kind='book', conv_id='book3', anchors=[other['id']]))
+                chapter = await studio.save(dict(id='anchor_chapter', kind='chapter', conv_id='book',
+                                                 content='原正文', images=['/uploads/illustration.png']))
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                    deleted = await client.delete('/studio/anchors/one')
+                    self.assertEqual(deleted.status_code, 200, deleted.text)
+                    self.assertEqual((await client.get('/studio/anchors')).json(), [other])
+                    for path, status in [('one', 404), ('chapter', 404), ('bad!', 400)]:
+                        self.assertEqual((await client.delete('/studio/anchors/' + path)).status_code, status)
+                self.assertEqual(await image_anchors.load_anchors(), [other])
+                self.assertEqual(await studio.load('book'), {**book, 'anchors': [other['id'], 'anchor_three']})
+                self.assertEqual((await studio.load('book2'))['anchors'], [])
+                self.assertEqual(await studio.load('book3'), unrelated)
+                self.assertEqual(await studio.load('anchor_chapter'), chapter)
+                self.assertEqual(studio.reference_path(removed['image']).read_bytes(), sample_image())
+
     async def test_upload_and_replace_anchor_without_chat_uploads(self):
         import aiosqlite
         import httpx

@@ -25,6 +25,10 @@
 .image-anchor-card input[type=file] { font-size:12px; padding:7px; }
 .image-anchors-dialog button { padding:9px 14px; border:1px solid var(--border); border-radius:9px; font:inherit; color:var(--text); background:var(--surface2); cursor:pointer; }
 .image-anchors-dialog button:disabled { opacity:.5; cursor:wait; }
+.image-anchors-dialog [data-delete="ask"] { margin-top:12px; }
+.image-anchors-dialog [data-delete="ask"],.image-anchors-dialog [data-delete="confirm"] { color:var(--red,#b42318); }
+.image-anchor-delete-confirmation button { margin-top:4px; }
+.image-anchor-delete-confirmation p { margin:8px 0 4px; }
 .image-anchors-dialog .image-anchors-save { background:var(--accent,#5269bf); color:white; }
 .image-anchors-status { flex:1; font-size:13px; line-height:1.4; min-width:100px; }
 @media(max-width:700px) {

@@ -259,6 +259,27 @@ async def put_anchor(aid: str, body: Anchor):
     return await _save_anchor(aid, body)
 
 
+@router.delete('/anchors/{aid}')
+async def delete_anchor(aid: str):
+    key = _anchor_key(aid)
+    async with lock(key), get_db() as db:
+        await setup(db)
+        result = await db.execute("DELETE FROM theater_studio WHERE id=? AND kind='anchor'", (key,))
+        if not result.rowcount:
+            raise HTTPException(404, '人物锚点不存在')
+        # 只移除故事的选角引用，保留原照片、正文与已生成的插图。
+        await db.execute("""
+            UPDATE theater_studio
+            SET data=json_set(data, '$.anchors', (
+                SELECT json_group_array(value) FROM json_each(data, '$.anchors') WHERE value != ?
+            ))
+            WHERE kind='book' AND json_type(data, '$.anchors')='array'
+              AND EXISTS (SELECT 1 FROM json_each(data, '$.anchors') WHERE value = ?)
+        """, (key, key))
+        await db.commit()
+    return {'ok': True}
+
+
 @router.put('/anchors/{aid}/photo')
 async def put_anchor_photo(aid: str, fields: str = Form(...), file: UploadFile = File(...)):
     try:
@@ -271,11 +292,15 @@ async def put_anchor_photo(aid: str, fields: str = Form(...), file: UploadFile =
     return await _save_anchor(aid, body, data)
 
 
-async def _save_anchor(aid, body, photo=None):
-    from image_anchors import store_anchor_image
+def _anchor_key(aid):
     if not re.fullmatch(r'[\w-]{1,80}', aid):
         raise HTTPException(400, '无效角色编号')
-    key = 'anchor_' + aid
+    return 'anchor_' + aid
+
+
+async def _save_anchor(aid, body, photo=None):
+    from image_anchors import store_anchor_image
+    key = _anchor_key(aid)
     async with lock(key):
         existing = await load(key) or {}
         values = body.model_dump(exclude_none=True)
