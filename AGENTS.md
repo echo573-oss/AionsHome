@@ -135,6 +135,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 - **取码与隔离**：已提交改用 `git show <hash>:<path>` 取码；测试/核验脚本开头在 import 业务模块前设 `AIONSHOME_DATA_DIR` 到临时目录，并**同时断言 `config.DATA_DIR`、`config.DB_PATH`、`database.DB_PATH` 均在临时目录内**。
 - **大工程开工前双盲出方案 & 界面文案顾问**：见 [reviews/QUICK-PROMPTS.md](reviews/QUICK-PROMPTS.md) 第 2、3 节。
 - **外派独立模块强制用独立 `git worktree`**：接口明确、不碰页面的独立后端/算法模块派给其他 Agent 时，默认开独立 worktree 开发，由主 Agent 审 diff + 跑 `guard-check.py` + 增量单测后再合回主线，避免多人同时写主工作区互相踩脚（口令见 [reviews/QUICK-PROMPTS.md](reviews/QUICK-PROMPTS.md) 第 4 节）。
+- **自动调用 Codex 独立审阅（防“球员兼裁判”）**：一律走 [scripts/codex_review.py](scripts/codex_review.py)（或触发工作区 Skill `/codex-review`，见 [.agent/skills/codex-review/SKILL.md](.agent/skills/codex-review/SKILL.md)），禁止手写提示词或夹带引导语，严禁改写/删节 Codex 原始结论，写台账后必须通过工作区越权检查与 `review_ledger.py check`。
 
 ## Git 提交、推送与回滚
 
