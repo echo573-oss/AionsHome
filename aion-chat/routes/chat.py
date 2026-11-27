@@ -38,7 +38,7 @@ from memory import (
     recall_memories, instant_digest, fetch_source_details, build_surfacing_memories,
     get_embedding, _pack_embedding, format_recalled_memories_for_prompt,
     memory_kind_for_type, memory_kind_label, clean_timeline_query_text,
-    select_recalled_memories, _is_user_timeline_entry,
+    select_recalled_memories, dedupe_memories, _is_user_timeline_entry,
 )
 from memory_write_policy import resolve_memory_kind
 from memory_coverage import OWNER_MAIN, mark_covered
@@ -146,6 +146,50 @@ from context_blocks import (
     insert_context_message,
     segments_to_messages,
 )
+
+
+def _insert_private_recalled_memory(
+    history: list,
+    insert_at: int,
+    mem_block: str,
+    *,
+    matched_mems: list | None,
+    surfaced: list,
+    surfaced_ids: set,
+    recalled: list,
+    detail_text: str = "",
+    limit: int = 4,
+) -> int:
+    """插入私聊 `[相关记忆]` 块，并附上整卡结构化条目与达标候选行供热会话去重补位。"""
+    inserted = insert_context_message(history, insert_at, CTX_MEMORY, mem_block)
+    if inserted:
+        pos = max(0, min(len(history) - 1, int(insert_at)))
+        msg_ref = history[pos]
+        entries = [format_recalled_memories_for_prompt([m]) for m in (recalled or ()) if m]
+        if entries:
+            msg_ref["_recalled_memory_entries"] = entries
+            msg_ref["_recalled_memory_header"] = "[相关记忆]\n你脑海中与当前话题相关的记忆："
+        if detail_text:
+            msg_ref["_recalled_memory_source_block"] = (
+                "[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n"
+                f"{detail_text}"
+            )
+        if matched_mems:
+            valid = [
+                m for m in matched_mems
+                if ("score" not in m) or float(m.get("score") or 0.0) >= 0.45
+            ]
+            if valid:
+                recalled_ids = {m.get("id") for m in (recalled or ()) if m.get("id")}
+                backup = dedupe_memories(
+                    valid,
+                    existing=list(surfaced or ()) + list(recalled or ()),
+                    exclude_ids=set(surfaced_ids or ()) | recalled_ids,
+                )[:limit]
+                backup_lines = [format_recalled_memories_for_prompt([m]) for m in backup if m]
+                if backup_lines:
+                    msg_ref["_backup_memory_lines"] = backup_lines
+    return inserted
 
 
 def _render_private_plain_background(surfaced: list) -> str:
@@ -1627,41 +1671,31 @@ def _uses_archive_message_order(conv_id: str) -> bool:
 
 
 @router.get("/api/conversations/{conv_id}/messages")
-async def list_messages(conv_id: str, limit: int = Query(50, ge=1, le=500), before: Optional[float] = Query(None), before_id: Optional[str] = Query(None)):
-    """获取消息。分页时可同时传入时间戳和上一页最早的消息 ID。"""
+async def list_messages(
+    conv_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    before: Optional[float] = Query(None),
+    before_id: Optional[str] = Query(None),
+    after: Optional[float] = Query(None),
+    after_id: Optional[str] = Query(None),
+):
+    """获取消息。支持向上（before/before_id）与向下（after/after_id）游标分页。"""
+    from message_paging import fetch_message_page
+
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
-        if _uses_archive_message_order(conv_id) and before_id:
-            cur = await db.execute(
-                "SELECT * FROM messages WHERE conv_id=? AND rowid<"
-                "COALESCE((SELECT rowid FROM messages WHERE conv_id=? AND id=?),0) "
-                "ORDER BY rowid DESC LIMIT ?",
-                (conv_id, conv_id, before_id, limit),
-            )
-        elif _uses_archive_message_order(conv_id) and before is None:
-            cur = await db.execute(
-                "SELECT * FROM messages WHERE conv_id=? ORDER BY rowid DESC LIMIT ?",
-                (conv_id, limit),
-            )
-        elif before is not None and before_id:
-            cur = await db.execute(
-                "SELECT * FROM messages WHERE conv_id=? AND (created_at,rowid)<"
-                "(?,COALESCE((SELECT rowid FROM messages WHERE conv_id=? AND id=? AND created_at=?),0)) "
-                "ORDER BY created_at DESC,rowid DESC LIMIT ?",
-                (conv_id, before, conv_id, before_id, before, limit)
-            )
-        elif before is not None:
-            cur = await db.execute(
-                "SELECT * FROM messages WHERE conv_id=? AND created_at<? ORDER BY created_at DESC,rowid DESC LIMIT ?",
-                (conv_id, before, limit)
-            )
-        else:
-            cur = await db.execute(
-                "SELECT * FROM messages WHERE conv_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?",
-                (conv_id, limit)
-            )
-        rows = await cur.fetchall()
-        rows = list(reversed(rows))  # 按时间正序返回
+        rows = await fetch_message_page(
+            db,
+            table="messages",
+            scope_col="conv_id",
+            scope_id=conv_id,
+            limit=limit,
+            before=before,
+            before_id=before_id,
+            after=after,
+            after_id=after_id,
+            archive_order=_uses_archive_message_order(conv_id),
+        )
         result = []
         for r in rows:
             d = dict(r)
@@ -1838,32 +1872,22 @@ async def list_starred_messages():
 @router.get("/api/conversations/{conv_id}/messages-around/{msg_id}")
 async def messages_around(conv_id: str, msg_id: str, limit: int = Query(25, ge=1, le=100)):
     """获取指定消息前后各 limit 条消息，用于跳转定位"""
+    from message_paging import fetch_messages_around
+
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
-        cur = await db.execute("SELECT rowid AS sequence,created_at FROM messages WHERE conv_id=? AND id=?", (conv_id, msg_id))
-        target = await cur.fetchone()
-        if not target:
+        rows, found, _, _ = await fetch_messages_around(
+            db,
+            table="messages",
+            scope_col="conv_id",
+            scope_id=conv_id,
+            msg_id=msg_id,
+            before_count=limit - 1,
+            after_count=limit,
+            archive_order=_uses_archive_message_order(conv_id),
+        )
+        if not found:
             return []
-        # 排序表达式只从固定分支选择，不使用客户端输入拼接 SQL。
-        archive_order = _uses_archive_message_order(conv_id)
-        order = "rowid" if archive_order else "(created_at,rowid)"
-        placeholders = "?" if archive_order else "(?,?)"
-        cursor = (target["sequence"],) if archive_order else (target["created_at"], target["sequence"])
-        descending = "rowid DESC" if archive_order else "created_at DESC,rowid DESC"
-        ascending = "rowid ASC" if archive_order else "created_at ASC,rowid ASC"
-        # 取目标消息之前（含自身）的 limit 条
-        cur_before = await db.execute(
-            f"SELECT * FROM messages WHERE conv_id=? AND {order}<={placeholders} ORDER BY {descending} LIMIT ?",
-            (conv_id, *cursor, limit)
-        )
-        before = list(reversed(await cur_before.fetchall()))
-        # 取目标消息之后的 limit 条
-        cur_after = await db.execute(
-            f"SELECT * FROM messages WHERE conv_id=? AND {order}>{placeholders} ORDER BY {ascending} LIMIT ?",
-            (conv_id, *cursor, limit)
-        )
-        after = await cur_after.fetchall()
-        rows = before + list(after)
         result = []
         for r in rows:
             d = dict(r)
@@ -2074,11 +2098,15 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
         if detail_text:
             mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
-        inject_offset += insert_context_message(
+        inject_offset += _insert_private_recalled_memory(
             history,
             cap_idx + inject_offset,
-            CTX_MEMORY,
             mem_block,
+            matched_mems=matched_mems,
+            surfaced=surfaced,
+            surfaced_ids=surfaced_ids,
+            recalled=recalled,
+            detail_text=detail_text,
         )
 
 
@@ -2843,11 +2871,15 @@ async def send_message(conv_id: str, body: MsgCreate):
         mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
         if detail_text:
             mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
-        inject_offset += insert_context_message(
+        inject_offset += _insert_private_recalled_memory(
             history,
             cap_idx + inject_offset,
-            CTX_MEMORY,
             mem_block,
+            matched_mems=matched_mems,
+            surfaced=surfaced,
+            surfaced_ids=surfaced_ids,
+            recalled=recalled,
+            detail_text=detail_text,
         )
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
@@ -4992,11 +5024,15 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
         if detail_text:
             mem_block += f"\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
-        inject_offset += insert_context_message(
+        inject_offset += _insert_private_recalled_memory(
             history,
             cap_idx + inject_offset,
-            CTX_MEMORY,
             mem_block,
+            matched_mems=matched_mems,
+            surfaced=surfaced,
+            surfaced_ids=surfaced_ids,
+            recalled=recalled,
+            detail_text=detail_text,
         )
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"

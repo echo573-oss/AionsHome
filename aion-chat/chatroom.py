@@ -1673,6 +1673,14 @@ async def build_aion_group_context(
         data.append(bg_msg_ref)
     related_msg_ref = context_message(CTX_MEMORY, related_block)
     if related_msg_ref is not None:
+        if mem_result.get("backup_memory_lines"):
+            related_msg_ref["_backup_memory_lines"] = list(mem_result["backup_memory_lines"])
+        if mem_result.get("recalled_memory_entries"):
+            related_msg_ref["_recalled_memory_entries"] = list(mem_result["recalled_memory_entries"])
+        if mem_result.get("recalled_memory_header"):
+            related_msg_ref["_recalled_memory_header"] = str(mem_result["recalled_memory_header"])
+        if mem_result.get("recalled_memory_source_block"):
+            related_msg_ref["_recalled_memory_source_block"] = str(mem_result["recalled_memory_source_block"])
         data.append(related_msg_ref)
 
     # 5. 群聊说明
@@ -1830,6 +1838,14 @@ async def build_connor_group_context(
         data.append(bg_msg_ref)
     related_msg_ref = context_message(CTX_MEMORY, related_block)
     if related_msg_ref is not None:
+        if mem_result.get("backup_memory_lines"):
+            related_msg_ref["_backup_memory_lines"] = list(mem_result["backup_memory_lines"])
+        if mem_result.get("recalled_memory_entries"):
+            related_msg_ref["_recalled_memory_entries"] = list(mem_result["recalled_memory_entries"])
+        if mem_result.get("recalled_memory_header"):
+            related_msg_ref["_recalled_memory_header"] = str(mem_result["recalled_memory_header"])
+        if mem_result.get("recalled_memory_source_block"):
+            related_msg_ref["_recalled_memory_source_block"] = str(mem_result["recalled_memory_source_block"])
         data.append(related_msg_ref)
 
     # 4. 群聊说明
@@ -1986,6 +2002,14 @@ async def build_connor_1v1_context(
         data.append(bg_msg_ref)
     related_msg_ref = context_message(CTX_MEMORY, related_block)
     if related_msg_ref is not None:
+        if mem_result.get("backup_memory_lines"):
+            related_msg_ref["_backup_memory_lines"] = list(mem_result["backup_memory_lines"])
+        if mem_result.get("recalled_memory_entries"):
+            related_msg_ref["_recalled_memory_entries"] = list(mem_result["recalled_memory_entries"])
+        if mem_result.get("recalled_memory_header"):
+            related_msg_ref["_recalled_memory_header"] = str(mem_result["recalled_memory_header"])
+        if mem_result.get("recalled_memory_source_block"):
+            related_msg_ref["_recalled_memory_source_block"] = str(mem_result["recalled_memory_source_block"])
         data.append(related_msg_ref)
 
     private_note = (

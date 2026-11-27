@@ -137,7 +137,7 @@ _catalog_time = 0.0
 _catalog_fail_time = 0.0
 _CATALOG_TTL_SECONDS = 300.0
 _CATALOG_FAILURE_COOLDOWN_SECONDS = 60.0
-_DEFAULT_SESSION_IDLE_TTL_SECONDS = 900.0
+_DEFAULT_SESSION_IDLE_TTL_SECONDS = 1800.0
 _SESSION_POOL_MAX_WORKERS = 6
 _ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
@@ -162,7 +162,33 @@ _TOOL_NARRATION_PREFIX = 24
 
 
 class AntigravityError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str = '',
+        *,
+        error_code: str | int | None = None,
+        status: str | None = None,
+        source: str = '',
+        error_codes: tuple[str, ...] | list[str] = (),
+        raw_error_text: str = '',
+        stderr_detail: str = '',
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.status = status
+        self.source = source
+        self.error_codes = tuple(
+            str(c) for c in (error_codes or ()) if c is not None and str(c).strip()
+        )
+        self.raw_error_text = str(raw_error_text or '').strip()
+        self.stderr_detail = str(stderr_detail or '').strip()
+
+
+class _AgyTransportDisconnectError(AntigravityError):
+    """内部传输层断连信号：仅用于标记可冷启动重连的意外断管/EOF。"""
+
+    def __init__(self, message: str = '', *, stderr_detail: str = ''):
+        super().__init__(message, source='transport_eof', stderr_detail=stderr_detail)
 
 
 def _scrub_tool_narration(text: str, *, line_start: bool = True) -> str:
@@ -711,9 +737,34 @@ async def _consume_agy_turn_events(
         elif kind == 'result':
             final = event.get('result', {})
             if final.get('status') != 'SUCCESS':
+                raw_err = final.get('error')
+                err_msg = _extract_agy_error_text(raw_err)
+                all_codes = _collect_agy_error_codes(final)
+                err_code = (
+                    final.get('error_code')
+                    if final.get('error_code') is not None
+                    else (
+                        final.get('code')
+                        if final.get('code') is not None
+                        else (
+                            raw_err.get('code') or raw_err.get('type') or raw_err.get('status')
+                            if isinstance(raw_err, dict)
+                            else None
+                        )
+                    )
+                )
+                stderr_all = '\n'.join(
+                    str(x) for x in (stderr_buffer or ()) if str(x or '').strip()
+                )
                 raise AntigravityError(
-                    _merge_cli_error(final.get('error'), stderr_buffer)
-                    or f"AGY 调用结束：{final.get('status', 'UNKNOWN')}"
+                    _merge_cli_error(err_msg, stderr_buffer)
+                    or f"AGY 调用结束：{final.get('status', 'UNKNOWN')}",
+                    error_code=err_code,
+                    status=str(final.get('status') or ''),
+                    source='result_error',
+                    error_codes=all_codes,
+                    raw_error_text=err_msg,
+                    stderr_detail=stderr_all,
                 )
             if not turn_state.get('initialized'):
                 raise AntigravityError('AGY 缺少初始化事件，无法确认陪伴模式')
@@ -765,6 +816,169 @@ def _delta_agy_usage(raw_usage: dict | None, prev_usage: dict | None) -> dict:
     }
 
 
+_REUSED_POLICY_ERROR_MARKERS = (
+    '未授权的原生工具调用',
+    '原生工具调用',
+    '陪伴配置未生效',
+    '禁写/禁执行权限',
+    '只返回了工具调用痕迹',
+)
+
+_REUSED_EXPLICIT_REJECTION_CODES = {
+    '400', '401', '402', '403', '429',
+    'resource_exhausted', 'quota_exceeded', 'rate_limit_exceeded',
+    'permission_denied', 'unauthenticated', 'invalid_argument',
+    'failed_precondition', 'policy_violation', 'safety', 'content_filter',
+}
+
+_REUSED_EXPLICIT_REJECTION_MARKERS = (
+    'quota', 'rate limit', 'rate_limit', 'usage limit', 'too many requests',
+    'resource_exhausted', '429', '401', '403',
+    'unauthorized', 'unauthenticated', 'forbidden', 'permission denied', 'permission_denied',
+    'policy', 'safety', 'content filter', 'content_filter',
+    'refused', 'rejected', 'blocked', 'billing', 'insufficient', 'credit',
+    'invalid_request', 'invalid request', 'invalid_argument',
+    '额度', '配额', '限流', '未授权', '鉴权', '登录失效',
+)
+
+_REUSED_RECOVERABLE_SESSION_CODES = {
+    'session_not_found', 'conversation_not_found',
+    'session_expired', 'conversation_expired',
+}
+
+_REUSED_RECOVERABLE_SESSION_MARKERS = (
+    'conversation not found',
+    'session not found',
+    'session expired',
+    'conversation expired',
+    'invalid session',
+    'unknown session',
+)
+
+
+_AGY_CODE_KEYS = {
+    'code', 'error_code', 'errorcode',
+    'status', 'status_code', 'statuscode',
+    'http_status', 'httpstatus', 'http_status_code', 'httpstatuscode',
+    'type', 'error_type', 'errortype', 'reason',
+}
+_AGY_CONTAINER_KEYS = {
+    'error', 'data', 'detail', 'details', 'cause',
+    'inner', 'meta', 'metadata', 'info', 'response',
+}
+
+
+def _normalize_error_token(value: object) -> str:
+    if value is None or isinstance(value, bool):
+        return ''
+    return str(value).strip().lower().replace('-', '_').replace(' ', '_')
+
+
+def _extract_agy_error_text(raw_err: object, *, _depth: int = 0) -> str:
+    if _depth > 4 or raw_err is None:
+        return ''
+    if isinstance(raw_err, dict):
+        for key in ('message', 'detail', 'msg'):
+            val = raw_err.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for key in ('error', 'cause', 'inner', 'data'):
+            nested = _extract_agy_error_text(raw_err.get(key), _depth=_depth + 1)
+            if nested:
+                return nested
+        return json.dumps(raw_err, ensure_ascii=False)
+    return str(raw_err).strip()
+
+
+def _collect_agy_error_codes(payload: object, *, max_depth: int = 6) -> tuple[str, ...]:
+    """递归提取外层与所有嵌套层的结构化错误码，防止外层通用码覆盖内层拒绝码。"""
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: object) -> None:
+        if isinstance(val, (dict, list, tuple)):
+            return
+        tok = _normalize_error_token(val)
+        if tok and tok not in seen:
+            seen.add(tok)
+            collected.append(tok)
+
+    def _walk(obj: object, depth: int) -> None:
+        if depth > max_depth or obj is None:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                nk = _normalize_error_token(k)
+                if nk in _AGY_CODE_KEYS and not isinstance(v, (dict, list, tuple)):
+                    _add(v)
+                if (nk in _AGY_CONTAINER_KEYS or nk in _AGY_CODE_KEYS) and isinstance(v, (dict, list, tuple)):
+                    _walk(v, depth + 1)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                if isinstance(item, (dict, list, tuple)):
+                    _walk(item, depth + 1)
+
+    _walk(payload, 0)
+    return tuple(collected)
+
+
+def _has_agy_explicit_rejection(
+    texts: str | tuple[str, ...] | list[str],
+    *,
+    codes: tuple[object, ...] = (),
+) -> bool:
+    text_list = (texts,) if isinstance(texts, str) else tuple(str(t or '') for t in texts if t)
+    for text in text_list:
+        if any(marker in text for marker in _REUSED_POLICY_ERROR_MARKERS):
+            return True
+    for code in codes:
+        tok = _normalize_error_token(code)
+        if tok and tok in _REUSED_EXPLICIT_REJECTION_CODES:
+            return True
+    for text in text_list:
+        lowered = text.lower()
+        if any(marker in lowered for marker in _REUSED_EXPLICIT_REJECTION_MARKERS):
+            return True
+    return False
+
+
+def _is_reused_disconnect_error(error: Exception) -> bool:
+    if isinstance(error, (BrokenPipeError, OSError)):
+        return True
+    if isinstance(error, _AgyTransportDisconnectError):
+        detail = error.stderr_detail
+        if detail and _has_agy_explicit_rejection(detail):
+            return False
+        return True
+    if not isinstance(error, AntigravityError):
+        return False
+    all_codes = tuple(
+        tok
+        for tok in (
+            _normalize_error_token(c)
+            for c in (error.error_code, error.status, *error.error_codes)
+        )
+        if tok
+    )
+    all_texts = tuple(
+        t for t in (error.raw_error_text, error.stderr_detail, str(error or '')) if t
+    )
+    if _has_agy_explicit_rejection(all_texts, codes=all_codes):
+        return False
+    if any(tok in _REUSED_RECOVERABLE_SESSION_CODES for tok in all_codes):
+        return True
+    recoverable_texts = (
+        (error.raw_error_text,)
+        if (error.source == 'result_error' and error.raw_error_text)
+        else all_texts
+    )
+    return any(
+        marker in text.lower()
+        for text in recoverable_texts
+        for marker in _REUSED_RECOVERABLE_SESSION_MARKERS
+    )
+
+
 class _AgySessionWorker:
     """单个逻辑聊天会话对应的常驻 AGY CLI 子进程。"""
 
@@ -810,12 +1024,14 @@ class _AgySessionWorker:
         self.session_meta = None
         self.prev_usage = None
         self.stderr_buffer.clear()
-        if process is not None:
-            await terminate_process_tree(process)
-        if stderr_task is not None:
-            if not stderr_task.done():
-                stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
+        try:
+            if process is not None:
+                await terminate_process_tree(process)
+        finally:
+            if stderr_task is not None:
+                if not stderr_task.done():
+                    stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
 
     async def stream_turn(
         self,
@@ -833,6 +1049,7 @@ class _AgySessionWorker:
         from generation_control import own_stream
 
         async with self._get_lock(), _requests.hold(priority):
+            was_reused_retry = False
             for attempt in range(2):
                 now = time.monotonic()
                 was_expired = bool(self.session_meta and (now - self.last_used_at > idle_ttl_seconds))
@@ -860,6 +1077,13 @@ class _AgySessionWorker:
                     and next_meta.get('cache_miss_reason') in (None, '', 'no_active_session')
                 ):
                     next_meta = {**next_meta, 'cache_miss_reason': 'ttl_expired'}
+                elif (
+                    was_reused_retry
+                    and not reused
+                    and isinstance(next_meta, dict)
+                    and next_meta.get('cache_miss_reason') in (None, '', 'no_active_session')
+                ):
+                    next_meta = {**next_meta, 'cache_miss_reason': 'session_reconnect'}
 
                 if on_turn_resolved is not None:
                     res = on_turn_resolved(turn_prompt, list(turn_images), reused, next_meta)
@@ -871,22 +1095,49 @@ class _AgySessionWorker:
                     turn_prompt,
                     instructions_file=Path(workspace) / '.agents' / 'agents' / f'{AGENT_NAME}.md',
                 )
+                if reused and not self.is_alive():
+                    # 等待 on_turn_resolved / record_cli_prompt 期间若旧进程退出，绝不能把增量 prompt 发给全新进程
+                    await self.close()
+                    reused = False
+                    was_reused_retry = True
+                    if resolve_turn is not None:
+                        turn_prompt, turn_images, _, next_meta = resolve_turn(None)
+                    else:
+                        turn_prompt, turn_images, next_meta = (prompt, [], {})
+                    if (
+                        isinstance(next_meta, dict)
+                        and next_meta.get('cache_miss_reason') in (None, '', 'no_active_session')
+                    ):
+                        next_meta = {**next_meta, 'cache_miss_reason': 'session_reconnect'}
+                    if on_turn_resolved is not None:
+                        res = on_turn_resolved(turn_prompt, list(turn_images), False, next_meta)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    await record_cli_prompt(
+                        turn_prompt,
+                        instructions_file=Path(workspace) / '.agents' / 'agents' / f'{AGENT_NAME}.md',
+                    )
                 if reused and current_log_id() and self.init_updates:
                     update_runtime_info(self.init_updates)
 
                 if not self.is_alive():
+                    assert not reused, 'fresh AGY process must never receive incremental prompt'
                     await self.close()
-                    self.process = await asyncio.create_subprocess_exec(
-                        *self.command,
-                        cwd=self.cwd,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        limit=8 * 1024 * 1024,
-                        env=self.env,
-                        **_process_options(),
-                    )
-                    self.stderr_task = asyncio.create_task(_read_stderr(self.process.stderr, self.stderr_buffer))
+                    try:
+                        self.process = await asyncio.create_subprocess_exec(
+                            *self.command,
+                            cwd=self.cwd,
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            limit=8 * 1024 * 1024,
+                            env=self.env,
+                            **_process_options(),
+                        )
+                        self.stderr_task = asyncio.create_task(_read_stderr(self.process.stderr, self.stderr_buffer))
+                    except BaseException:
+                        await self.close()
+                        raise
 
                 self.stderr_buffer.clear()
                 worker = self
@@ -947,8 +1198,14 @@ class _AgySessionWorker:
                                 return
                             yield ev
                     # stdout EOF before result event
-                    detail = extract_error_line('\n'.join(self.stderr_buffer))
-                    raise AntigravityError(detail or 'AGY 未收到完整回复，请检查登录、额度和网络')
+                    stderr_all = '\n'.join(
+                        str(x) for x in self.stderr_buffer if str(x or '').strip()
+                    )
+                    detail = extract_error_line(stderr_all)
+                    raise _AgyTransportDisconnectError(
+                        detail or 'AGY 未收到完整回复，请检查登录、额度和网络',
+                        stderr_detail=stderr_all,
+                    )
                 except TimeoutError as exc:
                     await self.close()
                     raise AntigravityError('AGY 回复超时，请稍后重试') from exc
@@ -963,10 +1220,23 @@ class _AgySessionWorker:
                         log.warning('AGY 会话创建失败，准备重试：%s', str(exc)[:200])
                         await asyncio.sleep(2.5)
                         continue
+                    if (
+                        attempt == 0
+                        and reused
+                        and not emitted_output
+                        and _is_reused_disconnect_error(exc)
+                    ):
+                        log.warning('AGY 热会话复用前连接中断，准备冷启动重连：%s', str(exc)[:200])
+                        was_reused_retry = True
+                        continue
                     raise
                 except Exception as exc:
                     await self.close()
                     if isinstance(exc, (BrokenPipeError, OSError)):
+                        if attempt == 0 and reused and not emitted_output:
+                            log.warning('AGY 热会话管道断开，准备冷启动重连：%s', str(exc)[:200])
+                            was_reused_retry = True
+                            continue
                         raise AntigravityError('AGY 进程连接意外断开，请重试') from exc
                     raise
                 finally:

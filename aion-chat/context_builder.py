@@ -592,6 +592,7 @@ async def build_memory_blocks(
 
     # RAG 摘要召回；与背景记忆做 ID + 3-gram 内容去重，避免同源/双胞胎记忆重复注入
     recalled = []
+    backup_recalled = []
     if recall_query:
         # 主记忆库（不再用未过显著度过滤的 main_candidates 回填，避免低相关噪声重新混入）
         if main_matched:
@@ -601,21 +602,46 @@ async def build_memory_blocks(
                 surfaced=surfaced,
                 surfaced_ids=surfaced_ids,
             )
+            recalled_ids = {m.get("id") for m in recalled if m.get("id")}
+            valid_main = [
+                m for m in main_matched
+                if ("score" not in m) or float(m.get("score") or 0.0) >= 0.45
+            ]
+            backup_recalled = dedupe_memories(
+                valid_main,
+                existing=list(surfaced) + list(recalled),
+                exclude_ids=surfaced_ids | recalled_ids,
+            )[:4]
         # 聊天室记忆合并（同样过滤 surfaced_ids 与高度重合的双胞胎记忆）
         if chatroom_mems:
             valid_chatroom = [
                 m for m in chatroom_mems
                 if ("score" not in m) or float(m.get("score") or 0.0) >= 0.50
             ]
-            recalled = dedupe_memories(
+            combined = dedupe_memories(
                 recalled + valid_chatroom,
                 existing=surfaced,
                 exclude_ids=surfaced_ids,
-            )[:max_recalled_memories]
+            )
+            recalled = combined[:max_recalled_memories]
+            backup_recalled = combined[max_recalled_memories:max_recalled_memories + 4]
 
+    backup_memory_lines = [
+        format_recalled_memories_for_prompt([m])
+        for m in backup_recalled
+        if m
+    ]
+
+    recalled_memory_entries = [
+        format_recalled_memories_for_prompt([m])
+        for m in recalled
+        if m
+    ]
+    recalled_memory_header = "[相关记忆]\n你脑海中与当前话题相关的记忆：" if recalled_memory_entries else ""
+    recalled_memory_source_block = ""
     if recalled:
-        mem_lines = format_recalled_memories_for_prompt(recalled)
-        memory_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
+        mem_lines = "\n".join(recalled_memory_entries)
+        memory_block = f"{recalled_memory_header}\n{mem_lines}"
         if include_source_details and (
             is_search_needed or digest_result.get("require_detail")
         ):
@@ -633,7 +659,8 @@ async def build_memory_blocks(
                 elif chatroom_source_fn:
                     detail_text = await chatroom_source_fn([top_source], recall_keywords)
             if detail_text:
-                memory_block += f"\n\n[记忆来源原文]\n以下是这条相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文，标为「时间范围推测」的段落可能包含无关内容：\n{detail_text}"
+                recalled_memory_source_block = f"[记忆来源原文]\n以下是这条相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文，标为「时间范围推测」的段落可能包含无关内容：\n{detail_text}"
+                memory_block += f"\n\n{recalled_memory_source_block}"
 
     debug_candidates = []
     seen_debug = set()
@@ -661,6 +688,10 @@ async def build_memory_blocks(
         "memory_block": memory_block,
         "surfaced_memories": surfaced,
         "recalled_memories": recalled,
+        "backup_memory_lines": backup_memory_lines,
+        "recalled_memory_entries": recalled_memory_entries,
+        "recalled_memory_header": recalled_memory_header,
+        "recalled_memory_source_block": recalled_memory_source_block,
         "digest_result": debug_digest,
     }
 

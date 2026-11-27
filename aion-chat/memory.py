@@ -986,7 +986,9 @@ async def _record_sentinel_request_log(scfg: dict, *, url: str, model: str, payl
             unsupported=("reasoning_effort",),
         )
     if isinstance(payload.get("messages"), list):
-        await record_sent_messages(payload["messages"])
+        await record_sent_messages(payload["messages"], payload=payload)
+    elif isinstance(payload.get("contents"), list):
+        await record_sent_messages(payload["contents"], payload=payload, theater_only=True)
 
 
 def _record_sentinel_response_log(data: dict, *, use_openai: bool) -> None:

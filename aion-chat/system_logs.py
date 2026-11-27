@@ -66,6 +66,7 @@ _PENDING_REDACTION_HINTS: dict[str, list[tuple[str, str]]] = {}
 _UNSET = object()
 _active_room_id: ContextVar = ContextVar("system_log_room_id", default=_UNSET)
 _active_category: ContextVar = ContextVar("system_log_category", default=_UNSET)
+_active_theater: ContextVar = ContextVar("system_log_theater", default=None)
 _PRIVATE_ROOM_SQL = "(room IS NULL OR room = '')"
 _CHATROOM_ROOM_SQL = "(room IS NOT NULL AND room != '')"
 LOG_CATEGORIES = ("chat", "sentinel", "memory", "proactive", "other")
@@ -774,6 +775,16 @@ def log_category_context(category: str | None):
         _active_category.reset(token)
 
 
+@contextmanager
+def theater_log_context(conv_id: str, operation: str, **info):
+    """将本次模型调用绑定到剧场独立日志，不改变模型的会话或缓存参数。"""
+    token = _active_theater.set({"conv_id": conv_id, "operation": operation, **info} if conv_id else None)
+    try:
+        yield
+    finally:
+        _active_theater.reset(token)
+
+
 def classify_log_category(
     entry: dict,
     *,
@@ -1235,12 +1246,16 @@ def _prompt_messages(messages):
     return result
 
 
-async def record_sent_messages(messages):
+async def record_sent_messages(messages, *, payload=None, theater_only=False):
     entry = _active_call.get()
-    if entry is not None:
+    if entry is not None and (not theater_only or entry.get("theater")):
         entry["prompt_messages"] = _prompt_messages(messages)
         entry["prompt_count"] = len(messages)
         entry["prompt_source"] = "dispatch"
+        if entry.get("theater"):
+            from theater_logs import strip_media
+
+            entry["dispatched_request"] = strip_media(payload if payload is not None else {"messages": messages})
         await _publish(entry)
 
 
@@ -1270,6 +1285,21 @@ async def _broadcast(entry):
 async def _publish(entry):
     # Diagnostics must never prevent the original AI call or mask its error.
     snapshot = copy.deepcopy(entry) if isinstance(entry, dict) else entry
+    if isinstance(snapshot, dict) and snapshot.get("theater"):
+        # 不向所有 WebSocket 客户端广播剧场全文，也不写入主聊天日志档案。
+        from theater_logs import save, strip_media
+
+        def store():
+            snapshot["prompt_messages"] = strip_media(snapshot.get("prompt_messages", []))
+            _consume_entry_redaction_hints(snapshot)
+            sanitize_entry_for_storage(snapshot)
+            save(snapshot)
+
+        try:
+            await asyncio.to_thread(store)
+        except Exception:
+            log.exception("无法保存小剧场系统日志")
+        return
     try:
         try:
             await asyncio.shield(asyncio.to_thread(save_log, snapshot))
@@ -1360,6 +1390,9 @@ def logged_ai_call(provider, *, model=None):
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             entry, stack_sources = _new_entry_with_frames(bound.arguments, provider)
+            theater = _active_theater.get()
+            if theater:
+                entry["theater"] = dict(theater)
             if model is not None:
                 entry["model"] = model() if callable(model) else model
             meta = bound.arguments.get("meta")

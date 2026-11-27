@@ -1,0 +1,244 @@
+/* 小剧场 · 轻量导演便签（Author's Note） */
+.director-bar {
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface2);
+  color: var(--text);
+  overflow: hidden;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.director-bar.is-active {
+  border-color: rgba(142, 108, 255, 0.5);
+}
+.novel-mode .director-bar {
+  display: none !important;
+}
+
+.director-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  min-height: 34px;
+  cursor: pointer;
+  user-select: none;
+}
+.director-head:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+.director-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text3);
+  opacity: 0.55;
+}
+.director-dot.is-on {
+  background: #4cd98a;
+  opacity: 1;
+  box-shadow: 0 0 6px rgba(76, 217, 138, 0.55);
+}
+.director-dot.is-paused {
+  background: #f5a623;
+  opacity: 0.95;
+}
+
+.director-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.director-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.director-bar.is-active .director-summary {
+  color: var(--text2);
+}
+
+.director-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.director-mini-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text2);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  font-family: inherit;
+}
+.director-mini-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.director-mini-btn.is-paused {
+  border-color: rgba(245, 166, 35, 0.65);
+  color: #f5a623;
+}
+.director-chevron {
+  font-size: 11px;
+  color: var(--text3);
+  padding: 0 2px;
+}
+
+.director-panel {
+  border-top: 1px solid var(--border);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--surface);
+}
+.director-panel[hidden] {
+  display: none;
+}
+
+.director-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.director-enable-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+.director-enable-label input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.director-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.director-save-state {
+  font-size: 11px;
+  color: var(--text3);
+}
+.director-save-state.is-error {
+  color: #ff6b6b;
+}
+
+.director-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.director-row-label {
+  font-size: 11px;
+  color: var(--text3);
+  width: 34px;
+  flex-shrink: 0;
+}
+.director-chip {
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  color: var(--text2);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.director-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.director-chip.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.director-textarea {
+  width: 100%;
+  min-height: 54px;
+  max-height: 140px;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  font-family: inherit;
+  background: var(--surface2);
+  color: var(--text);
+  outline: none;
+}
+.director-textarea:focus {
+  border-color: var(--accent);
+}
+.director-textarea::placeholder {
+  color: var(--text3);
+}
+
+.director-hint {
+  font-size: 11px;
+  color: var(--text3);
+  line-height: 1.4;
+}
+
+body.theater-page.studio-shell[data-theme="light"] .director-bar {
+  background: var(--glass-panel);
+  border-color: var(--border);
+}
+body.theater-page.studio-shell[data-theme="light"] .director-panel {
+  background: rgba(255, 255, 255, 0.72);
+}
+body.theater-page.studio-shell[data-theme="light"] .director-head:hover {
+  background: rgba(0, 0, 0, 0.025);
+}
+body.theater-page.studio-shell[data-theme="light"] .director-chip {
+  background: rgba(255, 255, 255, 0.85);
+}
+body.theater-page.studio-shell[data-theme="light"] .director-chip.is-active {
+  background: var(--accent);
+  color: #fff;
+}
+body.theater-page.studio-shell[data-theme="light"] .director-textarea {
+  background: rgba(255, 255, 255, 0.88);
+}
+
+@media (max-width: 768px) {
+  .director-head {
+    padding: 5px 8px;
+    gap: 6px;
+  }
+  .director-panel {
+    padding: 8px 10px;
+    gap: 7px;
+  }
+  .director-row-label {
+    width: auto;
+    min-width: 28px;
+  }
+  .director-chip {
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+}

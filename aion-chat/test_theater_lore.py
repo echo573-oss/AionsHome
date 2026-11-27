@@ -314,9 +314,12 @@ class LoreRouteTests(unittest.IsolatedAsyncioTestCase):
         lore_events = [e for e in events if e.get("type") == "lore"]
         self.assertEqual([h["title"] for h in lore_events[0]["hits"]], ["老家"])
         system = [m["content"] for m in self.histories[-1] if m.get("role") == "system"]
+        user_tail = [m["content"] for m in self.histories[-1] if m.get("role") == "user"][-1]
         self.assertTrue(system[0].startswith("[角色设定]\n团子是一只橘猫，叫Stacy主人。"))
-        self.assertIn("【老家】\n老家在江南小镇", system[1])
-        self.assertNotIn("不该出现", "\n".join(system))
+        self.assertNotIn("【老家】", "\n".join(system))
+        self.assertIn("【老家】\n老家在江南小镇", user_tail)
+        self.assertIn("想回老家看看", user_tail)
+        self.assertNotIn("不该出现", "\n".join(system) + "\n" + user_tail)
         msgs = await self.route.list_messages(conv["id"], limit=50, before=None)
         self.assertEqual(msgs[-1]["lore_hits"][0]["title"], "老家")
         self.assertEqual(msgs[0]["content"], "（团子蹭了蹭你的腿）")  # 发送后锁定在所选开场白
@@ -382,6 +385,116 @@ class LoreRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(m["content"], m["variant_count"]) for m in msgs], [("你好，Stacy", 1)])
         await self.route.update_conversation(conv["id"], self.route.ConvUpdate(persona_id=persona["id"]))
         self.assertEqual(len(await self.route.list_messages(conv["id"], limit=50, before=None)), 1)
+
+    async def test_constant_lore_stays_in_prefix_while_dynamic_moves_to_tail_for_cache(self):
+        book = await self.lore_route.create_lorebook({
+            "name": "动静分流测试书",
+            "scan_depth": 1,
+            "entries": [
+                {"uid": 0, "constant": True, "comment": "固定世界观", "content": "这是一个有雾的城市。"},
+                {"uid": 1, "key": ["灯塔"], "comment": "灯塔", "content": "灯塔在东岸。"},
+                {"uid": 2, "key": ["钟楼"], "comment": "钟楼", "content": "钟楼每晚敲十下。"},
+            ],
+        })
+        persona = await self.route.create_persona(self.route.PersonaCreate(name="白鸦", persona="信使", lorebook_ids=[book["id"]]))
+        conv = await self.route.create_conversation(self.route.ConvCreate(title="t", persona_id=persona["id"], model="m", with_greeting=False))
+
+        await self._drain(await self.route.send_message(conv["id"], self.route.MsgCreate(content="去灯塔看看")))
+        req1 = self.histories[-1]
+        sys1 = [m["content"] for m in req1 if m.get("role") == "system"]
+        self.assertEqual(len(sys1), 2)
+        self.assertIn("[世界书 · 常驻设定]", sys1[1])
+        self.assertIn("这是一个有雾的城市。", sys1[1])
+        self.assertNotIn("灯塔在东岸", "\n".join(sys1))
+        self.assertIn("【灯塔】\n灯塔在东岸。", req1[-1]["content"])
+
+        await self._drain(await self.route.send_message(conv["id"], self.route.MsgCreate(content="再去钟楼吧")))
+        req2 = self.histories[-1]
+        sys2 = [m["content"] for m in req2 if m.get("role") == "system"]
+        self.assertEqual(sys2, sys1)
+        self.assertIn("【钟楼】\n钟楼每晚敲十下。", req2[-1]["content"])
+        self.assertNotIn("灯塔在东岸", "\n".join(sys2))
+
+    async def test_regenerate_continuation_does_not_rewrite_earlier_user_turn_and_probabilistic_constant_is_dynamic(self):
+        book = await self.lore_route.create_lorebook({
+            "name": "概率与续写测试书",
+            "scan_depth": 4,
+            "entries": [
+                {"uid": 0, "constant": True, "comment": "真常驻", "content": "固定规则。"},
+                {"uid": 1, "constant": True, "useProbability": True, "probability": 50, "comment": "概率常驻", "content": "偶尔下雨。"},
+                {"uid": 2, "key": ["钟楼"], "comment": "钟楼", "content": "钟楼在北边。"},
+            ],
+        })
+        persona = await self.route.create_persona(self.route.PersonaCreate(name="白鸦", persona="信使", lorebook_ids=[book["id"]]))
+        conv = await self.route.create_conversation(self.route.ConvCreate(title="t", persona_id=persona["id"], model="m", with_greeting=False))
+
+        # 概率常驻条目绝不能进静态 system 前缀；真常驻条目留在 system 前缀
+        prep, _, _ = await self.route._prepare_theater_request(
+            conv["id"],
+            persona["id"],
+            "m",
+            [{"role": "user", "content": "去钟楼"}, {"role": "assistant", "content": "好，走吧。"}],
+            continue_mode=False,
+        )
+        sys_text = "\n".join(m["content"] for m in prep if m.get("role") == "system")
+        self.assertIn("固定规则。", sys_text)
+        self.assertNotIn("偶尔下雨。", sys_text)
+        self.assertNotIn("钟楼在北边。", sys_text)
+        # 当历史最后一条是 assistant（例如重生成续写，且未传 continue_mode）时：
+        # 早先的 user 消息必须保持原封不动，动态世界书只能追加为独立尾块！
+        user_turns = [m for m in prep if m.get("role") == "user"]
+        self.assertEqual(user_turns[0]["content"], "去钟楼")
+        self.assertEqual(prep[-1]["role"], "user")
+        self.assertIn("【钟楼】\n钟楼在北边。", prep[-1]["content"])
+
+    async def test_probabilistic_constant_entry_never_evicts_static_constant_from_budget(self):
+        import random
+
+        static_text = "真常驻设定" * 14  # 70 chars
+        prob_text = "概率常驻词条" * 12  # 72 chars (>30, so static + prob > 100 budget)
+        book = await self.lore_route.create_lorebook({
+            "name": "预算隔离测试书",
+            "budget_chars": 100,
+            "scan_depth": 2,
+            "entries": [
+                {"uid": 0, "constant": True, "order": 10, "comment": "真常驻", "content": static_text},
+                {
+                    "uid": 1,
+                    "constant": True,
+                    "useProbability": True,
+                    "probability": 50,
+                    "order": 100,
+                    "comment": "概率常驻",
+                    "content": prob_text,
+                },
+            ],
+        })
+        persona = await self.route.create_persona(self.route.PersonaCreate(name="白鸦", persona="信使", lorebook_ids=[book["id"]]))
+        conv = await self.route.create_conversation(self.route.ConvCreate(title="t", persona_id=persona["id"], model="m", with_greeting=False))
+
+        stored_book = lore.get_book(book["id"])
+        hit_seed = next(s for s in range(200) if random.Random(s).random() * 100 < 50)
+        miss_seed = next(s for s in range(200) if random.Random(s).random() * 100 >= 50)
+
+        for seed in (hit_seed, miss_seed):
+            entries, _ = lore.activate([stored_book], [{"role": "user", "content": "hi"}], rng=random.Random(seed))
+            static_part, dynamic_part = lore.split_lore_entries(entries)
+            self.assertEqual([e["comment"] for e in static_part], ["真常驻"])
+            self.assertEqual(dynamic_part, [])
+
+        with patch.object(lore, "random", random.Random(hit_seed)):
+            prep_hit, _, _ = await self.route._prepare_theater_request(
+                conv["id"], persona["id"], "m", [{"role": "user", "content": "hi"}],
+            )
+        with patch.object(lore, "random", random.Random(miss_seed)):
+            prep_miss, _, _ = await self.route._prepare_theater_request(
+                conv["id"], persona["id"], "m", [{"role": "user", "content": "hi"}],
+            )
+        sys_hit = [m["content"] for m in prep_hit if m.get("role") == "system"]
+        sys_miss = [m["content"] for m in prep_miss if m.get("role") == "system"]
+        self.assertEqual(sys_hit, sys_miss)
+        self.assertIn(static_text, "\n".join(sys_hit))
+        self.assertNotIn(prob_text, "\n".join(sys_hit))
 
 
 if __name__ == "__main__":

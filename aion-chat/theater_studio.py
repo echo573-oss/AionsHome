@@ -343,6 +343,8 @@ def _provider_error_detail(raw):
 
 
 async def generate_text(cid, prompt, on_chunk=None, *, max_tokens=None, messages=None):
+    from system_logs import theater_log_context
+
     conv = await conversation(cid)
     from routes.theater import _load_personas
     persona = next((p.get('persona', '') for p in _load_personas() if p['id'] == conv[2]), '')
@@ -369,7 +371,8 @@ async def generate_text(cid, prompt, on_chunk=None, *, max_tokens=None, messages
         parts.append(chunk)
         if on_chunk:
             await on_chunk(chunk)
-    result = await consume_safe_stream(source(), THEATER_STREAM_POLICY, commit)
+    with theater_log_context(cid, "studio"):
+        result = await consume_safe_stream(source(), THEATER_STREAM_POLICY, commit)
     if provider_error:
         raise provider_error
     if provider_meta.get('provider_timeout'):

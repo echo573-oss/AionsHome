@@ -24,6 +24,8 @@ from database import init_db, get_db
 client = TestClient(app)
 
 CONV_ID = 'conv-paging-cursor'
+ARCHIVE_CONV_ID = 'conv_lan_ordered_raw_paging'
+ROOM_ID = 'room-paging-cursor'
 
 
 async def _seed_same_second_messages(count=6):
@@ -43,10 +45,40 @@ async def _seed_same_second_messages(count=6):
         await db.commit()
 
 
+async def _seed_archive_messages():
+    """写入时间戳倒序的原始导入对话，校验按 rowid 正向分页。"""
+    async with get_db() as db:
+        await db.execute(
+            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?,?,?,?)",
+            (ARCHIVE_CONV_ID, 'archive order', 1000.0, 3000.0))
+        for idx, ts in enumerate([3000.0, 2000.0, 1000.0, 2500.0]):
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?,?,?,?,?)",
+                (f'raw-{idx}', ARCHIVE_CONV_ID, 'user', f'raw-{idx}', ts))
+        await db.commit()
+
+
+async def _seed_chatroom_same_second_messages(count=6):
+    async with get_db() as db:
+        await db.execute(
+            "INSERT INTO chatroom_rooms (id, title, type, created_at, updated_at) VALUES (?,?,?,?,?)",
+            (ROOM_ID, 'room paging cursor', 'group', 1000.0, 2000.0))
+        await db.execute(
+            "INSERT INTO chatroom_messages (id, room_id, sender, content, created_at) VALUES (?,?,?,?,?)",
+            ('cr-older', ROOM_ID, 'user', 'older', 1000.0))
+        for index in range(count):
+            await db.execute(
+                "INSERT INTO chatroom_messages (id, room_id, sender, content, created_at) VALUES (?,?,?,?,?)",
+                (f'cr-same-{index}', ROOM_ID, 'user', f'same-{index}', 2000.0))
+        await db.commit()
+
+
 async def _clear():
     async with get_db() as db:
-        await db.execute("DELETE FROM messages WHERE conv_id=?", (CONV_ID,))
-        await db.execute("DELETE FROM conversations WHERE id=?", (CONV_ID,))
+        await db.execute("DELETE FROM messages WHERE conv_id IN (?,?)", (CONV_ID, ARCHIVE_CONV_ID))
+        await db.execute("DELETE FROM conversations WHERE id IN (?,?)", (CONV_ID, ARCHIVE_CONV_ID))
+        await db.execute("DELETE FROM chatroom_messages WHERE room_id=?", (ROOM_ID,))
+        await db.execute("DELETE FROM chatroom_rooms WHERE id=?", (ROOM_ID,))
         await db.commit()
 
 
@@ -164,6 +196,89 @@ class MessagePagingCursorTests(unittest.TestCase):
             self.assertEqual(foreign_target.json(), [])
         finally:
             asyncio.run(_drop_other_conversation())
+
+    def test_downward_paging_after_cursor_handles_same_second_and_fallbacks(self):
+        """私聊向下翻页支持同秒游标续加载，不丢不重且按时间正序返回。"""
+        first = self._messages(limit=3, after=1000.0, after_id='msg-older')
+        self.assertEqual([m['id'] for m in first], ['msg-same-0', 'msg-same-1', 'msg-same-2'])
+
+        last1 = first[-1]
+        second = self._messages(limit=3, after=last1['created_at'], after_id=last1['id'])
+        self.assertEqual([m['id'] for m in second], ['msg-same-3', 'msg-same-4', 'msg-same-5'])
+
+        last2 = second[-1]
+        third = self._messages(limit=3, after=last2['created_at'], after_id=last2['id'])
+        self.assertEqual(third, [])
+
+        # 仅传 after（兼容旧写法）或 after_id 已删除时退回按时间戳过滤
+        by_ts = self._messages(limit=3, after=1000.0)
+        self.assertEqual([m['id'] for m in by_ts], ['msg-same-0', 'msg-same-1', 'msg-same-2'])
+        deleted_cursor = self._messages(limit=3, after=1000.0, after_id='missing-id')
+        self.assertEqual([m['id'] for m in deleted_cursor], ['msg-same-0', 'msg-same-1', 'msg-same-2'])
+        missing_only = self._messages(limit=3, after_id='missing-id')
+        self.assertEqual(missing_only, [])
+
+    def test_archive_order_downward_paging_uses_rowid_order(self):
+        """原始归档顺序对话向下翻页按导入 rowid 正向推进，不被倒序时间戳打乱。"""
+        asyncio.run(_seed_archive_messages())
+        resp1 = client.get(f'/api/conversations/{ARCHIVE_CONV_ID}/messages',
+                           params={'limit': 2, 'after': 3000.0, 'after_id': 'raw-0'})
+        self.assertEqual(resp1.status_code, 200, resp1.text)
+        page1 = resp1.json()
+        self.assertEqual([m['id'] for m in page1], ['raw-1', 'raw-2'])
+
+        resp2 = client.get(f'/api/conversations/{ARCHIVE_CONV_ID}/messages',
+                           params={'limit': 2, 'after': page1[-1]['created_at'], 'after_id': page1[-1]['id']})
+        self.assertEqual(resp2.status_code, 200, resp2.text)
+        self.assertEqual([m['id'] for m in resp2.json()], ['raw-3'])
+
+    def test_chatroom_bidirectional_paging_and_around_bounds(self):
+        """聊天室支持同秒双向翻页，且 around 精确返回 has_more_older / has_more_newer。"""
+        asyncio.run(_seed_chatroom_same_second_messages())
+
+        def room_msgs(**params):
+            r = client.get(f'/api/chatroom/rooms/{ROOM_ID}/messages', params=params)
+            self.assertEqual(r.status_code, 200, r.text)
+            return r.json()
+
+        latest = room_msgs(limit=3)
+        self.assertEqual([m['id'] for m in latest], ['cr-same-3', 'cr-same-4', 'cr-same-5'])
+        older = room_msgs(limit=3, before=latest[0]['created_at'], before_id=latest[0]['id'])
+        self.assertEqual([m['id'] for m in older], ['cr-same-0', 'cr-same-1', 'cr-same-2'])
+        oldest = room_msgs(limit=3, before=older[0]['created_at'], before_id=older[0]['id'])
+        self.assertEqual([m['id'] for m in oldest], ['cr-older'])
+
+        fwd1 = room_msgs(limit=3, after=oldest[0]['created_at'], after_id=oldest[0]['id'])
+        self.assertEqual([m['id'] for m in fwd1], ['cr-same-0', 'cr-same-1', 'cr-same-2'])
+        fwd2 = room_msgs(limit=3, after=fwd1[-1]['created_at'], after_id=fwd1[-1]['id'])
+        self.assertEqual([m['id'] for m in fwd2], ['cr-same-3', 'cr-same-4', 'cr-same-5'])
+        self.assertEqual(room_msgs(limit=3, after=fwd2[-1]['created_at'], after_id=fwd2[-1]['id']), [])
+
+        # 中间消息：前后都有更多
+        mid = client.get(f'/api/chatroom/rooms/{ROOM_ID}/messages/around/cr-same-2',
+                         params={'before_count': 10, 'after_count': 2})
+        self.assertEqual(mid.status_code, 200, mid.text)
+        mid_data = mid.json()
+        self.assertTrue(mid_data['ok'])
+        self.assertEqual([m['id'] for m in mid_data['messages']],
+                         ['cr-older', 'cr-same-0', 'cr-same-1', 'cr-same-2', 'cr-same-3', 'cr-same-4'])
+        self.assertFalse(mid_data['has_more_older'])
+        self.assertTrue(mid_data['has_more_newer'])
+
+        # 刚好包住尾部时 has_more_newer 必须为 False
+        exact = client.get(f'/api/chatroom/rooms/{ROOM_ID}/messages/around/cr-same-2',
+                           params={'before_count': 10, 'after_count': 3})
+        self.assertEqual(exact.status_code, 200, exact.text)
+        exact_data = exact.json()
+        self.assertFalse(exact_data['has_more_older'])
+        self.assertFalse(exact_data['has_more_newer'])
+
+        # after_count=0 时仍能探测到后面还有消息
+        zero_after = client.get(f'/api/chatroom/rooms/{ROOM_ID}/messages/around/cr-same-2',
+                                params={'before_count': 10, 'after_count': 0})
+        self.assertEqual(zero_after.status_code, 200, zero_after.text)
+        self.assertTrue(zero_after.json()['has_more_newer'])
+        self.assertEqual(zero_after.json()['messages'][-1]['id'], 'cr-same-2')
 
 
 if __name__ == '__main__':

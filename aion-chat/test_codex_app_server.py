@@ -655,6 +655,375 @@ class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(observed[1][0])
         self.assertEqual(observed[1][1]["cache_miss_reason"], "ttl_expired")
 
+    async def test_idle_ttl_is_30_minutes_and_reused_disconnect_reconnects_cleanly(self):
+        import codex_app_server as cas
+
+        self.assertEqual(cas._DEFAULT_THREAD_IDLE_TTL_SECONDS, 1800.0)
+
+        spawned: list[_MultiTurnProcess] = []
+        observed: list[tuple[bool, dict]] = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnProcess()
+            if len(spawned) == 0:
+                orig_write = proc.stdin.write
+
+                def fail_turn2(raw):
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("method") == "turn/start" and proc.turn_seq >= 1:
+                        proc.responses.put_nowait(b"")
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = fail_turn2
+            spawned.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return "delta", [], True, {"turn_count": int(active["turn_count"]) + 1, "cache_miss_reason": ""}
+            return "full", [], False, {"turn_count": 1, "cache_miss_reason": "no_active_session"}
+
+        def on_resolved(_p, _imgs, reused, next_meta):
+            observed.append((reused, dict(next_meta or {})))
+
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="reconnect_check",
+                resolve_turn=resolve, on_turn_resolved=on_resolved,
+            )
+        ]
+        turn2 = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="reconnect_check",
+                resolve_turn=resolve, on_turn_resolved=on_resolved,
+            )
+        ]
+
+        self.assertEqual(len(spawned), 2)
+        self.assertEqual(observed[1][0], True)
+        self.assertEqual(observed[2][0], False)
+        self.assertEqual(observed[2][1]["cache_miss_reason"], "session_reconnect")
+        self.assertIn("回复1:thr_1", "".join(e.text for e in turn2 if e.kind == "text_delta"))
+
+    async def test_server_rejection_is_not_retried_while_thread_not_found_recovers(self):
+        # 1. 热轮服务端明确业务拒绝（非断连白名单）时，不触发重建重试
+        spawned_reject: list[_MultiTurnProcess] = []
+
+        async def spawn_reject(*_args, **_kwargs):
+            proc = _MultiTurnProcess(fail_on_turn=2 if not spawned_reject else None)
+            spawned_reject.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return "delta", [], True, {"turn_count": int(active["turn_count"]) + 1, "cache_miss_reason": ""}
+            return "full", [], False, {"turn_count": 1, "cache_miss_reason": "no_active_session"}
+
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn_reject, session_key="reject_no_retry", resolve_turn=resolve,
+            )
+        ]
+        with self.assertRaisesRegex(CodexAppServerError, "boom"):
+            _ = [
+                ev async for ev in stream_codex_app_server(
+                    ["node", "codex.js", "app-server", "--stdio"],
+                    env={}, cwd="ws", model="gpt-5.6-sol",
+                    prompt="full", image_paths=[], reasoning_summary="auto",
+                    spawn=spawn_reject, session_key="reject_no_retry", resolve_turn=resolve,
+                )
+            ]
+        self.assertEqual(len(spawned_reject), 1)
+
+        # 2. thread not found 属于可恢复会话失效错误，应冷启动重建
+        await close_codex_sessions()
+        spawned_missing: list[_MultiTurnProcess] = []
+
+        async def spawn_missing(*_args, **_kwargs):
+            proc = _MultiTurnProcess()
+            if len(spawned_missing) == 0:
+                orig_write = proc.stdin.write
+
+                def missing_thread_turn2(raw):
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("method") == "turn/start" and proc.turn_seq >= 1:
+                        proc.stdin._emit({"id": msg["id"], "error": {"message": "thread not found"}})
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = missing_thread_turn2
+            spawned_missing.append(proc)
+            return proc
+
+        recovered = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn_missing, session_key="missing_thread_recover", resolve_turn=resolve,
+            )
+        ]
+        self.assertIn("回复1:thr_1", "".join(e.text for e in recovered if e.kind == "text_delta"))
+        turn2_rec = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn_missing, session_key="missing_thread_recover", resolve_turn=resolve,
+            )
+        ]
+        self.assertEqual(len(spawned_missing), 2)
+        self.assertIn("回复1:thr_1", "".join(e.text for e in turn2_rec if e.kind == "text_delta"))
+
+    async def test_cancel_during_reconnect_initialize_leaves_no_uninitialized_worker(self):
+        from codex_app_server import _SESSION_POOL
+
+        spawned: list[_MultiTurnProcess] = []
+        init2_started = asyncio.Event()
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnProcess()
+            idx = len(spawned)
+            orig_write = proc.stdin.write
+            if idx == 0:
+                def eof_turn2(raw):
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("method") == "turn/start" and proc.turn_seq >= 1:
+                        proc.responses.put_nowait(b"")
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = eof_turn2
+            elif idx == 1:
+                def hang_init(raw):
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("method") == "initialize":
+                        proc.messages.append(msg)
+                        init2_started.set()
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = hang_init
+            spawned.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return "delta", [], True, {"turn_count": int(active["turn_count"]) + 1}
+            return "full", [], False, {"turn_count": 1}
+
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="cancel_init_key", resolve_turn=resolve,
+            )
+        ]
+
+        async def run_turn2():
+            return [
+                ev async for ev in stream_codex_app_server(
+                    ["node", "codex.js", "app-server", "--stdio"],
+                    env={}, cwd="ws", model="gpt-5.6-sol",
+                    prompt="full", image_paths=[], reasoning_summary="auto",
+                    spawn=spawn, session_key="cancel_init_key", resolve_turn=resolve,
+                )
+            ]
+
+        task2 = asyncio.create_task(run_turn2())
+        await asyncio.wait_for(init2_started.wait(), timeout=3.0)
+        task2.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task2
+
+        worker = _SESSION_POOL._workers["cancel_init_key"]
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(worker.is_ready())
+        self.assertIsNone(worker.process)
+        self.assertIsNone(worker.stderr_task)
+        self.assertTrue(spawned[1].stdin.closed)
+
+        # 下一轮必须重新初始化并正常回复，而不是跳过 initialize
+        turn3 = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={}, cwd="ws", model="gpt-5.6-sol",
+                prompt="full", image_paths=[], reasoning_summary="auto",
+                spawn=spawn, session_key="cancel_init_key", resolve_turn=resolve,
+            )
+        ]
+        self.assertEqual(len(spawned), 3)
+        self.assertIn("initialize", [m.get("method") for m in spawned[2].messages])
+        self.assertIn("回复1:thr_1", "".join(e.text for e in turn3 if e.kind == "text_delta"))
+
+    async def test_mixed_rejection_and_disconnect_text_never_retries_on_reused_turn(self):
+        def resolve(active):
+            if active:
+                return "delta", [], True, {"turn_count": int(active["turn_count"]) + 1, "cache_miss_reason": ""}
+            return "full", [], False, {"turn_count": 1, "cache_miss_reason": "no_active_session"}
+
+        for payload_fn in (
+            lambda req_id: {"id": req_id, "error": {"message": "Quota exceeded; connection closed"}},
+            lambda _req_id: {"method": "error", "params": {"error": {"message": "thread not found; rate limit 429", "code": 429}}},
+            lambda _req_id: {"method": "turn/completed", "params": {"turn": {"id": "turn_2", "status": "failed", "error": {"message": "Quota exceeded; connection closed"}}}},
+            # 纯嵌套拒绝码（外层通用码 -32000，内层 data 含 429 / RESOURCE_EXHAUSTED，正文只写 thread not found）也必须禁止重试
+            lambda req_id: {"id": req_id, "error": {"code": -32000, "message": "thread not found", "data": {"code": 429}}},
+            lambda _req_id: {"method": "error", "params": {"error": {"code": -32000, "message": "thread not found", "data": {"status": "RESOURCE_EXHAUSTED"}}}},
+        ):
+            await close_codex_sessions()
+            spawned: list[_MultiTurnProcess] = []
+
+            async def spawn(*_args, _fn=payload_fn, _spawned=spawned, **_kwargs):
+                proc = _MultiTurnProcess()
+                if len(_spawned) == 0:
+                    orig_write = proc.stdin.write
+
+                    def write_mixed(raw):
+                        msg = json.loads(raw.decode("utf-8"))
+                        if msg.get("method") == "turn/start" and proc.turn_seq >= 1:
+                            proc.messages.append(msg)
+                            ev = _fn(msg["id"])
+                            if ev.get("method") in ("error", "turn/completed"):
+                                proc.stdin._emit({"id": msg["id"], "result": {"turn": {"id": "turn_2"}}})
+                            proc.stdin._emit(ev)
+                            return
+                        return orig_write(raw)
+
+                    proc.stdin.write = write_mixed
+                _spawned.append(proc)
+                return proc
+
+            _ = [
+                ev async for ev in stream_codex_app_server(
+                    ["node", "codex.js", "app-server", "--stdio"],
+                    env={}, cwd="ws", model="gpt-5.6-sol",
+                    prompt="full", image_paths=[], reasoning_summary="auto",
+                    spawn=spawn, session_key="codex_mixed_reject", resolve_turn=resolve,
+                )
+            ]
+            with self.assertRaises(CodexAppServerError):
+                _ = [
+                    ev async for ev in stream_codex_app_server(
+                        ["node", "codex.js", "app-server", "--stdio"],
+                        env={}, cwd="ws", model="gpt-5.6-sol",
+                        prompt="full", image_paths=[], reasoning_summary="auto",
+                        spawn=spawn, session_key="codex_mixed_reject", resolve_turn=resolve,
+                    )
+                ]
+            self.assertEqual(len(spawned), 1)
+
+    async def test_cancel_during_reconnect_initialize_bounds_hung_pipe_and_reaps_stderr(self):
+        import codex_app_server as cas
+        from unittest.mock import patch
+
+        class _HungReader:
+            async def readline(self):
+                await asyncio.get_running_loop().create_future()
+                return b""
+
+        class _HungWaitClosedProcess(_MultiTurnProcess):
+            def __init__(self):
+                super().__init__()
+                self.stderr = _HungReader()
+                orig_close = self.stdin.close
+
+                def non_exiting_close():
+                    self.stdin.closed = True
+
+                async def never_wait_closed():
+                    await asyncio.get_running_loop().create_future()
+
+                self.stdin.close = non_exiting_close
+                self.stdin.wait_closed = never_wait_closed
+                self._orig_close = orig_close
+
+        spawned: list[_MultiTurnProcess] = []
+        init2_started = asyncio.Event()
+
+        async def spawn(*_args, **_kwargs):
+            idx = len(spawned)
+            if idx == 0:
+                proc = _MultiTurnProcess()
+                orig_write = proc.stdin.write
+
+                def eof_turn2(raw):
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("method") == "turn/start" and proc.turn_seq >= 1:
+                        proc.responses.put_nowait(b"")
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = eof_turn2
+            else:
+                proc = _HungWaitClosedProcess()
+                orig_write = proc.stdin.write
+
+                def hang_init(raw):
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("method") == "initialize":
+                        proc.messages.append(msg)
+                        init2_started.set()
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = hang_init
+            spawned.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return "delta", [], True, {"turn_count": int(active["turn_count"]) + 1}
+            return "full", [], False, {"turn_count": 1}
+
+        with patch.object(cas, "_CLOSE_PIPE_TIMEOUT_SECONDS", 0.05), patch.object(
+            cas, "_CLOSE_PROCESS_WAIT_SECONDS", 0.08
+        ):
+            _ = [
+                ev async for ev in stream_codex_app_server(
+                    ["node", "codex.js", "app-server", "--stdio"],
+                    env={}, cwd="ws", model="gpt-5.6-sol",
+                    prompt="full", image_paths=[], reasoning_summary="auto",
+                    spawn=spawn, session_key="hung_pipe_cancel", resolve_turn=resolve,
+                )
+            ]
+
+            async def run_turn2():
+                return [
+                    ev async for ev in stream_codex_app_server(
+                        ["node", "codex.js", "app-server", "--stdio"],
+                        env={}, cwd="ws", model="gpt-5.6-sol",
+                        prompt="full", image_paths=[], reasoning_summary="auto",
+                        spawn=spawn, session_key="hung_pipe_cancel", resolve_turn=resolve,
+                    )
+                ]
+
+            task2 = asyncio.create_task(run_turn2())
+            await asyncio.wait_for(init2_started.wait(), timeout=2.0)
+            worker = cas._SESSION_POOL._workers["hung_pipe_cancel"]
+            captured_stderr_task = worker.stderr_task
+            self.assertIsNotNone(captured_stderr_task)
+
+            task2.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task2, timeout=2.0)
+
+        self.assertIsNone(worker.process)
+        self.assertIsNone(worker.stderr_task)
+        self.assertTrue(captured_stderr_task.done())
+        self.assertTrue(spawned[1].killed)
+        self.assertIsNotNone(spawned[1].returncode)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,20 +9,182 @@ import asyncio
 from collections import deque
 import contextlib
 import json
+import logging
 import subprocess
 import time
 from dataclasses import dataclass
 from typing import AsyncIterator, Awaitable, Callable
 
 
+log = logging.getLogger(__name__)
 _TEXT_BATCH_CHARS = 24
 _TEXT_BATCH_SECONDS = 0.05
-_DEFAULT_THREAD_IDLE_TTL_SECONDS = 900.0
+_DEFAULT_THREAD_IDLE_TTL_SECONDS = 1800.0
 _MISMATCH_DRAIN_WAIT_SECONDS = 2.0
+_CLOSE_PIPE_TIMEOUT_SECONDS = 1.0
+_CLOSE_PROCESS_WAIT_SECONDS = 1.5
 
 
 class CodexAppServerError(RuntimeError):
     """A bounded, user-safe App Server transport or turn failure."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        recoverable_disconnect: bool = False,
+        error_code: str | int | None = None,
+        error_type: object = None,
+        error_codes: tuple[str, ...] | list[str] = (),
+        source: str = "",
+    ):
+        super().__init__(message)
+        self.recoverable_disconnect = bool(recoverable_disconnect)
+        self.error_code = error_code
+        self.error_type = error_type
+        self.error_codes = tuple(
+            str(c) for c in (error_codes or ()) if c is not None and str(c).strip()
+        )
+        self.source = source
+
+
+_EXPLICIT_REJECTION_CODES = {
+    "400", "401", "402", "403", "429",
+    "usagelimitexceeded", "usage_limit_exceeded",
+    "ratelimitexceeded", "rate_limit_exceeded",
+    "quota_exceeded", "resource_exhausted",
+    "unauthorized", "unauthenticated", "forbidden", "permission_denied",
+    "policy_violation", "safety", "content_filter",
+    "invalid_request", "invalidrequest",
+    "contextwindowexceeded", "context_window_exceeded",
+}
+
+_EXPLICIT_REJECTION_MARKERS = (
+    "quota", "rate limit", "rate_limit", "usage limit", "too many requests",
+    "resource_exhausted", "429", "401", "403",
+    "unauthorized", "unauthenticated", "forbidden", "permission denied",
+    "policy", "safety", "content filter", "content_filter",
+    "refused", "rejected", "blocked", "billing", "insufficient", "credit",
+    "invalid_request", "invalid request", "context window",
+    "额度", "配额", "限流",
+)
+
+_RECOVERABLE_THREAD_CODES = {
+    "thread_not_found", "unknown_thread", "no_such_thread",
+    "thread_closed", "thread_expired", "session_expired",
+}
+
+_RECOVERABLE_THREAD_ERROR_MARKERS = (
+    "thread not found",
+    "unknown thread",
+    "no such thread",
+    "thread closed",
+    "thread expired",
+    "session expired",
+)
+
+_CODEX_CODE_KEYS = {
+    "code", "error_code", "errorcode",
+    "status", "status_code", "statuscode",
+    "http_status", "httpstatus", "http_status_code", "httpstatuscode",
+    "type", "error_type", "errortype", "reason", "codexerrorinfo",
+}
+_CODEX_CONTAINER_KEYS = {
+    "error", "data", "detail", "details", "cause",
+    "inner", "meta", "metadata", "info", "response",
+    "codexerrorinfo", "codex_error_info",
+}
+
+
+def _collect_error_tokens(value: object) -> list[str]:
+    tokens: list[str] = []
+    if value is None or isinstance(value, bool):
+        return tokens
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if str(k).strip().lower() == "message":
+                continue
+            tokens.extend(_collect_error_tokens(k))
+            tokens.extend(_collect_error_tokens(v))
+        return tokens
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            tokens.extend(_collect_error_tokens(item))
+        return tokens
+    norm = str(value).strip().lower().replace("-", "_").replace(" ", "_")
+    if norm:
+        tokens.append(norm)
+    return tokens
+
+
+def _collect_codex_error_codes(*payloads: object, max_depth: int = 6) -> tuple[str, ...]:
+    """递归收集外层及所有嵌套层错误码，确保内层拒绝码不被外层通用码覆盖。"""
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add_token(tok: str) -> None:
+        if tok and tok not in seen:
+            seen.add(tok)
+            collected.append(tok)
+
+    def _walk(obj: object, depth: int) -> None:
+        if depth > max_depth or obj is None:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                nk = str(k).strip().lower().replace("-", "_").replace(" ", "_")
+                if nk == "message":
+                    continue
+                if nk in _CODEX_CODE_KEYS:
+                    if isinstance(v, (dict, list, tuple)):
+                        for tok in _collect_error_tokens(v):
+                            _add_token(tok)
+                    elif not isinstance(v, bool):
+                        _add_token(str(v).strip().lower().replace("-", "_").replace(" ", "_"))
+                if (nk in _CODEX_CONTAINER_KEYS or nk in _CODEX_CODE_KEYS) and isinstance(v, (dict, list, tuple)):
+                    _walk(v, depth + 1)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                if isinstance(item, (dict, list, tuple)):
+                    _walk(item, depth + 1)
+
+    for payload in payloads:
+        _walk(payload, 0)
+    return tuple(collected)
+
+
+def _all_codex_error_tokens(error: CodexAppServerError) -> list[str]:
+    return (
+        _collect_error_tokens(error.error_code)
+        + _collect_error_tokens(error.error_type)
+        + _collect_error_tokens(error.error_codes)
+    )
+
+
+def _is_explicit_codex_rejection(error: CodexAppServerError) -> bool:
+    tokens = _all_codex_error_tokens(error)
+    if any(tok in _EXPLICIT_REJECTION_CODES for tok in tokens):
+        return True
+    lowered = str(error or "").lower()
+    return any(marker in lowered for marker in _EXPLICIT_REJECTION_MARKERS)
+
+
+def _is_recoverable_thread_error(error: Exception) -> bool:
+    if isinstance(error, (EOFError, BrokenPipeError, OSError)):
+        return True
+    if not isinstance(error, CodexAppServerError):
+        return False
+    if error.recoverable_disconnect:
+        return True
+    if _is_explicit_codex_rejection(error):
+        return False
+    if error.source not in ("", "rpc:turn/start", "server_error"):
+        return False
+    tokens = _all_codex_error_tokens(error)
+    if any(tok in _RECOVERABLE_THREAD_CODES for tok in tokens):
+        return True
+    lowered = str(error or "").lower()
+    return any(marker in lowered for marker in _RECOVERABLE_THREAD_ERROR_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -81,8 +243,29 @@ async def _request(
             continue
         error = message.get("error")
         if error:
-            detail = error.get("message") if isinstance(error, dict) else str(error)
-            raise CodexAppServerError(f"{method} failed: {detail}")
+            if isinstance(error, dict):
+                detail = error.get("message") or str(error)
+                err_data = error.get("data") if isinstance(error.get("data"), dict) else {}
+                err_code = error.get("code") if error.get("code") is not None else err_data.get("code")
+                err_type = (
+                    error.get("type")
+                    or error.get("codexErrorInfo")
+                    or err_data.get("type")
+                    or err_data.get("codexErrorInfo")
+                )
+                err_codes = _collect_codex_error_codes(error)
+            else:
+                detail = str(error)
+                err_code = None
+                err_type = None
+                err_codes = ()
+            raise CodexAppServerError(
+                f"{method} failed: {detail}",
+                error_code=err_code,
+                error_type=err_type,
+                error_codes=err_codes,
+                source=f"rpc:{method}",
+            )
         result = message.get("result")
         return result if isinstance(result, dict) else {}
 
@@ -98,40 +281,64 @@ async def _capture_stderr(stderr, limit: int = 64 * 1024) -> str:
 
 
 async def _close_process(process, *, interrupt_turn: tuple[str, str] | None) -> None:
-    if interrupt_turn and process.returncode is None:
-        thread_id, turn_id = interrupt_turn
-        with contextlib.suppress(Exception):
-            await _write_json(
-                process.stdin,
-                {
-                    "method": "turn/interrupt",
-                    "id": 99_999,
-                    "params": {"threadId": thread_id, "turnId": turn_id},
-                },
-            )
+    force_terminate = False
+    try:
+        if interrupt_turn and process.returncode is None and getattr(process, "stdin", None) is not None:
+            thread_id, turn_id = interrupt_turn
+            try:
+                await asyncio.wait_for(
+                    _write_json(
+                        process.stdin,
+                        {
+                            "method": "turn/interrupt",
+                            "id": 99_999,
+                            "params": {"threadId": thread_id, "turnId": turn_id},
+                        },
+                    ),
+                    timeout=_CLOSE_PIPE_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                force_terminate = True
 
-    if getattr(process, "stdin", None) is not None:
-        with contextlib.suppress(Exception):
-            process.stdin.close()
+        if getattr(process, "stdin", None) is not None:
+            with contextlib.suppress(Exception):
+                process.stdin.close()
             wait_closed = getattr(process.stdin, "wait_closed", None)
             if wait_closed is not None:
-                await wait_closed()
+                try:
+                    await asyncio.wait_for(wait_closed(), timeout=_CLOSE_PIPE_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    force_terminate = True
+                except Exception:
+                    pass
 
-    if process.returncode is None:
-        try:
-            await asyncio.wait_for(process.wait(), timeout=1.5)
-        except TimeoutError:
-            await terminate_process_tree(process)
-            try:
-                await asyncio.wait_for(process.wait(), timeout=1.5)
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                with contextlib.suppress(Exception):
-                    await process.wait()
-    else:
-        with contextlib.suppress(Exception):
-            await process.wait()
+        if process.returncode is None:
+            if not force_terminate:
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=_CLOSE_PROCESS_WAIT_SECONDS)
+                except TimeoutError:
+                    force_terminate = True
+            if force_terminate and process.returncode is None:
+                try:
+                    await asyncio.wait_for(
+                        terminate_process_tree(process),
+                        timeout=_CLOSE_PROCESS_WAIT_SECONDS,
+                    )
+                except (TimeoutError, Exception):
+                    pass
+                if process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, Exception):
+                        process.kill()
+                    with contextlib.suppress(TimeoutError, Exception):
+                        await asyncio.wait_for(process.wait(), timeout=_CLOSE_PROCESS_WAIT_SECONDS)
+        else:
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(process.wait(), timeout=_CLOSE_PROCESS_WAIT_SECONDS)
+    except BaseException:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, Exception):
+                process.kill()
+        raise
 
 
 def _final_agent_text(message: dict) -> str:
@@ -250,16 +457,46 @@ async def _stream_turn_events(
                 yield CodexAppServerEvent("activity")
                 continue
             error = params.get("error") or params
-            detail = error.get("message") if isinstance(error, dict) else str(error)
-            raise CodexAppServerError(detail or "Codex App Server error")
+            if isinstance(error, dict):
+                detail = error.get("message") or str(error)
+                err_code = error.get("code")
+                err_type = error.get("type") or error.get("codexErrorInfo")
+                err_codes = _collect_codex_error_codes(params, error)
+            else:
+                detail = str(error)
+                err_code = None
+                err_type = None
+                err_codes = _collect_codex_error_codes(params)
+            raise CodexAppServerError(
+                detail or "Codex App Server error",
+                error_code=err_code,
+                error_type=err_type,
+                error_codes=err_codes,
+                source="server_error",
+            )
 
         if method == "turn/completed":
             turn = params.get("turn") or {}
             status = str(turn.get("status") or "")
             if status != "completed":
                 error = turn.get("error") or {}
-                detail = error.get("message") if isinstance(error, dict) else str(error)
-                raise CodexAppServerError(detail or f"Codex turn {status or 'failed'}")
+                if isinstance(error, dict):
+                    detail = error.get("message") or str(error)
+                    err_code = error.get("code")
+                    err_type = error.get("type") or error.get("codexErrorInfo")
+                    err_codes = _collect_codex_error_codes(turn, error)
+                else:
+                    detail = str(error)
+                    err_code = None
+                    err_type = None
+                    err_codes = _collect_codex_error_codes(turn)
+                raise CodexAppServerError(
+                    detail or f"Codex turn {status or 'failed'}",
+                    error_code=err_code,
+                    error_type=err_type,
+                    error_codes=err_codes,
+                    source="turn_failed",
+                )
             resolved_final = final_text or assembled_text
             if final_text.startswith(assembled_text):
                 suffix = final_text[len(assembled_text):]
@@ -346,6 +583,7 @@ class _CodexSessionWorker:
         self.stderr_task: asyncio.Task | None = None
         self.stderr_tail: deque[str] = deque()
         self.init_result: dict = {}
+        self.initialized: bool = False
         self.thread_result: dict = {}
         self.thread_id: str = ""
         self.thread_meta: dict | None = None
@@ -401,22 +639,29 @@ class _CodexSessionWorker:
     def is_alive(self) -> bool:
         return self.process is not None and getattr(self.process, "returncode", 0) is None
 
+    def is_ready(self) -> bool:
+        return self.is_alive() and self.initialized
+
     async def close(self, *, interrupt_turn: tuple[str, str] | None = None) -> None:
         process = self.process
         stderr_task = self.stderr_task
         self.process = None
         self.stderr_task = None
+        self.initialized = False
         self.thread_id = ""
         self.thread_meta = None
         self.init_result = {}
         self.thread_result = {}
         self.next_request_id = 1
-        if process is not None:
-            await _close_process(process, interrupt_turn=interrupt_turn)
-        if stderr_task is not None and not stderr_task.done():
-            stderr_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await stderr_task
+        try:
+            if process is not None:
+                await _close_process(process, interrupt_turn=interrupt_turn)
+        finally:
+            if stderr_task is not None:
+                if not stderr_task.done():
+                    stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, TimeoutError, Exception):
+                    await asyncio.wait_for(stderr_task, timeout=_CLOSE_PIPE_TIMEOUT_SECONDS)
 
     async def stream_turn(
         self,
@@ -433,126 +678,170 @@ class _CodexSessionWorker:
         idle_ttl_seconds: float = _DEFAULT_THREAD_IDLE_TTL_SECONDS,
     ) -> AsyncIterator[CodexAppServerEvent]:
         async with self._get_lock():
-            now = time.monotonic()
-            if not self.is_alive():
-                await self.close()
-                self.stderr_tail.clear()
-                spawn_process = spawn or asyncio.create_subprocess_exec
-                self.process = await spawn_process(
-                    *self.command,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=self.cwd,
-                    env=env,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    limit=(64 if image_results else 8) * 1024 * 1024,
+            was_reused_retry = False
+            for attempt in range(2):
+                now = time.monotonic()
+                was_expired = bool(self.thread_meta and (now - self.last_used_at > idle_ttl_seconds))
+                if was_expired:
+                    self.thread_id = ""
+                    self.thread_meta = None
+                self.last_used_at = now
+
+                active_state = (
+                    {"thread_id": self.thread_id, **self.thread_meta}
+                    if (self.is_ready() and self.thread_id and self.thread_meta)
+                    else None
                 )
-                self.stderr_task = asyncio.create_task(_drain_stderr(self.process.stderr, self.stderr_tail))
-                pending_init: list[dict] = []
-                try:
-                    self.init_result, self.next_request_id = await _initialize_process(
-                        self.process, pending_init, 1
+                if resolve_turn is not None:
+                    turn_prompt, turn_images, reuse_thread, next_meta = resolve_turn(active_state)
+                else:
+                    turn_prompt, turn_images, reuse_thread, next_meta = (
+                        prompt, list(image_paths), False, {}
                     )
-                except Exception:
+
+                reused = bool(reuse_thread and self.thread_id and self.is_ready())
+                if (
+                    was_expired
+                    and not reused
+                    and isinstance(next_meta, dict)
+                    and next_meta.get("cache_miss_reason") in (None, "", "no_active_session")
+                ):
+                    next_meta = {**next_meta, "cache_miss_reason": "ttl_expired"}
+                elif (
+                    was_reused_retry
+                    and not reused
+                    and isinstance(next_meta, dict)
+                    and next_meta.get("cache_miss_reason") in (None, "", "no_active_session")
+                ):
+                    next_meta = {**next_meta, "cache_miss_reason": "session_reconnect"}
+                try:
+                    if on_turn_resolved is not None:
+                        res = on_turn_resolved(turn_prompt, list(turn_images), reused, next_meta)
+                        if asyncio.iscoroutine(res):
+                            await res
+
+                    if reused and not self.is_ready():
+                        # 回调期间若旧进程意外退出，立即重算冷启动完整 prompt，绝不把增量送进新进程
+                        await self.close()
+                        reused = False
+                        was_reused_retry = True
+                        if resolve_turn is not None:
+                            turn_prompt, turn_images, _, next_meta = resolve_turn(None)
+                        else:
+                            turn_prompt, turn_images, next_meta = (prompt, list(image_paths), {})
+                        if (
+                            isinstance(next_meta, dict)
+                            and next_meta.get("cache_miss_reason") in (None, "", "no_active_session")
+                        ):
+                            next_meta = {**next_meta, "cache_miss_reason": "session_reconnect"}
+                        if on_turn_resolved is not None:
+                            res = on_turn_resolved(turn_prompt, list(turn_images), False, next_meta)
+                            if asyncio.iscoroutine(res):
+                                await res
+
+                    if not self.is_ready():
+                        assert not reused, "fresh Codex process must never receive incremental prompt"
+                        await self.close()
+                        self.stderr_tail.clear()
+                        spawn_process = spawn or asyncio.create_subprocess_exec
+                        self.process = await spawn_process(
+                            *self.command,
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            cwd=self.cwd,
+                            env=env,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            limit=(64 if image_results else 8) * 1024 * 1024,
+                        )
+                        self.stderr_task = asyncio.create_task(_drain_stderr(self.process.stderr, self.stderr_tail))
+                        pending_init: list[dict] = []
+                        self.init_result, self.next_request_id = await _initialize_process(
+                            self.process, pending_init, 1
+                        )
+                        self.initialized = True
+                except BaseException:
                     await self.close()
                     raise
 
-            was_expired = bool(self.thread_meta and (now - self.last_used_at > idle_ttl_seconds))
-            if was_expired:
-                self.thread_id = ""
-                self.thread_meta = None
-            self.last_used_at = now
+                pending: list[dict] = []
+                turn_id = ""
+                turn_out = {"completed": False, "final_text": ""}
+                emitted_output = False
+                should_retry = False
+                try:
+                    if not reused:
+                        req_id = self.next_request_id
+                        self.next_request_id += 1
+                        self.thread_result = await _start_ephemeral_thread(
+                            self.process, pending, req_id, model=model, cwd=self.cwd
+                        )
+                        self.thread_id = str((self.thread_result.get("thread") or {}).get("id") or "")
+                        if not self.thread_id:
+                            raise CodexAppServerError("thread/start returned no thread id")
+                        self.thread_meta = None
 
-            active_state = (
-                {"thread_id": self.thread_id, **self.thread_meta}
-                if (self.thread_id and self.thread_meta)
-                else None
-            )
-            if resolve_turn is not None:
-                turn_prompt, turn_images, reuse_thread, next_meta = resolve_turn(active_state)
-            else:
-                turn_prompt, turn_images, reuse_thread, next_meta = (
-                    prompt, list(image_paths), False, {}
-                )
+                    _record_thread_runtime(
+                        self.init_result,
+                        self.thread_result,
+                        self.thread_id,
+                        thread_reused=reused,
+                    )
 
-            reused = bool(reuse_thread and self.thread_id)
-            if (
-                was_expired
-                and not reused
-                and isinstance(next_meta, dict)
-                and next_meta.get("cache_miss_reason") in (None, "", "no_active_session")
-            ):
-                next_meta = {**next_meta, "cache_miss_reason": "ttl_expired"}
-            if on_turn_resolved is not None:
-                res = on_turn_resolved(turn_prompt, list(turn_images), reused, next_meta)
-                if asyncio.iscoroutine(res):
-                    await res
-
-            pending: list[dict] = []
-            turn_id = ""
-            turn_out = {"completed": False, "final_text": ""}
-            try:
-                if not reused:
+                    inputs = [{"type": "text", "text": turn_prompt}]
+                    inputs.extend(
+                        {"type": "localImage", "path": str(path)}
+                        for path in turn_images
+                    )
                     req_id = self.next_request_id
                     self.next_request_id += 1
-                    self.thread_result = await _start_ephemeral_thread(
-                        self.process, pending, req_id, model=model, cwd=self.cwd
+                    turn_result = await _request(
+                        self.process,
+                        req_id,
+                        "turn/start",
+                        {
+                            "threadId": self.thread_id,
+                            "input": inputs,
+                            "summary": reasoning_summary,
+                        },
+                        pending,
                     )
-                    self.thread_id = str((self.thread_result.get("thread") or {}).get("id") or "")
-                    if not self.thread_id:
-                        raise CodexAppServerError("thread/start returned no thread id")
-                    self.thread_meta = None
+                    turn_id = str((turn_result.get("turn") or {}).get("id") or "")
+                    if not turn_id:
+                        raise CodexAppServerError("turn/start returned no turn id")
 
-                _record_thread_runtime(
-                    self.init_result,
-                    self.thread_result,
-                    self.thread_id,
-                    thread_reused=reused,
-                )
-
-                inputs = [{"type": "text", "text": turn_prompt}]
-                inputs.extend(
-                    {"type": "localImage", "path": str(path)}
-                    for path in turn_images
-                )
-                req_id = self.next_request_id
-                self.next_request_id += 1
-                turn_result = await _request(
-                    self.process,
-                    req_id,
-                    "turn/start",
-                    {
-                        "threadId": self.thread_id,
-                        "input": inputs,
-                        "summary": reasoning_summary,
-                    },
-                    pending,
-                )
-                turn_id = str((turn_result.get("turn") or {}).get("id") or "")
-                if not turn_id:
-                    raise CodexAppServerError("turn/start returned no turn id")
-
-                async for event in _stream_turn_events(
-                    self.process,
-                    pending=pending,
-                    image_results=image_results,
-                    turn_out=turn_out,
-                ):
-                    yield event
-            except EOFError as error:
-                detail = "\n".join(self.stderr_tail).strip()
-                raise CodexAppServerError(detail or str(error)) from error
-            finally:
-                if turn_out["completed"]:
-                    self.last_used_at = time.monotonic()
-                    saved_meta = dict(next_meta or {})
-                    saved_meta["last_reply_text"] = turn_out["final_text"]
-                    saved_meta["turn_count"] = int(saved_meta.get("turn_count") or 1)
-                    self.thread_meta = saved_meta
-                else:
-                    interrupt = (self.thread_id, turn_id) if (self.thread_id and turn_id) else None
-                    await self.close(interrupt_turn=interrupt)
+                    async for event in _stream_turn_events(
+                        self.process,
+                        pending=pending,
+                        image_results=image_results,
+                        turn_out=turn_out,
+                    ):
+                        if event.kind in ("text_delta", "reasoning_delta", "image"):
+                            emitted_output = True
+                        yield event
+                    break
+                except (EOFError, BrokenPipeError, OSError, CodexAppServerError) as error:
+                    if attempt == 0 and reused and not emitted_output and _is_recoverable_thread_error(error):
+                        log.warning("Codex 热会话复用前连接中断，准备重建线程：%s", str(error)[:200])
+                        should_retry = True
+                        was_reused_retry = True
+                        continue
+                    if isinstance(error, EOFError):
+                        detail = "\n".join(self.stderr_tail).strip()
+                        raise CodexAppServerError(detail or str(error)) from error
+                    raise
+                finally:
+                    if turn_out["completed"]:
+                        self.last_used_at = time.monotonic()
+                        saved_meta = dict(next_meta or {})
+                        saved_meta["last_reply_text"] = turn_out["final_text"]
+                        saved_meta["turn_count"] = int(saved_meta.get("turn_count") or 1)
+                        self.thread_meta = saved_meta
+                    else:
+                        interrupt = (self.thread_id, turn_id) if (self.thread_id and turn_id) else None
+                        await self.close(interrupt_turn=interrupt)
+                if not should_retry:
+                    break
 
 
 class _CodexSessionPool:

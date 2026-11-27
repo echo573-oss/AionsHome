@@ -33,6 +33,7 @@
     if (parsed.pathname === '/api/chatroom/rooms') return { kind: 'room' };
     const match = parsed.pathname.match(/^\/api\/(conversations|chatroom\/rooms)\/([A-Za-z0-9_-]{1,160})\/messages$/);
     if (!match) return null;
+    if (parsed.searchParams.has('after') || parsed.searchParams.has('after_id')) return null;
     const kind = match[1] === 'conversations' ? 'private' : 'room';
     return {
       kind, scope: kind + ':' + match[2], limit: Number(parsed.searchParams.get('limit') || 50),

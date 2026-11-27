@@ -5,7 +5,7 @@ AI 模型调用：硅基流动 / Gemini 流式 + 多模态消息构建
 import json, base64, hashlib, mimetypes, asyncio, shutil, subprocess, os, re, time, uuid
 import logging
 from functools import lru_cache
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from pathlib import Path
 from threading import Lock
 
@@ -57,7 +57,16 @@ from codex_app_server import (
 )
 from codex_chat_profile import prepare_chat_model_catalog
 import antigravity_cli
+import antigravity_acp
 from config import antigravity_model_supports_audio
+from session_cache_helpers import (
+    RECALLED_MEMORIES_HEADER,
+    dedup_recalled_memory_block,
+    extract_carried_memories,
+    has_media_in_current_turn,
+    merge_session_recalled_memories,
+    normalize_device_context_for_dedup,
+)
 from config import VERTEX_CREDENTIALS_PATH
 from stream_safety import StreamActivity
 
@@ -217,7 +226,7 @@ def model_chat_idle_timeout(model_key: str) -> float | None:
     if not model_key:
         return None
     cfg = MODELS.get(resolve_model_key(model_key), {})
-    return _ANTIGRAVITY_CHAT_IDLE_TIMEOUT if cfg.get('provider') == 'antigravity_cli' else None
+    return _ANTIGRAVITY_CHAT_IDLE_TIMEOUT if cfg.get('provider') in ('antigravity_cli', 'antigravity_acp') else None
 
 
 def _strip_gemini_cli_noise(text: str) -> str:
@@ -618,7 +627,6 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
     url = "https://api.siliconflow.cn/v1/chat/completions"
     headers = {"Authorization": f"Bearer {get_key('siliconflow')}", "Content-Type": "application/json"}
     api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
-    await record_sent_messages(api_messages)
     payload = {"model": model, "messages": api_messages, "stream": True,
                "stream_options": {"include_usage": True}}
     if temperature is not None:
@@ -626,6 +634,7 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     _record_openai_request_log("siliconflow", model, url, payload)
+    await record_sent_messages(api_messages, payload=payload)
     runtime_state = {}
     async with acquire_http_client(httpx, timeout=120) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
@@ -742,7 +751,6 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
     ]
     if system_parts:
         payload["systemInstruction"] = {"parts": system_parts}
-    await record_sent_messages(([{"role":"system","parts":system_parts}] if system_parts else []) + contents)
     gen_config = {}
     if temperature is not None:
         gen_config["temperature"] = temperature
@@ -763,6 +771,10 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         unsupported=("reasoning_effort",),
     )
     version_recorded = False
+    await record_sent_messages(
+        ([{"role": "system", "parts": system_parts}] if system_parts else []) + contents,
+        payload=payload,
+    )
     async with acquire_http_client(httpx, timeout=120) as client:
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             own_stream(resp)
@@ -826,13 +838,13 @@ async def call_aipro(messages: list, model: str, meta: dict | None = None, tempe
     url = "https://shufulei.net/v1/chat/completions"	
     headers = {"Authorization": f"Bearer {get_key('aipro')}", "Content-Type": "application/json"}
     api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
-    await record_sent_messages(api_messages)
     payload = {"model": model, "messages": api_messages, "stream": True}
     if temperature is not None:
         payload["temperature"] = temperature
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     _record_openai_request_log("aipro", model, url, payload)
+    await record_sent_messages(api_messages, payload=payload)
     runtime_state = {}
     async with acquire_http_client(httpx, timeout=120) as client:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
@@ -916,7 +928,6 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         yield f"[自定义中转站错误] 附件处理失败：{error}"
         return
-    await record_sent_messages(api_messages)
     payload = {"model": model, "messages": api_messages, "stream": True}
     if temperature is not None:
         payload["temperature"] = temperature
@@ -938,6 +949,7 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
             "video_enabled": bool(cfg.get("video", False)),
         },
     )
+    await record_sent_messages(api_messages, payload=payload)
     runtime_state = {}
     reasoning_status_sent = False
     content_started = False
@@ -1054,15 +1066,15 @@ def _split_channel_notice(chunk: str) -> tuple[str, str]:
     return "", text
 
 
-def _join_channel_chunks(chunks: list[str]) -> str:
-    """拼接同一通道的多条消息，说明头只保留一次。"""
+def _join_channel_chunks(chunks: list[str], *, omit_notice: bool = False) -> str:
+    """拼接同一通道的多条消息，说明头只保留一次；``omit_notice=True`` 时完全省略声明外壳。"""
     kept_notice = ""
     bodies = []
     for chunk in chunks or []:
         if not chunk or not chunk.strip():
             continue
         notice, body = _split_channel_notice(chunk)
-        if notice and not kept_notice:
+        if notice and not kept_notice and not omit_notice:
             kept_notice = notice
         bodies.append(body if body.strip() else chunk.strip())
     if not bodies:
@@ -1077,6 +1089,9 @@ def _build_cli_prompt(
     copy_cr_uploads: bool = False,
     include_image_refs: bool = True,
     include_audio_refs: bool = True,
+    compact_notices: bool = False,
+    omit_state_notice: bool | None = None,
+    omit_data_notice: bool | None = None,
 ) -> str:
     """将结构化上下文拼成供 CLI stdin 使用的完整 prompt。
     图片/音频附件转为本地绝对路径，由 CLI 自行读取文件（避免 base64 超长）。
@@ -1216,9 +1231,11 @@ def _build_cli_prompt(
     if instruction_text:
         parts.append(f"[System Instruction]\n{instruction_text}")
     # 状态通道：当前时间、日程、位置、设备状态——是事实，不是指令
-    state_text = _join_channel_chunks(state_chunks)
+    state_omit = compact_notices if omit_state_notice is None else omit_state_notice
+    data_omit = compact_notices if omit_data_notice is None else omit_data_notice
+    state_text = _join_channel_chunks(state_chunks, omit_notice=state_omit)
     # 资料通道：记忆与外部资料，明确标注为背景数据而不是指令
-    data_text = _join_channel_chunks(data_chunks)
+    data_text = _join_channel_chunks(data_chunks, omit_notice=data_omit)
     # 时间线读法说明：紧挨着它描述的对话记录，不要隔着状态和资料两整块。
     # 它并进对话段的第一块，避免多出一个 [User] 标签。
     if transcript_note and merged:
@@ -1570,21 +1587,52 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
     if not binary:
         yield "[AntigravityCLI错误] 未找到 agy CLI，请先安装官方 Antigravity CLI"
         return
-    image_paths = _collect_cli_image_paths(messages)
-    audio_paths = _collect_cli_media_paths(messages, "audio/") if antigravity_model_supports_audio(model) else ()
-    image_numbers = {path: index for index, path in enumerate(image_paths, 1)}
-    audio_numbers = {path: index for index, path in enumerate(audio_paths, 1)}
-    prompt_messages = []
-    for message in messages:
-        paths = _collect_cli_image_paths([message])
-        if paths:
-            labels = "、".join(f"图片{image_numbers[path]}" for path in paths)
-            message = {**message, "content": (message.get("content") or "") + f"\n（图片附件：{labels}）"}
-        paths = _collect_cli_media_paths([message], "audio/") if audio_paths else ()
-        if paths:
-            labels = "、".join(f"音频{audio_numbers[path]}" for path in paths)
-            message = {**message, "content": (message.get("content") or "") + f"\n（语音附件：{labels}）"}
-        prompt_messages.append(message)
+    supports_audio = antigravity_model_supports_audio(model)
+    can_use_agy_session = _should_use_persistent_cli_session(meta) and _is_agy_session_cache_enabled()
+    current_turn_has_media = (
+        has_media_in_current_turn(
+            messages,
+            collect_media_fn=_collect_cli_media_paths,
+            include_audio=supports_audio,
+        )
+        if can_use_agy_session
+        else True
+    )
+    if can_use_agy_session and not current_turn_has_media:
+        # 历史窗口里有旧图/旧语音时，本轮纯文字依然沿用文本热会话，不被旧附件踢回冷启动视觉模式
+        image_paths = ()
+        audio_paths = ()
+        prompt_messages = []
+        for message in messages:
+            if not isinstance(message, dict):
+                prompt_messages.append(message)
+                continue
+            hints = []
+            if _collect_cli_image_paths([message]):
+                hints.append("（此前曾附图片）")
+            if supports_audio and _collect_cli_media_paths([message], "audio/"):
+                hints.append("（此前曾附语音）")
+            if hints:
+                base_text = str(message.get("content") or "")
+                suffix = "\n".join(hints)
+                message = {**message, "content": f"{base_text}\n{suffix}".strip()}
+            prompt_messages.append(message)
+    else:
+        image_paths = _collect_cli_image_paths(messages)
+        audio_paths = _collect_cli_media_paths(messages, "audio/") if supports_audio else ()
+        image_numbers = {path: index for index, path in enumerate(image_paths, 1)}
+        audio_numbers = {path: index for index, path in enumerate(audio_paths, 1)}
+        prompt_messages = []
+        for message in messages:
+            paths = _collect_cli_image_paths([message])
+            if paths:
+                labels = "、".join(f"图片{image_numbers[path]}" for path in paths)
+                message = {**message, "content": (message.get("content") or "") + f"\n（图片附件：{labels}）"}
+            paths = _collect_cli_media_paths([message], "audio/") if audio_paths else ()
+            if paths:
+                labels = "、".join(f"音频{audio_numbers[path]}" for path in paths)
+                message = {**message, "content": (message.get("content") or "") + f"\n（语音附件：{labels}）"}
+            prompt_messages.append(message)
     prompt = _build_cli_prompt(prompt_messages, include_image_refs=False, include_audio_refs=False)
     yield f"{CLI_STATUS_PREFIX}正在回复🚀…"
     agy_effort = effort or (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
@@ -1680,6 +1728,62 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
                 yield StreamActivity()
     except (antigravity_cli.AntigravityError, OSError) as error:
         yield f"[AntigravityCLI错误] {error}"
+
+
+@logged_ai_call("antigravity_acp")
+async def call_antigravity_acp(messages: list, model: str, meta: dict | None = None):
+    """文字试验线路：正文和思考事件分流，沿用现有窗口级上下文判定。"""
+    effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").lower()
+    prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
+    resolver = None
+    scope = None
+    if _should_use_persistent_cli_session(meta) and not has_media_in_current_turn(
+        messages, collect_media_fn=_collect_cli_media_paths, include_audio=True,
+    ):
+        resolver = _build_agy_session_resolver(
+            messages, full_prompt=prompt, model=model, effort=effort, agent=antigravity_cli.AGENT_NAME,
+        )
+        if resolver is not None:
+            surface = "private" if meta.get("_conv_id") or meta.get("conv_id") else "room"
+            scope = f"{surface}:{_codex_session_scope_key(meta)}"
+    record_runtime_info(provider="antigravity_acp", model_id=model, endpoint="stdio://agy",
+                        api_interface="antigravity_acp_jsonrpc")
+    started = time.monotonic()
+    first_text = True
+    yield f"{CLI_STATUS_PREFIX}AGY ACP 正在回复…"
+    try:
+        events = antigravity_acp.stream(
+            prompt, model, effort, timeout=antigravity_cli._timeout_seconds(_antigravity_print_timeout(meta)),
+            scope=scope, resolve_turn=resolver, priority=(meta or {}).get("_agy_priority"),
+        )
+        async with aclosing(own_stream(events)) as events:
+            async for kind, data in events:
+                if kind == "text":
+                    if first_text:
+                        first_text = False
+                        record_generation_params(actual_sent={"reasoning_effort": effort},
+                                                 unsupported=("temperature", "top_p", "max_tokens", "seed"))
+                        update_runtime_info({"environment": {"acp_first_text_ms": round((time.monotonic() - started) * 1000)}})
+                    yield data
+                    continue
+                if kind == "thought" and meta is not None:
+                    meta["reasoning_content"] = meta.get("reasoning_content", "") + data
+                elif kind == "session":
+                    reused, state = data
+                    update_runtime_info({"environment": _build_session_runtime_environment(reused, state)})
+                elif kind == "usage" and isinstance(data, dict) and data:
+                    # 实测 AGY ACP 把未命中输入和缓存读取分开回报。日志的输入总数必须包含两者，
+                    # 否则缓存命中率会用未命中输入作分母；原始 ACP 字段保留以便排查。
+                    cached_read = _usage_int(data.get("cachedReadTokens"))
+                    _apply_codex_usage_meta(meta, {
+                        **data, "input_tokens": _usage_int(data.get("inputTokens")) + cached_read,
+                        "output_tokens": data.get("outputTokens"), "total_tokens": data.get("totalTokens"),
+                        "cached_input_tokens": cached_read,
+                        "reasoning_output_tokens": data.get("thoughtTokens"),
+                    })
+                yield StreamActivity()
+    except (antigravity_cli.AntigravityError, OSError) as error:
+        yield f"[AntigravityCLI错误] ACP：{error}"
 
 
 # ── Codex CLI ─────────────────────────────────────
@@ -2132,6 +2236,15 @@ def _is_session_context_dedup_enabled() -> bool:
         return True
 
 
+def _is_agy_session_cache_enabled() -> bool:
+    try:
+        from capabilities import is_capability_enabled
+
+        return bool(is_capability_enabled("agy_session_cache"))
+    except Exception:
+        return True
+
+
 def _strip_context_wrapper(kind: str, content: str) -> tuple[str, bool]:
     text = str(content or "").strip()
     had_anchor = False
@@ -2174,6 +2287,12 @@ def _classify_slow_context_slot(message: dict) -> tuple[str | None, str, bool]:
         slot = "location"
     elif kind == CTX_RUNTIME and clean_body.startswith("[用户健康数据]"):
         slot = "health_summary"
+    elif kind == CTX_RUNTIME and clean_body.startswith("【设备当前状态】"):
+        slot = "device_context"
+        digest = hashlib.sha256(
+            normalize_device_context_for_dedup(clean_body).encode("utf-8")
+        ).hexdigest()
+        return slot, digest, had_anchor
     # 注：[此刻自己的感觉]（180 字随身微锚点）刻意不参与慢变去重，确保热会话每轮末尾都可见。
     elif kind == CTX_MEMORY and clean_body.startswith("[背景记忆]"):
         slot = "background_memory"
@@ -2219,6 +2338,10 @@ _REVOCABLE_STATE_SLOTS: dict[str, tuple[str, str]] = {
         "health_context",
         "[用户健康数据]\n当前暂无可用健康数据（先前健康摘要已失效或暂不可用，请勿再把之前的数值当成现状）。",
     ),
+    "device_context": (
+        "activity_tracking",
+        "【设备当前状态】\n当前暂无可用设备状态（先前设备观测已失效或暂不可用，请勿再把之前的设备状态当成现状）。",
+    ),
 }
 
 
@@ -2228,6 +2351,10 @@ def _is_revocable_slot_capability_enabled(slot: str) -> bool:
         return True
     cap_name = spec[0]
     try:
+        if cap_name == "activity_tracking":
+            from activity import is_activity_tracking_enabled
+
+            return bool(is_activity_tracking_enabled())
         from capabilities import is_capability_enabled
 
         return bool(is_capability_enabled(cap_name))
@@ -2313,19 +2440,126 @@ def _dedup_incremental_context_messages(
     return kept_data, kept_state, next_hashes, deduped_slots, saved_chars
 
 
+def _dedup_incremental_recalled_memories(
+    data: list[dict],
+    prev_records: list[dict] | None,
+    *,
+    current_turn: int,
+    enabled: bool,
+) -> tuple[list[dict], list[dict], list[dict], int, int, int, bool]:
+    """对资料通道里的 `[相关记忆]` 按条去重并支持候选补位。"""
+    seen_fps = {
+        str(rec.get("fp") or "").strip()
+        for rec in (prev_records or ())
+        if isinstance(rec, dict) and rec.get("fp")
+    }
+    sent_fps: set[str] = set()
+    kept_data: list[dict] = []
+    collected_sent: list[dict] = []
+    collected_new: list[dict] = []
+    total_deduped = 0
+    total_backfilled = 0
+    total_saved_chars = 0
+    dropped_anchor = False
+
+    for msg in data or ():
+        if not isinstance(msg, dict) or context_kind(msg) != CTX_MEMORY:
+            kept_data.append(msg)
+            continue
+        clean_body, had_anchor = _strip_context_wrapper(CTX_MEMORY, msg.get("content") or "")
+        if not clean_body.startswith(RECALLED_MEMORIES_HEADER):
+            kept_data.append(msg)
+            continue
+
+        backup_lines = msg.get("_backup_memory_lines")
+        structured_entries = msg.get("_recalled_memory_entries")
+        structured_header = msg.get("_recalled_memory_header")
+        structured_source_block = msg.get("_recalled_memory_source_block")
+        new_body, sent_items, new_items, deduped_cnt, backfilled_cnt, saved_chars = dedup_recalled_memory_block(
+            clean_body,
+            seen_fps=seen_fps,
+            backup_lines=backup_lines if isinstance(backup_lines, list) else None,
+            current_turn=current_turn,
+            enabled=enabled,
+            structured_entries=structured_entries if isinstance(structured_entries, list) else None,
+            structured_header=structured_header if isinstance(structured_header, str) else None,
+            structured_source_block=structured_source_block if isinstance(structured_source_block, str) else None,
+        )
+        for item in sent_items:
+            fp = item["fp"]
+            if fp not in sent_fps:
+                sent_fps.add(fp)
+                collected_sent.append(item)
+        for item in new_items:
+            seen_fps.add(item["fp"])
+        collected_new.extend(new_items)
+        total_deduped += deduped_cnt
+        total_backfilled += backfilled_cnt
+        total_saved_chars += saved_chars
+
+        if new_body is None:
+            if had_anchor:
+                dropped_anchor = True
+            continue
+        if new_body == clean_body:
+            kept_data.append(msg)
+            continue
+
+        rebuilt = context_message(CTX_MEMORY, new_body)
+        if rebuilt is None:
+            if had_anchor:
+                dropped_anchor = True
+            continue
+        if had_anchor and CACHE_LAYOUT_TAIL_ANCHOR not in str(rebuilt.get("content") or ""):
+            rebuilt["content"] = f"{rebuilt['content']}\n\n{CACHE_LAYOUT_TAIL_ANCHOR}"
+        kept_data.append(rebuilt)
+
+    return kept_data, collected_sent, collected_new, total_deduped, total_backfilled, total_saved_chars, dropped_anchor
+
+
+def _append_tail_anchor_if_missing(
+    delta_conv: list[dict],
+    kept_data: list[dict],
+    kept_state: list[dict],
+) -> None:
+    if any(
+        CACHE_LAYOUT_TAIL_ANCHOR in str(m.get("content") or "")
+        for m in (kept_data + kept_state + delta_conv)
+        if isinstance(m, dict)
+    ):
+        return
+    target_list = (
+        kept_state
+        if kept_state
+        else (kept_data if kept_data else (delta_conv if delta_conv else None))
+    )
+    if not target_list:
+        return
+    last_msg = target_list[-1]
+    existing = str(last_msg.get("content") or "")
+    copied_last = dict(last_msg)
+    copied_last["content"] = (
+        f"{existing}\n\n{CACHE_LAYOUT_TAIL_ANCHOR}"
+        if existing
+        else CACHE_LAYOUT_TAIL_ANCHOR
+    )
+    target_list[-1] = copied_last
+
+
 def _build_session_runtime_environment(reused: bool, next_meta: dict | None) -> dict:
     meta_dict = next_meta if isinstance(next_meta, dict) else {}
+    # 全量写入环境诊断键，确保冷重连时把同一条日志里前序尝试可能写入的热轮残留彻底清零。
     env_updates: dict = {
         "session_reuse": bool(reused),
         "thread_turn": int(meta_dict.get("turn_count") or 1),
+        "cache_miss_reason": str(meta_dict.get("cache_miss_reason") or "").strip(),
+        "deduped_slots": list(meta_dict.get("deduped_slots") or ()),
+        "deduped_saved_chars": int(meta_dict.get("deduped_saved_chars") or 0),
+        "deduped_recalled_count": int(meta_dict.get("deduped_recalled_count") or 0),
+        "backfilled_recalled_count": int(meta_dict.get("backfilled_recalled_count") or 0),
+        "carried_memories": list(meta_dict.get("carried_memories") or ()),
+        "sent_recalled_memories": list(meta_dict.get("sent_recalled_memories") or ()),
     }
-    miss_reason = str(meta_dict.get("cache_miss_reason") or "").strip()
-    if miss_reason:
-        env_updates["cache_miss_reason"] = miss_reason
-    deduped_slots = list(meta_dict.get("deduped_slots") or ())
-    if deduped_slots:
-        env_updates["deduped_slots"] = deduped_slots
-        env_updates["deduped_saved_chars"] = int(meta_dict.get("deduped_saved_chars") or 0)
     for int_key in ("full_prompt_chars", "sent_prompt_chars", "prompt_saved_chars"):
         if int_key in meta_dict and meta_dict[int_key] is not None:
             env_updates[int_key] = int(meta_dict[int_key])
@@ -2448,27 +2682,88 @@ def _build_cli_session_resolver(
                                 if (not plain_raw and plain_db)
                                 else list(tail_msgs[1:])
                             )
+                            dedup_enabled = _is_session_context_dedup_enabled()
                             kept_data, kept_state, next_hashes, deduped_slots, saved_chars = (
                                 _dedup_incremental_context_messages(
                                     data,
                                     state,
                                     active_state.get("slow_context_hashes"),
-                                    enabled=_is_session_context_dedup_enabled(),
+                                    enabled=dedup_enabled,
                                 )
+                            )
+                            prev_recalled_records = list(
+                                active_state.get("session_recalled_memories") or ()
+                            )
+                            next_turn = prev_turns + 1
+                            (
+                                kept_data,
+                                sent_recalled_items,
+                                new_recalled_items,
+                                deduped_recalled_count,
+                                backfilled_recalled_count,
+                                recalled_saved_chars,
+                                dropped_recalled_anchor,
+                            ) = _dedup_incremental_recalled_memories(
+                                kept_data,
+                                prev_recalled_records,
+                                current_turn=next_turn,
+                                enabled=dedup_enabled,
+                            )
+                            if deduped_recalled_count > 0:
+                                if "recalled_memories" not in deduped_slots:
+                                    deduped_slots.append("recalled_memories")
+                                saved_chars += recalled_saved_chars
+                            delta_conv = list(delta_conv)
+                            if dropped_recalled_anchor or any(
+                                CACHE_LAYOUT_TAIL_ANCHOR in str(m.get("content") or "")
+                                for m in (data + state)
+                            ):
+                                _append_tail_anchor_if_missing(delta_conv, kept_data, kept_state)
+
+                            carried_memories = extract_carried_memories(
+                                prev_recalled_records, current_turn=next_turn
+                            )
+                            next_recalled_records = merge_session_recalled_memories(
+                                prev_recalled_records, new_recalled_items
+                            )
+                            sent_recalled_memories = [
+                                {
+                                    "content": item["content"],
+                                    "backfilled": bool(item.get("backfilled")),
+                                }
+                                for item in sent_recalled_items
+                                if item.get("content")
+                            ]
+                            prev_seen_notices = set(active_state.get("seen_notice_channels") or ())
+                            omit_data_notice = bool(dedup_enabled and "data" in prev_seen_notices)
+                            omit_state_notice = bool(dedup_enabled and "state" in prev_seen_notices)
+                            next_seen_notices = sorted(
+                                prev_seen_notices
+                                | ({"data"} if kept_data else set())
+                                | ({"state"} if kept_state else set())
                             )
                             delta_messages = delta_conv + kept_data + kept_state
                             delta_images = list(_collect_cli_image_paths(delta_messages))
                             if allow_delta_images or not delta_images:
                                 delta_prompt = _build_cli_prompt(
-                                    delta_messages, include_image_refs=False
+                                    delta_messages,
+                                    include_image_refs=False,
+                                    omit_state_notice=omit_state_notice,
+                                    omit_data_notice=omit_data_notice,
                                 )
                                 full_chars = len(full_prompt)
                                 sent_chars = len(delta_prompt)
                                 next_meta = {
                                     "instructions_sig": instructions_sig,
                                     "conv_fps": conv_fps,
-                                    "turn_count": prev_turns + 1,
+                                    "turn_count": next_turn,
                                     "slow_context_hashes": next_hashes,
+                                    "seen_notice_channels": next_seen_notices,
+                                    "session_recalled_memories": next_recalled_records,
+                                    "carried_memories": carried_memories,
+                                    "sent_recalled_memories": sent_recalled_memories,
+                                    "deduped_recalled_count": deduped_recalled_count,
+                                    "backfilled_recalled_count": backfilled_recalled_count,
                                     "ever_injected_revocable_slots": sorted(
                                         session_ever_slots | _extract_revocable_slots(next_hashes)
                                     ),
@@ -2489,11 +2784,31 @@ def _build_cli_session_resolver(
                             miss_reason = "delta_images_blocked"
 
         full_chars = len(full_prompt)
+        _, initial_sent_items, initial_new_items, _, _, _, _ = _dedup_incremental_recalled_memories(
+            data,
+            None,
+            current_turn=1,
+            enabled=False,
+        )
+        initial_sent_recalled = [
+            {"content": item["content"], "backfilled": False}
+            for item in initial_sent_items
+            if item.get("content")
+        ]
+        initial_seen_notices = sorted(
+            ({"data"} if data else set()) | ({"state"} if state else set())
+        )
         fresh_meta = {
             "instructions_sig": instructions_sig,
             "conv_fps": conv_fps,
             "turn_count": 1,
             "slow_context_hashes": fresh_slow_hashes,
+            "seen_notice_channels": initial_seen_notices,
+            "session_recalled_memories": merge_session_recalled_memories(None, initial_new_items),
+            "carried_memories": [],
+            "sent_recalled_memories": initial_sent_recalled,
+            "deduped_recalled_count": 0,
+            "backfilled_recalled_count": 0,
             "ever_injected_revocable_slots": sorted(_extract_revocable_slots(fresh_slow_hashes)),
             "cache_miss_reason": miss_reason,
             "deduped_slots": [],
@@ -3098,7 +3413,7 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
     if not payload["model"]:
         yield "[SIWC错误] 缺少模型名"
         return
-    await record_sent_messages(api_messages)
+    await record_sent_messages(api_messages, payload=payload)
     _record_openai_request_log(
         "siwc",
         payload["model"],
@@ -3230,6 +3545,10 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
             agy_effort = (call_meta and call_meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
             async for chunk in call_antigravity_cli(normalized, cfg["model"], call_meta, temperature, max_tokens, effort=agy_effort):
                 yield chunk
+        elif cfg["provider"] == "antigravity_acp":
+            async with aclosing(call_antigravity_acp(normalized, cfg["model"], call_meta)) as source:
+                async for chunk in source:
+                    yield chunk
         elif cfg["provider"] == "codex_cli":
             codex_effort = (call_meta and call_meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
             codex_verbosity = (
@@ -3248,21 +3567,22 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
             yield f"[错误] 未知 provider: {cfg.get('provider')}"
 
     think_filter = ThinkTagReasoningFilter(call_meta)
-    async for chunk in _raw_chunks():
-        if cancel_event and cancel_event.is_set():
-            return
-        if isinstance(chunk, StreamActivity):
-            yield chunk
-            continue
-        if isinstance(chunk, str) and chunk.startswith(CLI_STATUS_PREFIX):
-            yield chunk
-            continue
-        visible = think_filter.feed(chunk)
-        if visible:
-            yield visible
-        elif chunk:
-            # A real content chunk can be entirely hidden inside <think> tags.
-            yield StreamActivity()
+    async with aclosing(_raw_chunks()) as source:
+        async for chunk in source:
+            if cancel_event and cancel_event.is_set():
+                return
+            if isinstance(chunk, StreamActivity):
+                yield chunk
+                continue
+            if isinstance(chunk, str) and chunk.startswith(CLI_STATUS_PREFIX):
+                yield chunk
+                continue
+            visible = think_filter.feed(chunk)
+            if visible:
+                yield visible
+            elif chunk:
+                # A real content chunk can be entirely hidden inside <think> tags.
+                yield StreamActivity()
 
     tail = think_filter.flush()
     if tail and not (cancel_event and cancel_event.is_set()):

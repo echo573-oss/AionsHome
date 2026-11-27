@@ -474,6 +474,8 @@ ANTIGRAVITY_MODELS_PATH = DATA_DIR / "antigravity_models.json"
 # AGY 模型开关：只展示未注释的基础模型（推理强度由「推理强度」选项单独控制）。
 # 取消注释后重启服务器、刷新页面即可；antigravity_models.json 是自动生成的缓存，不要在那里修改开关。
 ANTIGRAVITY_ENABLED_MODELS = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
     "gemini-4-argon",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
@@ -669,6 +671,25 @@ def normalize_custom_model_routes(value) -> list[dict]:
     return routes
 
 
+DEFAULT_MODEL = "AGY · Gemini 4 Hydrogen"
+AGY_ACP_EXPERIMENT_MODELS = {
+    "AGY ACP · 实验（Argon）": "gemini-4-argon",
+    "AGY ACP · 实验（Hydrogen）": "gemini-4-hydrogen",
+}
+
+
+def _sync_agy_acp_experiment() -> None:
+    """镜像官方目录中已有的实验型号，不改变默认值或给媒体声明支持。"""
+    available_slugs = {config["model"] for config in ANTIGRAVITY_MODELS.values()}
+    for key, slug in AGY_ACP_EXPERIMENT_MODELS.items():
+        MODELS.pop(key, None)
+        if slug in available_slugs:
+            MODELS[key] = {
+                "provider": "antigravity_acp", "model": slug,
+                "vision": False, "audio": False, "video": False,
+            }
+
+
 def refresh_custom_models() -> None:
     """根据 settings.json 里的自定义线路刷新运行时模型列表。"""
     MODELS.clear()
@@ -690,6 +711,7 @@ def refresh_custom_models() -> None:
                 "route_id": route["id"],
                 "route_name": route["name"],
             }
+    _sync_agy_acp_experiment()
 
 
 def replace_antigravity_models(models: dict, *, persist: bool = False) -> None:
@@ -700,6 +722,7 @@ def replace_antigravity_models(models: dict, *, persist: bool = False) -> None:
     ANTIGRAVITY_MODELS.clear()
     ANTIGRAVITY_MODELS.update(models)
     MODELS.update(ANTIGRAVITY_MODELS)
+    _sync_agy_acp_experiment()
     if persist:
         temporary = ANTIGRAVITY_MODELS_PATH.with_suffix(".tmp")
         temporary.write_text(json.dumps(models, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -708,9 +731,6 @@ def replace_antigravity_models(models: dict, *, persist: bool = False) -> None:
 
 MODELS = {}
 refresh_custom_models()
-
-DEFAULT_MODEL = "AGY · Gemini 4 Hydrogen"
-
 
 def model_supports_safe_live(model_key: str | None) -> bool:
     """Every registered route uses the same checked text stream."""

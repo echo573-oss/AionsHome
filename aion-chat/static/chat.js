@@ -211,8 +211,12 @@ async function init() {
   const savedMaxTokens = localStorage.getItem('aion_max_tokens');
   if (savedMaxTokens) { $("maxTokensSlider").value = savedMaxTokens; const v = parseInt(savedMaxTokens); $("maxTokensValue").textContent = v === 0 ? '不限' : v; }
   connectWS();
-  // 滚动到顶部自动加载更早消息
+  // 滚动到顶部自动加载更早消息，历史切片滑到底部自动加载更新消息
   $("messages").addEventListener("scroll", function() {
+    if (typeof privateHistoryPager !== 'undefined') {
+      privateHistoryPager.handleScroll();
+      return;
+    }
     if (this.scrollTop < 80) loadOlderMessages();
   });
   // 请求系统通知权限
@@ -1916,6 +1920,7 @@ function handleSync(msg) {
     if (data.id === currentConvId) {
       currentConvId = null;
       currentMessages = [];
+      if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.resetToLatest();
       localStorage.removeItem('aion_last_conv');
       renderMessages();
       if (typeof window !== 'undefined') window.WindowTocUI?.setScope?.('');
@@ -1942,20 +1947,24 @@ function handleSync(msg) {
       }
       // 其他端发来的新消息（含 Core 主动发言 / 语音唤醒）
       else if (!currentMessages.find(m => m.id === data.id)) {
-        upsertCurrentMessage(data);
-        // CAM_CHECK 响应到达：收到 assistant 消息时关闭「正在查看监控」提示
-        if (data.role === 'assistant' && camCheckMsgId) dismissCamCheckIndicator();
-        if (data.role === 'assistant' && poiSearchMsgId) dismissPoiSearchIndicator();
-        if (data.role === 'assistant' && activityCheckMsgId) dismissActivityCheckIndicator();
-        if (data.role === 'assistant' && imageGenMsgId) dismissImageGenIndicator();
-        renderMessages();
-        // TTS 现在由服务端流式推送 tts_chunk，不再需要前端主动合成
-        // 语音通话中但 TTS 未启用时，通知语音模块 AI 说完了
-        if (data.role === 'assistant' && (voiceInCall || (typeof videoCall !== 'undefined' && videoCall.active)) && !ttsEnabled) {
-          notifyVoiceAiSpeaking(false);
+        if (sending || typeof privateHistoryPager === 'undefined' || !privateHistoryPager?.onLiveMessageWhileInHistory()) {
+          upsertCurrentMessage(data);
+          // CAM_CHECK 响应到达：收到 assistant 消息时关闭「正在查看监控」提示
+          if (data.role === 'assistant' && camCheckMsgId) dismissCamCheckIndicator();
+          if (data.role === 'assistant' && poiSearchMsgId) dismissPoiSearchIndicator();
+          if (data.role === 'assistant' && activityCheckMsgId) dismissActivityCheckIndicator();
+          if (data.role === 'assistant' && imageGenMsgId) dismissImageGenIndicator();
+          renderMessages();
+          // TTS 现在由服务端流式推送 tts_chunk，不再需要前端主动合成
+          // 语音通话中但 TTS 未启用时，通知语音模块 AI 说完了
+          if (data.role === 'assistant' && (voiceInCall || (typeof videoCall !== 'undefined' && videoCall.active)) && !ttsEnabled) {
+            notifyVoiceAiSpeaking(false);
+          }
         }
       }
-      scrollBottom();
+      if (typeof privateHistoryPager === 'undefined' || !privateHistoryPager.hasNewer) {
+        scrollBottom();
+      }
     }
     const ci = conversations.findIndex(c => c.id === data.conv_id);
     if (ci >= 0) {
@@ -1990,6 +1999,7 @@ function handleSync(msg) {
       api("GET", `/api/conversations/${currentConvId}/messages?limit=${MSG_PAGE_SIZE}`).then(msgs => {
         setCurrentMessages(msgs);
         hasMoreMessages = msgs.length >= MSG_PAGE_SIZE;
+        if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.resetToLatest({ fromLatestFetch: true });
         renderMessages();
       });
     }
@@ -2479,15 +2489,18 @@ function renderMessages() {
 
   if (!currentConvId) {
     el.innerHTML = '<div class="empty-state" style="display:flex"><div class="icon">💬</div><div class="hint">选择或创建一个对话开始聊天</div></div>';
+    if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.updateButton();
     return;
   }
 
   if (currentMessages.length === 0) {
     el.innerHTML = '<div class="empty-state" style="display:flex"><div class="icon">✨</div><div class="hint">发送第一条消息开始对话</div></div>';
+    if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.updateButton();
     return;
   }
 
   const loadMoreBtn = hasMoreMessages ? '<div class="load-more-bar" onclick="loadOlderMessages()">⬆ 加载更早的消息</div>' : '';
+  const loadNewerBtn = typeof privateHistoryPager !== 'undefined' ? privateHistoryPager.getNewerBarHtml() : '';
   const displayMessages = messagesForDisplay(currentMessages);
   el.innerHTML = loadMoreBtn + displayMessages.map((m, index) => {
     const isUser = m.role === "user";
@@ -2503,7 +2516,7 @@ function renderMessages() {
     }
 
     return renderPrivateMessageHTML(m);
-  }).join("");
+  }).join("") + loadNewerBtn;
   // 恢复音乐卡片
   if (privateTypingStatus && privateTypingStatus.id === streamingAiId) {
     _updateTypingStatus(privateTypingStatus.id, privateTypingStatus.text);
@@ -2587,6 +2600,7 @@ function renderMessages() {
   }
   if (restoreEditors?.()) el.scrollTop = previousScrollTop;
   else scrollBottom();
+  if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.updateButton();
 }
 
 let _scrollBottomRaf = 0;
@@ -3243,9 +3257,17 @@ function _buildSystemLogDetailHtml(d) {
     detailHtml += `<h4>📊 记忆库 Top6 得分 (阈值 0.45)</h4>${topItems}`;
   }
   if (d.recalled_memories && d.recalled_memories.length > 0) {
+    const envObj = d?.runtime_info?.environment;
+    const hasFilterOrBackfill = !!(
+      envObj && ((Number(envObj.deduped_recalled_count || 0) > 0) || (Number(envObj.backfilled_recalled_count || 0) > 0))
+    );
+    const recalledHeading = hasFilterOrBackfill
+      ? `🧠 召回候选 (${d.recalled_memories.length} 条)`
+      : `🧠 实际召回记忆 (${d.recalled_memories.length} 条)`;
     const memItems = d.recalled_memories.map(m => `<div class="debug-mem-item"><span class="score">${m.score.toFixed(4)}</span><span class="type">${escHtml(m.type)}</span><span class="content">${escHtml(m.content)}</span></div>`).join('');
-    detailHtml += `<h4>🧠 实际召回记忆 (${d.recalled_memories.length} 条)</h4>${memItems}`;
+    detailHtml += `<h4>${recalledHeading}</h4>${memItems}`;
   }
+  detailHtml += _buildCarriedMemoriesSectionHtml(d);
   if (d.prompt_messages && d.prompt_messages.length > 0) {
     const pmItems = d.prompt_messages.map(m => {
       const roleCls = m.role === 'user' ? 'user' : 'assistant';
@@ -3283,11 +3305,22 @@ function _formatSystemLogForCopy(d) {
       lines.push(`${i + 1}. score=${m.score} vec=${m.vec_sim} kw=${m.kw_score} imp=${m.importance}\n${m.content || ''}`);
     });
   }
+  const envForCopy = d?.runtime_info?.environment;
+  const dedupCntCopy = Number(envForCopy?.deduped_recalled_count || 0) || 0;
+  const backfillCntCopy = Number(envForCopy?.backfilled_recalled_count || 0) || 0;
   if (d.recalled_memories && d.recalled_memories.length > 0) {
-    lines.push('实际召回记忆:');
+    lines.push((dedupCntCopy > 0 || backfillCntCopy > 0) ? '召回候选记忆:' : '实际召回记忆:');
     d.recalled_memories.forEach((m, i) => {
       lines.push(`${i + 1}. score=${m.score} type=${m.type || ''}\n${m.content || ''}`);
     });
+  }
+  const sentForCopy = Array.isArray(envForCopy?.sent_recalled_memories) ? envForCopy.sent_recalled_memories : [];
+  if ((dedupCntCopy > 0 || backfillCntCopy > 0) && sentForCopy.length > 0) {
+    lines.push('本次实际发送记忆(含补位):\n' + sentForCopy.map((m, i) => `${i + 1}. ${m.backfilled ? '[补位] ' : ''}${m.content || ''}`).join('\n'));
+  }
+  const carriedForCopy = Array.isArray(envForCopy?.carried_memories) ? envForCopy.carried_memories : [];
+  if (carriedForCopy.length > 0) {
+    lines.push('热会话沿用记忆:\n' + carriedForCopy.map((m, i) => `${i + 1}. [第 #${m.turn || '?'} 轮] ${m.content || ''}`).join('\n'));
   }
   if (d.prompt_messages && d.prompt_messages.length > 0) {
     lines.push('完整 Prompt:');
@@ -3350,6 +3383,7 @@ const _SYS_CACHE_MISS_LABELS = {
   turn_limit: '轮次上限',
   delta_images_blocked: '含图重建',
   state_revoked: '状态已撤回',
+  session_reconnect: '断连重建',
 };
 
 const _SYS_CACHE_SLOT_LABELS = {
@@ -3357,11 +3391,45 @@ const _SYS_CACHE_SLOT_LABELS = {
   recent_thoughts: '近期想法',
   location: '位置信息',
   health_summary: '健康数据',
+  device_context: '设备状态',
   background_memory: '背景记忆',
   window_toc: '前情目录',
   post_sentinel: '近期生活与待办',
   external_memories: '外部回忆',
+  recalled_memories: '重复记忆',
 };
+
+function _buildCarriedMemoriesSectionHtml(d) {
+  const env = d?.runtime_info?.environment;
+  if (!env || typeof env !== 'object') return '';
+  const carried = Array.isArray(env.carried_memories) ? env.carried_memories : [];
+  const sent = Array.isArray(env.sent_recalled_memories) ? env.sent_recalled_memories : [];
+  const dedupCnt = Number(env.deduped_recalled_count || 0) || 0;
+  const backfillCnt = Number(env.backfilled_recalled_count || 0) || 0;
+  const hasFilterOrBackfill = dedupCnt > 0 || backfillCnt > 0;
+  if (!carried.length && !hasFilterOrBackfill) return '';
+  const noteParts = [];
+  if (dedupCnt > 0) {
+    noteParts.push(`本轮跳过 ${dedupCnt} 条重复记忆${backfillCnt > 0 ? `，补位 ${backfillCnt} 条新记忆` : ''}`);
+  }
+  const noteHtml = noteParts.length ? `<div class="syslog-note" style="margin-bottom:6px;">${_sysEsc(noteParts.join(' · '))}</div>` : '';
+  let sentHtml = '';
+  if (hasFilterOrBackfill && sent.length) {
+    sentHtml = '<div class="syslog-tool-lbl" style="margin-bottom:4px;">本次实际发送（含补位）</div>'
+      + sent.map(m => (
+        `<div class="debug-mem-item"><span class="type">${m?.backfilled ? '补位' : '本轮'}</span><span class="content">${_sysEsc(m?.content || '')}</span></div>`
+      )).join('');
+  }
+  let carriedHtml = '';
+  if (carried.length) {
+    const subLabel = sentHtml ? '<div class="syslog-tool-lbl" style="margin:6px 0 4px;">前序轮次沿用</div>' : '';
+    carriedHtml = subLabel + carried.map(m => (
+      `<div class="debug-mem-item"><span class="type">第 #${Number(m?.turn) || '?'} 轮</span><span class="content">${_sysEsc(m?.content || '')}</span></div>`
+    )).join('');
+  }
+  const title = carried.length ? `♻️ 热会话沿用记忆（${carried.length} 条，来自前序轮次）` : '♻️ 热会话记忆去重记录';
+  return `<details class="syslog-section"><summary class="syslog-section-summary">${title}</summary><div class="syslog-section-body">${noteHtml}${sentHtml}${carriedHtml}</div></details>`;
+}
 
 function _formatCacheChars(chars) {
   const n = Number(chars) || 0;
@@ -3469,8 +3537,15 @@ function renderSystemLogList() {
     const cacheText = _buildCacheStatusHtml(d);
     const isError = d.has_error && !(api && typeof api.isMutedError === 'function' && api.isMutedError(d));
     const memCount = d.recalled_memories ? d.recalled_memories.length : 0;
-    const memText = memCount > 0 ? `🧠 召回 ${memCount} 条记忆` : '🧠 无相关记忆';
-    const memCls = memCount > 0 ? 'syslog-mem' : 'syslog-mem none';
+    const carried = Array.isArray(d?.runtime_info?.environment?.carried_memories) ? d.runtime_info.environment.carried_memories : [];
+    let memText = memCount > 0 ? `🧠 召回 ${memCount} 条记忆` : '🧠 无相关记忆';
+    let memCls = memCount > 0 ? 'syslog-mem' : 'syslog-mem none';
+    let memTitle = '';
+    if (carried.length > 0) {
+      memText = memCount > 0 ? `🧠 召回 ${memCount} 条 · 沿用 ${carried.length} 条` : `🧠 沿用 ${carried.length} 条记忆`;
+      memCls = 'syslog-mem';
+      memTitle = ' title="沿用本热会话前序轮次召回的记忆"';
+    }
     const detailId = 'sd_' + d._id;
     const detailHtml = _buildSystemLogDetailHtml(d);
     const hasDetail = detailHtml.length > 0;
@@ -3485,7 +3560,7 @@ function renderSystemLogList() {
       ${d.source ? `<span class="syslog-mem">${escHtml(d.source)}</span>` : ''}
       ${d.status ? `<span class="syslog-mem">${escHtml(systemLogStatus(d.status))}${d.duration_seconds != null ? ` · ${d.duration_seconds} 秒` : ''}</span>` : ''}
       <span class="syslog-tokens">${tokenText}</span>${cacheText}
-      <span class="${memCls}">${memText}</span>
+      <span class="${memCls}"${memTitle}>${memText}</span>
       ${hasDetail ? `<button class="syslog-detail-toggle" onclick="toggleSysLogDetail('${detailId}')">详情 ▾</button>` : ''}
       ${hasDetail ? `<button class="syslog-copy-btn" onclick="copySystemLogEntry('${d._id}')">复制全文</button>` : ''}
       ${hasDetail ? `<div class="syslog-detail" id="${detailId}">${detailHtml}</div>` : ''}
@@ -3735,6 +3810,7 @@ let _chatJumpSeq = 0;
 async function jumpToChatMessage(convId, msgId) {
   const jumpSeq = ++_chatJumpSeq;
   _suppressScrollBottom = true;
+  if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.setJumping(true);
   try {
     // 如果不在当前对话，先切换
     if (currentConvId !== convId) {
@@ -3747,14 +3823,22 @@ async function jumpToChatMessage(convId, msgId) {
       existing.scrollIntoView({ behavior: 'smooth', block: 'center' });
       existing.classList.add('star-highlight');
       setTimeout(() => existing.classList.remove('star-highlight'), 2000);
+      if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.updateButton();
       return;
     }
     // 消息不在已加载范围，用 around API 加载
-    const msgs = await api("GET", `/api/conversations/${convId}/messages-around/${msgId}?limit=25`);
+    const aroundLimit = 25;
+    const msgs = await api("GET", `/api/conversations/${convId}/messages-around/${msgId}?limit=${aroundLimit}`);
     if (currentConvId !== convId || jumpSeq !== _chatJumpSeq) return;
     if (msgs.length === 0) return;
     setCurrentMessages(msgs);
-    hasMoreMessages = true;  // 可能上下都有更多消息
+    const bounds = typeof ChatHistoryPager !== 'undefined'
+      ? ChatHistoryPager.computeAroundBounds(msgs, msgId, aroundLimit)
+      : { hasOlder: true, hasNewer: true };
+    hasMoreMessages = bounds.hasOlder;
+    if (typeof privateHistoryPager !== 'undefined') {
+      privateHistoryPager.enterHistorySlice({ hasNewer: bounds.hasNewer });
+    }
     renderMessages();
     requestAnimationFrame(() => {
       if (currentConvId !== convId || jumpSeq !== _chatJumpSeq) return;
@@ -3764,11 +3848,18 @@ async function jumpToChatMessage(convId, msgId) {
         el.classList.add('star-highlight');
         setTimeout(() => el.classList.remove('star-highlight'), 2000);
       }
+      if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.updateButton();
     });
   } catch(e) { console.error('跳转失败:', e); } finally {
     if (jumpSeq === _chatJumpSeq) {
       requestAnimationFrame(() => {
-        if (jumpSeq === _chatJumpSeq) _suppressScrollBottom = false;
+        if (jumpSeq === _chatJumpSeq) {
+          _suppressScrollBottom = false;
+          if (typeof privateHistoryPager !== 'undefined') {
+            privateHistoryPager.setJumping(false);
+            privateHistoryPager.updateButton();
+          }
+        }
       });
     }
   }
@@ -3957,6 +4048,7 @@ async function selectConv(id) {
   const loadId = ++privateConversationLoadId;
   currentConvId = id;
   currentMessages = currentMessages.filter(m => m.conv_id === id);
+  if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.resetToLatest();
   window.aionPrivateNativeSync?.reset();
   window.onAionNativeMessages?.();
   applyPrivateIntimacyState({
@@ -3990,6 +4082,7 @@ async function selectConv(id) {
   window.AionOfflineChat?.page('private:' + id, conv?.title, msgs, {limit: MSG_PAGE_SIZE});
   setCurrentMessages(msgs);
   hasMoreMessages = currentMessages.length >= MSG_PAGE_SIZE;
+  if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.resetToLatest({ fromLatestFetch: true });
   renderConvList();
   renderMessages();
   if (typeof window !== 'undefined') window.WindowTocUI?.setScope?.(id);
@@ -4052,6 +4145,7 @@ async function refreshCurrentConversationFromServer(options = {}) {
     }
     setCurrentMessages(msgs);
     hasMoreMessages = msgs.length >= MSG_PAGE_SIZE;
+    if (typeof privateHistoryPager !== 'undefined') privateHistoryPager.resetToLatest({ fromLatestFetch: true });
     renderMessages();
     if (options && options.scroll) scrollBottom();
     return true;
@@ -4072,11 +4166,25 @@ const privateNativeMessages = window.NativeMessageSync?.create({
       currentMessages = currentMessages.filter(m => m.id !== msg.id);
     } else {
       window.AionOfflineChat?.live('private:' + msg.conv_id, conversations.find(c => c.id === msg.conv_id)?.title, msg);
-      upsertCurrentMessage(msg, { replaceTempUser: true });
       serverMessageIds.add(msg.id);
+      const existsInView = currentMessages.some(m => m.id === msg.id);
+      if (!existsInView && !sending && typeof privateHistoryPager !== 'undefined' && privateHistoryPager?.onLiveMessageWhileInHistory()) {
+        return;
+      }
+      upsertCurrentMessage(msg, { replaceTempUser: true });
       if (streamingAiId === msg.id) { _cancelPrivateStreamingRender(msg.id); streamingAiId = null; _stopTypingAnim(); }
     }
-    renderMessages();
+    const el = $("messages");
+    const prevScrollTop = el ? el.scrollTop : 0;
+    const inHistory = typeof privateHistoryPager !== 'undefined' && privateHistoryPager?.hasNewer;
+    const prevSuppress = _suppressScrollBottom;
+    if (inHistory) _suppressScrollBottom = true;
+    try {
+      renderMessages();
+      if (inHistory && el) el.scrollTop = prevScrollTop;
+    } finally {
+      if (inHistory) _suppressScrollBottom = prevSuppress;
+    }
   },
 });
 window.onAionNativeMessages = () => privateNativeMessages?.drain();
@@ -4104,6 +4212,70 @@ async function loadOlderMessages() {
     loadingMore = false;
   }
 }
+
+const privateHistoryPager = typeof ChatHistoryPager !== 'undefined'
+  ? ChatHistoryPager.create({
+      pageSize: MSG_PAGE_SIZE,
+      getScopeId: () => currentConvId || '',
+      getContainer: () => $("messages"),
+      getButton: () => $("backToLatestBtn"),
+      hasMessages: () => currentMessages.length > 0,
+      isScrollSuppressed: () => _suppressScrollBottom,
+      getNewestCursor: () => {
+        for (let i = currentMessages.length - 1; i >= 0; i--) {
+          const m = currentMessages[i];
+          if (m && m.id && !String(m.id).startsWith('temp_')) {
+            return { ts: m.created_at, id: m.id };
+          }
+        }
+        return null;
+      },
+      fetchNewer: (convId, cursor) => api(
+        "GET",
+        `/api/conversations/${convId}/messages?limit=${MSG_PAGE_SIZE}&after=${encodeURIComponent(cursor.ts)}&after_id=${encodeURIComponent(cursor.id)}`
+      ),
+      applyNewer: (newer) => {
+        const el = $("messages");
+        const prevScrollTop = el ? el.scrollTop : 0;
+        const prevSuppress = _suppressScrollBottom;
+        _suppressScrollBottom = true;
+        if (_scrollBottomRaf && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(_scrollBottomRaf);
+          _scrollBottomRaf = 0;
+        }
+        try {
+          setCurrentMessages([...currentMessages, ...newer]);
+          renderMessages();
+          if (el) el.scrollTop = prevScrollTop;
+        } finally {
+          _suppressScrollBottom = prevSuppress;
+        }
+      },
+      onNewerExhausted: () => {
+        $("messages")?.querySelectorAll('.load-newer-bar')?.forEach(node => node.remove());
+      },
+      fetchAndApplyLatest: async (convId) => {
+        const revision = privateMessageRevision;
+        let msgs = await api("GET", `/api/conversations/${convId}/messages?limit=${MSG_PAGE_SIZE}`);
+        if (convId !== currentConvId) return false;
+        if (revision !== privateMessageRevision) {
+          msgs = await api("GET", `/api/conversations/${convId}/messages?limit=${MSG_PAGE_SIZE}`);
+          if (convId !== currentConvId) return false;
+        }
+        setCurrentMessages(msgs);
+        hasMoreMessages = msgs.length >= MSG_PAGE_SIZE;
+        renderMessages();
+        scrollBottom();
+        return true;
+      },
+      onLoadOlder: () => loadOlderMessages(),
+      onCancelJump: () => { _chatJumpSeq++; },
+    })
+  : null;
+
+function loadNewerMessages() { return privateHistoryPager?.loadNewer(); }
+function updateBackToLatestBtn() { return privateHistoryPager?.updateButton(); }
+function backToLatestMessages() { return privateHistoryPager?.backToLatest(); }
 
 async function delConv(id) {
   if (!confirm("确定删除此对话？")) return;
@@ -4238,6 +4410,10 @@ async function send() {
   const text = input.value.trim() || (rpsRoundId ? "来猜拳吧" : "");
   if (pendingAttachments.some(a => a.uploading)) { alert('图片或附件还在上传，请稍等'); return; }
   if ((!text && !pendingAttachments.length) || !currentConvId || sending) return;
+  if (typeof privateHistoryPager !== 'undefined' && privateHistoryPager?.hasNewer) {
+    const ok = await privateHistoryPager.ensureLatestBeforeAction();
+    if (!ok || !currentConvId || sending) return;
+  }
 
   sending = true;
   _showStopBtn();
@@ -4472,6 +4648,7 @@ async function saveEdit(id) {
   // 前端立即删除该消息之后的所有消息
   const idx = currentMessages.indexOf(msg);
   if (idx >= 0) currentMessages.splice(idx + 1);
+  if (typeof privateHistoryPager !== 'undefined') privateHistoryPager?.resetToLatest();
   // 添加临时的 AI 思考中占位
   const tempAiId = 'temp_edit_thinking';
   upsertCurrentMessage({ id: tempAiId, conv_id: currentConvId, role: 'assistant', content: '...', created_at: Date.now()/1000 });
@@ -4496,6 +4673,8 @@ async function saveEdit(id) {
       // 回滚：从服务器重新加载消息
       const msgs = await api('GET', `/api/conversations/${currentConvId}/messages?limit=${MSG_PAGE_SIZE}`);
       setCurrentMessages(msgs);
+      hasMoreMessages = msgs.length >= MSG_PAGE_SIZE;
+      if (typeof privateHistoryPager !== 'undefined') privateHistoryPager?.resetToLatest({ fromLatestFetch: true });
       renderMessages();
       sending = false;
       _showSendBtn();
@@ -4630,6 +4809,10 @@ function copyMsg(id) {
 async function regenerateMsg(aiMsgId) {
   if (sending || !currentConvId) return;
   await api("DELETE", `/api/messages/${aiMsgId}`);
+  if (typeof privateHistoryPager !== 'undefined' && privateHistoryPager?.hasNewer) {
+    const ok = await privateHistoryPager.ensureLatestBeforeAction();
+    if (!ok || sending || !currentConvId) return;
+  }
   currentMessages = currentMessages.filter(m => m.id !== aiMsgId);
   renderMessages();
 
@@ -6253,6 +6436,10 @@ async function _voiceSendMessage(audioBlob, duration, localTranscript = null, ta
   }
 
   if (targetId !== (currentConvId) || sending || document.hidden || window.AionLocalVoice?.isVisible?.() === false) return;
+  if (typeof privateHistoryPager !== 'undefined' && privateHistoryPager?.hasNewer) {
+    const ok = await privateHistoryPager.ensureLatestBeforeAction();
+    if (!ok || targetId !== currentConvId || sending) return;
+  }
 
   // 3. 构建语音附件
   const voiceAtt = {

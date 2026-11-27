@@ -1,0 +1,43 @@
+.theater-logs-dialog {
+  width: min(52rem, calc(100vw - 24px));
+  height: min(46rem, 88dvh);
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--studio-popup, var(--bg));
+  color: var(--text);
+}
+.theater-logs-dialog[open] { display: flex; flex-direction: column; gap: 9px; }
+.theater-logs-dialog::backdrop { background: rgb(0 0 0 / 60%); }
+.theater-logs-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.theater-logs-header h2 { flex: 1; min-width: 5em; margin: 0; font-size: 1rem; }
+.theater-logs-dialog p { margin: 0; color: var(--text2); font-size: 12px; line-height: 1.5; }
+.theater-logs-list, .theater-logs-detail { overflow: auto; min-height: 0; }
+.theater-logs-list:not([hidden]) { display: grid; gap: 6px; align-content: start; }
+.theater-logs-list button {
+  display: grid;
+  gap: 3px;
+  text-align: start;
+  color: inherit;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface2, transparent);
+  cursor: pointer;
+}
+.theater-logs-list span { color: var(--text2); font-size: 12px; }
+.theater-logs-detail h3 { font-size: 1rem; margin: 0 0 6px; overflow-wrap: anywhere; }
+.theater-logs-detail article, .theater-logs-detail details {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.theater-logs-detail summary { cursor: pointer; }
+.theater-logs-detail pre {
+  margin: 5px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: 13px;
+}

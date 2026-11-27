@@ -1,0 +1,356 @@
+/* 小剧场 · RP 核心增强样式（真实角色头像/背景、续写/停止按钮、玩家马甲、独立思考强度） */
+
+.chat-area {
+  overflow: hidden;
+}
+
+/* ── 角色头像柔焦背景 ── */
+.theater-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  filter: blur(28px) saturate(1.15) brightness(0.42);
+  transform: scale(1.12);
+  transition: opacity 0.3s ease;
+}
+
+.theater-backdrop.is-active {
+  opacity: 0.52;
+}
+
+.theater-backdrop::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(5, 9, 35, 0.42) 0%, rgba(5, 9, 35, 0.72) 100%);
+}
+
+.chat-area > .messages,
+.chat-area > .input-box {
+  position: relative;
+  z-index: 1;
+}
+
+.novel-mode .theater-backdrop {
+  display: none !important;
+}
+
+body.theater-page.studio-shell[data-theme="light"] .theater-backdrop {
+  filter: blur(28px) saturate(1.05) brightness(1.06);
+}
+
+body.theater-page.studio-shell[data-theme="light"] .theater-backdrop.is-active {
+  opacity: 0.28;
+}
+
+body.theater-page.studio-shell[data-theme="light"] .theater-backdrop::after {
+  background: linear-gradient(180deg, rgba(247, 245, 255, 0.58) 0%, rgba(247, 245, 255, 0.84) 100%);
+}
+
+/* ── 输入栏：续写 / 停止按钮 ── */
+.theater-rp-btn {
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface2);
+  color: var(--text2);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: inherit;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.theater-rp-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.theater-rp-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.theater-stop-btn {
+  border-color: rgba(255, 92, 138, 0.54);
+  color: #ff85a7;
+  background: rgba(255, 92, 138, 0.14);
+}
+
+.theater-stop-btn:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: rgba(255, 92, 138, 0.24);
+  color: #fff;
+}
+
+.theater-rp-btn[hidden],
+.novel-mode .theater-continue-btn,
+.novel-mode .theater-stop-btn {
+  display: none !important;
+}
+
+body.theater-page.studio-shell[data-theme="light"] .theater-rp-btn {
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--text);
+}
+
+body.theater-page.studio-shell[data-theme="light"] .theater-stop-btn {
+  background: rgba(255, 92, 138, 0.12);
+  color: #b42350;
+}
+
+/* ── 长消息编辑区限高 ── */
+.msg-bubble.editing textarea {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+/* ── 角色管理弹窗：头像上传与柔焦背景开关 ── */
+.rp-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface2);
+}
+
+.rp-avatar-preview-wrap {
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.rp-avatar-preview {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.rp-avatar-placeholder {
+  font-size: 22px;
+  color: var(--text3);
+}
+
+.rp-avatar-controls {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rp-avatar-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rp-avatar-btns button {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rp-avatar-btns button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.rp-avatar-btns button.danger {
+  color: var(--danger);
+}
+
+.rp-avatar-btns button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.rp-backdrop-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 !important;
+  font-size: 12px !important;
+  color: var(--text2) !important;
+  cursor: pointer;
+  user-select: none;
+}
+
+.rp-backdrop-toggle input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* ── 玩家马甲弹窗 ── */
+.rp-dialog {
+  width: min(620px, 94vw);
+  max-height: 86dvh;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 0;
+  overflow: hidden;
+}
+
+.rp-dialog::backdrop {
+  background: rgba(3, 6, 20, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+.rp-dialog-body {
+  padding: 16px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: calc(86dvh - 58px);
+  overflow-y: auto;
+}
+
+.rp-bind-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface2);
+}
+
+.rp-bind-bar label {
+  font-size: 12px;
+  color: var(--text2);
+  white-space: nowrap;
+}
+
+.rp-bind-bar select {
+  flex: 1;
+  min-width: 180px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+
+.rp-up-layout {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+.rp-up-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.rp-up-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface2);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-up-item.is-active {
+  border-color: var(--accent);
+  background: var(--surface3);
+}
+
+.rp-up-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rp-up-editor label {
+  font-size: 12px;
+  color: var(--text2);
+}
+
+.rp-up-editor input,
+.rp-up-editor textarea {
+  width: 100%;
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+}
+
+.rp-up-editor textarea {
+  min-height: 110px;
+  resize: vertical;
+  line-height: 1.55;
+}
+
+.rp-up-editor input:focus,
+.rp-up-editor textarea:focus {
+  border-color: var(--accent);
+}
+
+.rp-up-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.rp-up-actions .danger {
+  margin-right: auto;
+  color: var(--danger);
+}
+
+@media (max-width: 768px) {
+  .theater-rp-btn {
+    height: 34px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  .rp-up-layout {
+    grid-template-columns: 1fr;
+  }
+}

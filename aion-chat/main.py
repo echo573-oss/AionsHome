@@ -439,12 +439,17 @@ async def lifespan(app: FastAPI):
             from antigravity_cli import close_antigravity_sessions
             await close_antigravity_sessions()
 
+        async def _close_agy_acp():
+            from antigravity_acp import close_sessions
+            await close_sessions()
+
         async def _close_http():
             from http_pool import close_all_http_clients
             await close_all_http_clients(for_shutdown=True)
 
         shutdown.register_dependency("codex_sessions", _close_codex)
         shutdown.register_dependency("antigravity_sessions", _close_agy)
+        shutdown.register_dependency("antigravity_acp_sessions", _close_agy_acp)
         shutdown.register_dependency("embedding_client", close_embedding_client)
         shutdown.register_dependency("http_clients", _close_http)
 
@@ -780,6 +785,8 @@ app.include_router(lounge_friends_routes.router)
 app.include_router(create_home_board_router())
 get_bridge_token()
 app.include_router(lounge_context_bridge_routes.router)
+from routes import openai_bridge as openai_bridge_routes
+app.include_router(openai_bridge_routes.router)
 app.include_router(create_security_access_router(security_access_service))
 app.include_router(create_security_access_report_router(DATA_DIR / "security_access", BASE_DIR / "security-access-report.html"))
 

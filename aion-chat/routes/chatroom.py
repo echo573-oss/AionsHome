@@ -3948,21 +3948,30 @@ async def get_room(room_id: str):
 # ══════════════════════════════════════════════════
 
 @router.get("/rooms/{room_id}/messages")
-async def list_messages(room_id: str, limit: int = Query(50, ge=1, le=500), before: Optional[float] = Query(None)):
+async def list_messages(
+    room_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    before: Optional[float] = Query(None),
+    before_id: Optional[str] = Query(None),
+    after: Optional[float] = Query(None),
+    after_id: Optional[str] = Query(None),
+):
+    from message_paging import fetch_message_page
+
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
-        if before:
-            cur = await db.execute(
-                "SELECT * FROM chatroom_messages WHERE room_id=? AND created_at<? ORDER BY created_at DESC LIMIT ?",
-                (room_id, before, limit),
-            )
-        else:
-            cur = await db.execute(
-                "SELECT * FROM chatroom_messages WHERE room_id=? ORDER BY created_at DESC LIMIT ?",
-                (room_id, limit),
-            )
-        rows = await cur.fetchall()
-        return [_chatroom_message_dict(r) for r in reversed(rows)]
+        rows = await fetch_message_page(
+            db,
+            table="chatroom_messages",
+            scope_col="room_id",
+            scope_id=room_id,
+            limit=limit,
+            before=before,
+            before_id=before_id,
+            after=after,
+            after_id=after_id,
+        )
+        return [_chatroom_message_dict(r) for r in rows]
 
 
 def _like_escape(text: str) -> str:
@@ -3998,34 +4007,29 @@ async def search_messages(room_id: str, q: str = Query(..., min_length=1, max_le
 
 @router.get("/rooms/{room_id}/messages/around/{msg_id}")
 async def messages_around(room_id: str, msg_id: str, before_count: int = Query(60, ge=10, le=200), after_count: int = Query(30, ge=0, le=100)):
+    from message_paging import fetch_messages_around
+
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM chatroom_messages WHERE room_id=? AND id=?", (room_id, msg_id))
-        target = await cur.fetchone()
-        if not target:
+        rows, found, has_more_older, has_more_newer = await fetch_messages_around(
+            db,
+            table="chatroom_messages",
+            scope_col="room_id",
+            scope_id=room_id,
+            msg_id=msg_id,
+            before_count=before_count,
+            after_count=after_count,
+        )
+        if not found:
             return {"ok": False, "error": "message not found", "messages": []}
-        target_ts = target["created_at"]
-        cur = await db.execute(
-            "SELECT * FROM chatroom_messages "
-            "WHERE room_id=? AND (created_at<? OR id=?) "
-            "ORDER BY created_at DESC LIMIT ?",
-            (room_id, target_ts, msg_id, before_count + 1),
-        )
-        older_rows = list(await cur.fetchall())
-        cur = await db.execute(
-            "SELECT * FROM chatroom_messages WHERE room_id=? AND created_at>? "
-            "ORDER BY created_at ASC LIMIT ?",
-            (room_id, target_ts, after_count),
-        )
-        newer_rows = list(await cur.fetchall())
 
-    older_rows.reverse()
-    messages = [_chatroom_message_dict(r) for r in older_rows + newer_rows]
+    messages = [_chatroom_message_dict(r) for r in rows]
     return {
         "ok": True,
         "target_id": msg_id,
         "messages": messages,
-        "has_more_older": len(older_rows) >= before_count + 1,
+        "has_more_older": has_more_older,
+        "has_more_newer": has_more_newer,
     }
 
 

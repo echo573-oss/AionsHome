@@ -92,6 +92,7 @@
       this.getScopeId = options.getScopeId;
       this.getContextLimit = options.getContextLimit || (() => 30);
       this.onJump = options.onJump;
+      this.nativeModalHost = options.nativeModalHost;
       this.closeMobileSidebar = options.closeMobileSidebar || (() => {});
       this.notify = options.notify || ((msg) => {
         if (typeof global.toast === 'function') global.toast(msg);
@@ -197,7 +198,9 @@
         this.expandedChapters.clear();
         this.expandedVolumes.clear();
         this.hasInitializedDays = false;
-        global.document?.getElementById?.('wtocSharedModalOverlay')?.classList?.remove?.('show');
+        const modal = global.document?.getElementById?.('wtocSharedModalOverlay');
+        if (this.nativeModalHost && modal?.open) modal.close();
+        else modal?.classList?.remove?.('show');
         this._renderTocBody();
       }
       if (this.scopeId) {
@@ -270,7 +273,7 @@
           return;
         }
         if (res?.ok && res.msg_id && typeof this.onJump === 'function') {
-          const chapter = (this.payload?.chapters || []).find(c => c.id === chapterId) || null;
+          const chapter = this._findChapter(chapterId);
           await this.onJump(res.msg_id, chapter, originScopeId);
           if (this.scopeId === originScopeId) {
             this.closeMobileSidebar?.();
@@ -286,7 +289,7 @@
     async toggleEnabled() {
       const originScopeId = this.scopeId;
       if (!originScopeId) return;
-      const cur = this.payload?.state?.enabled !== false;
+      const cur = this.payload?.state?.enabled ?? this.scopeType !== 'theater';
       try {
         await this.fetcher('/api/window-toc/state', {
           method: 'PATCH',
@@ -482,30 +485,38 @@
       }
     }
 
+    _findChapter(chapterId) {
+      const chapter = (this.payload?.chapters || []).find(c => c.id === chapterId);
+      if (chapter || this.scopeType !== 'theater') return chapter || null;
+      return (this.payload?.volumes || []).find(c => c.id === chapterId) || null;
+    }
+
     openEditModal(chapterId) {
       const originScopeId = this.scopeId;
       if (!originScopeId) return;
-      const ch = (this.payload?.chapters || []).find(c => c.id === chapterId);
+      const ch = this._findChapter(chapterId);
       if (!ch) return;
       const isStale = ch.status === 'stale';
       const curMode = this.payload?.state?.inject_mode || 'standard';
       const maxSummaryLen = 600;
       const summaryLabel = isStale
         ? '要点摘要（最多600字；原话已变动，修改摘要或点重生成后才能恢复注入）'
-        : (curMode === 'off'
+        : (this.scopeType === 'theater' && ch.level && ch.ai_visible === 0
+          ? '总览摘要（最多600字；子幕已修改，保存新的总览摘要后恢复注入）'
+          : (curMode === 'off'
           ? '要点摘要（最多600字；当前设为不注入，仅留侧栏查看）'
           : (curMode === 'detailed'
             ? '要点摘要（最多600字；修改后会同步给 AI）'
-            : '要点摘要（最多600字；当前为标准档，发给 AI 时最多截取前320字）'));
+            : '要点摘要（最多600字；当前为标准档，发给 AI 时最多截取前320字）')));
       this._showModal({
-        title: '编辑目录章节',
+        title: this.scopeType === 'theater' ? (ch.level ? '编辑阶段总览' : '编辑分幕摘要') : '编辑目录章节',
         bodyHtml: `
           <div>
-            <label>章节标题</label>
+            <label for="wtocEditTitle">章节标题</label>
             <input type="text" id="wtocEditTitle" maxlength="40" value="${esc(ch.title)}">
           </div>
           <div>
-            <label>${esc(summaryLabel)}</label>
+            <label for="wtocEditSummary">${esc(summaryLabel)}</label>
             <textarea id="wtocEditSummary" maxlength="${maxSummaryLen}">${esc(ch.summary)}</textarea>
           </div>
         `,
@@ -743,38 +754,49 @@
     _showModal({ title, bodyHtml, confirmText, onConfirm }) {
       const doc = global.document;
       if (!doc?.body) return;
+      const native = Boolean(this.nativeModalHost);
       let overlay = doc.getElementById('wtocSharedModalOverlay');
       if (!overlay) {
-        overlay = doc.createElement('div');
+        overlay = doc.createElement(native ? 'dialog' : 'div');
         overlay.id = 'wtocSharedModalOverlay';
-        overlay.className = 'wtoc-modal-overlay';
+        overlay.className = native ? 'theater-toc-editor' : 'wtoc-modal-overlay';
+        if (native) overlay.setAttribute('aria-labelledby', 'wtocEditHeading');
         overlay.addEventListener('click', (e) => {
-          if (e.target === overlay) overlay.classList.remove('show');
+          if (!native && e.target === overlay) overlay.classList.remove('show');
         });
-        doc.body.appendChild(overlay);
+        (this.nativeModalHost || doc.body).appendChild(overlay);
       }
+      const close = () => native ? overlay.close() : overlay.classList.remove('show');
       overlay.innerHTML = `
-        <div class="wtoc-modal" role="dialog" aria-modal="true">
-          <h3>${esc(title)}</h3>
+        <div class="wtoc-modal"${native ? '' : ' role="dialog" aria-modal="true"'}>
+          <h3 id="wtocEditHeading">${esc(title)}</h3>
           ${bodyHtml}
+          ${native ? '<p class="wtoc-modal-hint" role="alert" data-wtoc-error></p>' : ''}
           <div class="wtoc-modal-actions">
             <button type="button" class="wtoc-btn-secondary" data-wtoc-cancel>取消</button>
             <button type="button" class="wtoc-btn-primary" data-wtoc-confirm>${esc(confirmText || '确定')}</button>
           </div>
         </div>
       `;
-      overlay.classList.add('show');
+      if (native) {
+        if (!overlay.open) overlay.showModal();
+      } else {
+        overlay.classList.add('show');
+      }
       overlay.querySelector('[data-wtoc-cancel]')?.addEventListener('click', () => {
-        overlay.classList.remove('show');
+        close();
       });
       const confirmBtn = overlay.querySelector('[data-wtoc-confirm]');
       confirmBtn?.addEventListener('click', async () => {
         confirmBtn.disabled = true;
+        const error = overlay.querySelector('[data-wtoc-error]');
+        if (error) error.textContent = '';
         try {
           await onConfirm(overlay);
-          overlay.classList.remove('show');
+          if (!native || overlay.contains(confirmBtn)) close();
         } catch (err) {
-          this.notify(err.message || '操作失败');
+          if (error) error.textContent = err.message || '操作失败';
+          else this.notify(err.message || '操作失败');
         } finally {
           confirmBtn.disabled = false;
         }
@@ -808,20 +830,30 @@
                 ${isStale ? '<span class="wtoc-stale-tag">原话已变动 · 暂不注入</span>' : ''}
               </span>
             </button>
-            <button type="button" class="wtoc-expand-btn" data-wtoc-detail="${esc(ch.id)}" title="展开摘要与操作">${isExpanded ? '▾' : '▸'}</button>
+            ${this.scopeType === 'theater' ? this._renderEditButton(ch) : ''}
+            <button type="button" class="wtoc-expand-btn" data-wtoc-detail="${esc(ch.id)}" aria-expanded="${isExpanded}" title="展开摘要与操作">${isExpanded ? '▾' : '▸'}</button>
           </div>
           ${isExpanded ? `
             <div class="wtoc-chapter-detail">
-              <div class="wtoc-chapter-summary">${esc(ch.summary)}</div>
-              <div class="wtoc-chapter-ops">
+              ${this._renderSummary(ch)}
+              ${this.scopeType === 'theater' ? '' : `<div class="wtoc-chapter-ops">
                 <button type="button" class="wtoc-op-btn" data-wtoc-edit="${esc(ch.id)}">编辑</button>
                 <button type="button" class="wtoc-op-btn" data-wtoc-regen="${esc(ch.id)}" title="按当前「${this.payload?.state?.inject_mode === 'detailed' ? '详细' : '标准'}」档位重新生成并替换摘要">重生成</button>
                 <button type="button" class="wtoc-op-btn danger" data-wtoc-del="${esc(ch.id)}">删除</button>
-              </div>
+              </div>`}
             </div>
           ` : ''}
         </div>
       `;
+    }
+
+    _renderEditButton(ch) {
+      return `<button type="button" class="wtoc-op-btn" data-wtoc-edit="${esc(ch.id)}" aria-label="编辑标题和摘要">编辑</button>`;
+    }
+
+    _renderSummary(ch) {
+      if (this.scopeType !== 'theater') return `<div class="wtoc-chapter-summary">${esc(ch.summary)}</div>`;
+      return `<button type="button" class="wtoc-chapter-summary theater-toc-summary-jump" data-wtoc-jump="${esc(ch.id)}" title="定位到这段原文">${esc(ch.summary)}</button>`;
     }
 
     _clearShellRefs() {
@@ -927,7 +959,8 @@
       }
 
       const data = this.payload || {};
-      const state = data.state || { enabled: true };
+      const isTheater = this.scopeType === 'theater';
+      const state = data.state || { enabled: !isTheater };
       const enabled = state.enabled !== false;
       const committedMode = ['off', 'standard', 'detailed'].includes(state.inject_mode) ? state.inject_mode : 'standard';
       const pendingMode = this._injectModeOps.get(this.scopeId)?.desiredMode;
@@ -952,12 +985,14 @@
         statusActionHtml = '<button type="button" class="wtoc-status-action" data-wtoc-action="retry-load">重试</button>';
       } else {
         statusText = !enabled
-          ? '本窗自动目录已暂停'
+          ? (isTheater ? '本剧场未启用剧情压缩' : '本窗自动目录已暂停')
           : (data.running
             ? '正在整理目录...'
-            : (overflow > 0
-              ? `已溢出 ${overflow} 条（差 ${remaining} 条自动整理）`
-              : '当前记录已与窗口同步'));
+            : (isTheater && state.last_error
+              ? '上次整理未成功，原文保留，可重试'
+              : (overflow > 0
+                ? (isTheater ? `${overflow} 条旧消息待整理` : `已溢出 ${overflow} 条（差 ${remaining} 条自动整理）`)
+                : '当前记录已与窗口同步')));
       }
 
       const childMap = new Map();
@@ -983,17 +1018,21 @@
             html: `<div class="wtoc-day-group"><div class="wtoc-day-items">
             <div class="wtoc-chapter is-volume" data-wtoc-volume="${esc(vol.id)}">
               <div class="wtoc-chapter-head">
-                <button type="button" class="wtoc-chapter-jump" data-wtoc-vol-toggle="${esc(vol.id)}" aria-expanded="${volOpen}">
+                <button type="button" class="wtoc-chapter-jump" ${isTheater
+                  ? `data-wtoc-jump="${esc(vol.id)}" title="定位到这个阶段的原文"`
+                  : `data-wtoc-vol-toggle="${esc(vol.id)}" aria-expanded="${volOpen}"`}>
                   <span class="wtoc-chapter-title">📚 ${esc(vol.title)}</span>
                   <span class="wtoc-chapter-sub">
                     ${period ? `<span>${esc(period)}</span>` : ''}
-                    <span>${period ? '· ' : ''}阶段总览 · ${children.length}章 · ${Number(vol.msg_count || 0)}条</span>
+                  <span>${period ? '· ' : ''}阶段总览 · ${children.length}${isTheater ? '幕' : '章'} · ${Number(vol.msg_count || 0)}条</span>
+                  ${isTheater && vol.ai_visible === 0 ? '<span class="wtoc-stale-tag">子幕已修改 · 总览暂不发给 AI</span>' : ''}
                   </span>
                 </button>
+                ${isTheater ? this._renderEditButton(vol) : ''}
                 <button type="button" class="wtoc-expand-btn" data-wtoc-vol-toggle="${esc(vol.id)}" aria-expanded="${volOpen}" aria-label="${toggleLabel}">${volOpen ? '▾' : '▸'}</button>
               </div>
               ${volOpen ? `<div class="wtoc-chapter-detail">
-                <div class="wtoc-chapter-summary">${esc(vol.summary)}</div>
+                ${this._renderSummary(vol)}
                 ${children.length ? `<div class="wtoc-vol-children">${children.map(c => this._renderChapterCard(c)).join('')}</div>` : ''}
               </div>` : ''}
             </div>
@@ -1037,7 +1076,9 @@
         } else if (hasError) {
           timelineHtml = `<div class="wtoc-error"><span>目录暂不可用：${esc(this.loadError)}</span><button type="button" class="wtoc-chip-btn" data-wtoc-action="retry-load">重新加载</button></div>`;
         } else {
-          timelineHtml = '<div class="wtoc-empty">暂无目录章节。<br>对话超出当前上下文窗口满 20 条后会自动整理，也可以点上方「整理」或下方「补全」。</div>';
+          timelineHtml = isTheater
+            ? '<div class="wtoc-empty">暂无剧情章节。<br>开启后，滑出原文窗口的剧情会按条数或字数自动分幕。</div>'
+            : '<div class="wtoc-empty">暂无目录章节。<br>对话超出当前上下文窗口满 20 条后会自动整理，也可以点上方「整理」或下方「补全」。</div>';
         }
       } else {
         timelineHtml = timelineItems
@@ -1064,18 +1105,18 @@
 
       this._actionsBarEl.innerHTML = `
         <button type="button" class="wtoc-chip-btn${this.showSummaries ? ' active' : ''}" data-wtoc-action="toggle-summary">摘要</button>
-        <button type="button" class="wtoc-chip-btn${this.mergeMode ? ' active' : ''}" data-wtoc-action="toggle-merge">合并</button>
-        <button type="button" class="wtoc-chip-btn" data-wtoc-action="trigger-now"${overflow === 0 ? ' disabled' : ''}>整理</button>
-        <button type="button" class="wtoc-chip-btn${enabled ? ' active' : ''}" data-wtoc-action="toggle-enabled" title="开关本窗自动滚动">${enabled ? '自动开' : '已暂停'}</button>
+        ${isTheater ? '' : `<button type="button" class="wtoc-chip-btn${this.mergeMode ? ' active' : ''}" data-wtoc-action="toggle-merge">合并</button>`}
+        <button type="button" class="wtoc-chip-btn" data-wtoc-action="trigger-now"${overflow === 0 || (isTheater && !enabled) ? ' disabled' : ''}>整理</button>
+        <button type="button" class="wtoc-chip-btn${enabled ? ' active' : ''}" data-wtoc-action="toggle-enabled" title="开关本窗自动滚动"${isTheater && !this.payload ? ' disabled' : ''}>${enabled ? '自动开' : (isTheater ? '开启剧情压缩' : '已暂停')}</button>
       `;
 
       if (this._modeBarEl) {
         this._modeBarEl.innerHTML = `
           <span class="wtoc-mode-label">发给AI</span>
           <div class="wtoc-mode-seg" role="group" aria-label="目录注入与详略模式">
-            <button type="button" class="wtoc-mode-btn${injectMode === 'off' ? ' active' : ''}" data-wtoc-mode="off" title="日常闲聊推荐：侧栏照常保留与自动整理，但不注入进对话上下文">不注入</button>
+            <button type="button" class="wtoc-mode-btn${injectMode === 'off' ? ' active' : ''}" data-wtoc-mode="off" title="目录照常保留与自动整理，但不注入进对话上下文">${isTheater ? '关闭' : '不注入'}</button>
             <button type="button" class="wtoc-mode-btn${injectMode === 'standard' ? ' active' : ''}" data-wtoc-mode="standard" title="默认模式：精炼摘要（约1100字预算，优先保最新5章）">标准</button>
-            <button type="button" class="wtoc-mode-btn${injectMode === 'detailed' ? ' active' : ''}" data-wtoc-mode="detailed" title="辩论/深聊推荐：详细摘要保留论点与依据（约3000字预算，优先保最新12章）">详细</button>
+            <button type="button" class="wtoc-mode-btn${injectMode === 'detailed' ? ' active' : ''}" data-wtoc-mode="detailed" title="${isTheater ? '发给模型更多剧情细节（摘要预算约3000字）' : '辩论/深聊推荐：详细摘要保留论点与依据（约3000字预算，优先保最新12章）'}">详细</button>
           </div>
         `;
       }

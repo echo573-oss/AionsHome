@@ -992,3 +992,181 @@ test('private system log modal skips DOM rebuild while hidden, batches rAF rende
   assert.equal(cancelledRafIds.length >= 1, true);
   assert.equal(htmlWrites, 3);
 });
+
+test('private & chatroom render carried hot-session memories, dedup stats, and new slot/miss labels', async () => {
+  const sysLogList = { innerHTML: '' };
+  const sysLogCount = { textContent: '' };
+  let privCopied = '';
+  const priv = {
+    systemLogs: [],
+    sysLogHasUnreadError: false,
+    Date, Math, console,
+    escHtml: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    api: async () => [],
+    localStorage: { getItem: () => null, setItem: () => {} },
+    $: id => ({ sysLogList, sysLogCount }[id] || null),
+    document: { getElementById: () => null },
+    navigator: { clipboard: { writeText: async txt => { privCopied = txt; } } },
+    alert() {},
+  };
+  vm.createContext(priv);
+  vm.runInContext(source.slice(source.indexOf('// ── 系统日志 ──'), source.indexOf('// ── 星标消息 ──')), priv);
+
+  priv.addSystemLog({
+    log_id: 'priv_carried_only',
+    model: 'gemini-4-argon',
+    status: 'success',
+    started_at: 500,
+    runtime_info: {
+      provider: 'antigravity_cli',
+      environment: {
+        session_reuse: true,
+        thread_turn: 3,
+        deduped_slots: ['device_context', 'recalled_memories'],
+        deduped_recalled_count: 2,
+        backfilled_recalled_count: 1,
+        prompt_saved_chars: 2100,
+        carried_memories: [{ turn: 1, content: '人脑聊着天突然走神想到一碗馄饨' }],
+      },
+    },
+  });
+  priv.addSystemLog({
+    log_id: 'priv_reconnect',
+    model: 'codex',
+    status: 'success',
+    started_at: 600,
+    runtime_info: { provider: 'codex_cli', environment: { session_reuse: false, thread_turn: 1, cache_miss_reason: 'session_reconnect' } },
+  });
+  priv.renderSystemLogList();
+
+  assert.match(sysLogList.innerHTML, /🧠 沿用 1 条记忆/);
+  assert.match(sysLogList.innerHTML, /♻️ 热会话沿用记忆（1 条，来自前序轮次）/);
+  assert.match(sysLogList.innerHTML, /本轮跳过 2 条重复记忆，补位 1 条新记忆/);
+  assert.match(sysLogList.innerHTML, /一碗馄饨/);
+  assert.match(sysLogList.innerHTML, /已去重慢变块: 设备状态、重复记忆/);
+  assert.match(sysLogList.innerHTML, /🔄 新建会话 \(断连重建\)/);
+
+  const privTarget = priv.systemLogs.find(item => item.log_id === 'priv_carried_only');
+  await priv.copySystemLogEntry(privTarget._id);
+  assert.match(privCopied, /热会话沿用记忆:/);
+  assert.match(privCopied, /\[第 #1 轮\] 人脑聊着天突然走神想到一碗馄饨/);
+
+  const roomSource = fs.readFileSync(`${__dirname}/static/chatroom.js`, 'utf8');
+  const crList = { innerHTML: '', querySelectorAll: () => [] };
+  const crCount = {};
+  let crCopied = '';
+  const room = {
+    crSystemLogs: [], crMsgDebugData: {}, crLogLoadVersion: 0, crSysLogHasUnreadError: false,
+    currentRoom: { id: 'group' }, crName: () => 'Lumi',
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    Date, Math, console,
+    document: { getElementById: id => ({ crSysLogList: crList, crSysLogCount: crCount })[id] },
+    fetch: async () => ({ ok: true, json: async () => [] }),
+    navigator: { clipboard: { writeText: async txt => { crCopied = txt; } } },
+    toast() {},
+  };
+  vm.createContext(room);
+  vm.runInContext(roomSource.slice(roomSource.indexOf('function crHandleDebug('), roomSource.indexOf('async function fetchChatroomModels()')), room);
+
+  room.crAddSystemLog({
+    log_id: 'cr_both',
+    room_id: 'group',
+    model: 'gemini-4-argon',
+    status: 'success',
+    started_at: 700,
+    recalled_memories: [{ score: 0.72, type: 'connor', content: '主题卡雏形讨论' }],
+    runtime_info: {
+      provider: 'antigravity_cli',
+      environment: {
+        session_reuse: true,
+        thread_turn: 4,
+        deduped_slots: ['device_context', 'recalled_memories'],
+        deduped_recalled_count: 1,
+        carried_memories: [{ turn: 1, content: '抢五分钟赖床权' }, { turn: 2, content: '一碗馄饨' }],
+      },
+    },
+  });
+  room.crAddSystemLog({
+    log_id: 'cr_state_revoked',
+    room_id: 'group',
+    model: 'codex',
+    status: 'success',
+    started_at: 800,
+    runtime_info: { provider: 'codex_cli', environment: { session_reuse: false, thread_turn: 1, cache_miss_reason: 'state_revoked' } },
+  });
+  room.crRenderSystemLogList();
+
+  assert.match(crList.innerHTML, /🧠 召回 1 条 · 沿用 2 条/);
+  assert.match(crList.innerHTML, /♻️ 热会话沿用记忆（2 条，来自前序轮次）/);
+  assert.match(crList.innerHTML, /本轮跳过 1 条重复记忆/);
+  assert.match(crList.innerHTML, /已去重慢变块: 设备状态、重复记忆/);
+  assert.match(crList.innerHTML, /🔄 新建会话 \(状态已撤回\)/);
+
+  const crTarget = room.crSystemLogs.find(item => item.log_id === 'cr_both');
+  await room.crCopySystemLogEntry(crTarget._id);
+  assert.match(crCopied, /热会话沿用记忆:/);
+  assert.match(crCopied, /\[第 #2 轮\] 一碗馄饨/);
+
+  // 验证过滤/补位时清晰区分「召回候选 / 本次实际发送(含补位) / 前序轮次沿用」
+  priv.addSystemLog({
+    log_id: 'priv_sent_vs_cand',
+    model: 'gemini-4-argon',
+    status: 'success',
+    started_at: 900,
+    recalled_memories: [
+      { score: 0.72, type: 'aion', content: '一碗馄饨' },
+      { score: 0.65, type: 'aion', content: '心树笔记' },
+    ],
+    runtime_info: {
+      provider: 'antigravity_cli',
+      environment: {
+        session_reuse: true,
+        thread_turn: 2,
+        deduped_recalled_count: 1,
+        backfilled_recalled_count: 1,
+        sent_recalled_memories: [
+          { content: '心树笔记', backfilled: false },
+          { content: '主题卡雏形', backfilled: true },
+        ],
+        carried_memories: [{ turn: 1, content: '一碗馄饨' }],
+      },
+    },
+  });
+  priv.renderSystemLogList();
+  assert.match(sysLogList.innerHTML, /🧠 召回候选 \(2 条\)/);
+  assert.match(sysLogList.innerHTML, /本次实际发送（含补位）/);
+  assert.match(sysLogList.innerHTML, /主题卡雏形/);
+  assert.match(sysLogList.innerHTML, /前序轮次沿用/);
+  const privSentTarget = priv.systemLogs.find(item => item.log_id === 'priv_sent_vs_cand');
+  await priv.copySystemLogEntry(privSentTarget._id);
+  assert.match(privCopied, /召回候选记忆:/);
+  assert.match(privCopied, /本次实际发送记忆\(含补位\):/);
+  assert.match(privCopied, /\[补位\] 主题卡雏形/);
+
+  // 若同一 log_id 冷重连后覆盖清零 carried_memories 等字段，不应再残留沿用记忆徽章
+  priv.addSystemLog({
+    log_id: 'priv_sent_vs_cand',
+    model: 'gemini-4-argon',
+    status: 'success',
+    started_at: 900,
+    recalled_memories: [{ score: 0.72, type: 'aion', content: '一碗馄饨' }],
+    runtime_info: {
+      provider: 'antigravity_cli',
+      environment: {
+        session_reuse: false,
+        thread_turn: 1,
+        cache_miss_reason: 'session_reconnect',
+        deduped_slots: [],
+        deduped_saved_chars: 0,
+        deduped_recalled_count: 0,
+        backfilled_recalled_count: 0,
+        carried_memories: [],
+        sent_recalled_memories: [{ content: '一碗馄饨', backfilled: false }],
+      },
+    },
+  });
+  priv.renderSystemLogList();
+  const entryHtmlAfterCold = sysLogList.innerHTML.split('priv_sent_vs_cand')[0] || sysLogList.innerHTML;
+  assert.match(entryHtmlAfterCold, /🔄 新建会话 \(断连重建\)/);
+  assert.doesNotMatch(entryHtmlAfterCold, /本次实际发送（含补位）/);
+});

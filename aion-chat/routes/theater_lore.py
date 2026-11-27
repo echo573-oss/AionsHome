@@ -154,7 +154,17 @@ async def import_character_card(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="角色卡解析失败")
 
     from routes import theater as theater_routes
+    import theater_rp
+
     notes = []
+    persona_id = str(uuid.uuid4())[:8]
+    avatar_url = ""
+    if data.startswith(lore._PNG_SIG):
+        try:
+            avatar_url = theater_rp.save_persona_avatar(persona_id, data, file.filename or "")
+        except Exception as exc:
+            notes.append(f"角色卡图片没能存成头像：{exc}")
+
     persona_text = lore.compose_persona_text(card)
     if not persona_text:
         notes.append("卡片里没有人设描述，角色设定为空，可以手动补写")
@@ -179,9 +189,10 @@ async def import_character_card(file: UploadFile = File(...)):
             notes.append(f"角色卡自带的世界书没能导入：{e}")
 
     persona = {
-        "id": str(uuid.uuid4())[:8],
+        "id": persona_id,
         "name": card["name"][:200],
         "persona": persona_text,
+        "avatar": avatar_url,
         "created_at": time.time(),
         "greetings": greetings,
         "lorebook_ids": lorebook_ids,

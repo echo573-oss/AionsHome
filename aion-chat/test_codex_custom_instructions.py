@@ -197,6 +197,39 @@ class CodexCustomInstructionsTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(dummy_inst in m.get("content", "") for m in connor_1v1_msgs))
             self.assertFalse(any(CODEX_INSTRUCTIONS_HEADER in m.get("content", "") for m in connor_1v1_msgs))
 
+    async def test_theater_injects_local_codex_instructions_only_for_codex_models(self):
+        from routes import theater as theater_routes
+
+        dummy_inst = "Codex 破限与底色测试指令"
+        fake_persona = {"id": "p_1", "name": "Raymond", "persona": "冷面贵公子", "lorebook_ids": []}
+
+        with (
+            patch.object(theater_routes, "_find_persona", return_value=fake_persona),
+            patch.object(theater_routes, "_conversation_lorebook_ids", AsyncMock(return_value=[])),
+            patch.object(theater_routes, "_resolve_active_preset", AsyncMock(return_value=None)),
+            patch.object(theater_routes, "load_codex_custom_instructions", return_value=dummy_inst),
+            patch.dict(
+                theater_routes.MODELS,
+                {
+                    "Test-Codex": {"provider": "codex_cli", "model": "gpt-test"},
+                    "Test-AGY": {"provider": "antigravity_cli", "model": "gemini-test"},
+                },
+            ),
+        ):
+            codex_msgs, _, _ = await theater_routes._prepare_theater_request(
+                "conv_1", "p_1", "Test-Codex", [{"role": "user", "content": "你好"}]
+            )
+            self.assertEqual(codex_msgs[0]["role"], "system")
+            self.assertTrue(codex_msgs[0]["content"].startswith(CODEX_INSTRUCTIONS_HEADER))
+            self.assertIn(dummy_inst, codex_msgs[0]["content"])
+            self.assertIn("[角色设定]", codex_msgs[1]["content"])
+
+            agy_msgs, _, _ = await theater_routes._prepare_theater_request(
+                "conv_1", "p_1", "Test-AGY", [{"role": "user", "content": "你好"}]
+            )
+            self.assertFalse(any(CODEX_INSTRUCTIONS_HEADER in m.get("content", "") for m in agy_msgs))
+            self.assertFalse(any(dummy_inst in m.get("content", "") for m in agy_msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

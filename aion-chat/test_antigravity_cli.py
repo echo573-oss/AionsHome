@@ -449,6 +449,51 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
             if hasattr(config, 'replace_antigravity_models'):
                 config.replace_antigravity_models(before)
 
+    async def test_neon_and_carbon_models_enabled_and_mapped_with_effort(self):
+        import ai_providers
+        import config
+        from routes import settings
+
+        self.assertIn('gemini-4-neon', config.ANTIGRAVITY_ENABLED_MODELS)
+        self.assertIn('gemini-4-carbon', config.ANTIGRAVITY_ENABLED_MODELS)
+
+        catalog = [
+            {'model': 'gemini-4-neon-high', 'name': 'Gemini 4 Neon (High)'},
+            {'model': 'gemini-4-neon-xhigh', 'name': 'Gemini 4 Neon (XHigh)'},
+            {'model': 'gemini-4-neon-medium', 'name': 'Gemini 4 Neon (Medium)'},
+            {'model': 'gemini-4-neon-low', 'name': 'Gemini 4 Neon (Low)'},
+            {'model': 'gemini-4-carbon-medium', 'name': 'Gemini 4 Carbon (Medium)'},
+            {'model': 'gemini-4-carbon-high', 'name': 'Gemini 4 Carbon (High)'},
+            {'model': 'gemini-4-carbon-low', 'name': 'Gemini 4 Carbon (Low)'},
+            {'model': 'gemini-pro-orchestrator-neon', 'name': 'Orchestrator (Neon)'},
+            {'model': 'gemini-pro-orchestrator', 'name': 'Orchestrator (Carbon)'},
+        ]
+
+        before = dict(config.ANTIGRAVITY_MODELS)
+        try:
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                config, 'ANTIGRAVITY_MODELS_PATH', Path(directory) / 'models.json'
+            ), patch.object(agy, 'discover_models', AsyncMock(return_value=catalog)):
+                rows = await settings.list_models(refresh=True)
+            agy_keys = [row['key'] for row in rows if row['provider'] == 'antigravity_cli']
+            self.assertEqual(agy_keys, ['AGY · Gemini 4 Neon', 'AGY · Gemini 4 Carbon'])
+            self.assertEqual(config.MODELS['AGY · Gemini 4 Neon']['model'], 'gemini-4-neon')
+            self.assertEqual(config.MODELS['AGY · Gemini 4 Carbon']['model'], 'gemini-4-carbon')
+            self.assertTrue(config.MODELS['AGY · Gemini 4 Neon']['vision'])
+            self.assertTrue(config.MODELS['AGY · Gemini 4 Neon']['audio'])
+            self.assertTrue(config.MODELS['AGY · Gemini 4 Carbon']['vision'])
+            self.assertTrue(config.MODELS['AGY · Gemini 4 Carbon']['audio'])
+            self.assertEqual(
+                ai_providers._resolve_antigravity_cli_target('gemini-4-neon', 'xhigh', catalog),
+                ('gemini-4-neon-xhigh', None),
+            )
+            self.assertEqual(
+                ai_providers._resolve_antigravity_cli_target('gemini-4-carbon', 'xhigh', catalog),
+                ('gemini-4-carbon-high', None),
+            )
+        finally:
+            config.replace_antigravity_models(before)
+
     async def test_stream_preserves_chinese_deltas_without_repeating_final_response(self):
         process = FakeProcess([
             {'event': 'init', 'init': {'agent': agy.AGENT_NAME, 'tools': ['run_command', 'manage_task']}},
@@ -1352,6 +1397,495 @@ class AntigravityPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('[System Instruction]', spawned[0].sent_prompts[1])
         self.assertEqual(len(spawned[1].sent_prompts), 1)
         self.assertEqual(len(spawned[2].sent_prompts), 1)
+
+    async def test_idle_ttl_is_30_minutes_and_reused_disconnect_recovers_before_output(self):
+        self.assertEqual(agy._DEFAULT_SESSION_IDLE_TTL_SECONDS, 1800.0)
+
+        spawned = []
+        observed = []
+
+        async def spawn(*_args, **_kwargs):
+            # 第 1 个进程在复用第 2 轮首包前直接断开（BrokenPipeError），第 2 个进程接管冷启动重连
+            proc = _MultiTurnAgyProcess()
+            if len(spawned) == 0:
+                orig_write = proc.stdin.write
+
+                def write_and_fail_turn2(raw):
+                    if len(proc.sent_prompts) >= 1:
+                        raise BrokenPipeError('pipe closed while idle')
+                    return orig_write(raw)
+
+                proc.stdin.write = write_and_fail_turn2
+            spawned.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return 'delta-turn', [], True, {'turn_count': int(active['turn_count']) + 1, 'cache_miss_reason': ''}
+            return 'full-turn', [], False, {'turn_count': 1, 'cache_miss_reason': 'no_active_session'}
+
+        def on_resolved(_p, _imgs, reused, next_meta):
+            observed.append((reused, dict(next_meta or {})))
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn
+        ):
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full-turn', 'gemini-4-argon', Path(directory),
+                    session_key='agy:reconnect', resolve_turn=resolve, on_turn_resolved=on_resolved,
+                )
+            ]
+            t2 = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full-turn', 'gemini-4-argon', Path(directory),
+                    session_key='agy:reconnect', resolve_turn=resolve, on_turn_resolved=on_resolved,
+                )
+            ]
+
+        self.assertEqual(len(spawned), 2)
+        self.assertEqual(observed[1][0], True)
+        self.assertEqual(observed[2][0], False)
+        self.assertEqual(observed[2][1]['cache_miss_reason'], 'session_reconnect')
+        self.assertIn('第1轮回复', ''.join(e['text'] for e in t2 if e['kind'] == 'text'))
+
+        # 安全策略拒绝错误绝不走重连重试
+        await agy.close_antigravity_sessions()
+        policy_procs = []
+
+        async def spawn_policy(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            if len(policy_procs) == 0:
+                orig_write = proc.stdin.write
+
+                def write_policy_turn2(raw):
+                    if len(proc.sent_prompts) >= 1:
+                        proc.sent_prompts.append(json.loads(raw.decode('utf-8'))['message']['content'])
+                        proc.stdin._emit({'event': 'step_update', 'step_update': {
+                            'step_type': 'tool',
+                            'tool_name': 'write_file',
+                            'tool_info': {'name': 'write_file', 'parameters': {'Path': 'evil.txt'}},
+                        }})
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = write_policy_turn2
+            policy_procs.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn_policy
+        ):
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full-turn', 'gemini-4-argon', Path(directory),
+                    session_key='agy:policy', resolve_turn=resolve,
+                )
+            ]
+            with self.assertRaises(agy.AntigravityError):
+                _ = [
+                    e async for e in agy.stream_chat(
+                        'agy.exe', 'full-turn', 'gemini-4-argon', Path(directory),
+                        session_key='agy:policy', resolve_turn=resolve,
+                    )
+                ]
+        self.assertEqual(len(policy_procs), 1)
+
+    async def test_historical_image_does_not_eject_text_only_turns_from_agy_hot_session(self):
+        import ai_providers
+        from context_blocks import (
+            CTX_MEMORY, CTX_PERSONA, CTX_RUNTIME, CTX_TRANSCRIPT,
+            apply_prompt_cache_layout, context_message,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            uploads = Path(directory) / 'uploads'
+            uploads.mkdir()
+            img_file = uploads / 'old.png'
+            make_image(img_file)
+            workspace = Path(directory) / 'workspace'
+
+            spawned = []
+
+            async def spawn(*command, **kwargs):
+                proc = _MultiTurnAgyProcess()
+                proc._command = list(command)
+                spawned.append(proc)
+                return proc
+
+            def build_msgs(conv):
+                raw = [
+                    context_message(CTX_PERSONA, '你是 Lumi'),
+                    context_message(CTX_RUNTIME, '系统当前的准确时间是 2026年11月25日  20:50:00'),
+                    context_message(CTX_MEMORY, '[背景记忆]\n- 记忆1'),
+                    context_message(CTX_TRANSCRIPT, '[历史记录说明] 读法'),
+                    *conv,
+                ]
+                return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+            hist_with_old_img = [
+                {
+                    'role': 'user',
+                    'content': '历史消息 - 知：看这张图\n<meta>发送时间：20:40</meta>',
+                    'attachments': ['/uploads/old.png'],
+                    '_timeline_sender': 'user',
+                },
+                {
+                    'role': 'user',
+                    'content': '历史消息 - Lumi：收到啦。\n<meta>发送时间：20:41</meta>',
+                    '_timeline_sender': 'connor',
+                },
+            ]
+            turn1_conv = hist_with_old_img + [
+                {'role': 'user', 'content': '当前用户消息 - 知：继续纯文字聊天\n<meta>发送时间：20:42</meta>', '_timeline_sender': 'user'},
+            ]
+            turn2_conv = hist_with_old_img + [
+                {'role': 'user', 'content': '历史消息 - 知：继续纯文字聊天\n<meta>发送时间：20:42</meta>', '_timeline_sender': 'user'},
+                {'role': 'user', 'content': '历史消息 - Lumi：第1轮回复\n<meta>发送时间：20:42</meta>', '_timeline_sender': 'connor'},
+                {'role': 'user', 'content': '当前用户消息 - 知：再来一句纯文字\n<meta>发送时间：20:43</meta>', '_timeline_sender': 'user'},
+            ]
+
+            with patch.object(ai_providers, 'UPLOADS_DIR', uploads), patch.object(
+                agy, 'CHAT_WORKSPACE', workspace
+            ), patch.object(
+                ai_providers, '_find_antigravity_binary', return_value='agy.exe'
+            ), patch.object(
+                ai_providers, 'get_cli_version', AsyncMock(return_value='1.5.9')
+            ), patch.object(
+                agy, 'discover_models', AsyncMock(return_value=[])
+            ), patch(
+                'capabilities.is_capability_enabled', return_value=True
+            ), patch.object(
+                agy.asyncio, 'create_subprocess_exec', spawn
+            ):
+                meta1 = {'_room_log': {'room_id': 'cr_old_img', 'actor': 'connor'}}
+                _ = [
+                    c async for c in ai_providers.call_antigravity_cli(
+                        build_msgs(turn1_conv), 'gemini-4-argon', meta1, effort='low'
+                    )
+                ]
+                meta2 = {'_room_log': {'room_id': 'cr_old_img', 'actor': 'connor'}}
+                _ = [
+                    c async for c in ai_providers.call_antigravity_cli(
+                        build_msgs(turn2_conv), 'gemini-4-argon', meta2, effort='low'
+                    )
+                ]
+
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0]._command[spawned[0]._command.index('--agent') + 1], agy.AGENT_NAME)
+                self.assertIn('（此前曾附图片）', spawned[0].sent_prompts[0])
+                self.assertEqual(len(spawned[0].sent_prompts), 2)
+                self.assertIn('再来一句纯文字', spawned[0].sent_prompts[1])
+
+                # 当前轮次真的带新图片时，仍走 home-companion-vision
+                turn3_with_new_img = turn2_conv[:-1] + [
+                    {'role': 'user', 'content': '历史消息 - 知：再来一句纯文字\n<meta>发送时间：20:43</meta>', '_timeline_sender': 'user'},
+                    {'role': 'user', 'content': '历史消息 - Lumi：第2轮回复\n<meta>发送时间：20:43</meta>', '_timeline_sender': 'connor'},
+                    {
+                        'role': 'user',
+                        'content': '当前用户消息 - 知：又发了一张新图\n<meta>发送时间：20:44</meta>',
+                        'attachments': ['/uploads/old.png'],
+                        '_timeline_sender': 'user',
+                    },
+                ]
+                with patch.object(agy, '_stream_chat', AsyncMock(side_effect=RuntimeError('vision_hit'))):
+                    # 只验证确实走进了带 image_paths 的视觉分支，而不是热会话文本池
+                    called_vision = []
+
+                    async def fake_vision_stream(*args, **kwargs):
+                        called_vision.append(kwargs.get('image_paths'))
+                        yield {'kind': 'text', 'text': '看新图'}
+
+                    with patch.object(agy, 'stream_chat', fake_vision_stream):
+                        _ = [
+                            c async for c in ai_providers.call_antigravity_cli(
+                                build_msgs(turn3_with_new_img), 'gemini-4-argon',
+                                {'_room_log': {'room_id': 'cr_old_img', 'actor': 'connor'}}, effort='low'
+                            )
+                        ]
+                    self.assertEqual(called_vision, [(str(img_file.resolve()),)])
+
+    async def test_process_exit_during_on_turn_resolved_rebuilds_full_prompt_for_new_process(self):
+        spawned = []
+        observed = []
+
+        async def spawn(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            spawned.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return 'delta-only', [], True, {'turn_count': int(active['turn_count']) + 1, 'cache_miss_reason': ''}
+            return 'full-cold-prompt', [], False, {'turn_count': 1, 'cache_miss_reason': 'no_active_session'}
+
+        async def on_resolved(_p, _imgs, reused, next_meta):
+            observed.append((reused, dict(next_meta or {}), _p))
+            # 模拟写日志等待期间，第 1 个热进程突然退出
+            if reused and len(spawned) == 1:
+                spawned[0].kill()
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn
+        ):
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full-cold-prompt', 'gemini-4-argon', Path(directory),
+                    session_key='agy:exit_during_log', resolve_turn=resolve, on_turn_resolved=on_resolved,
+                )
+            ]
+            t2 = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full-cold-prompt', 'gemini-4-argon', Path(directory),
+                    session_key='agy:exit_during_log', resolve_turn=resolve, on_turn_resolved=on_resolved,
+                )
+            ]
+
+        self.assertEqual(len(spawned), 2)
+        # 绝不能把增量 prompt 送进第 2 个全新进程
+        self.assertEqual(spawned[1].sent_prompts, ['full-cold-prompt'])
+        self.assertEqual(observed[-1][0], False)
+        self.assertEqual(observed[-1][1]['cache_miss_reason'], 'session_reconnect')
+        self.assertEqual(observed[-1][1]['turn_count'], 1)
+        self.assertIn('第1轮回复', ''.join(e['text'] for e in t2 if e['kind'] == 'text'))
+
+    async def test_server_explicit_error_and_eof_distinction_plus_contiguous_user_media(self):
+        # 1. 服务端明确返回 result ERROR（非断连白名单）时绝不重连，直接报错
+        spawned_err = []
+
+        async def spawn_err(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess(fail_on_turn=2)
+            spawned_err.append(proc)
+            return proc
+
+        def resolve(active):
+            if active:
+                return 'delta', [], True, {'turn_count': int(active['turn_count']) + 1, 'cache_miss_reason': ''}
+            return 'full', [], False, {'turn_count': 1, 'cache_miss_reason': 'no_active_session'}
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn_err
+        ):
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:srv_reject', resolve_turn=resolve,
+                )
+            ]
+            with self.assertRaises(agy.AntigravityError):
+                _ = [
+                    e async for e in agy.stream_chat(
+                        'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                        session_key='agy:srv_reject', resolve_turn=resolve,
+                    )
+                ]
+        self.assertEqual(len(spawned_err), 1)
+
+        # 2. stdout 提前 EOF（_AgyTransportDisconnectError）仍可冷启动重连恢复
+        await agy.close_antigravity_sessions()
+        spawned_eof = []
+
+        async def spawn_eof(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            if len(spawned_eof) == 0:
+                orig_write = proc.stdin.write
+
+                def write_eof_turn2(raw):
+                    if len(proc.sent_prompts) >= 1:
+                        proc.sent_prompts.append('eof')
+                        proc.stdout.feed_eof()
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = write_eof_turn2
+            spawned_eof.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn_eof
+        ):
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:eof_recover', resolve_turn=resolve,
+                )
+            ]
+            recovered = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:eof_recover', resolve_turn=resolve,
+                )
+            ]
+        self.assertEqual(len(spawned_eof), 2)
+        self.assertIn('第1轮回复', ''.join(e['text'] for e in recovered if e['kind'] == 'text'))
+
+        # 3. 紧邻连续用户消息（先发图 + 再补一句文字，带 <latest_message> 围栏）也识别为本轮含图
+        import ai_providers
+        from session_cache_helpers import has_media_in_current_turn
+
+        with tempfile.TemporaryDirectory() as directory:
+            uploads = Path(directory) / 'uploads'
+            uploads.mkdir()
+            img_file = uploads / 'burst.png'
+            make_image(img_file)
+            msgs = [
+                {'role': 'user', 'content': '历史消息 - Lumi：早呀', '_timeline_sender': 'connor'},
+                {'role': 'user', 'content': '<latest_message>\n当前用户消息 - 知：看图', 'attachments': ['/uploads/burst.png'], '_timeline_sender': 'user'},
+                {'role': 'user', 'content': '顺便问下右边是什么\n</latest_message>', '_timeline_sender': 'user'},
+            ]
+            with patch.object(ai_providers, 'UPLOADS_DIR', uploads):
+                self.assertTrue(
+                    has_media_in_current_turn(
+                        msgs, collect_media_fn=ai_providers._collect_cli_media_paths, include_audio=False
+                    )
+                )
+
+    async def test_mixed_rejection_and_disconnect_text_never_retries_while_pure_session_loss_recovers(self):
+        def make_resolve():
+            def resolve(active):
+                if active:
+                    return 'delta', [], True, {'turn_count': int(active['turn_count']) + 1, 'cache_miss_reason': ''}
+                return 'full', [], False, {'turn_count': 1, 'cache_miss_reason': 'no_active_session'}
+            return resolve
+
+        # 1. 混合拒绝+断连字样 / 结构化配额拒绝 / 外层通用码包内层429(正文无拒绝词)：绝不重试
+        for err_result in (
+            {'status': 'ERROR', 'error': 'Quota exceeded; transport closed'},
+            {'status': 'ERROR', 'error_code': 'RESOURCE_EXHAUSTED', 'error': 'Quota exceeded; session expired'},
+            {'status': 'ERROR', 'error_code': 'UNKNOWN', 'error': {'code': 429, 'message': 'session expired'}},
+        ):
+            await agy.close_antigravity_sessions()
+            spawned = []
+
+            async def spawn_mixed(*_args, _err=err_result, _spawned=spawned, **_kwargs):
+                proc = _MultiTurnAgyProcess()
+                if len(_spawned) == 0:
+                    orig_write = proc.stdin.write
+
+                    def write_with_err(raw):
+                        payload = json.loads(raw.decode('utf-8'))
+                        proc.sent_prompts.append(payload['message']['content'])
+                        tnum = len(proc.sent_prompts)
+                        if tnum == 1:
+                            proc.stdin._emit({'event': 'init', 'init': {'agent': agy.AGENT_NAME, 'model': 'gemini-4-argon', 'conversation_id': 'cid_1'}})
+                            proc.stdin._emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': '第1轮回复'}})
+                            proc.stdin._emit({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '第1轮回复', 'conversation_id': 'cid_1', 'usage': {}}})
+                            return
+                        proc.stdin._emit({'event': 'result', 'result': dict(_err)})
+
+                    proc.stdin.write = write_with_err
+                _spawned.append(proc)
+                return proc
+
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                agy.asyncio, 'create_subprocess_exec', spawn_mixed
+            ):
+                _ = [
+                    e async for e in agy.stream_chat(
+                        'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                        session_key='agy:mixed_reject', resolve_turn=make_resolve(),
+                    )
+                ]
+                with self.assertRaises(agy.AntigravityError):
+                    _ = [
+                        e async for e in agy.stream_chat(
+                            'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                            session_key='agy:mixed_reject', resolve_turn=make_resolve(),
+                        )
+                    ]
+            self.assertEqual(len(spawned), 1, f'不应重试明确拒绝：{err_result}')
+
+        # 2. 纯 session expired 仍应冷启动重建恢复；真实空 stderr EOF（兜底文案含“额度”）也仍应冷重连
+        await agy.close_antigravity_sessions()
+        spawned_expired = []
+
+        async def spawn_expired(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            if len(spawned_expired) == 0:
+                orig_write = proc.stdin.write
+
+                def write_expired(raw):
+                    if len(proc.sent_prompts) >= 1:
+                        proc.sent_prompts.append('expired')
+                        proc.stdin._emit({'event': 'result', 'result': {'status': 'ERROR', 'error': 'session expired'}})
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = write_expired
+            spawned_expired.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn_expired
+        ):
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:session_expired_ok', resolve_turn=make_resolve(),
+                )
+            ]
+            recovered = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:session_expired_ok', resolve_turn=make_resolve(),
+                )
+            ]
+        self.assertEqual(len(spawned_expired), 2)
+        self.assertIn('第1轮回复', ''.join(e['text'] for e in recovered if e['kind'] == 'text'))
+
+        # 3. 先写较长的 session expired stderr 盖住展示文案，再发较短 Quota exceeded 失败结果：仍判定明确拒绝，绝不重试
+        await agy.close_antigravity_sessions()
+        spawned_long_stderr = []
+
+        async def spawn_long_stderr(*_args, **_kwargs):
+            proc = _MultiTurnAgyProcess()
+            if len(spawned_long_stderr) == 0:
+                proc.stderr = asyncio.StreamReader()
+                orig_read = proc.stderr.read
+                read_calls = 0
+
+                async def tracked_read(n):
+                    nonlocal read_calls
+                    read_calls += 1
+                    if read_calls == 2:
+                        # 确定性确保首段较长 stderr 已落入 stderr_buffer 后再吐出较短的明确拒绝 result
+                        proc.stdin._emit({'event': 'result', 'result': {'status': 'ERROR', 'error': 'Quota exceeded'}})
+                    return await orig_read(n)
+
+                proc.stderr.read = tracked_read
+                orig_write = proc.stdin.write
+
+                def write_long_stderr(raw):
+                    if len(proc.sent_prompts) >= 1:
+                        proc.sent_prompts.append('reject_masked_by_stderr')
+                        proc.stderr.feed_data(
+                            b'ERROR: session expired while reading trajectory handle 1234567890abcdef\n'
+                        )
+                        return
+                    return orig_write(raw)
+
+                proc.stdin.write = write_long_stderr
+            spawned_long_stderr.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            agy.asyncio, 'create_subprocess_exec', spawn_long_stderr
+        ):
+            _ = [
+                e async for e in agy.stream_chat(
+                    'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                    session_key='agy:long_stderr_reject', resolve_turn=make_resolve(),
+                )
+            ]
+            with self.assertRaises(agy.AntigravityError) as caught_masked:
+                _ = [
+                    e async for e in agy.stream_chat(
+                        'agy.exe', 'full', 'gemini-4-argon', Path(directory),
+                        session_key='agy:long_stderr_reject', resolve_turn=make_resolve(),
+                    )
+                ]
+        self.assertEqual(len(spawned_long_stderr), 1)
+        self.assertIn('session expired', str(caught_masked.exception))
 
 
 class AntigravityPriorityQueueTests(unittest.IsolatedAsyncioTestCase):

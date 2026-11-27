@@ -475,8 +475,16 @@ def activate(books: list, messages: list, rng: Optional[random.Random] = None) -
         for uid, (e, keys) in list(activated.items()):
             if e["useProbability"] and e["probability"] < 100 and rng.random() * 100 >= e["probability"]:
                 activated.pop(uid)
-        # 预算：常驻优先，其余 order 高的优先
-        ranked = sorted(activated.values(), key=lambda x: (not x[0]["constant"], -x[0]["order"]))
+        # 预算：真正固定常驻优先，其次概率常驻，其余 order 高的优先（确保概率条目永不挤掉静态前缀）
+        ranked = sorted(
+            activated.values(),
+            key=lambda x: (
+                not is_static_constant_entry(x[0]),
+                not x[0]["constant"],
+                -x[0]["order"],
+                x[0]["uid"],
+            ),
+        )
         used = 0
         budget = book.get("budget_chars", DEFAULT_BUDGET_CHARS)
         for e, keys in ranked:
@@ -515,7 +523,42 @@ def apply_macros(text: str, char_name: str, user_name: str) -> str:
     return _MACRO_USER.sub(lambda _m: user_name or "你", text)
 
 
-def format_lore_block(entries: list, char_name: str, user_name: str) -> str:
+CONSTANT_LORE_HEADER = (
+    "[世界书 · 常驻设定]\n"
+    "以下是本剧场固定生效的世界观与基础设定，请在扮演时始终保持一致："
+)
+
+
+def is_static_constant_entry(entry: dict) -> bool:
+    """判断条目是否为确定性的静态常驻条目（不含概率抽选常驻条目）。"""
+    if not isinstance(entry, dict) or not entry.get("constant"):
+        return False
+    return not (bool(entry.get("useProbability")) and int(entry.get("probability", 100)) < 100)
+
+
+def split_lore_entries(entries: list) -> tuple[list, list]:
+    """将激活的世界书条目拆分为（常驻静态条目, 动态触发条目）。
+
+    带随机概率抽选（useProbability=True 且 probability < 100）的常驻条目
+    每轮可能随机出现或消失，归入动态尾块以免打穿静态前缀缓存。
+    """
+    constant_entries = []
+    dynamic_entries = []
+    for entry in entries or ():
+        if is_static_constant_entry(entry):
+            constant_entries.append(entry)
+        else:
+            dynamic_entries.append(entry)
+    return constant_entries, dynamic_entries
+
+
+def format_lore_block(
+    entries: list,
+    char_name: str,
+    user_name: str,
+    *,
+    header: str | None = None,
+) -> str:
     parts = []
     for e in entries:
         body = apply_macros(e["content"].strip(), char_name, user_name)
@@ -523,7 +566,12 @@ def format_lore_block(entries: list, char_name: str, user_name: str) -> str:
         parts.append(f"【{title}】\n{body}" if title else body)
     if not parts:
         return ""
-    return "[世界书 · 本轮触发的设定]\n以下是与当前剧情相关的设定资料，请在扮演时保持一致：\n\n" + "\n\n".join(parts)
+    title_header = (
+        header
+        if header is not None
+        else "[世界书 · 本轮触发的设定]\n以下是与当前剧情相关的设定资料，请在扮演时保持一致："
+    )
+    return f"{title_header}\n\n" + "\n\n".join(parts)
 
 
 # ══════════════════════════════════════════════════

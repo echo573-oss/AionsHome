@@ -735,18 +735,18 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             self.assertEqual(state2["cache_miss_reason"], "")
             self.assertEqual(
                 set(state2["deduped_slots"]),
-                {"schedule", "recent_thoughts", "background_memory", "window_toc", "post_sentinel", "external_memories"},
+                {"schedule", "recent_thoughts", "background_memory", "window_toc", "post_sentinel", "external_memories", "recalled_memories"},
             )
             self.assertGreater(state2["deduped_saved_chars"], 0)
-            # 6 个慢变块已跳过，但实时时间、相关记忆和外部互动仍保留
+            # 6 个慢变块和重复相关记忆已跳过，但实时时间与外部互动仍保留
             self.assertNotIn("买感冒药", delta2)
             self.assertNotIn("早安寒暄", delta2)
             self.assertNotIn("看牙医", delta2)
             self.assertNotIn("逛了花市", delta2)
             self.assertNotIn("设定了日程 #1", delta2)
             self.assertNotIn("手冲咖啡温度计", delta2)
+            self.assertNotIn("喜欢热乌龙茶", delta2)
             self.assertIn("22:02:00", delta2)
-            self.assertIn("喜欢热乌龙茶", delta2)
             self.assertIn("今晚吃啥", delta2)
 
             # 第 3 轮只有日程和近期想法变更，其余 4 个慢变块继续去重，日程与近期想法重新下发
@@ -797,7 +797,7 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             ae_delta2, _, ae_reused2, _ = ae_res2({**ae_state1, "last_reply_text": "泡壶热乌龙茶吧。"})
             self.assertTrue(ae_reused2)
             self.assertNotIn("设定了日程 #1", ae_delta2)
-            self.assertIn("喜欢热乌龙茶", ae_delta2)
+            self.assertNotIn("喜欢热乌龙茶", ae_delta2)
             self.assertIn(CACHE_LAYOUT_TAIL_ANCHOR, ae_delta2)
 
         # 热回滚开关：关掉 session_context_dedup 但保留 prompt_cache_layout
@@ -816,6 +816,14 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             self.assertIn("买感冒药", delta_off)
             self.assertIn("设定了日程 #1", delta_off)
             self.assertIn("手冲咖啡温度计", delta_off)
+            self.assertIn("喜欢热乌龙茶", delta_off)
+            # 关闭去重后第 2 轮重发的旧记忆必须如实出现在 sent_recalled_memories，同时不重复登记最早轮次
+            self.assertEqual(len(state_off["sent_recalled_memories"]), 1)
+            self.assertIn("喜欢热乌龙茶", state_off["sent_recalled_memories"][0]["content"])
+            self.assertFalse(state_off["sent_recalled_memories"][0]["backfilled"])
+            self.assertEqual(len(state_off["session_recalled_memories"]), 1)
+            self.assertEqual(state_off["session_recalled_memories"][0]["turn"], 1)
+            self.assertEqual(len(state_off["carried_memories"]), 1)
 
     def test_thread_resolver_cross_sender_and_miss_reason_diagnostics(self):
         from context_blocks import (
@@ -978,9 +986,10 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             )
             delta2, _, reused2, s2 = res2(active_tag_only)
             self.assertTrue(reused2)
-            self.assertEqual(set(s2["deduped_slots"]), {"location", "health_summary"})
+            self.assertEqual(set(s2["deduped_slots"]), {"location", "health_summary", "recalled_memories"})
             self.assertNotIn("当前位置状态：在家", delta2)
             self.assertNotIn("心率:72", delta2)
+            self.assertNotIn("喜欢晴天散步", delta2)
             # 纯协议标签后的二次回复与新问题必须一并保留在 delta2 里
             self.assertIn("上海今天晴，20°C", delta2)
             self.assertIn("那明天呢", delta2)
@@ -1008,7 +1017,7 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             )
             delta3, _, reused3, s3 = res3({**s2, "last_reply_text": "明天多云。"})
             self.assertTrue(reused3)
-            self.assertEqual(s3["deduped_slots"], [])
+            self.assertEqual(s3["deduped_slots"], ["recalled_memories"])
             self.assertIn("当前位置：静安公园", delta3)
             self.assertIn("心率:88", delta3)
 
@@ -1081,6 +1090,321 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             _, _, reused_revoked, meta_revoked = res4({**s3, "last_reply_text": "嗯嗯"})
             self.assertFalse(reused_revoked)
             self.assertEqual(meta_revoked["cache_miss_reason"], "state_revoked")
+
+    def test_device_context_semantic_dedup_recalled_backfill_and_compact_notices(self):
+        from context_blocks import (
+            CTX_MEMORY,
+            CTX_PERSONA,
+            CTX_RUNTIME,
+            CTX_TRANSCRIPT,
+            CACHE_LAYOUT_TAIL_ANCHOR,
+            DATA_NOTICE,
+            STATE_NOTICE,
+            apply_prompt_cache_layout,
+            context_message,
+        )
+
+        def build_msgs(
+            conv,
+            *,
+            device_text: str,
+            recalled_text: str,
+            backup_lines: list[str] | None = None,
+            time_str: str = "20:14:00",
+        ):
+            mem_msg = context_message(CTX_MEMORY, recalled_text)
+            if backup_lines:
+                mem_msg["_backup_memory_lines"] = list(backup_lines)
+            raw = [
+                context_message(CTX_PERSONA, "你是 Lumi"),
+                context_message(CTX_RUNTIME, device_text),
+                context_message(CTX_RUNTIME, f"系统当前的准确时间是 2026年11月25日  {time_str}"),
+                mem_msg,
+                context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"),
+                *conv,
+            ]
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        dev_v1 = (
+            "【设备当前状态】\n"
+            "电脑：0 秒前有键鼠输入，前台为 Chrome（Aion Chat）。\n"
+            "更新时间：20:14\n"
+            "数据来自设备观测，请结合当前时间和对话上下文自行判断用户当前状态。"
+        )
+        # 分钟跳变与 2 分钟前键鼠输入均属于同桶语义，应直接去重
+        dev_v1_jitter = (
+            "【设备当前状态】\n"
+            "电脑：约2分钟前有键鼠输入，前台为 Chrome（Aion Chat）。\n"
+            "更新时间：20:18\n"
+            "数据来自设备观测，请结合当前时间和对话上下文自行判断用户当前状态。"
+        )
+        # 前台应用切换，必须重发
+        dev_v2_changed = (
+            "【设备当前状态】\n"
+            "电脑：0 秒前有键鼠输入，前台为 Obsidian。\n"
+            "更新时间：20:20\n"
+            "数据来自设备观测，请结合当前时间和对话上下文自行判断用户当前状态。"
+        )
+
+        mem_v1 = (
+            "[相关记忆]\n你脑海中与当前话题相关的记忆：\n"
+            "- 记忆（2026-11-13）：聊天走神想到一碗馄饨。\n"
+            "- 记忆（2026-11-18）：升级了记忆信箱。"
+        )
+        # 第 2 轮重复命中第 1 轮两条 + 1 条新记忆，并附带 2 条补位候选；只留新记忆 + 1 条未重复的补位（或最多补够去重空位）
+        mem_v2 = (
+            "[相关记忆]\n你脑海中与当前话题相关的记忆：\n"
+            "- 记忆（2026-11-13）：聊天走神想到一碗馄饨。\n"
+            "- 记忆（2026-11-18）：升级了记忆信箱。\n"
+            "- 记忆（2026-11-20）：心树独立思考笔记。\n\n"
+            "[记忆来源原文]\n以下为来源：\n知：这是原文证据。"
+        )
+        backups = [
+            "- 记忆（2026-11-13）：聊天走神想到一碗馄饨。",
+            "- 记忆（2026-11-21）：主题卡雏形讨论。",
+            "- 记忆（2026-11-22）：读书脉络保留观点变化。",
+        ]
+
+        c1 = [
+            {"role": "user", "content": "历史消息 - 知：hi\n<meta>发送时间：20:12</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - Lumi：在呢\n<meta>发送时间：20:13</meta>", "_timeline_sender": "connor"},
+            {"role": "user", "content": "当前用户消息 - 知：聊聊记忆\n<meta>发送时间：20:14</meta>", "_timeline_sender": "user"},
+        ]
+        m1 = build_msgs(c1, device_text=dev_v1, recalled_text=mem_v1)
+        p1 = ai_providers._build_cli_prompt(m1, include_image_refs=False)
+
+        with patch("capabilities.is_capability_enabled", return_value=True):
+            res1 = ai_providers._build_agy_session_resolver(
+                m1, full_prompt=p1, model="gemini-4-argon", effort="medium", agent="home-companion",
+            )
+            _, _, r1, s1 = res1(None)
+            self.assertFalse(r1)
+            self.assertEqual(len(s1["session_recalled_memories"]), 2)
+            self.assertEqual(s1["carried_memories"], [])
+
+            c2 = [
+                *c1[:-1],
+                {"role": "user", "content": "历史消息 - 知：聊聊记忆\n<meta>发送时间：20:14</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - Lumi：好呀。\n<meta>发送时间：20:15</meta>", "_timeline_sender": "connor"},
+                {"role": "user", "content": "当前用户消息 - 知：再说说主题卡\n<meta>发送时间：20:18</meta>", "_timeline_sender": "user"},
+            ]
+            m2 = build_msgs(c2, device_text=dev_v1_jitter, recalled_text=mem_v2, backup_lines=backups, time_str="20:18:00")
+            p2 = ai_providers._build_cli_prompt(m2, include_image_refs=False)
+            res2 = ai_providers._build_agy_session_resolver(
+                m2, full_prompt=p2, model="gemini-4-argon", effort="medium", agent="home-companion",
+            )
+            delta2, _, r2, s2 = res2({**s1, "last_reply_text": "好呀。"})
+            self.assertTrue(r2)
+            # 设备微抖动被去重、重复记忆被跳过并补位、声明外壳省略，同时保留来源原文与新记忆
+            self.assertEqual(set(s2["deduped_slots"]), {"device_context", "recalled_memories"})
+            self.assertEqual(s2["deduped_recalled_count"], 2)
+            self.assertEqual(s2["backfilled_recalled_count"], 2)
+            self.assertNotIn("前台为 Chrome", delta2)
+            self.assertNotIn("一碗馄饨", delta2)
+            self.assertNotIn("升级了记忆信箱", delta2)
+            self.assertIn("心树独立思考笔记", delta2)
+            self.assertIn("主题卡雏形讨论", delta2)
+            self.assertIn("读书脉络保留观点变化", delta2)
+            self.assertIn("这是原文证据", delta2)
+            self.assertNotIn(STATE_NOTICE, delta2)
+            self.assertNotIn(DATA_NOTICE, delta2)
+            self.assertIn(CACHE_LAYOUT_TAIL_ANCHOR, delta2)
+            self.assertEqual([x["content"] for x in s2["carried_memories"]], [
+                "记忆（2026-11-13）：聊天走神想到一碗馄饨。",
+                "记忆（2026-11-18）：升级了记忆信箱。",
+            ])
+
+            # 第 3 轮：全量记忆都重复且无补位、设备应用又变化 → 仅保留新设备状态，记忆整块跳过，且不丢回应锚点
+            c3 = [
+                *c2[:-1],
+                {"role": "user", "content": "历史消息 - 知：再说说主题卡\n<meta>发送时间：20:18</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - Lumi：明白。\n<meta>发送时间：20:19</meta>", "_timeline_sender": "connor"},
+                {"role": "user", "content": "当前用户消息 - 知：我看笔记呢\n<meta>发送时间：20:20</meta>", "_timeline_sender": "user"},
+            ]
+            m3 = build_msgs(c3, device_text=dev_v2_changed, recalled_text=mem_v1, time_str="20:20:00")
+            p3 = ai_providers._build_cli_prompt(m3, include_image_refs=False)
+            res3 = ai_providers._build_agy_session_resolver(
+                m3, full_prompt=p3, model="gemini-4-argon", effort="medium", agent="home-companion",
+            )
+            delta3, _, r3, s3 = res3({**s2, "last_reply_text": "明白。"})
+            self.assertTrue(r3)
+            self.assertEqual(s3["deduped_slots"], ["recalled_memories"])
+            self.assertIn("前台为 Obsidian", delta3)
+            self.assertNotIn("[相关记忆]", delta3)
+            self.assertIn(CACHE_LAYOUT_TAIL_ANCHOR, delta3)
+            self.assertEqual(len(s3["carried_memories"]), 5)
+
+    def test_structured_multiline_memory_cards_device_revocation_channel_notices_and_cold_log_overwrite(self):
+        import system_logs
+        from context_blocks import (
+            CTX_MEMORY,
+            CTX_PERSONA,
+            CTX_RUNTIME,
+            CTX_TRANSCRIPT,
+            DATA_NOTICE,
+            STATE_NOTICE,
+            apply_prompt_cache_layout,
+            context_message,
+        )
+
+        # 1. 结构化记忆条目（正文内含顶格 `- ` 列表项和 `[记忆来源原文]` 文本）必须按整卡去重，绝不拆坏卡片或误删内部列表项
+        card_v1 = "- 记忆（发生：11-20）：初版安排\n- 周五取货\n[记忆来源原文] 只是卡片正文里的字样"
+        card_v2 = "- 记忆（发生：11-21）：改版安排\n- 周五取货"
+
+        def make_structured_msg(entries, source_block=""):
+            body = "[相关记忆]\n你脑海中与当前话题相关的记忆：\n" + "\n".join(entries)
+            if source_block:
+                body += f"\n\n{source_block}"
+            msg = context_message(CTX_MEMORY, body)
+            msg["_recalled_memory_entries"] = list(entries)
+            msg["_recalled_memory_header"] = "[相关记忆]\n你脑海中与当前话题相关的记忆："
+            if source_block:
+                msg["_recalled_memory_source_block"] = source_block
+            return msg
+
+        def build_turn(conv, *, dev_text=None, mem_msg=None, time_str="21:00:00"):
+            raw = [
+                context_message(CTX_PERSONA, "你是 Lumi"),
+                context_message(CTX_RUNTIME, f"系统当前的准确时间是 2026年11月25日  {time_str}"),
+            ]
+            if dev_text:
+                raw.append(context_message(CTX_RUNTIME, dev_text))
+            if mem_msg is not None:
+                raw.append(mem_msg)
+            raw.append(context_message(CTX_TRANSCRIPT, "[历史记录说明] 读法"))
+            raw.extend(conv)
+            return apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+        dev_notif_v1 = (
+            "【设备当前状态】\n"
+            "电脑：熄屏。\n"
+            "近期有效信息：\n"
+            "- 微信 · 小明：刚才说（1分钟前）到门口了（2分钟前）\n"
+            "更新时间：21:00\n"
+            "数据来自设备观测，请结合当前时间和对话上下文自行判断用户当前状态。"
+        )
+        # 只改了正文里的 `（1分钟前）` -> `（2分钟前）`，必须重发！
+        dev_notif_body_changed = (
+            "【设备当前状态】\n"
+            "电脑：熄屏。\n"
+            "近期有效信息：\n"
+            "- 微信 · 小明：刚才说（2分钟前）到门口了（3分钟前）\n"
+            "更新时间：21:01\n"
+            "数据来自设备观测，请结合当前时间和对话上下文自行判断用户当前状态。"
+        )
+        # 正文未变，只跳变了行尾渲染器时间后缀 `（3分钟前）` -> `（5分钟前）`，应当去重！
+        dev_notif_age_only = (
+            "【设备当前状态】\n"
+            "电脑：熄屏。\n"
+            "近期有效信息：\n"
+            "- 微信 · 小明：刚才说（2分钟前）到门口了（5分钟前）\n"
+            "更新时间：21:03\n"
+            "数据来自设备观测，请结合当前时间和对话上下文自行判断用户当前状态。"
+        )
+
+        c1 = [
+            {"role": "user", "content": "历史消息 - 知：hi\n<meta>发送时间：20:58</meta>", "_timeline_sender": "user"},
+            {"role": "user", "content": "历史消息 - Lumi：在呢\n<meta>发送时间：20:59</meta>", "_timeline_sender": "connor"},
+            {"role": "user", "content": "当前用户消息 - 知：先聊日常\n<meta>发送时间：21:00</meta>", "_timeline_sender": "user"},
+        ]
+        # 首轮故意不带任何资料块（无 data 通道），仅带状态通道
+        m1 = build_turn(c1, dev_text=dev_notif_v1, mem_msg=None, time_str="21:00:00")
+        p1 = ai_providers._build_cli_prompt(m1, include_image_refs=False)
+
+        with patch("capabilities.is_capability_enabled", return_value=True), patch(
+            "activity.is_activity_tracking_enabled", return_value=True
+        ):
+            res1 = ai_providers._build_agy_session_resolver(
+                m1, full_prompt=p1, model="gemini-4-argon", effort="medium", agent="home-companion",
+            )
+            _, _, r1, s1 = res1(None)
+            self.assertFalse(r1)
+            self.assertEqual(s1["seen_notice_channels"], ["state"])
+
+            # 第 2 轮：首次出现资料通道（card_v1）+ 通知正文内部时间变化 → 资料块保留 DATA_NOTICE，设备状态重发
+            c2 = [
+                *c1[:-1],
+                {"role": "user", "content": "历史消息 - 知：先聊日常\n<meta>发送时间：21:00</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - Lumi：好。\n<meta>发送时间：21:00</meta>", "_timeline_sender": "connor"},
+                {"role": "user", "content": "当前用户消息 - 知：看看取货安排\n<meta>发送时间：21:01</meta>", "_timeline_sender": "user"},
+            ]
+            m2 = build_turn(c2, dev_text=dev_notif_body_changed, mem_msg=make_structured_msg([card_v1]), time_str="21:01:00")
+            res2 = ai_providers._build_agy_session_resolver(
+                m2, full_prompt=ai_providers._build_cli_prompt(m2, include_image_refs=False),
+                model="gemini-4-argon", effort="medium", agent="home-companion",
+            )
+            delta2, _, r2, s2 = res2({**s1, "last_reply_text": "好。"})
+            self.assertTrue(r2)
+            self.assertIn(DATA_NOTICE, delta2)
+            self.assertNotIn(STATE_NOTICE, delta2)
+            self.assertIn("刚才说（2分钟前）到门口了", delta2)
+            self.assertIn("- 周五取货", delta2)
+            self.assertEqual(s2["seen_notice_channels"], ["data", "state"])
+
+            # 第 3 轮：资料块出现 card_v1（重复）+ card_v2（含相同 `- 周五取货` 列表项的新卡），设备通知仅行尾时间跳变
+            c3 = [
+                *c2[:-1],
+                {"role": "user", "content": "历史消息 - 知：看看取货安排\n<meta>发送时间：21:01</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - Lumi：知道了。\n<meta>发送时间：21:02</meta>", "_timeline_sender": "connor"},
+                {"role": "user", "content": "当前用户消息 - 知：改版呢\n<meta>发送时间：21:03</meta>", "_timeline_sender": "user"},
+            ]
+            m3 = build_turn(c3, dev_text=dev_notif_age_only, mem_msg=make_structured_msg([card_v1, card_v2]), time_str="21:03:00")
+            res3 = ai_providers._build_agy_session_resolver(
+                m3, full_prompt=ai_providers._build_cli_prompt(m3, include_image_refs=False),
+                model="gemini-4-argon", effort="medium", agent="home-companion",
+            )
+            delta3, _, r3, s3 = res3({**s2, "last_reply_text": "知道了。"})
+            self.assertTrue(r3)
+            self.assertNotIn(DATA_NOTICE, delta3)
+            self.assertNotIn("初版安排", delta3)
+            # card_v2 内部的 `- 周五取货` 绝对不能被当成重复条目删掉
+            self.assertIn("改版安排\n- 周五取货", delta3)
+            self.assertIn("device_context", s3["deduped_slots"])
+            self.assertNotIn("近期有效信息", delta3)
+            self.assertEqual(s3["deduped_recalled_count"], 1)
+            self.assertEqual(len(s3["sent_recalled_memories"]), 1)
+            self.assertIn("改版安排", s3["sent_recalled_memories"][0]["content"])
+
+            # 第 4 轮：设备状态彻底消失（暂无观测）→ 必须注入失效撤销提示！
+            c4 = [
+                *c3[:-1],
+                {"role": "user", "content": "历史消息 - 知：改版呢\n<meta>发送时间：21:03</meta>", "_timeline_sender": "user"},
+                {"role": "user", "content": "历史消息 - Lumi：收到。\n<meta>发送时间：21:04</meta>", "_timeline_sender": "connor"},
+                {"role": "user", "content": "当前用户消息 - 知：现在呢\n<meta>发送时间：21:05</meta>", "_timeline_sender": "user"},
+            ]
+            m4 = build_turn(c4, dev_text=None, mem_msg=None, time_str="21:05:00")
+            res4 = ai_providers._build_agy_session_resolver(
+                m4, full_prompt=ai_providers._build_cli_prompt(m4, include_image_refs=False),
+                model="gemini-4-argon", effort="medium", agent="home-companion",
+            )
+            delta4, _, r4, s4 = res4({**s3, "last_reply_text": "收到。"})
+            self.assertTrue(r4)
+            self.assertIn("当前暂无可用设备状态", delta4)
+
+        # 关闭活动采集总开关 → 即使当前已撤销，也必须断开旧热会话（state_revoked）
+        with patch("capabilities.is_capability_enabled", return_value=True), patch(
+            "activity.is_activity_tracking_enabled", return_value=False
+        ):
+            _, _, r_revoked, s_revoked = res4({**s3, "last_reply_text": "收到。"})
+            self.assertFalse(r_revoked)
+            self.assertEqual(s_revoked["cache_miss_reason"], "state_revoked")
+
+        # 冷重连时覆盖同一个日志里的环境字段：热轮残余的 carried_memories / deduped_slots 必须彻底清零
+        env_hot = ai_providers._build_session_runtime_environment(True, s3)
+        env_cold = ai_providers._build_session_runtime_environment(False, {**s_revoked, "cache_miss_reason": "session_reconnect"})
+        merged_entry = {
+            "runtime_info": {"environment": env_hot}
+        }
+        # 复用 system_logs._merge 语义验证覆盖清零
+        clean_cold = system_logs.sanitize_log_value({"environment": env_cold})
+        merged_env = {**merged_entry["runtime_info"]["environment"], **clean_cold["environment"]}
+        self.assertFalse(merged_env["session_reuse"])
+        self.assertEqual(merged_env["cache_miss_reason"], "session_reconnect")
+        self.assertEqual(merged_env["carried_memories"], [])
+        self.assertEqual(merged_env["deduped_slots"], [])
+        self.assertEqual(merged_env["deduped_recalled_count"], 0)
+        self.assertEqual(merged_env["backfilled_recalled_count"], 0)
+        self.assertEqual(merged_env["sent_recalled_memories"], [])
 
 
 if __name__ == "__main__":

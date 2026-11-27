@@ -273,6 +273,11 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 <link rel="stylesheet" href="/static/theater-studio.css?v=20261121-opening">
 <link rel="stylesheet" href="/static/theater-lore.css?v=20261117-lore1">
 <link rel="stylesheet" href="/static/theater-preset.css?v=20261123-preset1">
+<link rel="stylesheet" href="/static/window-toc.css?v=20261121-56b7a0">
+<link rel="stylesheet" href="/static/theater-toc.css?v=20261127-888c4c">
+<link rel="stylesheet" href="/static/theater-logs.css?v=20261127-56e9e0">
+<link rel="stylesheet" href="/static/theater-director.css?v=20261127-f54d7a">
+<link rel="stylesheet" href="/static/theater-rp.css?v=20261127-76d5cc">
 <link rel="stylesheet" href="/static/image-viewer.css?v=20261106-a1dcb4">
 <script src="/static/image-viewer.js?v=20261025-3ccd40"></script>
 </head>
@@ -298,6 +303,7 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
           <span id="theaterSelectedPersona">未选人设</span><span class="selection-dot" aria-hidden="true">·</span><span id="theaterSelectedModel">未选模型</span>
         </div>
       </div>
+      <button type="button" id="theaterTocOpen" class="studio-btn theater-toc-open" aria-haspopup="dialog" disabled>摘要</button>
       <button class="config-btn" onclick="toggleConfig(event)">⚙</button>
     </div>
 
@@ -335,7 +341,7 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
         <label>模型</label>
         <select id="modelSelect" onchange="changeModel()"></select>
 
-        <label>上下文条数</label>
+        <label title="开启剧情压缩后，改用剧场独立的12条／约1.2万字原文窗口">上下文条数</label>
         <div class="slider-row">
           <input type="range" id="contextSlider" min="1" max="100" value="20"
             oninput="$('contextVal').textContent=this.value; localStorage.setItem('theater_context_limit',this.value)">
@@ -389,6 +395,42 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 
 <!-- Toast -->
 <div class="toast-msg" id="toast"></div>
+
+<dialog id="theaterTocDialog" class="theater-toc-dialog" aria-labelledby="theaterTocHeading">
+  <header class="theater-toc-header">
+    <h2 id="theaterTocHeading">摘要</h2>
+    <button type="button" id="theaterTocBack" hidden>回摘要</button>
+    <button type="button" id="theaterTocClose" aria-label="关闭摘要">✕</button>
+  </header>
+  <section id="theaterTocDirectory">
+    <p class="theater-toc-hint">按剧场单独开启。启用后保留最近 12 条原文（长文约 1.2 万字），更早内容分幕整理；「发给 AI」选关闭时仍生成目录。</p>
+    <p class="theater-toc-hint">点标题或摘要正文看原文；箭头展开，「编辑」可修改标题和摘要。</p>
+    <p id="theaterTocHint" class="theater-toc-hint" role="status"></p>
+    <div id="theaterTocBody"></div>
+  </section>
+  <section id="theaterTocReplay" hidden>
+    <div class="theater-toc-replay-nav">
+      <button type="button" id="theaterTocOlder" disabled>更早</button>
+      <span id="theaterTocReplayStatus" role="status"></span>
+      <button type="button" id="theaterTocNewer" disabled>更晚</button>
+    </div>
+    <div id="theaterTocReplayRows" class="theater-toc-replay-rows"></div>
+  </section>
+</dialog>
+
+<dialog id="theaterLogsDialog" class="theater-logs-dialog" aria-labelledby="theaterLogsHeading">
+  <header class="theater-logs-header">
+    <h2 id="theaterLogsHeading">系统日志</h2>
+    <button class="studio-btn" type="button" id="theaterLogsBack" hidden>返回列表</button>
+    <button class="studio-btn" type="button" id="theaterLogsCopy" hidden>复制请求</button>
+    <button class="studio-btn" type="button" id="theaterLogsRefresh">刷新</button>
+    <button class="studio-btn" type="button" id="theaterLogsClose" aria-label="关闭系统日志">✕</button>
+  </header>
+  <p>只看当前剧场。最近 100 条保存在本机；请求正文可能包含私人内容，仅可通过本机地址读取。</p>
+  <p id="theaterLogsStatus" role="status"></p>
+  <div id="theaterLogsList" class="theater-logs-list"></div>
+  <div id="theaterLogsDetail" class="theater-logs-detail" hidden></div>
+</dialog>
 
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/theater_tts_queue.js?v=20260724-b12d6e"></script>
@@ -600,6 +642,9 @@ function connectWS() {
 function handleSync(msg) {
   const d = msg.data;
   switch (msg.type) {
+    case 'window_toc_updated':
+      window.TheaterToc?.onWsEvent(msg);
+      break;
     case 'theater_conv_created':
       ttsDeletedConversations.delete(d.id);
       if (!conversations.find(c => c.id === d.id)) {
@@ -614,10 +659,16 @@ function handleSync(msg) {
           if (d.model) c.model = d.model;
           if (d.persona_id !== undefined) c.persona_id = d.persona_id;
           if (d.preset_id !== undefined) c.preset_id = d.preset_id;
+          if (d.director_note !== undefined) c.director_note = d.director_note;
+          if (d.user_persona_id !== undefined) c.user_persona_id = d.user_persona_id;
         }
       }
       renderConvList();
       if (d.id === currentConvId && d.title) $('chatTitle').textContent = d.title;
+      if (d.id === currentConvId) {
+        window.TheaterDirector?.sync(true);
+        window.TheaterRP?.sync();
+      }
       break;
     case 'theater_conv_deleted':
       discardConversationTTS(d.id);
@@ -625,9 +676,13 @@ function handleSync(msg) {
       renderConvList();
       if (d.id === currentConvId) {
         currentConvId = null;
+        window.TheaterToc?.sync();
+        window.TheaterLogs?.sync();
         currentMessages = [];
         renderMessages();
         $('chatTitle').textContent = '小剧场';
+        window.TheaterDirector?.sync();
+        window.TheaterRP?.sync();
       }
       break;
     case 'theater_msg_created':
@@ -686,6 +741,8 @@ function renderConvList() {
 
 async function selectConv(id) {
   currentConvId = id;
+  window.TheaterToc?.sync();
+  window.TheaterLogs?.sync();
   renderConvList();
   closeSidebar();
   const conv = conversations.find(c => c.id === id);
@@ -730,6 +787,8 @@ async function delConv(id) {
   renderConvList();
   if (id === currentConvId) {
     currentConvId = null;
+    window.TheaterToc?.sync();
+    window.TheaterLogs?.sync();
     currentMessages = [];
     renderMessages();
     $('chatTitle').textContent = '小剧场';
@@ -847,11 +906,15 @@ function renderMessages() {
     const isUser = m.role === 'user';
     const cls = isUser ? 'user' : 'assistant';
     const variantHtml = !isUser ? variantNavHtml(m) : '';
-    const name = isUser ? '你' : '🎭';
     const defaultAvatar = isUser ? '/public/UserIcon.png' : '/public/AIIcon.png';
-    const avatar = window.AionSkin
-      ? window.AionSkin.getAvatar(isUser ? 'user' : 'aion_private', defaultAvatar)
-      : defaultAvatar;
+    const fallbackDisplay = isUser
+      ? { name: '你', avatar: window.AionSkin ? window.AionSkin.getAvatar('user', defaultAvatar) : defaultAvatar }
+      : { name: '🎭', avatar: window.AionSkin ? window.AionSkin.getAvatar('aion_private', defaultAvatar) : defaultAvatar };
+    const roleDisplay = isUser
+      ? (window.TheaterRP?.getUserDisplay ? window.TheaterRP.getUserDisplay() : fallbackDisplay)
+      : (window.TheaterRP?.getAssistantDisplay ? window.TheaterRP.getAssistantDisplay() : fallbackDisplay);
+    const name = escHtml(roleDisplay.name || (isUser ? '你' : '🎭'));
+    const avatar = escHtml(roleDisplay.avatar || defaultAvatar);
     const ts = m.created_at ? new Date(m.created_at * 1000) : null;
     const timeStr = ts ? `${ts.getHours().toString().padStart(2,'0')}:${ts.getMinutes().toString().padStart(2,'0')}` : '';
 
@@ -884,7 +947,9 @@ function renderMessages() {
         <div class="msg-actions">
           <button class="msg-dots" onclick="toggleMenu(event,'menu_${m.id}')">⋯</button>
           <div class="msg-menu" id="menu_${m.id}">
-            ${isUser ? `<button onclick="editMsg('${m.id}')">编辑</button>` : `<button onclick="regenerateMsg('${m.id}')">重新生成</button>`}
+            <button onclick="editMsg('${m.id}')">编辑</button>
+            ${!isUser ? `<button onclick="regenerateMsg('${m.id}')">重新生成</button>` : ''}
+            <button onclick="window.TheaterRP?.forkFromMessage('${m.id}')">从这里分叉</button>
             <button onclick="copyMsg('${m.id}')">复制</button>
             <button onclick="delMsg('${m.id}')">删除</button>
           </div>
@@ -993,8 +1058,9 @@ document.addEventListener('click', (e) => {
 /* ── 编辑 ── */
 function editMsg(id) {
   document.querySelectorAll('.msg-menu.show').forEach(m => m.classList.remove('show'));
+  if (typeof isStreaming !== 'undefined' && isStreaming) return;
   const msg = currentMessages.find(m => m.id === id);
-  if (!msg) return;
+  if (!msg || msg._streaming) return;
   const row = document.querySelector(`.msg-row[data-id="${id}"] .msg-bubbles`);
   if (!row) return;
   row.innerHTML = `<div class="msg-bubble editing">
@@ -1005,7 +1071,7 @@ function editMsg(id) {
     </div>
   </div>`;
   const ta = $('editArea');
-  ta.style.height = ta.scrollHeight + 'px';
+  ta.style.height = Math.min(ta.scrollHeight, 420) + 'px';
 }
 
 async function saveEdit(id) {
@@ -1137,6 +1203,26 @@ async function send() {
           if (window._typeInterval) { clearInterval(window._typeInterval); window._typeInterval = null; }
           aiText += data.content;
           updateStreamingBody(aiMsgId, aiText);
+        }
+
+        if (data.type === 'error' && data.message) {
+          showToast(data.message);
+        }
+
+        if (data.type === 'stopped') {
+          if (window._typeInterval) { clearInterval(window._typeInterval); window._typeInterval = null; }
+          const targetId = data.msg_id || aiMsgId;
+          if (data.empty && !aiText) {
+            if (targetId) {
+              currentMessages = currentMessages.filter(m => m.id !== targetId);
+              renderMessages();
+            }
+            showToast('已停止生成');
+          } else if (targetId) {
+            finishStreamingMessage(targetId);
+            if (!aiText) renderMessages();
+            showToast('已停止并保留已生成内容');
+          }
         }
 
         if (data.type === 'debug') {
@@ -2143,5 +2229,10 @@ document.addEventListener('DOMContentLoaded', () => {
 <script src="/static/theater-studio.js?v=20261121-opening"></script>
 <script src="/static/theater-lore.js?v=20261117-lore1"></script>
 <script src="/static/theater-preset.js?v=20261127-512068"></script>
+<script src="/static/theater-director.js?v=20261127-19bb59"></script>
+<script src="/static/theater-rp.js?v=20261127-c3585e"></script>
+<script src="/static/window-toc.js?v=20261127-f4a403"></script>
+<script src="/static/theater-toc.js?v=20261127-1624f1"></script>
+<script src="/static/theater-logs.js?v=20261127-77e12f"></script>
 </body>
 </html>
