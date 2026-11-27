@@ -406,8 +406,9 @@ class MemoryTopicsApiRoutesTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestC
         for idx, extra_payload in enumerate((
             # AH-20261127-01: topic_extracts 为 JSON 对象而非数组
             {"topic_id": topic["id"], "content": "单对象错误格式", "source_memory_ids": ["M1"]},
-            # AH-20261127-07: 单源批次显式给出不存在的 M99
+            # AH-20261127-07: 单源批次显式给出不存在的 M99，以及显式为 null
             [{"topic_id": topic["id"], "content": "错误引用摘录", "source_memory_ids": ["M99"]}],
+            [{"topic_id": topic["id"], "content": "显式空引用摘录", "source_memory_ids": None}],
         )):
             async with database.get_db() as db:
                 await db.execute(
@@ -540,6 +541,118 @@ class MemoryTopicsApiRoutesTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestC
                 "expected_card_version": prev_before_undo["expected_card_version"],
             })
             self.assertEqual(stale_after_undo.status_code, 409)
+
+    async def test_commit_revalidates_topic_scope_and_enabled_in_write_tx(self):
+        topic = await memory_topics.create_topic(
+            name="并发改作用域测试", mode="collection", scope_mode="shared_per_store", description="测试"
+        )
+        now = time.time()
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                "VALUES ('m_scope_1', 'important', '一条待归拢的记忆。', '[\"测试\"]', 0.6, ?, ?, ?, 'active')",
+                (now, now, now),
+            )
+            await db.commit()
+
+        # AH-20261127-02: embedding 等待期间如果主题被改为仅限另一库或停用，写入事务内必须以 409 拒绝
+        async def _flip_scope_during_embedding(*_args, **_kwargs):
+            await memory_topics.update_topic(topic["id"], scope_mode="chatroom")
+            return None
+
+        with patch.object(memory, "get_embedding", AsyncMock(side_effect=_flip_scope_during_embedding)):
+            conflict_resp = self.client.post(f"/api/memory-topics/{topic['id']}/consolidate", json={
+                "store": "main",
+                "title": "并发测试卡片",
+                "summary": "不应落库的内容",
+                "keywords": ["测试"],
+                "memory_ids": ["m_scope_1"],
+            })
+        self.assertEqual(conflict_resp.status_code, 409)
+        self.assertEqual(self.client.get(f"/api/memory-topics/{topic['id']}/detail?store=main").status_code, 400)
+        async with database.get_db() as db:
+            card_cnt = (await (await db.execute(
+                "SELECT COUNT(*) FROM memory_topic_cards WHERE topic_id=?",
+                (topic["id"],),
+            )).fetchone())[0]
+        self.assertEqual(card_cnt, 0)
+
+        await memory_topics.update_topic(topic["id"], scope_mode="shared_per_store", enabled=False)
+        self.assertEqual(
+            self.client.post(f"/api/memory-topics/{topic['id']}/preview", json={"store": "main", "memory_ids": ["m_scope_1"]}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/memory-topics/{topic['id']}/consolidate", json={
+                "store": "main",
+                "title": "已停用主题卡片",
+                "summary": "不应写入",
+                "memory_ids": ["m_scope_1"],
+            }).status_code,
+            400,
+        )
+
+    async def test_concurrent_mark_scanned_deduplicated_atomically(self):
+        topic = await memory_topics.create_topic(
+            name="并发标记已扫描", mode="collection", scope_mode="shared_per_store", description="测试"
+        )
+        # AH-20261127-03: 并发两次标记同一张记忆，数据库唯一约束 + INSERT OR IGNORE 保证只落 1 条
+        counts = await asyncio.gather(
+            memory_topics.mark_historical_scanned(topic["id"], "main", ["m_dup_1"]),
+            memory_topics.mark_historical_scanned(topic["id"], "main", ["m_dup_1"]),
+        )
+        self.assertEqual(sum(counts), 1)
+        async with database.get_db() as db:
+            row_cnt = (await (await db.execute(
+                "SELECT COUNT(*) FROM memory_topic_links WHERE topic_id=? AND source_store='main' AND target_kind='scan_mark' AND source_id='m_dup_1' AND status='active'",
+                (topic["id"],),
+            )).fetchone())[0]
+        self.assertEqual(row_cnt, 1)
+
+    async def test_scan_history_same_second_cursor_and_query_pagination(self):
+        topic = await memory_topics.create_topic(
+            name="同秒翻页测试", mode="collection", scope_mode="shared_per_store", description="核对关键字"
+        )
+        same_ts = time.time() - 5000
+        async with database.get_db() as db:
+            # 601 条完全同时间戳的卡片，按 id DESC 排序时 m_tie_0000 排在第 601 条
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                "VALUES ('m_tie_0000', 'important', '第601条同秒记录 核对关键字', '[\"核对关键字\"]', 0.8, ?, ?, ?, 'active')",
+                (same_ts, same_ts, same_ts),
+            )
+            for i in range(1, 601):
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                    "VALUES (?, 'important', ?, ?, 0.5, ?, ?, ?, 'active')",
+                    (
+                        f"m_tie_{i:04d}",
+                        f"同秒填充 {i}" + (" 核对关键字" if i == 600 else ""),
+                        '["核对关键字"]' if i == 600 else '["日常"]',
+                        same_ts,
+                        same_ts,
+                        same_ts,
+                    ),
+                )
+            await db.commit()
+
+        # AH-20261127-06: 同秒 601 条游标翻页不跳过 m_tie_0000，且带 query 翻页不重复返回第 1 页 m_tie_0600
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            p1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={"store": "main", "query": "核对关键字"}).json()
+            self.assertTrue(p1["has_more_history"])
+            self.assertIsNotNone(p1["next_before_ts"])
+            self.assertEqual(p1["next_before_id"], "m_tie_0001")
+            p2 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main",
+                "query": "核对关键字",
+                "before_ts": p1["next_before_ts"],
+                "before_id": p1["next_before_id"],
+            }).json()
+        p1_ids = {c["id"] for c in p1["standalone_candidates"]}
+        p2_ids = {c["id"] for c in p2["standalone_candidates"]}
+        self.assertIn("m_tie_0600", p1_ids)
+        self.assertIn("m_tie_0000", p2_ids)
+        self.assertNotIn("m_tie_0600", p2_ids)
 
 
 if __name__ == "__main__":

@@ -712,8 +712,7 @@ def _normalize_topic_extracts(
         content = str(item.get("content") or "").strip()[:1200]
         if topic_id not in valid_topic_ids or not content:
             continue
-        has_explicit_refs = "source_memory_ids" in item and item.get("source_memory_ids") is not None
-        if not has_explicit_refs:
+        if "source_memory_ids" not in item:
             resolved = list(allowed_source_ids) if len(allowed_source_ids) == 1 else []
         else:
             refs = item.get("source_memory_ids")

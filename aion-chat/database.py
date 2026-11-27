@@ -1309,6 +1309,24 @@ async def ensure_memory_topics_schema(db) -> None:
         "CREATE INDEX IF NOT EXISTS idx_memory_topic_links_topic_store "
         "ON memory_topic_links(topic_id, source_store, target_kind, status)"
     )
+    scan_mark_uniq = await (await db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_memory_topic_links_scan_mark_uniq'"
+    )).fetchone()
+    if not scan_mark_uniq:
+        await db.execute(
+            "DELETE FROM memory_topic_links "
+            "WHERE target_kind='scan_mark' AND status='active' "
+            "AND rowid NOT IN ("
+            "  SELECT MIN(rowid) FROM memory_topic_links "
+            "  WHERE target_kind='scan_mark' AND status='active' "
+            "  GROUP BY topic_id, source_store, source_id"
+            ")"
+        )
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_topic_links_scan_mark_uniq "
+            "ON memory_topic_links(topic_id, source_store, source_id) "
+            "WHERE target_kind='scan_mark' AND status='active'"
+        )
 
 
 async def _ensure_memory_governance_schema(db) -> None:

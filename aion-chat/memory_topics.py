@@ -420,6 +420,19 @@ def _lexical_score(query_text: str, query_terms: list[str], content: str, keywor
     return max(term_score, min(1.0, overlap))
 
 
+def _within_cursor(row: dict, before_ts: float | None, before_id: str | None) -> bool:
+    """判断候选项是否严格位于当前历史游标（时间倒序、ID 倒序）之后。"""
+    if before_ts is None:
+        return True
+    ts = float(row.get("occurred_ts") or 0.0)
+    target_ts = float(before_ts)
+    if ts < target_ts:
+        return True
+    if before_id and ts == target_ts and str(row.get("id") or "") < str(before_id):
+        return True
+    return False
+
+
 async def scan_historical_candidates(
     topic_id: str,
     store: str,
@@ -428,6 +441,7 @@ async def scan_historical_candidates(
     limit: int = 30,
     include_scanned: bool = False,
     before_ts: float | None = None,
+    before_id: str | None = None,
 ) -> dict:
     """从已有长期单卡与日/周/月日历卡中只读回溯候选；同库全文/字面命中直接并入候选池，不受 600 条时间窗口限制。"""
     checked = require_store(store)
@@ -464,11 +478,12 @@ async def scan_historical_candidates(
         already_scanned = {str(r["source_id"]) for r in mark_rows}
 
         recent_raw = await list_active_memories_for_scan(
-            db, checked, include_calendar=True, limit=601, before_ts=before_ts
+            db, checked, include_calendar=True, limit=601, before_ts=before_ts, before_id=before_id
         )
         has_more_history = len(recent_raw) > 600
         rows = recent_raw[:600]
         next_before_ts = rows[-1]["occurred_ts"] if (has_more_history and rows) else None
+        next_before_id = rows[-1]["id"] if (has_more_history and rows) else None
         rows_by_id = {r["id"]: r for r in rows}
 
         exclude_en = _MAIN_SELF_EN_TOKENS if checked == "main" else _CHATROOM_SELF_EN_TOKENS
@@ -490,14 +505,16 @@ async def scan_historical_candidates(
         if missing_fts_ids:
             extra_fts = await fetch_memories_by_ids(db, checked, missing_fts_ids, include_cold=False)
             for mid, erow in extra_fts.items():
-                if not erow["superseded_by"] and mid not in rows_by_id:
+                if not erow["superseded_by"] and mid not in rows_by_id and _within_cursor(erow, before_ts, before_id):
                     rows.append(erow)
                     rows_by_id[mid] = erow
 
         # 有明确查询词时，再并入全库活跃记录字面匹配兜底（即使 FTS 未就绪/超短词也找得到）
         if query.strip():
             literal_terms = list(dict.fromkeys([query.strip(), *(t for t in re.split(r"[\s,，、;；。！？《》【】]+", query.strip()) if len(t) >= 2)]))
-            for lrow in await search_active_memories_literal(db, checked, literal_terms, limit=80):
+            for lrow in await search_active_memories_literal(
+                db, checked, literal_terms, limit=80, before_ts=before_ts, before_id=before_id
+            ):
                 lid = lrow["id"]
                 if lid not in rows_by_id and lid not in already_linked and (include_scanned or lid not in already_scanned):
                     rows.append(lrow)
@@ -515,6 +532,7 @@ async def scan_historical_candidates(
             "calendar_candidates": [],
             "has_more_history": has_more_history,
             "next_before_ts": next_before_ts,
+            "next_before_id": next_before_id,
         }
 
     model_key = current_embedding_model_key()
@@ -565,6 +583,7 @@ async def scan_historical_candidates(
         "calendar_candidates": [c for c in capped if c["is_calendar"]],
         "has_more_history": has_more_history,
         "next_before_ts": next_before_ts,
+        "next_before_id": next_before_id,
     }
 
 
@@ -580,35 +599,39 @@ async def mark_historical_scanned(topic_id: str, store: str, source_ids: Sequenc
     if not clean_ids:
         return 0
     async with get_db() as db:
+        db.row_factory = aiosqlite.Row
         await _ensure_schema(db)
-        inserted = await _mark_scanned_in_tx(db, topic["id"], checked, clean_ids)
-        await db.commit()
-        return inserted
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            topic_row = await (await db.execute("SELECT * FROM memory_topics WHERE id=?", (topic["id"],))).fetchone()
+            if not topic_row:
+                raise LookupError("主题不存在")
+            live_topic = _row_to_topic(topic_row)
+            if not topic_applies_to_store(live_topic, checked):
+                raise ValueError("该主题不适用于当前记忆库")
+            inserted = await _mark_scanned_in_tx(db, live_topic["id"], checked, clean_ids)
+            await db.commit()
+            return inserted
+        except Exception:
+            await db.rollback()
+            raise
 
 
 async def _mark_scanned_in_tx(db, topic_id: str, store: str, source_ids: Sequence[str], *, now: float | None = None) -> int:
     stamp = time.time() if now is None else float(now)
-    existing = {
-        str(r[0])
-        for r in await (await db.execute(
-            "SELECT source_id FROM memory_topic_links "
-            "WHERE topic_id=? AND source_store=? AND target_kind='scan_mark' AND status='active'",
-            (topic_id, store),
-        )).fetchall()
-    }
     inserted = 0
     for sid in source_ids:
-        if sid in existing:
+        clean_sid = str(sid or "").strip()
+        if not clean_sid:
             continue
-        await db.execute(
-            "INSERT INTO memory_topic_links "
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO memory_topic_links "
             "(id, topic_id, target_kind, target_id, source_store, source_type, source_id, "
             "source_status, excerpt, status, created_at, updated_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (f"tl_{uuid.uuid4().hex[:12]}", topic_id, "scan_mark", topic_id, store, "memory", sid, "valid", "", "active", stamp, stamp),
+            (f"tl_{uuid.uuid4().hex[:12]}", topic_id, "scan_mark", topic_id, store, "memory", clean_sid, "valid", "", "active", stamp, stamp),
         )
-        existing.add(sid)
-        inserted += 1
+        inserted += int(cur.rowcount or 0)
     return inserted
 
 
@@ -637,6 +660,8 @@ async def preview_topic_consolidation(
         raise LookupError("主题不存在")
     if not topic_applies_to_store(topic, checked):
         raise ValueError("该主题不适用于当前记忆库")
+    if not topic["enabled"]:
+        raise ValueError("主题已停用")
 
     clean_mids = list(dict.fromkeys(str(m or "").strip() for m in memory_ids if str(m or "").strip()))
     clean_lids = list(dict.fromkeys(str(l or "").strip() for l in inbox_link_ids if str(l or "").strip()))
@@ -742,6 +767,8 @@ async def commit_topic_consolidation(
         raise LookupError("主题不存在")
     if not topic_applies_to_store(topic, checked):
         raise ValueError("该主题不适用于当前记忆库")
+    if not topic["enabled"]:
+        raise ValueError("主题已停用")
 
     clean_mids = list(dict.fromkeys(str(m or "").strip() for m in memory_ids if str(m or "").strip()))
     clean_lids = list(dict.fromkeys(str(l or "").strip() for l in inbox_link_ids if str(l or "").strip()))
@@ -766,6 +793,15 @@ async def commit_topic_consolidation(
         await _ensure_schema(db)
         await db.execute("BEGIN IMMEDIATE")
         try:
+            topic_row = await (await db.execute("SELECT * FROM memory_topics WHERE id=?", (topic["id"],))).fetchone()
+            if not topic_row:
+                raise ConflictError("主题已不存在，请刷新页面")
+            live_topic = _row_to_topic(topic_row)
+            if not live_topic["enabled"]:
+                raise ConflictError("主题已被停用，请刷新页面")
+            if not topic_applies_to_store(live_topic, checked):
+                raise ConflictError("主题适用范围已变更，不再适用于当前记忆库")
+
             mem_map = await fetch_memories_by_ids(db, checked, clean_mids, include_cold=True)
             if len(mem_map) != len(clean_mids):
                 raise ValueError("部分所选记忆不存在或不属于当前记忆库")

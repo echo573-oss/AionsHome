@@ -133,6 +133,19 @@ async def fetch_memories_by_ids(
     return {str(row["id"]): normalize_memory_row(row, checked) for row in rows}
 
 
+def _before_cursor_sql(before_ts: float | None, before_id: str | None) -> tuple[str, list]:
+    """构造按发生时间倒序、ID 倒序的游标翻页过滤子句。"""
+    if before_ts is None:
+        return "", []
+    ts_expr = "COALESCE(source_end_ts,source_start_ts,created_at)"
+    if before_id:
+        return (
+            f" AND ({ts_expr} < ? OR ({ts_expr} = ? AND id < ?))",
+            [float(before_ts), float(before_ts), str(before_id)],
+        )
+    return f" AND {ts_expr} < ?", [float(before_ts)]
+
+
 async def list_active_memories_for_scan(
     db,
     store: str | None,
@@ -140,17 +153,14 @@ async def list_active_memories_for_scan(
     include_calendar: bool = True,
     limit: int = 500,
     before_ts: float | None = None,
+    before_id: str | None = None,
 ) -> list[dict]:
     """扫描当前库未冷藏、未被替代的活跃记忆，供历史只读回溯与候选筛选。"""
     checked = require_store(store)
     table, scope_sql = store_table_and_scope(checked)
     cols = store_select_columns(checked)
     cal_sql = "" if include_calendar else " AND COALESCE(period_kind,'') NOT IN ('day','week','month','year')"
-    params: list = []
-    before_sql = ""
-    if before_ts is not None:
-        before_sql = " AND COALESCE(source_end_ts,source_start_ts,created_at) < ?"
-        params.append(float(before_ts))
+    before_sql, params = _before_cursor_sql(before_ts, before_id)
     params.append(max(1, min(int(limit), 2000)))
     db.row_factory = aiosqlite.Row
     rows = await (await db.execute(
@@ -169,6 +179,8 @@ async def search_active_memories_literal(
     terms: Sequence[str],
     *,
     limit: int = 80,
+    before_ts: float | None = None,
+    before_id: str | None = None,
 ) -> list[dict]:
     """在全库未冷藏活跃记录中按字面子串检索，兜底覆盖 600 条外未被最近窗口囊括的旧卡。"""
     checked = require_store(store)
@@ -183,12 +195,14 @@ async def search_active_memories_literal(
         esc = "%" + term.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
         like_parts.append("(LOWER(content) LIKE ? ESCAPE '!' OR LOWER(COALESCE(keywords,'')) LIKE ? ESCAPE '!')")
         params.extend([esc, esc])
+    before_sql, before_params = _before_cursor_sql(before_ts, before_id)
+    params.extend(before_params)
     params.append(max(1, min(int(limit), 200)))
     db.row_factory = aiosqlite.Row
     rows = await (await db.execute(
         f"SELECT {cols} FROM {table} "
         f"WHERE {scope_sql} AND COALESCE(archive_state,'active')='active' "
-        f"AND COALESCE(superseded_by,'')='' AND ({' OR '.join(like_parts)}) "
+        f"AND COALESCE(superseded_by,'')='' AND ({' OR '.join(like_parts)}){before_sql} "
         "ORDER BY COALESCE(source_end_ts,source_start_ts,created_at) DESC, id DESC LIMIT ?",
         tuple(params),
     )).fetchall()
