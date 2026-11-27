@@ -799,6 +799,94 @@ class MemoryTopicsApiRoutesTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestC
             self.assertEqual(v2["calendar_candidates"], [])
             self.assertFalse(v2["has_more_history"])
 
+    async def test_scan_history_three_page_gap_preserves_exclude_until_cursor_passes(self):
+        topic = await memory_topics.create_topic(
+            name="三页跨窗书单", mode="collection", scope_mode="shared_per_store", description="读书脉络"
+        )
+        base_ts = time.time() - 5000
+        vec_blob = memory._pack_embedding([1.0, 0.0])
+        async with database.get_db() as db:
+            for i in range(1, 601):
+                ts = base_ts + i * 10
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                    "VALUES (?, 'important', ?, '[\"日常\"]', 0.5, ?, ?, ?, 'active')",
+                    (f"m3_recent_{i:03d}", f"普通日常 {i}", ts, ts, ts),
+                )
+            # 31 张介于窗口末尾与精确旧周卡之间的相关卡（每页 30 条时会跨第 2/3 两页）
+            for g in range(1, 32):
+                gts = base_ts - g * 10
+                await db.execute(
+                    "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, embedding, embedding_model) "
+                    "VALUES (?, 'important', ?, '[\"读书\"]', 0.7, ?, ?, ?, 'active', ?, 'test-vec')",
+                    (f"m3_gap_{g:02d}", f"昨晚重温读书随笔第{g}段。", gts, gts, gts, vec_blob),
+                )
+            week_ts = base_ts - 500
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state, period_kind) "
+                "VALUES ('wk3_deep_exact', 'daily', '很久前聊过沉默读书那晚的体会。', '[\"沉默读书\"]', 0.8, ?, ?, ?, 'active', 'week')",
+                (week_ts, week_ts, week_ts),
+            )
+            noise_ts = base_ts - 700
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                "VALUES ('m3_tail_noise', 'important', '今天买菜花了二十块。', '[\"买菜\"]', 0.4, ?, ?, ?, 'active')",
+                (noise_ts, noise_ts, noise_ts),
+            )
+            await db.commit()
+
+        async def _assert_three_pages():
+            p1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main", "query": "沉默读书", "limit": 30,
+            }).json()
+            self.assertEqual([c["id"] for c in p1["calendar_candidates"]], ["wk3_deep_exact"])
+            self.assertEqual(p1["standalone_candidates"], [])
+            self.assertTrue(p1["has_more_history"])
+            self.assertIn("wk3_deep_exact", p1["next_exclude_ids"])
+
+            p2 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main",
+                "query": "沉默读书",
+                "limit": 30,
+                "before_ts": p1["next_before_ts"],
+                "before_id": p1["next_before_id"],
+                "exclude_ids": p1["next_exclude_ids"],
+            }).json()
+            p2_ids = [c["id"] for c in p2["standalone_candidates"]]
+            self.assertEqual(len(p2_ids), 30)
+            self.assertEqual(p2["calendar_candidates"], [])
+            self.assertTrue(p2["has_more_history"])
+            # 游标停在第 30 张中间卡，尚未越过 wk3_deep_exact，排除列表必须继续保留 wk3_deep_exact
+            self.assertIn("wk3_deep_exact", p2["next_exclude_ids"])
+
+            p3 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main",
+                "query": "沉默读书",
+                "limit": 30,
+                "before_ts": p2["next_before_ts"],
+                "before_id": p2["next_before_id"],
+                "exclude_ids": p2["next_exclude_ids"],
+            }).json()
+            self.assertEqual([c["id"] for c in p3["standalone_candidates"]], ["m3_gap_31"])
+            self.assertEqual(p3["calendar_candidates"], [])
+            self.assertFalse(p3["has_more_history"])
+            seen = set(p2_ids) | {"m3_gap_31", "wk3_deep_exact"}
+            self.assertEqual(len(seen), 32)
+
+        with (
+            patch.object(memory, "get_embedding", AsyncMock(return_value=None)),
+            patch.object(memory_topics, "search_records_fts", AsyncMock(return_value={})),
+        ):
+            await _assert_three_pages()
+
+        with (
+            patch("memory_vectors.current_embedding_model_key", return_value="test-vec"),
+            patch("memory_vectors.embedding_model_of", return_value="test-vec"),
+            patch("memory_vectors.embedding_model_compatible", return_value=True),
+            patch.object(memory, "get_embedding", AsyncMock(return_value=[1.0, 0.0])),
+        ):
+            await _assert_three_pages()
+
 
 if __name__ == "__main__":
     unittest.main()

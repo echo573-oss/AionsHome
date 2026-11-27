@@ -499,6 +499,22 @@ async def scan_historical_candidates(
         rows = list(rows_window)
         rows_by_id = {r["id"]: r for r in rows}
 
+        def _filter_pending_excludes(
+            candidate_ids: Sequence[str],
+            cursor_ts: float | None,
+            cursor_id: str | None,
+        ) -> list[str]:
+            if cursor_ts is None:
+                return []
+            kept: list[str] = []
+            for eid in dict.fromkeys(candidate_ids):
+                row = rows_by_id.get(eid)
+                if row is None or _within_cursor(row, cursor_ts, cursor_id):
+                    kept.append(eid)
+                if len(kept) >= 200:
+                    break
+            return kept
+
         exclude_en = _MAIN_SELF_EN_TOKENS if checked == "main" else _CHATROOM_SELF_EN_TOKENS
         fts_query = sanitize_fts_query_for_recall(seed_text[:160], query_terms[:6], exclude_en_tokens=exclude_en)
         fts_scores: dict[str, float] = {}
@@ -541,7 +557,7 @@ async def scan_historical_candidates(
                 )
             else:
                 empty_more = False
-            empty_excl = [eid for eid in clean_exclude_ids if eid not in window_id_set][:200] if empty_more else []
+            empty_excl = _filter_pending_excludes(clean_exclude_ids, win_tail[0], win_tail[1]) if empty_more else []
             return {
                 "topic": topic,
                 "store": checked,
@@ -601,14 +617,14 @@ async def scan_historical_candidates(
         has_more_history = True
         next_before_ts = capped[-1]["occurred_ts"]
         next_before_id = capped[-1]["id"]
-        next_exclude_ids = [eid for eid in clean_exclude_ids if eid not in window_id_set][:200]
+        next_exclude_ids = _filter_pending_excludes(clean_exclude_ids, next_before_ts, next_before_id)
     elif not has_more_in_window or not win_tail:
         has_more_history = False
         next_before_ts = None
         next_before_id = None
         next_exclude_ids = []
     else:
-        next_excl = list(dict.fromkeys([*(eid for eid in clean_exclude_ids if eid not in window_id_set), *capped_deep_ids]))[:200]
+        next_excl = _filter_pending_excludes([*clean_exclude_ids, *capped_deep_ids], win_tail[0], win_tail[1])
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
             has_more_history = await has_active_memories_before(
