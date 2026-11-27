@@ -283,6 +283,7 @@ public class AionPushService extends Service {
     static final String PREF_STEP_REBOOT_OFFSET = "step_reboot_offset";
     static final String PREF_STEP_LAST_KNOWN = "step_last_known_counter";
     static final String PREF_STEP_RESET_DATE = "step_reset_logical_date";
+    static final String PREF_STEP_RESTORE_UNCONFIRMED_DATE = "step_restore_unconfirmed_date";
     private static final int STEP_RESET_HOUR = 5;  // 凌晨 5 点重置
 
     // ══════════════════════════════════════════════════════════
@@ -4423,18 +4424,33 @@ public class AionPushService extends Service {
                 }
 
                 @Override
-                public void commitBaseline(float dayStart, float rebootOffset, float lastKnown, String resetDate) {
+                public void commitBaseline(
+                        float dayStart,
+                        float rebootOffset,
+                        float lastKnown,
+                        String resetDate,
+                        String unconfirmedDate) {
                     prefs.edit()
                             .putFloat(PREF_STEP_DAY_START, dayStart)
                             .putFloat(PREF_STEP_REBOOT_OFFSET, rebootOffset)
                             .putFloat(PREF_STEP_LAST_KNOWN, lastKnown)
                             .putString(PREF_STEP_RESET_DATE, resetDate)
+                            .putString(PREF_STEP_RESTORE_UNCONFIRMED_DATE,
+                                    unconfirmedDate != null ? unconfirmedDate : "")
                             .apply();
                 }
 
                 @Override
                 public void updateLastKnown(float lastKnown) {
                     prefs.edit().putFloat(PREF_STEP_LAST_KNOWN, lastKnown).apply();
+                }
+
+                @Override
+                public void setRestoreUnconfirmedDate(String unconfirmedDate) {
+                    prefs.edit()
+                            .putString(PREF_STEP_RESTORE_UNCONFIRMED_DATE,
+                                    unconfirmedDate != null ? unconfirmedDate : "")
+                            .apply();
                 }
             });
         }

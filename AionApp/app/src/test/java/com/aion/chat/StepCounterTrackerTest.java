@@ -28,17 +28,30 @@ public class StepCounterTrackerTest {
         }
 
         @Override
-        public void commitBaseline(float dayStart, float rebootOffset, float lastKnown, String resetDate) {
+        public void commitBaseline(
+                float dayStart,
+                float rebootOffset,
+                float lastKnown,
+                String resetDate,
+                String unconfirmedDate) {
             baselineCommits++;
             floats.put(AionPushService.PREF_STEP_DAY_START, dayStart);
             floats.put(AionPushService.PREF_STEP_REBOOT_OFFSET, rebootOffset);
             floats.put(AionPushService.PREF_STEP_LAST_KNOWN, lastKnown);
             strings.put(AionPushService.PREF_STEP_RESET_DATE, resetDate);
+            strings.put(AionPushService.PREF_STEP_RESTORE_UNCONFIRMED_DATE,
+                    unconfirmedDate != null ? unconfirmedDate : "");
         }
 
         @Override
         public void updateLastKnown(float lastKnown) {
             floats.put(AionPushService.PREF_STEP_LAST_KNOWN, lastKnown);
+        }
+
+        @Override
+        public void setRestoreUnconfirmedDate(String unconfirmedDate) {
+            strings.put(AionPushService.PREF_STEP_RESTORE_UNCONFIRMED_DATE,
+                    unconfirmedDate != null ? unconfirmedDate : "");
         }
     }
 
@@ -156,5 +169,54 @@ public class StepCounterTrackerTest {
         // 模拟同日手机重启：传感器归零重记
         tracker.onSensorReading(12f, "2026-11-23", 4_000L);
         assertEquals(27, tracker.getTodaySteps("2026-11-23", 4_100L));
+    }
+
+    @Test
+    public void sameDayProcessRestartWithUnconfirmedBaselineRetriesAndBlocksZeroUpload() {
+        MemoryStore persisted = new MemoryStore();
+        StepCounterTracker first = new StepCounterTracker(persisted);
+
+        assertTrue(first.beginRestoreIfNeeded("2026-11-25", 1_000L));
+        first.onSensorReading(7000f, "2026-11-25", 1_200L);
+        first.failServerRestore("2026-11-25", 31_000L);
+        assertEquals("2026-11-25", persisted.getString(AionPushService.PREF_STEP_RESTORE_UNCONFIRMED_DATE, ""));
+
+        // 模拟同日进程重启：新实例读取磁盘上的兜底基线与未确认标记
+        StepCounterTracker restarted = new StepCounterTracker(persisted);
+        assertTrue(restarted.isRestoreUnconfirmed());
+        // 必须重新发起服务端恢复，而不是把未确认兜底基线当作已完成
+        assertTrue(restarted.beginRestoreIfNeeded("2026-11-25", 32_000L));
+        restarted.onSensorReading(7006f, "2026-11-25", 32_100L);
+        assertEquals(6, restarted.getTodaySteps("2026-11-25", 32_200L));
+        // 在服务端恢复成功确认前，严禁上报本地未确认小值覆盖服务端记录
+        assertEquals(-1, restarted.getReportableTodaySteps("2026-11-25", 32_200L));
+
+        // 若重启后服务端返回当日已记录 3200 步：与兜底后新增 6 步安全合并，并清除持久化未确认标记
+        restarted.completeServerRestore(3200, "2026-11-25", "2026-11-25", 33_000L);
+        assertFalse(restarted.isRestoreUnconfirmed());
+        assertEquals("", persisted.getString(AionPushService.PREF_STEP_RESTORE_UNCONFIRMED_DATE, ""));
+        assertEquals(3206, restarted.getTodaySteps("2026-11-25", 33_100L));
+        assertEquals(3206, restarted.getReportableTodaySteps("2026-11-25", 33_100L));
+
+        // 确认成功后再次同日重启：不再发起恢复请求，正常上报 3206
+        StepCounterTracker confirmedRestart = new StepCounterTracker(persisted);
+        assertFalse(confirmedRestart.isRestoreUnconfirmed());
+        assertFalse(confirmedRestart.beginRestoreIfNeeded("2026-11-25", 34_000L));
+        confirmedRestart.onSensorReading(7006f, "2026-11-25", 34_100L);
+        assertEquals(3206, confirmedRestart.getReportableTodaySteps("2026-11-25", 34_200L));
+
+        // 若旧日未确认状态持续到跨过 05:00 次日重启：清除过期未确认标记，新逻辑日可直接确认上报 0
+        StepCounterTracker failedOldDay = new StepCounterTracker(new MemoryStore());
+        MemoryStore oldStore = new MemoryStore();
+        failedOldDay = new StepCounterTracker(oldStore);
+        assertTrue(failedOldDay.beginRestoreIfNeeded("2026-11-25", 1_000L));
+        failedOldDay.onSensorReading(7000f, "2026-11-25", 1_200L);
+        failedOldDay.failServerRestore("2026-11-25", 31_000L);
+
+        StepCounterTracker nextDayRestart = new StepCounterTracker(oldStore);
+        assertFalse(nextDayRestart.beginRestoreIfNeeded("2026-11-26", 80_000L));
+        assertEquals("", oldStore.getString(AionPushService.PREF_STEP_RESTORE_UNCONFIRMED_DATE, ""));
+        nextDayRestart.onSensorReading(7000f, "2026-11-26", 80_100L);
+        assertEquals(0, nextDayRestart.getReportableTodaySteps("2026-11-26", 80_200L));
     }
 }

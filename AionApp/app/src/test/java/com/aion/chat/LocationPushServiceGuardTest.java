@@ -32,6 +32,7 @@ public class LocationPushServiceGuardTest {
         assertTrue(postMethod.contains("getReportableTodaySteps("));
         assertTrue(postMethod.contains("beginRetryRestoreIfNeeded("));
         assertTrue(source.contains("new StepCounterTracker("));
+        assertTrue(source.contains("PREF_STEP_RESTORE_UNCONFIRMED_DATE"));
         assertTrue(source.contains("callTimeout(StepCounterTracker.RESTORE_HTTP_TIMEOUT_MS"));
         assertTrue(source.contains("readTimeout(StepCounterTracker.RESTORE_HTTP_TIMEOUT_MS"));
 

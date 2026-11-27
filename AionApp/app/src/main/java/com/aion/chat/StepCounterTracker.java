@@ -11,8 +11,9 @@ final class StepCounterTracker {
     interface Store {
         float getFloat(String key, float defaultValue);
         String getString(String key, String defaultValue);
-        void commitBaseline(float dayStart, float rebootOffset, float lastKnown, String resetDate);
+        void commitBaseline(float dayStart, float rebootOffset, float lastKnown, String resetDate, String unconfirmedDate);
         void updateLastKnown(float lastKnown);
+        void setRestoreUnconfirmedDate(String unconfirmedDate);
     }
 
     private final Store store;
@@ -29,28 +30,67 @@ final class StepCounterTracker {
 
     StepCounterTracker(Store store) {
         this.store = store;
+        String persistedUnconfirmed = store.getString(AionPushService.PREF_STEP_RESTORE_UNCONFIRMED_DATE, "");
+        if (persistedUnconfirmed != null && !persistedUnconfirmed.isEmpty()) {
+            this.restoreUnconfirmed = true;
+            this.unconfirmedDate = persistedUnconfirmed;
+            this.lastRestoreFailureMs = Long.MIN_VALUE / 4;
+        }
+    }
+
+    private boolean isUnconfirmedForDateLocked(String logicalDate) {
+        if (logicalDate == null || logicalDate.isEmpty()) {
+            return false;
+        }
+        return restoreUnconfirmed && logicalDate.equals(unconfirmedDate);
+    }
+
+    private void persistUnconfirmedLocked(boolean unconfirmed, String date) {
+        String cleanDate = (unconfirmed && date != null && !date.isEmpty()) ? date : "";
+        restoreUnconfirmed = !cleanDate.isEmpty();
+        unconfirmedDate = cleanDate;
+        store.setRestoreUnconfirmedDate(cleanDate);
     }
 
     synchronized boolean beginRestoreIfNeeded(String logicalDate, long nowMs) {
-        float dayStart = store.getFloat(AionPushService.PREF_STEP_DAY_START, -1f);
-        if (dayStart >= 0f || logicalDate == null || logicalDate.isEmpty()) {
+        if (logicalDate == null || logicalDate.isEmpty()) {
             restorePending = false;
             return false;
         }
-        restorePending = true;
-        restoreStartedAtMs = nowMs;
-        restoreTargetDate = logicalDate;
-        pendingInitialCounter = latestCounter;
-        restoreUnconfirmed = false;
-        unconfirmedDate = "";
-        return true;
+        float dayStart = store.getFloat(AionPushService.PREF_STEP_DAY_START, -1f);
+        String savedDate = store.getString(AionPushService.PREF_STEP_RESET_DATE, "");
+        if (dayStart < 0f) {
+            restorePending = true;
+            restoreStartedAtMs = nowMs;
+            restoreTargetDate = logicalDate;
+            pendingInitialCounter = latestCounter;
+            if (!logicalDate.equals(unconfirmedDate) && (restoreUnconfirmed || !unconfirmedDate.isEmpty())) {
+                persistUnconfirmedLocked(false, "");
+            }
+            return true;
+        }
+        if (logicalDate.equals(savedDate) && isUnconfirmedForDateLocked(logicalDate)) {
+            // 同日进程重启且本地基线来自未确认兜底：必须重新向服务端发起恢复并维持未确认禁止报零
+            restorePending = true;
+            restoreStartedAtMs = nowMs;
+            restoreTargetDate = logicalDate;
+            return true;
+        }
+        restorePending = false;
+        if (!logicalDate.equals(unconfirmedDate) && (restoreUnconfirmed || !unconfirmedDate.isEmpty())) {
+            persistUnconfirmedLocked(false, "");
+        }
+        return false;
     }
 
     synchronized boolean beginRetryRestoreIfNeeded(String logicalDate, long nowMs) {
-        if (logicalDate == null || logicalDate.isEmpty() || restorePending) {
+        if (logicalDate == null || logicalDate.isEmpty()) {
             return false;
         }
-        if (restoreUnconfirmed && logicalDate.equals(unconfirmedDate)
+        if (restorePending && isRestoreStillWaitingLocked(logicalDate, nowMs)) {
+            return false;
+        }
+        if (isUnconfirmedForDateLocked(logicalDate)
                 && (nowMs - lastRestoreFailureMs >= RESTORE_RETRY_BACKOFF_MS)) {
             restorePending = true;
             restoreStartedAtMs = nowMs;
@@ -70,8 +110,10 @@ final class StepCounterTracker {
         String savedDate = store.getString(AionPushService.PREF_STEP_RESET_DATE, "");
 
         if (dayStart >= 0f && currentLogicalDate != null && currentLogicalDate.equals(savedDate)) {
-            // 此前因超时或断网已写本地兜底基线：收到同日迟到结果时只安全合并一次，否则保持幂等
-            if (restoreUnconfirmed && currentLogicalDate.equals(unconfirmedDate)) {
+            // 此前因超时或断网已写本地兜底基线：收到同日迟到结果时原子合并且清除持久化未确认标记
+            if (isUnconfirmedForDateLocked(currentLogicalDate)) {
+                restoreUnconfirmed = false;
+                unconfirmedDate = "";
                 if (sameDayValid && steps > 0) {
                     float rebootOffset = store.getFloat(AionPushService.PREF_STEP_REBOOT_OFFSET, 0f);
                     float lastKnown = store.getFloat(AionPushService.PREF_STEP_LAST_KNOWN, latestCounter);
@@ -79,16 +121,16 @@ final class StepCounterTracker {
                             dayStart,
                             rebootOffset + steps,
                             lastKnown >= 0f ? lastKnown : latestCounter,
-                            currentLogicalDate);
+                            currentLogicalDate,
+                            "");
+                } else {
+                    store.setRestoreUnconfirmedDate("");
                 }
-                restoreUnconfirmed = false;
-                unconfirmedDate = "";
             }
             return;
         }
 
-        restoreUnconfirmed = false;
-        unconfirmedDate = "";
+        persistUnconfirmedLocked(false, "");
         if (sameDayValid && steps > 0) {
             pendingRestoreSteps = steps;
             pendingRestoreDate = restoredDate;
@@ -103,9 +145,8 @@ final class StepCounterTracker {
 
     synchronized void failServerRestore(String currentLogicalDate, long nowMs) {
         restorePending = false;
-        restoreUnconfirmed = true;
-        unconfirmedDate = currentLogicalDate == null ? "" : currentLogicalDate;
         lastRestoreFailureMs = nowMs;
+        persistUnconfirmedLocked(true, currentLogicalDate);
         if (latestCounter >= 0f && currentLogicalDate != null && !currentLogicalDate.isEmpty()) {
             reconcileLocked(currentLogicalDate, nowMs);
         }
@@ -141,12 +182,18 @@ final class StepCounterTracker {
     }
 
     synchronized int getReportableTodaySteps(String logicalDate, long nowMs) {
+        if (logicalDate == null || logicalDate.isEmpty()) {
+            return -1;
+        }
+        if (restorePending && isRestoreStillWaitingLocked(logicalDate, nowMs)) {
+            return -1;
+        }
         int steps = getTodaySteps(logicalDate, nowMs);
         if (steps < 0) {
             return -1;
         }
-        // 恢复尚未被服务端确认（超时或断网后退回本地计步）：严禁向服务端上报未确认的 0 覆盖当天历史步数
-        if (restoreUnconfirmed && logicalDate.equals(unconfirmedDate)) {
+        // 恢复尚未被服务端确认（含同日重启恢复兜底基线后）：严禁向服务端上报未确认的 0 覆盖当天历史步数
+        if (restorePending || isUnconfirmedForDateLocked(logicalDate)) {
             return -1;
         }
         return steps;
@@ -174,15 +221,13 @@ final class StepCounterTracker {
             pendingRestoreSteps = -1;
             pendingRestoreDate = "";
             pendingInitialCounter = -1f;
-            restoreUnconfirmed = false;
-            unconfirmedDate = "";
+            persistUnconfirmedLocked(false, "");
             return false;
         }
         if (nowMs - restoreStartedAtMs >= RESTORE_WAIT_TIMEOUT_MS) {
             restorePending = false;
-            restoreUnconfirmed = true;
-            unconfirmedDate = logicalDate;
             lastRestoreFailureMs = nowMs;
+            persistUnconfirmedLocked(true, logicalDate);
             return false;
         }
         return true;
@@ -198,9 +243,8 @@ final class StepCounterTracker {
         float rebootOffset = store.getFloat(AionPushService.PREF_STEP_REBOOT_OFFSET, 0f);
 
         if (!logicalDate.equals(savedDate) || dayStart < 0f) {
-            if (!logicalDate.equals(unconfirmedDate)) {
-                restoreUnconfirmed = false;
-                unconfirmedDate = "";
+            if (!logicalDate.equals(unconfirmedDate) && (restoreUnconfirmed || !unconfirmedDate.isEmpty())) {
+                persistUnconfirmedLocked(false, "");
             }
             if (dayStart < 0f && isRestoreStillWaitingLocked(logicalDate, nowMs)) {
                 return;
@@ -219,7 +263,8 @@ final class StepCounterTracker {
             pendingRestoreDate = "";
             pendingInitialCounter = -1f;
             restoreTargetDate = "";
-            store.commitBaseline(baselineStart, restoreOffset, latestCounter, logicalDate);
+            String persistedUnconfirmed = isUnconfirmedForDateLocked(logicalDate) ? logicalDate : "";
+            store.commitBaseline(baselineStart, restoreOffset, latestCounter, logicalDate, persistedUnconfirmed);
             return;
         }
 
@@ -227,7 +272,8 @@ final class StepCounterTracker {
         if (lastKnown >= 0f && latestCounter < lastKnown) {
             float rescued = Math.max(0f, lastKnown - dayStart);
             float nextOffset = rebootOffset + rescued;
-            store.commitBaseline(0f, nextOffset, latestCounter, logicalDate);
+            String persistedUnconfirmed = isUnconfirmedForDateLocked(logicalDate) ? logicalDate : "";
+            store.commitBaseline(0f, nextOffset, latestCounter, logicalDate, persistedUnconfirmed);
             return;
         }
 
