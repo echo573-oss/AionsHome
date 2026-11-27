@@ -114,7 +114,7 @@
       "id": "AH-20261127-06",
       "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_topics.py",
       "line": 459,
       "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
@@ -128,8 +128,8 @@
         "log": "after-scan-cap.log"
       },
       "locked_digest": "10ef3b8901456f84",
-      "commit": "66e54ab",
-      "fix_note": "【66e54ab】memory_store.py 新增 has_active_memories_before；memory_topics.py::scan_historical_candidates 在有 query 时只用显式检索词避免主题名双字噪声干扰，改按 (occurred_ts, id) 统一时间游标边界与末尾检测，消除 limit=40/小页跨页重复；memory-topics.js 加载更早历史时清空 lastScan 并禁用 scanMarkDoneBtn，仅渲染到有效候选后才启用（后端/前端单测均通过）。\n独立复核 open：独立复核 a9bf324 → 2f785cf。真实 ASGI 路由与临时 SQLite：601 张同秒卡，limit=40 时旧周卡重复 → 只显示一次且保留只读摘录；limit=1 逐页无重复；真实 SQLite FTS 和禁用 FTS 的字面兜底均验证。前端翻页等待时误标 PAGE1 并关窗 → 按钮禁用、不发标记；PAGE2 显示后只标 PAGE2，空页和失败仍禁用（1024/420）。仍不能收：【中】【aion-chat/memory_topics.py:597-604】600 张近卡后依次有应匹配的中间卡、全文精确命中的旧周卡、无关更早卡。第一屏借全文/字面拿到旧周卡；修前游标停在扫描窗尾，第二屏找回中间卡；修后游标跳到旧周卡，第二屏为空并结束，中间卡从未展示。同一接口从窗尾直接查，修前/修后都能命中中间卡。真实 FTS＋确定性向量以及禁用 FTS/向量的中文词面部分匹配分别复现。建议历史游标仅推进到已覆盖的时间边界，将库外补入候选单独呈现或按已展示 ID 去重，避免用补入旧卡的时间推进游标。日志 {before,after}-{exact,gap,gaplex}.log、ui-{before,after}-mark-{1024,420}.log。\n复现命令：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before exact; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after exact; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before gap; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after gap; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" before gaplex; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\run_backend.ps1\" after gaplex; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before mark 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after mark 1024; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" before mark 420; node \"D:\\Temp\\codex-review-20261127-144949-90a23a\\verify\\verify_ui.cjs\" after mark 420"
+      "commit": "a5e9aaf",
+      "fix_note": "【a5e9aaf】memory_store.py::has_active_memories_before 与 routes/memory_topics.py::ScanHistoryRequest 支持 exclude_ids；memory_topics.py::scan_historical_candidates 游标严格停在已扫描 600 条窗口末尾（win_tail）不因跨窗口补入旧卡跳过中间候选，同时返回 next_exclude_ids 并用 exclude_ids 去重跨窗口已展示 ID（memory-topics.js 翻页自动透传），使 exact 与 gap/gaplex 均不漏卡也不重复（test_scan_history_cross_window_never_skips_gap_or_repeats 11/11 通过）。"
     },
     {
       "id": "AH-20261127-07",
