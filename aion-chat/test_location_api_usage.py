@@ -656,12 +656,88 @@ class LocationPromptFreshnessTest(unittest.IsolatedAsyncioTestCase):
                 saved_mid = json.loads(status_path.read_text(encoding="utf-8"))
                 self.assertEqual("at_home", saved_mid["state"])
 
-                # 放行迟到的外出广播后：最终广播状态必须对齐回 at_home，且过时外出不得再触发哨兵
+                # 放行迟到的外出广播后：广播必须严格单调收敛到 at_home（不能出现回家→外出→回家），且过时外出不得再触发哨兵
                 release_outside_bcast.set()
                 await asyncio.wait_for(task_outside, timeout=2.0)
 
-            self.assertEqual("at_home", published_states[-1])
+            self.assertEqual(["outside", "at_home"], published_states)
             self.assertEqual(["at_home"], sentinel_states)
+            saved_final = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual("at_home", saved_final["state"])
+
+    async def test_stale_sentinel_paused_on_model_skips_log_and_core_after_resume(self):
+        import asyncio
+        import camera
+        import memory
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "location_config.json"
+            status_path = root / "location_status.json"
+            config_path.write_text(
+                json.dumps({
+                    "enabled": True,
+                    "amap_key": "mock-key",
+                    "home_lng": 100.0,
+                    "home_lat": 30.0,
+                    "home_threshold": 500,
+                }),
+                encoding="utf-8",
+            )
+            status_path.write_text(
+                json.dumps({
+                    **location.DEFAULT_LOCATION_STATUS,
+                    "state": "at_home",
+                    "lng": 100.0,
+                    "lat": 30.0,
+                }),
+                encoding="utf-8",
+            )
+
+            sentinel_paused = asyncio.Event()
+            release_sentinel = asyncio.Event()
+            monitor_logs: list[str] = []
+            core_wakeups: list[str] = []
+
+            async def fake_sentinel_text(scfg: dict, prompt: str, timeout: int = 60) -> str:
+                is_outside = "从家里出门了" in prompt
+                if is_outside:
+                    sentinel_paused.set()
+                    await release_sentinel.wait()
+                    return json.dumps({"monitoringlog": "outside", "call_core": True, "core_reason": "outside"})
+                return json.dumps({"monitoringlog": "at_home", "call_core": True, "core_reason": "at_home"})
+
+            async def fake_core(event_desc: str, status: dict, core_reason: str, *args):
+                core_wakeups.append(status.get("state", ""))
+
+            with (
+                patch.object(location, "LOCATION_CONFIG_PATH", config_path),
+                patch.object(location, "LOCATION_STATUS_PATH", status_path),
+                patch.object(location, "_HEARTBEAT_SEQ", 0),
+                patch.object(location, "save_chat_status"),
+                patch.object(location, "amap_regeo", new=AsyncMock(return_value={"address": "模拟路", "adcode": "A"})),
+                patch.object(location, "amap_weather", new=AsyncMock(return_value={"live": {"weather": "晴"}})),
+                patch.object(location, "is_location_quiet_hours", return_value=False),
+                patch.object(location, "get_sentinel_config", return_value={"ready": True}),
+                patch.object(location.manager, "broadcast", new=AsyncMock()),
+                patch.object(camera, "read_logs_since", return_value=[]),
+                patch.object(camera, "append_monitor_log", side_effect=lambda entry: monitor_logs.append(entry["monitoringlog"])),
+                patch.object(camera, "async_get_last_aion_timeline_user_msg_time", new=AsyncMock(return_value=0)),
+                patch.object(camera, "async_get_recent_aion_timeline_text", new=AsyncMock(return_value="")),
+                patch.object(memory, "_call_sentinel_text", side_effect=fake_sentinel_text),
+                patch.object(location, "_call_core_location", side_effect=fake_core),
+            ):
+                task_outside = asyncio.create_task(location.process_heartbeat(101.0, 30.0, is_gcj02=True))
+                await asyncio.wait_for(sentinel_paused.wait(), timeout=2.0)
+
+                # 外出哨兵卡在模型等待期间，回家心跳已完成并写日志、唤醒 Core
+                await asyncio.wait_for(location.process_heartbeat(100.0, 30.0, is_gcj02=True), timeout=2.0)
+
+                # 放行迟到的外出哨兵后，不得再追加外出监控日志或再次唤醒 Core
+                release_sentinel.set()
+                await asyncio.wait_for(task_outside, timeout=2.0)
+
+            self.assertEqual(["📍 at_home"], monitor_logs)
+            self.assertEqual(["at_home"], core_wakeups)
             saved_final = json.loads(status_path.read_text(encoding="utf-8"))
             self.assertEqual("at_home", saved_final["state"])
 

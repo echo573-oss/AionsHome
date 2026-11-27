@@ -2,7 +2,7 @@
 高德地图定位模块：坐标转换、距离计算、高德 API 调用、状态机管理、哨兵联动
 """
 
-import json, time, math, asyncio, re, threading
+import json, time, math, asyncio, re, threading, weakref
 from pathlib import Path
 
 import httpx, aiosqlite
@@ -25,6 +25,88 @@ WEATHER_CACHE_SECONDS = 60 * 60
 WEATHER_RETRY_BACKOFF_SECONDS = 60
 _HEARTBEAT_SEQ = 0
 _STATUS_COMMIT_LOCK = threading.Lock()
+
+
+class _LocationBroadcastState:
+    __slots__ = ("active", "pending_seq", "pending_state_changed")
+
+    def __init__(self) -> None:
+        self.active = False
+        self.pending_seq = 0
+        self.pending_state_changed = False
+
+
+_BROADCAST_STATES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _LocationBroadcastState]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_broadcast_state() -> _LocationBroadcastState | None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    per_path = _BROADCAST_STATES.setdefault(loop, {})
+    key = str(LOCATION_STATUS_PATH)
+    state = per_path.get(key)
+    if state is None:
+        state = _LocationBroadcastState()
+        per_path[key] = state
+    return state
+
+
+async def _publish_location_update(status: dict, *, state_changed: bool) -> None:
+    """单飞单调推送最新位置状态：不持锁阻塞跨网络 I/O，并发完成时自动合并且严禁旧帧覆盖新帧。"""
+    req_seq = int(status.get("heartbeat_seq") or 0)
+    bstate = _get_broadcast_state()
+    if bstate is None:
+        await manager.broadcast(_build_location_update_event(status, state_changed=state_changed))
+        return
+
+    if bstate.active:
+        if req_seq >= bstate.pending_seq:
+            bstate.pending_seq = req_seq
+        bstate.pending_state_changed = bstate.pending_state_changed or bool(state_changed)
+        return
+
+    bstate.active = True
+    try:
+        latest = _read_latest_committed_status()
+        latest_seq = int(latest.get("heartbeat_seq") or 0)
+        if req_seq > 0 and latest_seq > req_seq:
+            target = latest
+            target_changed = bool(state_changed or bstate.pending_state_changed)
+            last_published_seq = latest_seq
+        elif req_seq > 0 and latest_seq < req_seq:
+            return
+        else:
+            target = status
+            target_changed = bool(state_changed)
+            last_published_seq = req_seq if req_seq > 0 else latest_seq
+
+        if bstate.pending_seq <= last_published_seq:
+            bstate.pending_seq = 0
+            bstate.pending_state_changed = False
+
+        await manager.broadcast(_build_location_update_event(target, state_changed=target_changed))
+
+        for _ in range(16):
+            latest_now = _read_latest_committed_status()
+            latest_seq_now = int(latest_now.get("heartbeat_seq") or 0)
+            if latest_seq_now <= last_published_seq:
+                if bstate.pending_seq <= last_published_seq:
+                    bstate.pending_seq = 0
+                    bstate.pending_state_changed = False
+                break
+            next_changed = bstate.pending_state_changed
+            bstate.pending_seq = 0
+            bstate.pending_state_changed = False
+            await manager.broadcast(_build_location_update_event(latest_now, state_changed=next_changed))
+            last_published_seq = latest_seq_now
+    finally:
+        bstate.active = False
+        bstate.pending_seq = 0
+        bstate.pending_state_changed = False
 
 # ── 默认配置 ──────────────────────────────────────
 DEFAULT_LOCATION_CONFIG = {
@@ -1073,18 +1155,8 @@ async def process_heartbeat(
         )
         save_location_status(new_status)
 
-    # WebSocket 广播与后置副作用：不持锁跨网络 I/O，但发出后若已有更新提交则再广播对齐并跳过过时副作用
-    latest_before_bcast = _read_latest_committed_status()
-    if int(latest_before_bcast.get("heartbeat_seq") or 0) == req_seq:
-        await manager.broadcast(_build_location_update_event(new_status, state_changed=state_changed))
-        last_published_seq = req_seq
-        for _ in range(3):
-            latest_after_bcast = _read_latest_committed_status()
-            latest_seq_now = int(latest_after_bcast.get("heartbeat_seq") or 0)
-            if latest_seq_now <= last_published_seq:
-                break
-            await manager.broadcast(_build_location_update_event(latest_after_bcast, state_changed=False))
-            last_published_seq = latest_seq_now
+    # WebSocket 广播与后置副作用：不持锁跨网络 I/O，单飞单调推送并跳过过时副作用
+    await _publish_location_update(new_status, state_changed=state_changed)
 
     latest_for_effects = _read_latest_committed_status()
     still_current = int(latest_for_effects.get("heartbeat_seq") or 0) == req_seq
@@ -1184,6 +1256,8 @@ async def _on_state_change(old_state: str, new_state: str, status: dict, cfg: di
 
 async def _notify_sentinel(old_state: str, new_state: str, status: dict, event_desc: str):
     """通知哨兵分析位置变化，决定要不要唤醒 Core"""
+    if not _is_committed_status_current(status):
+        return
     from camera import (
         read_logs_since,
         append_monitor_log,
@@ -1263,6 +1337,9 @@ async def _notify_sentinel(old_state: str, new_state: str, status: dict, event_d
     call_core = False
     core_reason = ""
 
+    if not _is_committed_status_current(status):
+        return
+
     try:
         from memory import _call_sentinel_text
         raw_text = await _call_sentinel_text(scfg, prompt, timeout=60)
@@ -1282,6 +1359,10 @@ async def _notify_sentinel(old_state: str, new_state: str, status: dict, event_d
         call_core = True
         core_reason = f"位置变化哨兵分析失败，默认唤醒Core通知：{event_desc}"
 
+    if not _is_committed_status_current(status):
+        print(f"[Location] 跳过过时哨兵结果: state={new_state}, seq={status.get('heartbeat_seq')}")
+        return
+
     print(f"[Location] 哨兵判断: call_core={call_core}, reason={core_reason}")
 
     # 写入监控日志
@@ -1300,7 +1381,7 @@ async def _notify_sentinel(old_state: str, new_state: str, status: dict, event_d
     append_monitor_log(log_entry)
     await manager.broadcast({"type": "monitor_log", "data": log_entry})
 
-    if call_core:
+    if call_core and _is_committed_status_current(status):
         await _call_core_location(event_desc, status, core_reason, recent_logs, last_user_ts)
 
 
@@ -1312,6 +1393,8 @@ async def _call_core_location(
     last_user_ts: float = None,
 ):
     """唤醒 Core 通知位置变化"""
+    if not _is_committed_status_current(status):
+        return
     from camera import read_logs_since, append_monitor_log, async_get_last_aion_timeline_user_msg_time
     from ai_providers import stream_ai, CLI_STATUS_PREFIX
     from tts import TTSStreamer
@@ -1421,6 +1504,8 @@ async def _call_core_location(
     inject_proactive_ability(messages, "aion")
     from autonomy_state import inject_autonomy_ability
     await inject_autonomy_ability(messages, "aion")
+    if not _is_committed_status_current(status):
+        return
 
     # 预生成 msg_id + TTS
     core_msg_id = f"msg_{int(time.time() * 1000)}_lr"
