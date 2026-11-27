@@ -1190,8 +1190,118 @@ async def init_db():
         from chatroom_image_retry import init_storage as init_image_retries
         await init_image_retries(db)
         await _ensure_memory_governance_schema(db)
+        await ensure_memory_topics_schema(db)
         await db.commit()
         await _stamp_schema_version(db)
+
+
+async def ensure_memory_topics_schema(db) -> None:
+    """主题记忆整理与个人思想演化图谱共享基础设施（5 张独立新表，不改动老表）。"""
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_topics (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'collection',
+            scope_mode TEXT NOT NULL DEFAULT 'shared_per_store',
+            description TEXT NOT NULL DEFAULT '',
+            compression_enabled INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_topic_cards (
+            id TEXT PRIMARY KEY,
+            topic_id TEXT NOT NULL,
+            store TEXT NOT NULL,
+            volume_index INTEGER NOT NULL DEFAULT 1,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            keywords_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'active',
+            embedding BLOB,
+            embedding_model TEXT NOT NULL DEFAULT '',
+            allow_recall INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+    """)
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_topic_cards_lookup "
+        "ON memory_topic_cards(topic_id, store, status, volume_index)"
+    )
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_thought_nodes (
+            id TEXT PRIMARY KEY,
+            topic_id TEXT NOT NULL,
+            origin_store TEXT NOT NULL,
+            author_role TEXT NOT NULL DEFAULT 'user',
+            viewpoint_date TEXT NOT NULL DEFAULT '',
+            stance_title TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            keywords_json TEXT NOT NULL DEFAULT '[]',
+            source_kind TEXT NOT NULL DEFAULT 'memory_card',
+            external_ref TEXT NOT NULL DEFAULT '',
+            allow_main INTEGER NOT NULL DEFAULT 0,
+            allow_chatroom INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            embedding BLOB,
+            embedding_model TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+    """)
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_thought_nodes_topic "
+        "ON memory_thought_nodes(topic_id, status, created_at)"
+    )
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_thought_edges (
+            id TEXT PRIMARY KEY,
+            topic_id TEXT NOT NULL,
+            from_node_id TEXT NOT NULL,
+            to_node_id TEXT NOT NULL,
+            relation TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            evidence_ref TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'suggested',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+    """)
+    await db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_thought_edges_uniq "
+        "ON memory_thought_edges(from_node_id, to_node_id, relation)"
+    )
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_topic_links (
+            id TEXT PRIMARY KEY,
+            topic_id TEXT NOT NULL,
+            target_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            source_store TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'memory',
+            source_id TEXT NOT NULL,
+            source_status TEXT NOT NULL DEFAULT 'valid',
+            excerpt TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+    """)
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_topic_links_target "
+        "ON memory_topic_links(target_kind, target_id, status)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_topic_links_source "
+        "ON memory_topic_links(source_store, source_type, source_id, status)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_topic_links_topic_store "
+        "ON memory_topic_links(topic_id, source_store, target_kind, status)"
+    )
 
 
 async def _ensure_memory_governance_schema(db) -> None:

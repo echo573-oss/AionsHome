@@ -398,7 +398,13 @@ def _source_reference_map(periods: list[dict]) -> dict[str, str]:
     return {f"M{index}": mem_id for index, mem_id in enumerate(memory_ids, start=1)}
 
 
-def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict], actor_context: dict | None = None) -> str:
+def _period_prompt(
+    level: str,
+    periods: list[dict],
+    rows_by_id: dict[str, dict],
+    actor_context: dict | None = None,
+    active_topics: list[dict] | None = None,
+) -> str:
     references = {mem_id: ref for ref, mem_id in _source_reference_map(periods).items()}
     period_payload = []
     for period in periods:
@@ -467,11 +473,23 @@ def _period_prompt(level: str, periods: list[dict], rows_by_id: dict[str, dict],
         "吐槽、笑意、心疼或无语都可以，不必正面或煽情。新生的感想放在这里，不扩写进旧记忆；"
         "不写回顾文章、不复述经历、不输出动作协议，不把往事说成今天刚发生。"
         "没话说可省略或留空；感想不计入记忆预算，先完成记忆整理。\n"
-        "严格输出 JSON："
+        + (
+            "若输入中包含以下已启用主题/思想话题的相关细节，请在对应日历卡里保留一句简短事件/时间锚点（如「这周在读《xxx》，聊得很深」），"
+            "把书评、攻略或深聊观点片段另抄一份到 topic_extracts（不与 durable_facts 重复，无匹配留空 []）：\n"
+            f"可用主题清单：{json.dumps(active_topics, ensure_ascii=False)}\n"
+            if (level == "daily" and active_topics)
+            else ""
+        )
+        + "严格输出 JSON："
         '{"periods":[{"period":"输入中的周期标签","memories":['
         '{"content":"简洁且带有个人视角的记忆","keywords":["关键词"],"importance":0.5,"source_memory_ids":["M1"]}],"keep_ids":["M2"]}],'
         '"durable_facts":[{"content":"长期事实","keywords":["关键词"],"importance":0.85,"source_memory_ids":["M3"]}],'
-        '"reflection":"可选，想起这件事时顺口想说的话"}\n'
+        + (
+            '"topic_extracts":[{"topic_id":"主题ID","content":"可归入该主题的细节或观点片段","keywords":["关键词"],"source_memory_ids":["M1"]}],'
+            if (level == "daily" and active_topics)
+            else ""
+        )
+        + '"reflection":"可选，想起这件事时顺口想说的话"}\n'
         f"输入：{json.dumps(period_payload, ensure_ascii=False)}"
     )
 
@@ -672,6 +690,43 @@ def _normalize_outputs(
             }
         )
     return normalized, keep_by_period, durable
+
+
+def _normalize_topic_extracts(
+    parsed: dict,
+    valid_topic_ids: set[str],
+    source_references: dict[str, str],
+    allowed_source_ids: set[str],
+) -> list[dict]:
+    """容错解析模型可选返回的主题碎片；任何畸形项只跳过，绝不阻断日历压缩。"""
+    if not valid_topic_ids or not isinstance(parsed, dict):
+        return []
+    out: list[dict] = []
+    for item in (parsed.get("topic_extracts") or [])[:8]:
+        if not isinstance(item, dict):
+            continue
+        topic_id = str(item.get("topic_id") or "").strip()
+        content = str(item.get("content") or "").strip()[:1200]
+        if topic_id not in valid_topic_ids or not content:
+            continue
+        refs = item.get("source_memory_ids")
+        resolved: list[str] = []
+        if isinstance(refs, list):
+            for ref in refs:
+                if isinstance(ref, str) and source_references.get(ref) in allowed_source_ids:
+                    resolved.append(source_references[ref])
+        if not resolved and len(allowed_source_ids) == 1:
+            resolved = list(allowed_source_ids)
+        resolved = list(dict.fromkeys(resolved))
+        if not resolved:
+            continue
+        out.append({
+            "topic_id": topic_id,
+            "content": content,
+            "keywords": _clean_keywords(item.get("keywords")),
+            "source_memory_ids": resolved,
+        })
+    return out
 
 
 def _chunks(items: list[dict], size: int) -> Iterable[list[dict]]:
@@ -1049,12 +1104,21 @@ async def _run_calendar_compression(
     rows = await _candidate_rows(target, level)
     by_id = {row["id"]: row for row in rows}
     cfg = LEVELS[level]
-    total_inputs = total_outputs = total_calls = 0
+    total_inputs = total_outputs = total_calls = topic_extract_saved = 0
     batch_ids = []
     actor_context = _compression_actor_context(target)
+    active_topics: list[dict] = []
+    if level == "daily":
+        try:
+            from memory_topics import list_compression_topics_for_store
+
+            active_topics = await list_compression_topics_for_store(target)
+        except Exception:
+            active_topics = []
+    valid_topic_ids = {t["id"] for t in active_topics}
     for period_chunk in _chunks(preview["periods"], cfg["periods_per_call"]):
         source_references = _source_reference_map(period_chunk)
-        prompt = _period_prompt(level, period_chunk, by_id, actor_context)
+        prompt = _period_prompt(level, period_chunk, by_id, actor_context, active_topics=active_topics)
         parsed = await _call_compression_model(model_key, prompt)
         normalized = _normalize_outputs(parsed or {}, {period["label"] for period in period_chunk})
         if normalized is None:
@@ -1208,6 +1272,13 @@ async def _run_calendar_compression(
 
         batch_id = f"mcb_{time.time_ns()}"
         input_ids = [mem_id for period in period_chunk for mem_id in period["memory_ids"]]
+        topic_extracts = _normalize_topic_extracts(
+            parsed or {},
+            valid_topic_ids,
+            source_references,
+            set(input_ids),
+        ) if (level == "daily" and valid_topic_ids) else []
+        batch_topic_saved = 0
         async with get_db() as db:
             db.row_factory = aiosqlite.Row
             try:
@@ -1295,6 +1366,20 @@ async def _run_calendar_compression(
 
                 for archived_id in input_ids:
                     await clear_pending_vector(db, target, archived_id)
+                if topic_extracts:
+                    try:
+                        from memory_topics import save_compression_topic_extracts
+
+                        batch_topic_saved = await save_compression_topic_extracts(
+                            db,
+                            store=target,
+                            batch_id=batch_id,
+                            extracts=topic_extracts,
+                            valid_topic_ids=valid_topic_ids,
+                            valid_source_ids=set(input_ids),
+                        )
+                    except Exception:
+                        batch_topic_saved = 0
                 await db.execute(
                     "UPDATE memory_compression_batches SET status='completed', completed_at=? WHERE id=?",
                     (time.time(), batch_id),
@@ -1306,6 +1391,7 @@ async def _run_calendar_compression(
         total_inputs += len(input_ids)
         total_outputs += len(prepared)
         total_calls += 1
+        topic_extract_saved += batch_topic_saved
         batch_ids.append(batch_id)
         await _notify_compression_completed(batch_id)
         if progress_callback:
@@ -1327,6 +1413,7 @@ async def _run_calendar_compression(
         "input_count": total_inputs,
         "output_count": total_outputs,
         "model_calls": total_calls,
+        "topic_extract_count": topic_extract_saved,
         "batch_ids": batch_ids,
     }
 

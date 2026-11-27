@@ -1,0 +1,165 @@
+"""主库（memories）与聊天室记忆库（chatroom_memories）的统一只读/查询适配底座。
+
+不迁移老表，把表名、字段名与强作用域校验收拢在此，供主题记忆、思想脉络与压缩整理共用。
+"""
+from __future__ import annotations
+
+import json
+from typing import Literal, Sequence
+
+import aiosqlite
+
+Store = Literal["main", "chatroom"]
+
+_CALENDAR_PERIOD_KINDS = frozenset({"day", "week", "month", "year"})
+_BASE_COLUMNS = (
+    "id, content, keywords, importance, created_at, source_start_ts, source_end_ts, "
+    "source_msg_id, unresolved, evidence_summary, evidence_detail_level, archive_state, "
+    "archived_at, period_kind, period_start_ts, period_end_ts, compression_stage, "
+    "compression_batch_id, source_memory_ids, superseded_by, embedding, embedding_model"
+)
+
+
+def require_store(store: str | None) -> Store:
+    """强校验并返回合法的记忆库标识，缺省或非法值直接拒绝。"""
+    cleaned = str(store or "").strip().lower()
+    if cleaned not in ("main", "chatroom"):
+        raise ValueError(f"非法或缺失的记忆库作用域: {store!r}")
+    return cleaned  # type: ignore[return-value]
+
+
+def store_table_and_scope(store: str | None) -> tuple[str, str]:
+    """返回 `(表名, WHERE 作用域子句)`；聊天室固定限定 `scope='connor'`。"""
+    checked = require_store(store)
+    if checked == "main":
+        return "memories", "1=1"
+    return "chatroom_memories", "scope='connor'"
+
+
+def store_select_columns(store: str | None) -> str:
+    checked = require_store(store)
+    extra = ", type, source_conv" if checked == "main" else ", memory_kind, room_id, scope"
+    return _BASE_COLUMNS + extra
+
+
+def memory_kind_of(row: dict, store: str | None) -> str:
+    """统一归一双库的记忆分类（daily / long_term / friend / lan_thought / lumi_thought）。"""
+    checked = require_store(store)
+    if checked == "main":
+        kind = str(row.get("type") or "long_term").strip().lower()
+        if kind in {"daily", "digest", "seeky_digest", "seeky_compressed"}:
+            return "daily"
+        if kind in {"friend", "lan_thought"}:
+            return kind
+        return "long_term"
+    kind = str(row.get("memory_kind") or "long_term").strip().lower()
+    if kind in {"daily", "friend", "lumi_thought"}:
+        return kind
+    return "long_term"
+
+
+def _parse_keywords(raw) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x or "").strip()]
+    except Exception:
+        pass
+    return [part.strip() for part in text.replace("、", ",").split(",") if part.strip()]
+
+
+def normalize_memory_row(row, store: str | None) -> dict:
+    """把双库记录统一成一致结构，附带是否日历摘要卡的标记。"""
+    checked = require_store(store)
+    data = dict(row)
+    period_kind = str(data.get("period_kind") or "").strip().lower()
+    kind = memory_kind_of(data, checked)
+    occurred_ts = float(
+        data.get("source_end_ts")
+        or data.get("source_start_ts")
+        or data.get("created_at")
+        or 0.0
+    )
+    return {
+        "id": str(data.get("id") or ""),
+        "store": checked,
+        "content": str(data.get("content") or ""),
+        "keywords": _parse_keywords(data.get("keywords")),
+        "keywords_raw": str(data.get("keywords") or ""),
+        "importance": float(data.get("importance") if data.get("importance") is not None else 0.5),
+        "created_at": float(data.get("created_at") or 0.0),
+        "source_start_ts": data.get("source_start_ts"),
+        "source_end_ts": data.get("source_end_ts"),
+        "occurred_ts": occurred_ts,
+        "archive_state": str(data.get("archive_state") or "active"),
+        "superseded_by": str(data.get("superseded_by") or "").strip(),
+        "period_kind": period_kind,
+        "is_calendar": period_kind in _CALENDAR_PERIOD_KINDS,
+        "memory_kind": kind,
+        "compression_stage": int(data.get("compression_stage") or 0),
+        "compression_batch_id": str(data.get("compression_batch_id") or ""),
+        "unresolved": bool(data.get("unresolved")),
+        "embedding": data.get("embedding"),
+        "embedding_model": str(data.get("embedding_model") or ""),
+    }
+
+
+async def fetch_memories_by_ids(
+    db,
+    store: str | None,
+    memory_ids: Sequence[str],
+    *,
+    include_cold: bool = True,
+) -> dict[str, dict]:
+    """按严格作用域批量读取指定 ID 的记忆（允许读取冷卡作为溯源证据）。"""
+    checked = require_store(store)
+    clean_ids = list(dict.fromkeys(str(mid or "").strip() for mid in memory_ids if str(mid or "").strip()))
+    if not clean_ids:
+        return {}
+    table, scope_sql = store_table_and_scope(checked)
+    cols = store_select_columns(checked)
+    placeholders = ",".join("?" for _ in clean_ids)
+    arch_sql = "" if include_cold else " AND COALESCE(archive_state,'active')='active'"
+    db.row_factory = aiosqlite.Row
+    rows = await (await db.execute(
+        f"SELECT {cols} FROM {table} WHERE {scope_sql}{arch_sql} AND id IN ({placeholders})",
+        tuple(clean_ids),
+    )).fetchall()
+    return {str(row["id"]): normalize_memory_row(row, checked) for row in rows}
+
+
+async def list_active_memories_for_scan(
+    db,
+    store: str | None,
+    *,
+    include_calendar: bool = True,
+    limit: int = 500,
+) -> list[dict]:
+    """扫描当前库未冷藏、未被替代的活跃记忆，供历史只读回溯与候选筛选。"""
+    checked = require_store(store)
+    table, scope_sql = store_table_and_scope(checked)
+    cols = store_select_columns(checked)
+    cal_sql = "" if include_calendar else " AND COALESCE(period_kind,'') NOT IN ('day','week','month','year')"
+    db.row_factory = aiosqlite.Row
+    rows = await (await db.execute(
+        f"SELECT {cols} FROM {table} "
+        f"WHERE {scope_sql} AND COALESCE(archive_state,'active')='active' "
+        f"AND COALESCE(superseded_by,'')=''{cal_sql} "
+        "ORDER BY COALESCE(source_end_ts,source_start_ts,created_at) DESC, id DESC LIMIT ?",
+        (max(1, min(int(limit), 2000)),),
+    )).fetchall()
+    return [normalize_memory_row(row, checked) for row in rows]
+
+
+def topic_applies_to_store(topic: dict, store: str | None) -> bool:
+    """判断一条主题配置是否适用于指定记忆库。"""
+    checked = require_store(store)
+    scope_mode = str(topic.get("scope_mode") or "shared_per_store").strip().lower()
+    if scope_mode in ("shared_per_store", "personal"):
+        return True
+    return scope_mode == checked

@@ -16,6 +16,7 @@ from memory import (
     memory_kind_for_type, _source_ids_for_memory, batch_cosine_similarities,
 )
 from memory_compression import normalize_downgraded_fact, resolve_source_memories
+from memory_topics import linked_topics_for_memories
 from memory_fts import search_records_fts
 from memory_ranking import (
     _CHATROOM_SELF_EN_TOKENS,
@@ -268,7 +269,13 @@ async def list_library(store: Store, view: Literal['memories', 'atoms', 'unresol
         page = min(page, max(1, (total + limit - 1) // limit))
         rows = await (await db.execute(f'SELECT {_fields(store)} FROM {_table(store)} WHERE {clause} '
                                      f'ORDER BY {OCCURRED} DESC,id DESC LIMIT ? OFFSET ?', (*args, limit, (page-1)*limit))).fetchall()
-    return {'items': [_item(row, store) for row in rows], 'total': total, 'page': page, 'limit': limit}
+        linked_map = await linked_topics_for_memories(db, store, [str(r['id']) for r in rows])
+    items = []
+    for row in rows:
+        serialized = _item(row, store)
+        serialized['linked_topics'] = linked_map.get(serialized['id'], [])
+        items.append(serialized)
+    return {'items': items, 'total': total, 'page': page, 'limit': limit}
 
 
 @router.get('/{store}/mailbox')
@@ -544,6 +551,7 @@ async def memory_detail(store: Store, mem_id: str):
             (mem_id,),
         )).fetchall()
         supersedes = [_item(row, store) for row in sup_rows]
+        linked_topics = (await linked_topics_for_memories(db, store, [mem_id])).get(mem_id, [])
     originals = await resolve_source_memories(store, mem_id) if not item['is_atom'] else []
     return {
         'item': item,
@@ -553,6 +561,7 @@ async def memory_detail(store: Store, mem_id: str):
         'supersede_status': sup_info['status'],
         'superseded_by_item': superseded_by_item,
         'supersedes': supersedes,
+        'linked_topics': linked_topics,
     }
 
 
