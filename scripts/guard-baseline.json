@@ -1,0 +1,21 @@
+{
+  "description": "AionsHome 机械质检脚本的历史存量欠账清单；只许减少，新代码一处也不许新增。",
+  "debt": [
+    "bare_sqlite_db_path::aion-chat/activity.py::with sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_SECONDS) as conn:",
+    "bare_sqlite_db_path::aion-chat/camera.py::conn = sqlite3.connect(str(DB_PATH))",
+    "bare_sqlite_db_path::aion-chat/system_logs.py::db = sqlite3.connect(LOG_DB_PATH, timeout=10)",
+    "bare_sqlite_db_path::aion-chat/system_logs_archive.py::con = sqlite3.connect(DB_PATH, timeout=3)",
+    "bare_sqlite_db_path::aion-chat/test_date_theater.py::con = sqlite3.connect(database.DB_PATH)",
+    "bare_sqlite_db_path::aion-chat/test_memory_governance.py::con = sqlite3.connect(str(database.DB_PATH), timeout=15)",
+    "private_info_leak::ip::AionApp/app/src/main/java/com/aion/chat/LauncherActivity.java::f1777a89854b",
+    "private_info_leak::obvault::reviews/BRIEF-TEMPLATE.md::00718c68461f",
+    "private_info_leak::user_path::aion-chat/docs/history/android.md::a8e6ff83d431",
+    "static_version_sync::aion-chat/static/date_theater.js::fc199a",
+    "static_version_sync::aion-chat/static/theater-lore.css::7096b9",
+    "static_version_sync::aion-chat/static/theater-lore.js::50cfee",
+    "static_version_sync::aion-chat/static/theater-preset.css::301d3f",
+    "static_version_sync::aion-chat/static/theater-studio.css::ebada1",
+    "static_version_sync::aion-chat/static/theater-studio.js::fef721",
+    "static_version_sync::aion-chat/static/user-profile.js::49d745"
+  ]
+}

@@ -1,0 +1,225 @@
+"""scripts/guard-check.py 单元测试（全部在临时目录内构造样本，不触碰真实 data/）。"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GUARD_SCRIPT = REPO_ROOT / "scripts" / "guard-check.py"
+
+
+def _load_guard():
+    spec = importlib.util.spec_from_file_location("_aionshome_guard_check_test", GUARD_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    # 先注册到 sys.modules，避免 Python 3.11 @dataclass 解析字符串标注时找不到模块
+    import sys
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class GuardCheckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.guard = _load_guard()
+
+    def _write(self, root: Path, rel: str, content: str) -> Path:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def test_forbidden_paths(self) -> None:
+        violations = self.guard.check_forbidden_paths([
+            "aion-chat/data/chat.db",
+            ".codex-attachments/demo.png",
+            "aion-chat/_ondemand_tts_backup/voice.py",
+            "_scan_tmp.py",
+            ".env",
+            "certs/server.key",
+            # 允许路径
+            "aion-chat/data/intimacy_play_pool.json",
+            "aion-chat/data/uploads/.gitkeep",
+            "aion-chat/.env.example",
+            "scripts/ok.py",
+        ])
+        bad_paths = [v.path for v in violations]
+        self.assertEqual(
+            bad_paths,
+            [
+                "aion-chat/data/chat.db",
+                ".codex-attachments/demo.png",
+                "aion-chat/_ondemand_tts_backup/voice.py",
+                "_scan_tmp.py",
+                ".env",
+                "certs/server.key",
+            ],
+        )
+
+    def test_ctx_transcript_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "aion-chat/bad_chat.py",
+                'msg = context_message(CTX_TRANSCRIPT, "历史")\n',
+            )
+            self._write(
+                root,
+                "aion-chat/bad_dict.py",
+                'msg = {"role": "user", "_ctx": CTX_TRANSCRIPT, "_timeline_sender": "user"}\n',
+            )
+            self._write(
+                root,
+                "aion-chat/context_builder.py",
+                'note = context_message(CTX_TRANSCRIPT, "读法说明")\n',
+            )
+            self._write(
+                root,
+                "aion-chat/ok_reader.py",
+                'if context_kind(m) == CTX_TRANSCRIPT:\n    pass\n',
+            )
+            self._write(
+                root,
+                "aion-chat/test_sample.py",
+                'm = context_message(CTX_TRANSCRIPT, "测试允许")\n',
+            )
+            targets = [
+                "aion-chat/bad_chat.py",
+                "aion-chat/bad_dict.py",
+                "aion-chat/context_builder.py",
+                "aion-chat/ok_reader.py",
+                "aion-chat/test_sample.py",
+            ]
+            violations = self.guard.check_ctx_transcript(root, targets)
+            bad_paths = {v.path for v in violations}
+            self.assertEqual(bad_paths, {"aion-chat/bad_chat.py", "aion-chat/bad_dict.py"})
+
+    def test_bare_sqlite_db_path_and_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(root, "aion-chat/legacy.py", f"conn = {'sqlite3'}.connect(DB_PATH)\n")
+            self._write(root, "aion-chat/new_bad.py", f"db = {'sqlite3'}.connect(config.DB_PATH, timeout=5)\n")
+            self._write(
+                root,
+                "aion-chat/allowed.py",
+                f"ro = {'sqlite3'}.connect(Path(DB_PATH).as_uri() + '?mode=ro', uri=True)\n"
+                f"ok = {'sqlite3'}.connect(LOG_DB_PATH)  # guard: allow-bare-sqlite\n",
+            )
+            targets = ["aion-chat/legacy.py", "aion-chat/new_bad.py", "aion-chat/allowed.py"]
+
+            # 首次无基线：legacy 与 new_bad 均报错
+            v_no_base, debt0 = self.guard.run_checks(root, targets, all_mode=False, baseline_path=None)
+            self.assertEqual(debt0, 0)
+            self.assertEqual([v.path for v in v_no_base], ["aion-chat/legacy.py", "aion-chat/new_bad.py"])
+
+            # 把 legacy 写入基线：只拦截 new_bad
+            baseline_file = root / "scripts" / "guard-baseline.json"
+            legacy_fp = v_no_base[0].fingerprint
+            self.guard.save_baseline(baseline_file, [legacy_fp])
+            v_with_base, debt1 = self.guard.run_checks(
+                root, targets, all_mode=False, baseline_path=baseline_file
+            )
+            self.assertEqual(debt1, 1)
+            self.assertEqual([v.path for v in v_with_base], ["aion-chat/new_bad.py"])
+
+    def test_system_logs_slice_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "aion-chat/static/chat.js",
+                "// ── 系统日志 ──\nfunction addSystemLog(){}\n// ── 星标消息 ──\n",
+            )
+            self._write(
+                root,
+                "aion-chat/static/chatroom.js",
+                "async function fetchChatroomModels(){}\nfunction crHandleDebug(data){}\n",  # 顺序倒置
+            )
+            violations = self.guard.check_system_logs_markers(
+                root, ["aion-chat/static/chat.js", "aion-chat/static/chatroom.js"]
+            )
+            self.assertEqual([v.path for v in violations], ["aion-chat/static/chatroom.js"])
+
+    def test_private_info_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_openai_key = "sk-" + ("A1b2C3d4E5" * 3)
+            self._write(
+                root,
+                "aion-chat/bad_cfg.py",
+                f'PEER = "100.88.12.34"\nKEY = "{fake_openai_key}"\nPATH = r"D:\\obvault\\DiaryInbox"\n',
+            )
+            self._write(
+                root,
+                "aion-chat/ok_cfg.py",
+                'DOC_IP = "100.64.0.1"\nCIDR = "100.64.0.0/10"\nEX = r"C:\\Users\\<user>\\AppData"\n',
+            )
+            self._write(
+                root,
+                "aion-chat/life_diary.py",
+                'DEFAULT = r"D:\\obvault\\DiaryInbox"\n',
+            )
+            self._write(
+                root,
+                "aion-chat/test_private.py",
+                'TEST_IP = "100.88.12.34"\n',
+            )
+            violations = self.guard.check_private_info(
+                root,
+                [
+                    "aion-chat/bad_cfg.py",
+                    "aion-chat/ok_cfg.py",
+                    "aion-chat/life_diary.py",
+                    "aion-chat/test_private.py",
+                ],
+            )
+            self.assertEqual(len(violations), 3)
+            self.assertTrue(all(v.path == "aion-chat/bad_cfg.py" for v in violations))
+            # 确保生成的基线指纹不泄露明文密钥或 IP
+            for v in violations:
+                self.assertNotIn("100.88.12.34", v.fingerprint or "")
+                self.assertNotIn(fake_openai_key, v.fingerprint or "")
+
+    def test_static_version_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            js_bytes = b"console.log('demo');\n"
+            digest = hashlib.sha256(js_bytes).hexdigest()[:6]
+            today = time.strftime("%Y%m%d")
+
+            js_path = root / "aion-chat" / "static" / "demo.js"
+            js_path.parent.mkdir(parents=True, exist_ok=True)
+            js_path.write_bytes(js_bytes)
+
+            # 1. ?v= 过期 + 引用不存在资源
+            self._write(
+                root,
+                "aion-chat/static/demo.html",
+                '<script src="/static/demo.js?v=20200101-000000"></script>\n'
+                '<script src="/static/missing.js?v=1"></script>\n',
+            )
+            stale_vs = self.guard.check_static_versions(
+                root, ["aion-chat/static/demo.js", "aion-chat/static/demo.html"], all_mode=False
+            )
+            self.assertEqual(len(stale_vs), 2)
+
+            # 2. 更新为正确 ?v= 并移除失效引用后通过
+            self._write(
+                root,
+                "aion-chat/static/demo.html",
+                f'<script src="/static/demo.js?v={today}-{digest}"></script>\n',
+            )
+            ok_vs = self.guard.check_static_versions(
+                root, ["aion-chat/static/demo.js", "aion-chat/static/demo.html"], all_mode=False
+            )
+            self.assertEqual(ok_vs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
