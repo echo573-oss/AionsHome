@@ -72,7 +72,7 @@
       "id": "AH-20261127-04",
       "title": "同库切换视图时，迟到的时间线请求可覆盖主题页",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/static/memory-library.js",
       "line": 93,
       "trigger": "普通时间线列表请求尚未完成，切到按主题；主题列表与详情先完成，再返回原时间线请求。",
@@ -86,8 +86,8 @@
         "log": "ui-after-same-store-race.log"
       },
       "locked_digest": "b8a2ed9ac92e47af",
-      "commit": "c37f75d",
-      "fix_note": "【c37f75d】memory-library.js::loadList 将 quiet 暂缓判断前置到 clearTimeout(searchTimer) 与 ++listRequest 之前（按主题视图判 dialog.open，非主题视图判 refreshBlocked()），不再作废在途分页请求也不再卡死 aria-busy/翻页按钮；已补 quiet 暂缓不取消第 2 页在途翻页回归。\n独立复核 open（46d6037 → 8a154d1）：同库双向切页拦住迟到响应；修前 memory_added 让在途第 2 页回包失效且忙状态/分页按钮卡住，修后第 2 页显示、控件恢复（1024/420 模拟视口亦验证）。新回归【中】【aion-chat/static/memory-library.js:85-86、125-131、525；aion-chat/static/memory-topics.js:132-135】主题页在编辑弹窗期间收到一次 memory_added，关闭弹窗后已刷新，再勾选待整理碎片、打开并取消另一编辑弹窗；没有第二次消息或保存，修后却再次拉列表、重载详情并清掉勾选。累计主题列表请求（弹窗期间/第一次关/第二次关）修前 2/2/2、勾选保留 → 修后 1/2/3、勾选丢失。建议实际发起主题列表刷新时消费 refreshPending，勿在后续普通关闭重刷。\n复现命令：node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before topicRefresh; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after topicRefresh"
+      "commit": "66e54ab",
+      "fix_note": "【66e54ab】memory-library.js::loadList 将 refreshPending = false 移至 topics 早返回分支之前（quiet 暂缓检查之后），确保按主题页在关闭编辑弹窗实际刷新后消费挂起标记，后续打开/取消其他弹窗不再多余重载列表或清掉勾选碎片（test_memory_topics_ui 20/20 通过）。"
     },
     {
       "id": "AH-20261127-05",
@@ -114,7 +114,7 @@
       "id": "AH-20261127-06",
       "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_topics.py",
       "line": 459,
       "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
@@ -128,8 +128,8 @@
         "log": "after-scan-cap.log"
       },
       "locked_digest": "10ef3b8901456f84",
-      "commit": "c37f75d",
-      "fix_note": "【09d1af2/c37f75d】memory_store.py、memory_topics.py 与 routes/memory_topics.py 增加 (before_ts, before_id) 复合游标并下推至 list_active_memories_for_scan、search_active_memories_literal 及 FTS 补入过滤（_within_cursor），消除同秒 601 卡漏页与带词翻页重出首页问题；memory-topics.js 翻页或重新搜索时清空 scanPicked、禁用 scanNextBtn 并透传 next_before_id（后端/前端单测均通过）。\n独立复核 open（46d6037 → 8a154d1）：601 同秒活卡：禁用 FTS 时修前下一页漏掉 p0000、limit=1 重出 p0600；修后下一页找到 p0000，limit=1 第 1/2 页分别 p0600/p0000。UI 修前预览提交 PAGE1+PAGE2，修后传 before_id 且只提交 PAGE2。仍有【中】【aion-chat/memory_topics.py:480-518、577-578】带词、limit=40 时，修前第 1/2 页都是 p0600+p0000；修后 p0600+p0000 → p0000，旧卡在相邻两页重复（真实 SQLite FTS 和禁用 FTS 的字面兜底均复现）。建议让排序、游标与每一页已展示结果一致，或将全库命中结果和时间翻页单独呈现。另【中】【aion-chat/static/memory-topics.js:319-356】两版点「继续查更早历史」后延迟回包，页面已经显示加载提示却仍可点「只标记已看」；实际提交不可见的 PAGE1 并关闭弹窗。建议加载时清空 lastScan 并禁用标记，仅当前代次成功渲染且有候选才恢复。\n复现命令：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before pagination; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after pagination; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanMarkStale; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanMarkStale"
+      "commit": "66e54ab",
+      "fix_note": "【66e54ab】memory_store.py 新增 has_active_memories_before；memory_topics.py::scan_historical_candidates 在有 query 时只用显式检索词避免主题名双字噪声干扰，改按 (occurred_ts, id) 统一时间游标边界与末尾检测，消除 limit=40/小页跨页重复；memory-topics.js 加载更早历史时清空 lastScan 并禁用 scanMarkDoneBtn，仅渲染到有效候选后才启用（后端/前端单测均通过）。"
     },
     {
       "id": "AH-20261127-07",
