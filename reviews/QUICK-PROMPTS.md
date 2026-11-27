@@ -1,7 +1,32 @@
 # Agent 互相 Review 快捷口令卡
 
-> 给用户直接复制用的“三句话闭环口令”。
+> 用法：复制下面的模板；日常独立调用 Codex 审阅优先使用已固化的 `codex-review` Skill 或 `scripts/codex_review.py`。
 > 详细协议见 [AGENTS.md](../AGENTS.md)（「Review 协作协议」章节）与 [BRIEF-TEMPLATE.md](BRIEF-TEMPLATE.md)。
+
+---
+
+## 一句话自动调用 Codex 独立审阅（已固化 Skill）
+
+已在工作区固化为 [codex-review Skill](../.agent/skills/codex-review/SKILL.md) 与机械执行器 [scripts/codex_review.py](../scripts/codex_review.py)。日常直接说：
+- 「用 `codex-review` 复核 `reviews/<台账>.issues.json`」
+- 「用 `codex-review` 只读审一下 `<before>..<after>`，强度用 `xhigh`」
+
+防“球员兼裁判”三道硬机制：
+1. **无自由引导参数**：只传 commit 区间、台账路径、issue ID 等客观字段，固定中性模板，且自动剥离 `fix_note`。
+2. **越权改动拦截**：每次运行前后抓取工作区 SHA-256 快照；只读模式改任意文件即判失败，写台账模式动台账之外任何文件即判失败。
+3. **防篡改 + 原文照录**：结束后自动跑 `review_ledger.py check --baseline-ref` 与 `guard-check.py`，并原样输出 Codex 结论全文（附 SHA-256）。
+
+常用命令速查（默认 `gpt-6.2-sol` / `high`，可用 `--effort xhigh` 提档）：
+
+```powershell
+$env:TEMP='D:\Temp'; $env:TMP='D:\Temp'
+# 1) 只读抽查提交区间
+D:\AionsHome\.venv\Scripts\python.exe scripts\codex_review.py --mode quick --before-ref <base> --after-ref <head>
+# 2) 初审建台账（并自动 seal + check）
+D:\AionsHome\.venv\Scripts\python.exe scripts\codex_review.py --mode audit --before-ref <base> --after-ref <head> --ledger reviews\<YYYY-MM-DD>-<scope>.issues.json --update-ledger
+# 3) 按台账复核 fixed 条目（自动 baseline 校验）
+D:\AionsHome\.venv\Scripts\python.exe scripts\codex_review.py --mode verify --ledger reviews\<台账>.issues.json --before-ref <before> --after-ref <after> --baseline-ref <seal_hash> --update-ledger
+```
 
 ---
 
