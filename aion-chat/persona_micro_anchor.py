@@ -66,60 +66,105 @@ def _safe_short(text: str, limit: int = 600) -> str:
 
 
 async def ensure_persona_micro_anchor_tables(db) -> None:
-    """幂等确保微锚点主表与历史记录表存在。"""
-    await db.execute("""
-        CREATE TABLE IF NOT EXISTS persona_micro_anchors (
-            actor TEXT PRIMARY KEY,
-            content TEXT NOT NULL DEFAULT '',
-            updated_by TEXT NOT NULL DEFAULT 'manual',
-            last_reason TEXT NOT NULL DEFAULT '',
-            updated_at REAL NOT NULL,
-            version INTEGER NOT NULL DEFAULT 0
+    """幂等确保微锚点主表与历史记录表存在（先只读快检，缺列/缺索引时进入 BEGIN IMMEDIATE 双检序列化迁移）。"""
+    async def _needs_migration() -> bool:
+        t_cur = await db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('persona_micro_anchors', 'persona_micro_anchor_runs')"
         )
-    """)
-    cols_cur = await db.execute("PRAGMA table_info(persona_micro_anchors)")
-    cols = {row[1] for row in await cols_cur.fetchall()}
-    if "version" not in cols:
-        await db.execute("ALTER TABLE persona_micro_anchors ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
-    await db.execute("""
-        CREATE TABLE IF NOT EXISTS persona_micro_anchor_runs (
-            id TEXT PRIMARY KEY,
-            actor TEXT NOT NULL,
-            trigger TEXT NOT NULL DEFAULT 'manual',
-            status TEXT NOT NULL DEFAULT 'reviewed',
-            model TEXT NOT NULL DEFAULT '',
-            window_start_ts REAL NOT NULL,
-            window_end_ts REAL NOT NULL,
-            window_label TEXT NOT NULL DEFAULT '',
-            summary_count INTEGER NOT NULL DEFAULT 0,
-            feedback_count INTEGER NOT NULL DEFAULT 0,
-            before_content TEXT NOT NULL DEFAULT '',
-            after_content TEXT NOT NULL DEFAULT '',
-            reason TEXT NOT NULL DEFAULT '',
-            user_message TEXT NOT NULL DEFAULT '',
-            raw_response TEXT NOT NULL DEFAULT '',
-            error TEXT NOT NULL DEFAULT '',
-            input_fingerprint TEXT NOT NULL DEFAULT '',
-            before_version INTEGER,
-            after_version INTEGER,
-            created_at REAL NOT NULL,
-            rolled_back_at REAL
+        tables = {row[0] for row in await t_cur.fetchall()}
+        if not {"persona_micro_anchors", "persona_micro_anchor_runs"}.issubset(tables):
+            return True
+        cols_cur = await db.execute("PRAGMA table_info(persona_micro_anchors)")
+        anchor_cols = {row[1] for row in await cols_cur.fetchall()}
+        run_cols_cur = await db.execute("PRAGMA table_info(persona_micro_anchor_runs)")
+        run_cols = {row[1] for row in await run_cols_cur.fetchall()}
+        idx_cur = await db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND name IN ('idx_micro_anchor_runs_actor_created', 'idx_micro_anchor_runs_window')"
         )
-    """)
-    run_cols_cur = await db.execute("PRAGMA table_info(persona_micro_anchor_runs)")
-    run_cols = {row[1] for row in await run_cols_cur.fetchall()}
-    if "before_version" not in run_cols:
-        await db.execute("ALTER TABLE persona_micro_anchor_runs ADD COLUMN before_version INTEGER")
-    if "after_version" not in run_cols:
-        await db.execute("ALTER TABLE persona_micro_anchor_runs ADD COLUMN after_version INTEGER")
-    await db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_actor_created "
-        "ON persona_micro_anchor_runs(actor, created_at DESC)"
-    )
-    await db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_window "
-        "ON persona_micro_anchor_runs(actor, window_start_ts, window_end_ts)"
-    )
+        indexes = {row[0] for row in await idx_cur.fetchall()}
+        return (
+            "version" not in anchor_cols
+            or "before_version" not in run_cols
+            or "after_version" not in run_cols
+            or not {"idx_micro_anchor_runs_actor_created", "idx_micro_anchor_runs_window"}.issubset(indexes)
+        )
+
+    if not await _needs_migration():
+        return
+
+    started_tx = False
+    if not getattr(db, "in_transaction", False):
+        await db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS persona_micro_anchors (
+                actor TEXT PRIMARY KEY,
+                content TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT 'manual',
+                last_reason TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL,
+                version INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        cols_cur = await db.execute("PRAGMA table_info(persona_micro_anchors)")
+        cols = {row[1] for row in await cols_cur.fetchall()}
+        if "version" not in cols:
+            try:
+                await db.execute("ALTER TABLE persona_micro_anchors ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
+            except aiosqlite.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS persona_micro_anchor_runs (
+                id TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                trigger TEXT NOT NULL DEFAULT 'manual',
+                status TEXT NOT NULL DEFAULT 'reviewed',
+                model TEXT NOT NULL DEFAULT '',
+                window_start_ts REAL NOT NULL,
+                window_end_ts REAL NOT NULL,
+                window_label TEXT NOT NULL DEFAULT '',
+                summary_count INTEGER NOT NULL DEFAULT 0,
+                feedback_count INTEGER NOT NULL DEFAULT 0,
+                before_content TEXT NOT NULL DEFAULT '',
+                after_content TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                user_message TEXT NOT NULL DEFAULT '',
+                raw_response TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                input_fingerprint TEXT NOT NULL DEFAULT '',
+                before_version INTEGER,
+                after_version INTEGER,
+                created_at REAL NOT NULL,
+                rolled_back_at REAL
+            )
+        """)
+        run_cols_cur = await db.execute("PRAGMA table_info(persona_micro_anchor_runs)")
+        run_cols = {row[1] for row in await run_cols_cur.fetchall()}
+        for col_name, col_type in (("before_version", "INTEGER"), ("after_version", "INTEGER")):
+            if col_name not in run_cols:
+                try:
+                    await db.execute(f"ALTER TABLE persona_micro_anchor_runs ADD COLUMN {col_name} {col_type}")
+                except aiosqlite.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_actor_created "
+            "ON persona_micro_anchor_runs(actor, created_at DESC)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_window "
+            "ON persona_micro_anchor_runs(actor, window_start_ts, window_end_ts)"
+        )
+        if started_tx:
+            await db.commit()
+    except BaseException:
+        if started_tx:
+            await db.rollback()
+        raise
 
 
 def _chatroom_config() -> dict:

@@ -948,6 +948,102 @@ class TodayClosedWindowAndReviewTests(unittest.IsolatedAsyncioTestCase):
             manual_res = await run_persona_evolution(ACTOR_MAIN_AI, trigger="manual", _window_override=win2)
         self.assertEqual(manual_res["status"], "reviewed")
 
+    async def test_concurrent_first_reads_on_legacy_micro_anchor_schema_succeed(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        import aiosqlite
+        import database
+        from database import connect_db
+        from persona_micro_anchor import get_micro_anchor, list_micro_anchor_runs
+
+        legacy_runs_ddl = """
+            CREATE TABLE persona_micro_anchor_runs (
+                id TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                trigger TEXT NOT NULL DEFAULT 'manual',
+                status TEXT NOT NULL DEFAULT 'reviewed',
+                model TEXT NOT NULL DEFAULT '',
+                window_start_ts REAL NOT NULL,
+                window_end_ts REAL NOT NULL,
+                window_label TEXT NOT NULL DEFAULT '',
+                summary_count INTEGER NOT NULL DEFAULT 0,
+                feedback_count INTEGER NOT NULL DEFAULT 0,
+                before_content TEXT NOT NULL DEFAULT '',
+                after_content TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                user_message TEXT NOT NULL DEFAULT '',
+                raw_response TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                input_fingerprint TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                rolled_back_at REAL
+            )
+        """
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_db = Path(tmp) / "legacy_anchor.db"
+            # 1. 验证 database.init_db 在单独旧库启动时直接补齐版本列
+            async with connect_db(legacy_db) as db:
+                await db.execute("""
+                    CREATE TABLE persona_micro_anchors (
+                        actor TEXT PRIMARY KEY,
+                        content TEXT NOT NULL DEFAULT '',
+                        updated_by TEXT NOT NULL DEFAULT 'manual',
+                        last_reason TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL,
+                        version INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                await db.execute(legacy_runs_ddl)
+                await db.commit()
+
+            with patch.object(database, "DB_PATH", legacy_db):
+                await database.init_db()
+                async with database.get_db() as db:
+                    cur = await db.execute("PRAGMA table_info(persona_micro_anchor_runs)")
+                    cols_after_init = {row[1] for row in await cur.fetchall()}
+                self.assertIn("before_version", cols_after_init)
+                self.assertIn("after_version", cols_after_init)
+
+                # 2. 退回旧表结构（缺 before_version / after_version）后，双连接并发首访必须零错误通过
+                async with database.get_db() as db:
+                    await db.execute("DROP TABLE IF EXISTS persona_micro_anchor_runs")
+                    await db.execute(legacy_runs_ddl)
+                    await db.commit()
+
+                real_execute = aiosqlite.Connection.execute
+                both_checked = asyncio.Event()
+                barrier_hits: list[set[str]] = []
+
+                async def gated_execute(self, sql, *args, **kwargs):
+                    cur = await real_execute(self, sql, *args, **kwargs)
+                    if sql == "PRAGMA table_info(persona_micro_anchor_runs)" and len(barrier_hits) < 2:
+                        orig_fetchall = cur.fetchall
+
+                        async def barrier_fetchall():
+                            rows = await orig_fetchall()
+                            if len(barrier_hits) < 2:
+                                barrier_hits.append({row[1] for row in rows})
+                                if len(barrier_hits) == 2:
+                                    both_checked.set()
+                                await asyncio.wait_for(both_checked.wait(), timeout=2.0)
+                            return rows
+
+                        cur.fetchall = barrier_fetchall
+                    return cur
+
+                with patch.object(aiosqlite.Connection, "execute", gated_execute):
+                    anchor_res, runs_res = await asyncio.gather(
+                        get_micro_anchor(ACTOR_MAIN_AI),
+                        list_micro_anchor_runs(ACTOR_MAIN_AI),
+                    )
+
+                self.assertEqual(2, len(barrier_hits))
+                self.assertFalse(any("before_version" in cols for cols in barrier_hits))
+                self.assertEqual(ACTOR_MAIN_AI, anchor_res["actor"])
+                self.assertEqual([], runs_res)
+
 
 if __name__ == "__main__":
     unittest.main()

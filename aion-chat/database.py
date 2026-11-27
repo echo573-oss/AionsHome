@@ -816,7 +816,8 @@ async def init_db():
                 content TEXT NOT NULL DEFAULT '',
                 updated_by TEXT NOT NULL DEFAULT 'manual',
                 last_reason TEXT NOT NULL DEFAULT '',
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                version INTEGER NOT NULL DEFAULT 0
             )
         """)
         await db.execute("""
@@ -838,12 +839,14 @@ async def init_db():
                 raw_response TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT '',
                 input_fingerprint TEXT NOT NULL DEFAULT '',
+                before_version INTEGER,
+                after_version INTEGER,
                 created_at REAL NOT NULL,
                 rolled_back_at REAL
             )
         """)
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_actor_created ON persona_micro_anchor_runs(actor, created_at DESC)")
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_micro_anchor_runs_window ON persona_micro_anchor_runs(actor, window_start_ts, window_end_ts)")
+        from persona_micro_anchor import ensure_persona_micro_anchor_tables
+        await ensure_persona_micro_anchor_tables(db)
         # ── 聊天室记忆表 ──
         await db.execute("""
             CREATE TABLE IF NOT EXISTS chatroom_memories (
