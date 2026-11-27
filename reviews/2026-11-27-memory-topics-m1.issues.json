@@ -128,7 +128,7 @@
         "log": "after-scan-cap.log"
       },
       "locked_digest": "10ef3b8901456f84",
-      "commit": "09d1af2,c37f75d",
+      "commit": "c37f75d",
       "fix_note": "【09d1af2/c37f75d】memory_store.py、memory_topics.py 与 routes/memory_topics.py 增加 (before_ts, before_id) 复合游标并下推至 list_active_memories_for_scan、search_active_memories_literal 及 FTS 补入过滤（_within_cursor），消除同秒 601 卡漏页与带词翻页重出首页问题；memory-topics.js 翻页或重新搜索时清空 scanPicked、禁用 scanNextBtn 并透传 next_before_id（后端/前端单测均通过）。"
     },
     {
