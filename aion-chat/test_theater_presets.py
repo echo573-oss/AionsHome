@@ -614,6 +614,31 @@ class PresetRouteAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "foo X",
         )
 
+        # 7. 无上限前瞻被拒绝，有界前瞻严格保持线性时间复杂度
+        self.assertIsNotNone(tp.check_regex_safety("/(?=x+END)./"))
+        bounded_re, _ = compile_pike_regex("/(?=x{1,16}END)./")
+        steps_1k = bounded_re.run_search("x" * 1000, max_steps=None, clock=lambda: 0.0)[1]
+        steps_2k = bounded_re.run_search("x" * 2000, max_steps=None, clock=lambda: 0.0)[1]
+        steps_4k = bounded_re.run_search("x" * 4000, max_steps=None, clock=lambda: 0.0)[1]
+        self.assertLess(steps_4k, 2.05 * steps_2k)
+        self.assertLess(steps_2k, 2.05 * steps_1k)
+
+        # 8. ECMA-262 重复捕获清零与 Unicode 代理对对照一致性
+        parity_cases = [
+            ("aba", "/(a(b)?)+/", "<$2>", "<>"),
+            ("ab", "/(a(b)?)+/", "<$2>", "<b>"),
+            ("a", "/(a?)*/", "<$1>", "<a>"),
+            ("a", "/(a?){1,2}/", "<$1>", "<a>"),
+            ("a", "/(a?){2}/", "<$1>", "<>"),
+            ("ab", "/(?:(a)|(b))+/", "$1|$2", "|b"),
+            ("😀", "/./gu", "X", "X"),
+            ("a😀b", "/a.b/u", "OK", "OK"),
+        ]
+        for raw_txt, pat, repl, expected in parity_cases:
+            out_meta = tp.apply_single_regex_with_meta(raw_txt, {"find_regex": pat, "replace_string": repl})
+            self.assertFalse(out_meta["skipped"], msg=f"unexpected skip for {pat}: {out_meta}")
+            self.assertEqual(out_meta["output"], expected, msg=f"parity mismatch for {pat} on {raw_txt!r}")
+
     async def test_novel_prose_uses_preset_while_auxiliary_calls_do_not(self):
         import theater_studio as studio
         import theater_planning as planning

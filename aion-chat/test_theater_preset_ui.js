@@ -202,8 +202,34 @@ test('checkRegexSafety and applyRegexRuleWithMeta enforce safety boundaries and 
   assert.equal(Date.now() - t0 < 500, true);
 
   assert.ok(preset.checkRegexSafety('/(?<=foo)bar/'));
+  assert.ok(preset.checkRegexSafety('/(?=x+END)./'));
   assert.equal(
     preset.applyRegexRule('foo bar', { find_regex: '/(?!foo)b[a-z]+/g', replace_string: 'X' }),
     'foo X',
   );
+
+  // 有界前瞻在线性步数内完成（2k/4k 倍增比 <= 2.1）
+  const boundedLa = preset.compilePikeRegex('/(?=x{1,16}END)./');
+  const la1k = boundedLa.runSearch('x'.repeat(1000), 0, { maxSteps: null, clock: () => 0 }).steps;
+  const la2k = boundedLa.runSearch('x'.repeat(2000), 0, { maxSteps: null, clock: () => 0 }).steps;
+  const la4k = boundedLa.runSearch('x'.repeat(4000), 0, { maxSteps: null, clock: () => 0 }).steps;
+  assert.equal(la2k < 2.05 * la1k, true);
+  assert.equal(la4k < 2.05 * la2k, true);
+
+  // 与原生 JS RegExp 对照：ECMA-262 重复捕获清零与 /u 标志按码点步进
+  const parityCases = [
+    ['aba', '/(a(b)?)+/', /(a(b)?)+/, '<$2>'],
+    ['ab', '/(a(b)?)+/', /(a(b)?)+/, '<$2>'],
+    ['a', '/(a?)*/', /(a?)*/, '<$1>'],
+    ['a', '/(a?){1,2}/', /(a?){1,2}/, '<$1>'],
+    ['a', '/(a?){2}/', /(a?){2}/, '<$1>'],
+    ['ab', '/(?:(a)|(b))+/', /(?:(a)|(b))+/, '$1|$2'],
+    ['😀', '/./gu', /./gu, 'X'],
+    ['a😀b', '/a.b/u', /a.b/u, 'OK'],
+  ];
+  for (const [input, pat, nativeRe, repl] of parityCases) {
+    const ruleRes = preset.applyRegexRuleWithMeta(input, { find_regex: pat, replace_string: repl });
+    assert.equal(ruleRes.skipped, false, pat);
+    assert.equal(ruleRes.output, input.replace(nativeRe, repl), `parity mismatch for ${pat}`);
+  }
 });

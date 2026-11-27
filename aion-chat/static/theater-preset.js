@@ -43,6 +43,8 @@ window.TheaterPreset = (function () {
   const MAX_PIKE_INSTRUCTIONS = 4096;
   const MAX_PIKE_QUANTIFIER_REPEAT = 200;
   const MAX_PIKE_LOOKAHEAD_DEPTH = 2;
+  const MAX_PIKE_LOOKAHEAD_SPAN = 64;
+  const MAX_PIKE_LOOKAHEAD_COUNT = 8;
   const MAX_REGEX_VM_STEPS = 5000000;
 
   function nowMs() {
@@ -289,6 +291,14 @@ window.TheaterPreset = (function () {
         const closed = stack.pop();
         finalizeBranch(closed);
         const parent = stack[stack.length - 1];
+        if (
+          parent.branchAtoms === 1 &&
+          closed.branches.length === 1 &&
+          closed.branches[0][0] === 'literal'
+        ) {
+          parent.curKind = closed.branches[0][0];
+          parent.curChar = closed.branches[0][1];
+        }
         if (closed.hasVarQ) parent.hasVarQ = true;
         parent.lastAtom = ['group', '()'];
         parent.lastWasGroup = true;
@@ -415,7 +425,7 @@ window.TheaterPreset = (function () {
 
   function isPikeWordChar(ch) {
     if (!ch) return false;
-    const o = ch.charCodeAt(0);
+    const o = ch.codePointAt(0);
     return (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o === 95;
   }
 
@@ -426,7 +436,7 @@ window.TheaterPreset = (function () {
 
   function matchPikeShorthand(kind, ch) {
     if (!ch) return false;
-    const o = ch.charCodeAt(0);
+    const o = ch.codePointAt(0);
     if (kind === 'd') return o >= 48 && o <= 57;
     if (kind === 'D') return !(o >= 48 && o <= 57);
     if (kind === 'w') return isPikeWordChar(ch);
@@ -444,7 +454,7 @@ window.TheaterPreset = (function () {
         hit = true;
         break;
       }
-      const o = c.charCodeAt(0);
+      const o = c.codePointAt(0);
       for (let r = 0; r < cls.ranges.length; r += 1) {
         if (o >= cls.ranges[r][0] && o <= cls.ranges[r][1]) {
           hit = true;
@@ -462,6 +472,59 @@ window.TheaterPreset = (function () {
       }
     }
     return cls.negated ? !hit : hit;
+  }
+
+  function astMaxSpan(node) {
+    if (!node) return 0;
+    if (node.type === 'empty' || node.type === 'anchor' || node.type === 'lookahead') return 0;
+    if (node.type === 'lit' || node.type === 'dot' || node.type === 'class') return 1;
+    if (node.type === 'group') return astMaxSpan(node.body);
+    if (node.type === 'seq') {
+      let total = 0;
+      for (const item of node.items) {
+        const sub = astMaxSpan(item);
+        if (sub === null) return null;
+        total += sub;
+      }
+      return total;
+    }
+    if (node.type === 'alt') {
+      let best = 0;
+      for (const branch of node.branches) {
+        const sub = astMaxSpan(branch);
+        if (sub === null) return null;
+        if (sub > best) best = sub;
+      }
+      return best;
+    }
+    if (node.type === 'repeat') {
+      if (node.maxRep === null) return null;
+      const sub = astMaxSpan(node.body);
+      if (sub === null) return null;
+      return node.maxRep * sub;
+    }
+    return null;
+  }
+
+  function collectCaptureGroups(node, capOffset = 0) {
+    const found = new Set();
+    const walk = cur => {
+      if (!cur) return;
+      if (cur.type === 'group') {
+        if (cur.capIdx !== null) found.add(cur.capIdx + capOffset);
+        walk(cur.body);
+      } else if (cur.type === 'seq') {
+        for (const it of cur.items) walk(it);
+      } else if (cur.type === 'alt') {
+        for (const br of cur.branches) walk(br);
+      } else if (cur.type === 'repeat') {
+        walk(cur.body);
+      } else if (cur.type === 'lookahead' && cur.positive && Array.isArray(cur.capIndices)) {
+        for (const ci of cur.capIndices) found.add(ci);
+      }
+    };
+    walk(node);
+    return Array.from(found).sort((a, b) => a - b);
   }
 
   function anchorMatchesPike(kind, text, idx) {
@@ -483,12 +546,25 @@ window.TheaterPreset = (function () {
     }
     const { pattern, flagsRaw, isGlobal } = splitJsRegexFull(raw);
     if (!pattern) throw new Error('正则表达式不能为空');
+    const isUnicode = flagsRaw.includes('u');
+    const lookaheadCounter = { count: 0 };
 
     const compileSub = (pat, lookaheadDepth) => {
       let pos = 0;
       let numGroups = 0;
       const n = pat.length;
       const hexRe = /^[0-9a-fA-F]+$/;
+
+      const readLitUnit = () => {
+        if (isUnicode) {
+          const cp = pat.codePointAt(pos);
+          const w = cp > 0xffff ? 2 : 1;
+          const unit = pat.slice(pos, pos + w);
+          pos += w;
+          return unit;
+        }
+        return pat[pos++];
+      };
 
       const decodeEscape = ch => {
         const map = { n: '\n', r: '\r', t: '\t', f: '\f', v: '\v', '0': '\0' };
@@ -567,15 +643,15 @@ window.TheaterPreset = (function () {
       };
 
       const parseClassItem = () => {
-        const ch = pat[pos++];
-        if (ch === '\\') {
+        if (pat[pos] === '\\') {
+          pos += 1;
           if (pos >= n) throw new Error('字符类中的反斜杠转义未结束');
           const nxt = pat[pos++];
           if ('dDwWsS'.includes(nxt)) return { kind: 'shorthand', val: nxt };
           if (nxt === 'b') return { kind: 'lit', val: '\b' };
           return { kind: 'lit', val: decodeEscape(nxt) };
         }
-        return { kind: 'lit', val: ch };
+        return { kind: 'lit', val: readLitUnit() };
       };
 
       const parseCharClass = () => {
@@ -600,8 +676,8 @@ window.TheaterPreset = (function () {
             pos += 1;
             const endItem = parseClassItem();
             if (endItem.kind !== 'lit') throw new Error('字符类范围端点不能为简写字符类');
-            const lo = item.val.charCodeAt(0);
-            const hi = endItem.val.charCodeAt(0);
+            const lo = item.val.codePointAt(0);
+            const hi = endItem.val.codePointAt(0);
             if (lo > hi) throw new Error('字符类范围起始码点大于结束码点');
             ranges.push([lo, hi]);
           } else if (item.kind === 'shorthand') {
@@ -633,11 +709,17 @@ window.TheaterPreset = (function () {
             if (lookaheadDepth >= MAX_PIKE_LOOKAHEAD_DEPTH) {
               throw new Error(`前瞻断言嵌套过深（最多 ${MAX_PIKE_LOOKAHEAD_DEPTH} 层）`);
             }
+            lookaheadCounter.count += 1;
+            if (lookaheadCounter.count > MAX_PIKE_LOOKAHEAD_COUNT) {
+              throw new Error(`前瞻断言数量过多（最多 ${MAX_PIKE_LOOKAHEAD_COUNT} 个）`);
+            }
             const subStart = pos;
             const subRes = compileSubLookahead(pat.slice(subStart), lookaheadDepth + 1, numGroups);
             pos = subStart + subRes.consumed + 1;
+            const capIndices = [];
+            for (let g = 1; g <= subRes.numGroups; g += 1) capIndices.push(numGroups + g);
             numGroups += subRes.numGroups;
-            return { type: 'lookahead', compiled: subRes.compiled, positive };
+            return { type: 'lookahead', compiled: subRes.compiled, positive, capIndices };
           }
           if (pat.slice(pos, pos + 2) === 'P<' || pat[pos] === '<') {
             const startOff = pat.slice(pos, pos + 2) === 'P<' ? 2 : 1;
@@ -696,8 +778,7 @@ window.TheaterPreset = (function () {
           pos += 1;
           return { type: 'anchor', kind: flagsRaw.includes('m') ? 'eol_m' : 'eos' };
         }
-        pos += 1;
-        return { type: 'lit', ch };
+        return { type: 'lit', ch: readLitUnit() };
       };
 
       const parseSeq = () => {
@@ -732,9 +813,10 @@ window.TheaterPreset = (function () {
       return { astRoot, numGroups, consumed: pos };
     };
 
-    const buildProgram = (astRoot, numGroups, capOffset, totalCaps) => {
+    const buildProgram = (astRoot, numGroups, capOffset, totalCaps, maxSpan = null) => {
       const prog = [];
       const ignoreCase = flagsRaw.includes('i');
+      let optGuardCount = 0;
       const emit = inst => {
         if (prog.length >= MAX_PIKE_INSTRUCTIONS) {
           throw new Error(`正则编译状态数过多（超过 ${MAX_PIKE_INSTRUCTIONS} 条指令）`);
@@ -779,10 +861,16 @@ window.TheaterPreset = (function () {
           return;
         }
         if (node.type === 'repeat') {
-          for (let r = 0; r < node.minRep; r += 1) compileNode(node.body);
+          const innerCaps = collectCaptureGroups(node.body, capOffset);
+          const resetSlots = innerCaps.map(c => c * 2);
+          for (let r = 0; r < node.minRep; r += 1) {
+            if (r > 0 && resetSlots.length) emit({ op: 'reset_caps', slots: resetSlots });
+            compileNode(node.body);
+          }
           if (node.maxRep === null) {
             const sp = emit({ op: 'split', out1: -1, out2: -1 });
             const bStart = prog.length;
+            if (resetSlots.length) emit({ op: 'reset_caps', slots: resetSlots });
             compileNode(node.body);
             emit({ op: 'jmp', target: sp });
             const after = prog.length;
@@ -793,7 +881,12 @@ window.TheaterPreset = (function () {
             for (let o = 0; o < optCount; o += 1) {
               const sp = emit({ op: 'split', out1: -1, out2: -1 });
               const bStart = prog.length;
+              const guardSlot = optGuardCount;
+              optGuardCount += 1;
+              emit({ op: 'opt_start', slot: guardSlot });
+              if (resetSlots.length) emit({ op: 'reset_caps', slots: resetSlots });
               compileNode(node.body);
+              emit({ op: 'opt_end', slot: guardSlot });
               const after = prog.length;
               prog[sp].out1 = node.greedy ? bStart : after;
               prog[sp].out2 = node.greedy ? after : bStart;
@@ -817,26 +910,43 @@ window.TheaterPreset = (function () {
         return false;
       };
 
-      const addThread = (outList, startPc, startCaps, text, idx, visited, gen, budget) => {
-        const stack = [[startPc, startCaps]];
+      const addThread = (outList, startPc, startCaps, startMarks, text, idx, visited, gen, budget) => {
+        const stack = [[startPc, startCaps, startMarks]];
         while (stack.length > 0) {
-          const [pc, caps] = stack.pop();
+          const [pc, caps, marks] = stack.pop();
           if (visited[pc] === gen) continue;
           visited[pc] = gen;
           budget.tick();
           const inst = prog[pc];
           if (inst.op === 'jmp') {
-            stack.push([inst.target, caps]);
+            stack.push([inst.target, caps, marks]);
           } else if (inst.op === 'split') {
-            stack.push([inst.out2, caps]);
-            stack.push([inst.out1, caps]);
+            stack.push([inst.out2, caps, marks]);
+            stack.push([inst.out1, caps, marks]);
           } else if (inst.op === 'save') {
             const nextCaps = caps.slice();
             nextCaps[inst.slot] = idx;
-            stack.push([pc + 1, nextCaps]);
+            stack.push([pc + 1, nextCaps, marks]);
+          } else if (inst.op === 'reset_caps') {
+            const nextCaps = caps.slice();
+            for (let si = 0; si < inst.slots.length; si += 1) {
+              const slot = inst.slots[si];
+              if (slot + 1 < nextCaps.length) {
+                nextCaps[slot] = null;
+                nextCaps[slot + 1] = null;
+              }
+            }
+            stack.push([pc + 1, nextCaps, marks]);
+          } else if (inst.op === 'opt_start') {
+            const nextMarks = marks ? marks.slice() : new Array(optGuardCount).fill(null);
+            nextMarks[inst.slot] = idx;
+            stack.push([pc + 1, caps, nextMarks]);
+          } else if (inst.op === 'opt_end') {
+            if (marks && marks[inst.slot] === idx) continue;
+            stack.push([pc + 1, caps, marks]);
           } else if (inst.op === 'anchor') {
             if (anchorMatchesPike(inst.kind, text, idx)) {
-              stack.push([pc + 1, caps]);
+              stack.push([pc + 1, caps, marks]);
             }
           } else if (inst.op === 'lookahead') {
             const subCaps = inst.compiled.runAnchored(text, idx, budget);
@@ -849,12 +959,17 @@ window.TheaterPreset = (function () {
                   if (gi < subCaps.length && subCaps[gi] !== null) nextCaps[gi] = subCaps[gi];
                 }
               }
-              stack.push([pc + 1, nextCaps]);
+              stack.push([pc + 1, nextCaps, marks]);
             }
           } else {
-            outList.push([pc, caps]);
+            outList.push([pc, caps, marks]);
           }
         }
+      };
+
+      const stepWidthAt = (text, idx, tn) => {
+        if (idx >= tn || !isUnicode) return 1;
+        return (text.codePointAt(idx) || 0) > 0xffff ? 2 : 1;
       };
 
       const runAnchored = (text, startPos, budget) => {
@@ -862,28 +977,38 @@ window.TheaterPreset = (function () {
         let gen = 1;
         let clist = [];
         const initCaps = new Array(totalCaps * 2).fill(null);
-        addThread(clist, 0, initCaps, text, startPos, visited, gen, budget);
+        const initMarks = optGuardCount > 0 ? new Array(optGuardCount).fill(null) : null;
+        addThread(clist, 0, initCaps, initMarks, text, startPos, visited, gen, budget);
         let bestCaps = null;
         const tn = text.length;
-        for (let idx = startPos; idx <= tn; idx += 1) {
+        let idx = startPos;
+        let cpSteps = 0;
+        const cpLimit = maxSpan === null ? tn + 1 : maxSpan;
+        while (idx <= tn && cpSteps <= cpLimit) {
           budget.checkClock();
           if (!clist.length) break;
-          const ch = idx < tn ? text[idx] : '';
+          const canConsume = idx < tn && cpSteps < cpLimit;
+          const w = canConsume ? stepWidthAt(text, idx, tn) : 1;
+          const ch = canConsume ? text.slice(idx, idx + w) : '';
+          const nextIdx = canConsume ? idx + w : tn + 1;
           gen += 1;
           const nlist = [];
           for (let ti = 0; ti < clist.length; ti += 1) {
             budget.tick();
-            const [pc, caps] = clist[ti];
+            const [pc, caps, marks] = clist[ti];
             const inst = prog[pc];
             if (inst.op === 'match') {
               bestCaps = caps;
               break;
             }
-            if (idx < tn && charMatchesInst(inst, ch)) {
-              addThread(nlist, pc + 1, caps, text, idx + 1, visited, gen, budget);
+            if (canConsume && charMatchesInst(inst, ch)) {
+              addThread(nlist, pc + 1, caps, marks, text, nextIdx, visited, gen, budget);
             }
           }
           clist = nlist;
+          if (!canConsume) break;
+          idx = nextIdx;
+          cpSteps += 1;
         }
         return bestCaps;
       };
@@ -903,7 +1028,7 @@ window.TheaterPreset = (function () {
 
       const obj = {
         global: isGlobal,
-        unicode: flagsRaw.includes('u'),
+        unicode: isUnicode,
         lastIndex: 0,
         runAnchored,
         runSearch(text, pos = 0, opts = {}) {
@@ -935,49 +1060,62 @@ window.TheaterPreset = (function () {
           const start = Math.max(0, Math.min(pos, tn));
           const visited = new Array(prog.length).fill(-1);
           const emptyCaps = new Array(totalCaps * 2).fill(null);
+          const emptyMarks = optGuardCount > 0 ? new Array(optGuardCount).fill(null) : null;
           let gen = 0;
           let clist = [];
           let bestCaps = null;
 
-          for (let idx = start; idx <= tn; idx += 1) {
+          let idx = start;
+          while (idx <= tn) {
             budget.checkClock();
             gen += 1;
             if (bestCaps === null) {
-              addThread(clist, 0, emptyCaps, text, idx, visited, gen, budget);
+              addThread(clist, 0, emptyCaps, emptyMarks, text, idx, visited, gen, budget);
             }
+            const stepW = idx < tn ? stepWidthAt(text, idx, tn) : 1;
             if (!clist.length) {
-              if (bestCaps !== null) break;
+              if (bestCaps !== null || idx >= tn) break;
+              idx += stepW;
               continue;
             }
-            const ch = idx < tn ? text[idx] : '';
+            const ch = idx < tn ? text.slice(idx, idx + stepW) : '';
+            const nextIdx = idx < tn ? idx + stepW : tn + 1;
             gen += 1;
             const nlist = [];
             for (let ti = 0; ti < clist.length; ti += 1) {
               budget.tick();
-              const [pc, caps] = clist[ti];
+              const [pc, caps, marks] = clist[ti];
               const inst = prog[pc];
               if (inst.op === 'match') {
                 bestCaps = caps;
                 break;
               }
               if (idx < tn && charMatchesInst(inst, ch)) {
-                addThread(nlist, pc + 1, caps, text, idx + 1, visited, gen, budget);
+                addThread(nlist, pc + 1, caps, marks, text, nextIdx, visited, gen, budget);
               }
             }
             clist = nlist;
+            if (idx >= tn) break;
+            idx = nextIdx;
           }
           if (bestCaps === null) return { match: null, steps: budget.steps };
           return { match: toMatchArr(text, bestCaps), steps: budget.steps };
         },
         exec(text) {
+          const sText = String(text ?? '');
           const s = isGlobal ? obj.lastIndex : 0;
-          const { match } = obj.runSearch(String(text ?? ''), s);
+          const { match } = obj.runSearch(sText, s);
           if (!match) {
             if (isGlobal) obj.lastIndex = 0;
             return null;
           }
           if (isGlobal) {
-            obj.lastIndex = match[0].length === 0 ? match.index + 1 : match.end;
+            if (match[0].length === 0) {
+              const step = stepWidthAt(sText, match.index, sText.length);
+              obj.lastIndex = match.index + step;
+            } else {
+              obj.lastIndex = match.end;
+            }
           }
           return match;
         },
@@ -990,9 +1128,16 @@ window.TheaterPreset = (function () {
       if (parsed.consumed >= subPat.length || subPat[parsed.consumed] !== ')') {
         throw new Error('前瞻断言未闭合');
       }
+      const maxSpan = astMaxSpan(parsed.astRoot);
+      if (maxSpan === null) {
+        throw new Error('前瞻断言内暂不支持无上限量词（* / + / {m,}），请使用确定有界长度以保证线性时间');
+      }
+      if (maxSpan > MAX_PIKE_LOOKAHEAD_SPAN) {
+        throw new Error(`前瞻断言最大匹配长度超过上限（${MAX_PIKE_LOOKAHEAD_SPAN} 字符），请缩短前瞻范围`);
+      }
       const totalCaps = capOffset + parsed.numGroups + 1;
-      const compiled = buildProgram(parsed.astRoot, parsed.numGroups, capOffset, totalCaps);
-      return { compiled, numGroups: parsed.numGroups, consumed: parsed.consumed };
+      const compiled = buildProgram(parsed.astRoot, parsed.numGroups, capOffset, totalCaps, maxSpan);
+      return { compiled, numGroups: parsed.numGroups, consumed: parsed.consumed, maxSpan };
     }
 
     const topParsed = compileSub(pattern, 0);

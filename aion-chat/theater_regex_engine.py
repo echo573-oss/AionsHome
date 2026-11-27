@@ -8,6 +8,8 @@ from typing import Callable, Optional
 MAX_PIKE_INSTRUCTIONS = 4096
 MAX_PIKE_QUANTIFIER_REPEAT = 200
 MAX_PIKE_LOOKAHEAD_DEPTH = 2
+MAX_PIKE_LOOKAHEAD_SPAN = 64
+MAX_PIKE_LOOKAHEAD_COUNT = 8
 MAX_PIKE_VM_STEPS = 5_000_000
 MAX_PIKE_PATTERN_CHARS = 4096
 
@@ -173,11 +175,72 @@ class _Repeat(_Node):
 
 
 class _Lookahead(_Node):
-    __slots__ = ("compiled", "positive")
+    __slots__ = ("compiled", "positive", "max_span", "cap_indices")
 
-    def __init__(self, compiled: CompiledPikeRegex, positive: bool):
+    def __init__(self, compiled: CompiledPikeRegex, positive: bool, max_span: int, cap_indices: tuple[int, ...]):
         self.compiled = compiled
         self.positive = positive
+        self.max_span = max_span
+        self.cap_indices = cap_indices
+
+
+def _ast_max_span(node: _Node) -> Optional[int]:
+    """计算 AST 节点匹配的最大字符跨度；若含无上限量词则返回 None，确保前瞻仅接确定有界模式。"""
+    if isinstance(node, (_Empty, _Anchor, _Lookahead)):
+        return 0
+    if isinstance(node, (_Lit, _Dot, _CharClass)):
+        return 1
+    if isinstance(node, _Group):
+        return _ast_max_span(node.body)
+    if isinstance(node, _Seq):
+        total = 0
+        for item in node.items:
+            sub = _ast_max_span(item)
+            if sub is None:
+                return None
+            total += sub
+        return total
+    if isinstance(node, _Alt):
+        best = 0
+        for branch in node.branches:
+            sub = _ast_max_span(branch)
+            if sub is None:
+                return None
+            if sub > best:
+                best = sub
+        return best
+    if isinstance(node, _Repeat):
+        if node.max_rep is None:
+            return None
+        sub = _ast_max_span(node.body)
+        if sub is None:
+            return None
+        return node.max_rep * sub
+    return None
+
+
+def _collect_capture_groups(node: _Node, cap_offset: int = 0) -> tuple[int, ...]:
+    """收集节点内包含的所有捕获组槽位索引（供重复迭代前按 ECMA-262 清零）。"""
+    found: set[int] = set()
+
+    def _walk(cur: _Node) -> None:
+        if isinstance(cur, _Group):
+            if cur.cap_idx is not None:
+                found.add(cur.cap_idx + cap_offset)
+            _walk(cur.body)
+        elif isinstance(cur, _Seq):
+            for it in cur.items:
+                _walk(it)
+        elif isinstance(cur, _Alt):
+            for br in cur.branches:
+                _walk(br)
+        elif isinstance(cur, _Repeat):
+            _walk(cur.body)
+        elif isinstance(cur, _Lookahead) and cur.positive:
+            found.update(cur.cap_indices)
+
+    _walk(node)
+    return tuple(sorted(found))
 
 
 def _is_word_char(ch: str) -> bool:
@@ -244,12 +307,13 @@ def split_js_regex(pattern_str: str) -> tuple[str, str, bool]:
 
 
 class _Parser:
-    def __init__(self, pattern: str, flags: str, lookahead_depth: int = 0):
+    def __init__(self, pattern: str, flags: str, lookahead_depth: int = 0, lookahead_counter: Optional[list[int]] = None):
         self.pattern = pattern
         self.n = len(pattern)
         self.pos = 0
         self.flags = flags
         self.lookahead_depth = lookahead_depth
+        self.lookahead_counter = lookahead_counter if lookahead_counter is not None else [0]
         self.num_groups = 0
 
     def parse(self) -> _Node:
@@ -395,17 +459,26 @@ class _Parser:
                 self.pos += 1
                 if self.lookahead_depth >= MAX_PIKE_LOOKAHEAD_DEPTH:
                     raise RegexCompileError(f"前瞻断言嵌套过深（最多 {MAX_PIKE_LOOKAHEAD_DEPTH} 层）")
+                self.lookahead_counter[0] += 1
+                if self.lookahead_counter[0] > MAX_PIKE_LOOKAHEAD_COUNT:
+                    raise RegexCompileError(f"前瞻断言数量过多（最多 {MAX_PIKE_LOOKAHEAD_COUNT} 个）")
                 sub_start = self.pos
                 # 利用同源子解析器消费到闭合 ')'
-                sub_parser = _Parser(self.pattern[sub_start:], self.flags, self.lookahead_depth + 1)
+                sub_parser = _Parser(self.pattern[sub_start:], self.flags, self.lookahead_depth + 1, self.lookahead_counter)
                 sub_ast = sub_parser._parse_alt()
                 if sub_parser.pos >= sub_parser.n or sub_parser.pattern[sub_parser.pos] != ")":
                     raise RegexCompileError("前瞻断言未闭合")
+                max_span = _ast_max_span(sub_ast)
+                if max_span is None:
+                    raise RegexCompileError("前瞻断言内暂不支持无上限量词（* / + / {m,}），请使用确定有界长度以保证线性时间")
+                if max_span > MAX_PIKE_LOOKAHEAD_SPAN:
+                    raise RegexCompileError(f"前瞻断言最大匹配长度超过上限（{MAX_PIKE_LOOKAHEAD_SPAN} 字符），请缩短前瞻范围")
                 self.pos = sub_start + sub_parser.pos + 1
                 cap_offset = self.num_groups
-                sub_compiled = _compile_ast(sub_ast, sub_parser.num_groups, self.flags, cap_offset=cap_offset)
+                sub_compiled = _compile_ast(sub_ast, sub_parser.num_groups, self.flags, cap_offset=cap_offset, max_span=max_span)
+                cap_indices = tuple(range(cap_offset + 1, cap_offset + sub_parser.num_groups + 1))
                 self.num_groups += sub_parser.num_groups
-                return _Lookahead(sub_compiled, positive)
+                return _Lookahead(sub_compiled, positive, max_span, cap_indices)
             if self.pattern.startswith("P<", self.pos) or (
                 self.pos < self.n and self.pattern[self.pos] == "<"
             ):
@@ -545,6 +618,9 @@ OP_DOT = "dot"
 OP_CLASS = "class"
 OP_ANCHOR = "anchor"
 OP_SAVE = "save"
+OP_RESET_CAPS = "reset_caps"
+OP_OPT_START = "opt_start"
+OP_OPT_END = "opt_end"
 OP_SPLIT = "split"
 OP_JMP = "jmp"
 OP_LOOKAHEAD = "lookahead"
@@ -557,6 +633,7 @@ class _Compiler:
         self.flags = flags
         self.ignore_case = "i" in flags
         self.cap_offset = cap_offset
+        self.opt_guard_count = 0
 
     def _emit(self, op: str, *args) -> int:
         if len(self.prog) >= MAX_PIKE_INSTRUCTIONS:
@@ -619,12 +696,18 @@ class _Compiler:
                 self._patch(j, 1, end)
             return
         if isinstance(node, _Repeat):
-            for _ in range(node.min_rep):
+            inner_caps = _collect_capture_groups(node.body, cap_offset=self.cap_offset)
+            reset_slots = tuple(c * 2 for c in inner_caps)
+            for r in range(node.min_rep):
+                if r > 0 and reset_slots:
+                    self._emit(OP_RESET_CAPS, reset_slots)
                 self.compile_node(node.body)
             if node.max_rep is None:
-                # 无限重复部分：body*
+                # 无限重复部分：body*（每次迭代进入前按 ECMA-262 重置内部捕获组）
                 sp_start = self._emit(OP_SPLIT, -1, -1)
                 body_start = len(self.prog)
+                if reset_slots:
+                    self._emit(OP_RESET_CAPS, reset_slots)
                 self.compile_node(node.body)
                 self._emit(OP_JMP, sp_start)
                 after = len(self.prog)
@@ -639,7 +722,13 @@ class _Compiler:
                 for _ in range(optional_count):
                     sp = self._emit(OP_SPLIT, -1, -1)
                     body_start = len(self.prog)
+                    guard_slot = self.opt_guard_count
+                    self.opt_guard_count += 1
+                    self._emit(OP_OPT_START, guard_slot)
+                    if reset_slots:
+                        self._emit(OP_RESET_CAPS, reset_slots)
                     self.compile_node(node.body)
+                    self._emit(OP_OPT_END, guard_slot)
                     after = len(self.prog)
                     if node.greedy:
                         self._patch(sp, 1, body_start)
@@ -680,29 +769,55 @@ def _char_matches_inst(inst: tuple, ch: str) -> bool:
     return False
 
 
-def _compile_ast(ast_node: _Node, num_groups: int, flags: str, *, cap_offset: int = 0) -> CompiledPikeRegex:
+def _compile_ast(
+    ast_node: _Node,
+    num_groups: int,
+    flags: str,
+    *,
+    cap_offset: int = 0,
+    max_span: Optional[int] = None,
+) -> CompiledPikeRegex:
     compiler = _Compiler(flags, cap_offset=cap_offset)
     compiler._emit(OP_SAVE, 0)
     compiler.compile_node(ast_node)
     compiler._emit(OP_SAVE, 1)
     compiler._emit(OP_MATCH)
-    return CompiledPikeRegex(tuple(compiler.prog), num_groups, flags, total_caps=num_groups + cap_offset + 1)
+    return CompiledPikeRegex(
+        tuple(compiler.prog),
+        num_groups,
+        flags,
+        total_caps=num_groups + cap_offset + 1,
+        opt_guard_count=compiler.opt_guard_count,
+        max_span=max_span,
+    )
 
 
 class CompiledPikeRegex:
     """线程安全、无回溯线性时间 PikeVM 正则对象。"""
 
-    def __init__(self, prog: tuple[tuple, ...], num_groups: int, flags: str, *, total_caps: Optional[int] = None):
+    def __init__(
+        self,
+        prog: tuple[tuple, ...],
+        num_groups: int,
+        flags: str,
+        *,
+        total_caps: Optional[int] = None,
+        opt_guard_count: int = 0,
+        max_span: Optional[int] = None,
+    ):
         self.prog = prog
         self.num_groups = num_groups
         self.flags = flags
         self.total_caps = total_caps if total_caps is not None else (num_groups + 1)
+        self.opt_guard_count = opt_guard_count
+        self.max_span = max_span
 
     def _add_thread(
         self,
-        out_list: list[tuple[int, list[int | None]]],
+        out_list: list[tuple[int, list[int | None], list[int | None] | None]],
         start_pc: int,
         start_caps: list[int | None],
+        start_marks: list[int | None] | None,
         text: str,
         idx: int,
         visited: list[int],
@@ -710,10 +825,10 @@ class CompiledPikeRegex:
         budget: _Budget,
     ) -> None:
         # 使用显式迭代 DFS 栈展开 epsilon 闭包，按 priority-first 顺序入队且同一位置每个 pc 至多探索一次
-        stack: list[tuple[int, list[int | None]]] = [(start_pc, start_caps)]
+        stack: list[tuple[int, list[int | None], list[int | None] | None]] = [(start_pc, start_caps, start_marks)]
         prog = self.prog
         while stack:
-            pc, caps = stack.pop()
+            pc, caps, marks = stack.pop()
             if visited[pc] == gen:
                 continue
             visited[pc] = gen
@@ -721,18 +836,33 @@ class CompiledPikeRegex:
             inst = prog[pc]
             op = inst[0]
             if op == OP_JMP:
-                stack.append((inst[1], caps))
+                stack.append((inst[1], caps, marks))
             elif op == OP_SPLIT:
                 # 先压 out2 再压 out1，保证 out1 先出栈保持最左优先/贪婪或惰性语义
-                stack.append((inst[2], caps))
-                stack.append((inst[1], caps))
+                stack.append((inst[2], caps, marks))
+                stack.append((inst[1], caps, marks))
             elif op == OP_SAVE:
                 next_caps = caps.copy()
                 next_caps[inst[1]] = idx
-                stack.append((pc + 1, next_caps))
+                stack.append((pc + 1, next_caps, marks))
+            elif op == OP_RESET_CAPS:
+                next_caps = caps.copy()
+                for s in inst[1]:
+                    if s + 1 < len(next_caps):
+                        next_caps[s] = None
+                        next_caps[s + 1] = None
+                stack.append((pc + 1, next_caps, marks))
+            elif op == OP_OPT_START:
+                next_marks = marks.copy() if marks is not None else [None] * self.opt_guard_count
+                next_marks[inst[1]] = idx
+                stack.append((pc + 1, caps, next_marks))
+            elif op == OP_OPT_END:
+                if marks is not None and marks[inst[1]] == idx:
+                    continue
+                stack.append((pc + 1, caps, marks))
             elif op == OP_ANCHOR:
                 if _anchor_matches(inst[1], text, idx):
-                    stack.append((pc + 1, caps))
+                    stack.append((pc + 1, caps, marks))
             elif op == OP_LOOKAHEAD:
                 sub_compiled: CompiledPikeRegex = inst[1]
                 positive: bool = inst[2]
@@ -745,37 +875,39 @@ class CompiledPikeRegex:
                         for gi in range(2, len(next_caps)):
                             if gi < len(sub_match._caps) and sub_match._caps[gi] is not None:
                                 next_caps[gi] = sub_match._caps[gi]
-                    stack.append((pc + 1, next_caps))
+                    stack.append((pc + 1, next_caps, marks))
             else:
-                out_list.append((pc, caps))
+                out_list.append((pc, caps, marks))
 
     def _run_anchored(self, text: str, start_pos: int, budget: _Budget) -> Optional[RegexMatch]:
         prog = self.prog
         prog_len = len(prog)
         visited = [-1] * prog_len
         gen = 1
-        clist: list[tuple[int, list[int | None]]] = []
+        clist: list[tuple[int, list[int | None], list[int | None] | None]] = []
         init_caps: list[int | None] = [None] * (self.total_caps * 2)
-        self._add_thread(clist, 0, init_caps, text, start_pos, visited, gen, budget)
+        init_marks: list[int | None] | None = ([None] * self.opt_guard_count) if self.opt_guard_count else None
+        self._add_thread(clist, 0, init_caps, init_marks, text, start_pos, visited, gen, budget)
 
         best_caps: Optional[list[int | None]] = None
         n = len(text)
-        for idx in range(start_pos, n + 1):
+        max_end = n if self.max_span is None else min(n, start_pos + self.max_span)
+        for idx in range(start_pos, max_end + 1):
             budget.check_clock()
             if not clist:
                 break
-            ch = text[idx] if idx < n else ""
+            ch = text[idx] if idx < max_end else ""
             gen += 1
-            nlist: list[tuple[int, list[int | None]]] = []
-            for pc, caps in clist:
+            nlist: list[tuple[int, list[int | None], list[int | None] | None]] = []
+            for pc, caps, marks in clist:
                 budget.tick()
                 inst = prog[pc]
                 op = inst[0]
                 if op == OP_MATCH:
                     best_caps = caps
                     break
-                if idx < n and _char_matches_inst(inst, ch):
-                    self._add_thread(nlist, pc + 1, caps, text, idx + 1, visited, gen, budget)
+                if idx < max_end and _char_matches_inst(inst, ch):
+                    self._add_thread(nlist, pc + 1, caps, marks, text, idx + 1, visited, gen, budget)
             clist = nlist
 
         if best_caps is None:
@@ -798,24 +930,25 @@ class CompiledPikeRegex:
         gen = 0
         n = len(text)
         start = max(0, min(pos, n))
-        clist: list[tuple[int, list[int | None]]] = []
+        clist: list[tuple[int, list[int | None], list[int | None] | None]] = []
         best_caps: Optional[list[int | None]] = None
         empty_caps: list[int | None] = [None] * (self.total_caps * 2)
+        empty_marks: list[int | None] | None = ([None] * self.opt_guard_count) if self.opt_guard_count else None
 
         for idx in range(start, n + 1):
             budget.check_clock()
             gen += 1
             # 尚未命中前，允许在当前位置后排派生新起始线程（确保更早起点的匹配优先）
             if best_caps is None:
-                self._add_thread(clist, 0, empty_caps, text, idx, visited, gen, budget)
+                self._add_thread(clist, 0, empty_caps, empty_marks, text, idx, visited, gen, budget)
             if not clist:
                 if best_caps is not None:
                     break
                 continue
             ch = text[idx] if idx < n else ""
             gen += 1
-            nlist: list[tuple[int, list[int | None]]] = []
-            for pc, caps in clist:
+            nlist: list[tuple[int, list[int | None], list[int | None] | None]] = []
+            for pc, caps, marks in clist:
                 budget.tick()
                 inst = prog[pc]
                 op = inst[0]
@@ -823,7 +956,7 @@ class CompiledPikeRegex:
                     best_caps = caps
                     break
                 if idx < n and _char_matches_inst(inst, ch):
-                    self._add_thread(nlist, pc + 1, caps, text, idx + 1, visited, gen, budget)
+                    self._add_thread(nlist, pc + 1, caps, marks, text, idx + 1, visited, gen, budget)
             clist = nlist
 
         if best_caps is None:

@@ -1091,6 +1091,12 @@ def check_regex_safety(pattern_str: str) -> Optional[str]:
             closed = stack.pop()
             _finalize_branch(closed)
             parent = stack[-1]
+            if (
+                parent["branch_atoms"] == 1
+                and len(closed["branches"]) == 1
+                and closed["branches"][0][0] == "literal"
+            ):
+                parent["cur_kind"], parent["cur_char"] = closed["branches"][0]
             if closed["has_var_q"]:
                 parent["has_var_q"] = True
             parent["last_atom"] = ("group", "()")
