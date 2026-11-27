@@ -82,6 +82,10 @@
     loadList();
   }
   async function loadList({keepDetail = false, quiet = false, keepPosition = false} = {}) {
+    if (quiet && (state.view === 'topics' ? Boolean(el('dialog')?.open) : (typeof refreshBlocked === 'function' && refreshBlocked()))) {
+      refreshPending = true;
+      return;
+    }
     clearTimeout(searchTimer);
     const serial = ++listRequest;
     const reqStore = state.store;
@@ -124,7 +128,6 @@
       return;
     }
     if (typeof topicsController !== 'undefined' && topicsController?.cancelPending) topicsController.cancelPending();
-    if (quiet && refreshBlocked()) { refreshPending = true; return; }
     refreshPending = false;
     const previousPage = state.page;
     renderControls();

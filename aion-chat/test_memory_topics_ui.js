@@ -378,4 +378,194 @@ test('cancelling preview/scan and opening topic editor ignores late responses & 
   await prevErrPromise;
   assert.equal(ensure('dialogTitle').textContent, '编辑主题');
   assert.equal(ensure('dialogError').textContent, '');
+
+  // mark-scanned in-flight -> switch to topic editor -> late mark-scanned resolve MUST NOT close topic editor
+  const scanForMark = ensure('topicScanBtn').onclick();
+  reqs[5].resolve({
+    standalone_candidates: [{ id: 'm_mark_1', content: '待标记卡片', is_calendar: false, occurred_ts: 1, score: 0.9 }],
+    calendar_candidates: [],
+    has_more_history: false,
+    next_before_ts: null,
+    next_before_id: null,
+  });
+  await scanForMark;
+  const markPromise = ensure('scanMarkDoneBtn').onclick();
+  ensure('topicEditBtn').onclick();
+  assert.equal(ensure('dialogTitle').textContent, '编辑主题');
+  assert.equal(ensure('dialog').open, true);
+  reqs[6].resolve({ ok: true, marked: 1 });
+  await markPromise;
+  assert.equal(ensure('dialogTitle').textContent, '编辑主题');
+  assert.equal(ensure('dialog').open, true);
+});
+
+test('quiet refresh while blocked does not cancel in-flight pagination or stick busy/disabled (AH-20261127-04)', async () => {
+  const nodes = new Map();
+  const attrs = new Map();
+  const el = id => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        disabled: false,
+        open: false,
+        classList: { add() {}, remove() {} },
+        setAttribute(k, v) { attrs.set(`${id}:${k}`, v); },
+        removeAttribute() {},
+        querySelectorAll() { return []; },
+        querySelector() { return null; },
+        close() { this.open = false; },
+        showModal() { this.open = true; },
+      });
+    }
+    return nodes.get(id);
+  };
+  const pending = [];
+  const ctx = vm.createContext({
+    state: { store: 'main', view: 'memories', filter: 'all', page: 2, limit: 20, total: 40, selected: null, detail: null, detailReading: true },
+    listRequest: 0,
+    detailRequest: 0,
+    sourceRequest: 0,
+    dialogRequest: 0,
+    refreshPending: false,
+    searchTimer: null,
+    topicsController: null,
+    innerWidth: 1024,
+    URLSearchParams,
+    params: new URLSearchParams(),
+    el,
+    esc: s => String(s ?? ''),
+    base: () => '/api/memory-library/main',
+    endpoint: id => `/api/memory-library/main/${id}`,
+    request: (method, url) => new Promise((resolve, reject) => pending.push({ method, url, resolve, reject })),
+    clearTimeout() {},
+    renderControls() {},
+    restoreSnapshot: () => false,
+    saveSnapshot() {},
+    renderList() { el('list').innerHTML = `PAGE_${ctx.state.page}_RENDERED`; },
+    closeDetail() {},
+    openDetail() {},
+    refreshBlocked: () => true,
+    status() {},
+  });
+  vm.runInContext(
+    librarySource.slice(
+      librarySource.indexOf('  async function loadList('),
+      librarySource.indexOf('  function closeDetail()'),
+    ),
+    ctx,
+  );
+
+  // User starts Page 2 navigation
+  const page2Load = ctx.loadList();
+  assert.equal(pending.length, 1);
+  assert.equal(attrs.get('list:aria-busy'), 'true');
+  assert.equal(el('pageInput').disabled, true);
+
+  // Quiet WS refresh fires while detailReading blocks it: must defer cleanly without bumping listRequest
+  await ctx.loadList({ quiet: true });
+  assert.equal(ctx.refreshPending, true);
+  assert.equal(pending.length, 1);
+  assert.equal(ctx.listRequest, 1);
+
+  // Page 2 settles: list renders Page 2 and restores aria-busy + paging buttons
+  pending[0].resolve({ items: [{ id: 'm_p2', content: '第2页记忆' }], total: 40, page: 2 });
+  await page2Load;
+  assert.equal(el('list').innerHTML, 'PAGE_2_RENDERED');
+  assert.equal(attrs.get('list:aria-busy'), 'false');
+  assert.equal(el('pageInput').disabled, false);
+  assert.equal(el('jump').disabled, false);
+});
+
+test('scan-history pagination passes before_id and clears page-1 selections (AH-20261127-06)', async () => {
+  const nodes = new Map();
+  const checkboxes = new Map();
+  const el = id => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        open: false,
+        disabled: false,
+        setAttribute() {},
+        querySelectorAll(sel) {
+          if (sel === '[data-scan-id]') return [...checkboxes.values()];
+          return [];
+        },
+        querySelector() { return null; },
+        close() { this.open = false; },
+        showModal() { this.open = true; },
+      });
+    }
+    return nodes.get(id);
+  };
+  let ticket = 0;
+  const reqs = [];
+  const win = {};
+  vm.runInContext(topicsSource, vm.createContext({ window: win, URLSearchParams, encodeURIComponent, confirm: () => true, el }));
+  const v = win.MemoryTopicsView.createTopicsView({
+    el,
+    esc: s => String(s ?? ''),
+    request: (m, u, b) => new Promise((resolve, reject) => reqs.push({ m, u, b, resolve, reject })),
+    notify() {},
+    modal: (title, body, actions) => {
+      ticket += 1;
+      el('dialogTitle').textContent = title;
+      el('dialogBody').innerHTML = body;
+      el('dialogActions').innerHTML = actions || '';
+      el('dialog').open = true;
+      return ticket;
+    },
+    isDialogTicketActive: t => Boolean(el('dialog').open && t === ticket),
+    dismissDialog: () => { ticket += 1; el('dialog').open = false; },
+    submitDialog: (_, fn) => fn(),
+    day: () => '2026-11-27',
+    getStore: () => 'main',
+    getFilter: () => 'all',
+    isMobile: () => false,
+    openDrawer() {},
+    openMemoryDetail() {},
+  });
+
+  const pLoad = v.loadList();
+  reqs[0].resolve({ items: [{ id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store', enabled: true }] });
+  await new Promise(r => setImmediate(r));
+  reqs[1].resolve({ topic: { id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store' }, store: 'main', cards: [], inbox: [] });
+  await pLoad;
+
+  const scan1 = el('topicScanBtn').onclick();
+  const cb1 = { dataset: { scanId: 'm_page1_only' }, checked: true, onchange: null };
+  checkboxes.set('m_page1_only', cb1);
+  reqs[2].resolve({
+    standalone_candidates: [{ id: 'm_page1_only', content: '第1页卡片', is_calendar: false, occurred_ts: 100, score: 0.9 }],
+    calendar_candidates: [],
+    has_more_history: true,
+    next_before_ts: 100,
+    next_before_id: 'm_cursor_1',
+  });
+  await scan1;
+  cb1.onchange();
+  assert.equal(el('scanNextBtn').disabled, false);
+
+  // Flip to page 2 -> sends before_id, clears page-1 selections, disables scanNextBtn
+  checkboxes.clear();
+  const cb2 = { dataset: { scanId: 'm_page2_only' }, checked: true, onchange: null };
+  checkboxes.set('m_page2_only', cb2);
+  const scan2 = el('scanOlderBtn').onclick();
+  assert.equal(reqs[3].b.before_ts, 100);
+  assert.equal(reqs[3].b.before_id, 'm_cursor_1');
+  assert.equal(el('scanNextBtn').disabled, true);
+  reqs[3].resolve({
+    standalone_candidates: [{ id: 'm_page2_only', content: '第2页卡片', is_calendar: false, occurred_ts: 90, score: 0.8 }],
+    calendar_candidates: [],
+    has_more_history: false,
+    next_before_ts: null,
+    next_before_id: null,
+  });
+  await scan2;
+  cb2.onchange();
+  el('scanNextBtn').onclick();
+  assert.deepEqual([...reqs[4].b.memory_ids], ['m_page2_only']);
 });
