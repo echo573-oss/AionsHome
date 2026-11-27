@@ -590,6 +590,20 @@ window.TheaterPreset = (function () {
           } else if (pos + 4 <= n && hexRe.test(pat.slice(pos, pos + 4))) {
             const val = parseInt(pat.slice(pos, pos + 4), 16);
             pos += 4;
+            if (
+              isUnicode &&
+              val >= 0xd800 &&
+              val <= 0xdbff &&
+              pos + 6 <= n &&
+              pat.slice(pos, pos + 2) === '\\u' &&
+              hexRe.test(pat.slice(pos + 2, pos + 6))
+            ) {
+              const lo = parseInt(pat.slice(pos + 2, pos + 6), 16);
+              if (lo >= 0xdc00 && lo <= 0xdfff) {
+                pos += 6;
+                return String.fromCodePoint(0x10000 + ((val - 0xd800) << 10) + (lo - 0xdc00));
+              }
+            }
             return String.fromCharCode(val);
           }
         }

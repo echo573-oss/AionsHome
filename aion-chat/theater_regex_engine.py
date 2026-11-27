@@ -555,7 +555,20 @@ class _Parser:
                 hx = self.pattern[self.pos : self.pos + 4]
                 if all(c in _HEX_DIGITS for c in hx):
                     self.pos += 4
-                    return chr(int(hx, 16))
+                    val = int(hx, 16)
+                    if (
+                        "u" in self.flags
+                        and 0xD800 <= val <= 0xDBFF
+                        and self.pos + 6 <= self.n
+                        and self.pattern[self.pos : self.pos + 2] == "\\u"
+                    ):
+                        lo_hx = self.pattern[self.pos + 2 : self.pos + 6]
+                        if all(c in _HEX_DIGITS for c in lo_hx):
+                            lo = int(lo_hx, 16)
+                            if 0xDC00 <= lo <= 0xDFFF:
+                                self.pos += 6
+                                return chr(0x10000 + ((val - 0xD800) << 10) + (lo - 0xDC00))
+                    return chr(val)
         if ch in ("p", "P", "c"):
             raise RegexCompileError(f"线性时间正则引擎暂不支持 \\{ch} 转义")
         return ch

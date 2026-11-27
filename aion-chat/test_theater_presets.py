@@ -633,6 +633,9 @@ class PresetRouteAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
             ("ab", "/(?:(a)|(b))+/", "$1|$2", "|b"),
             ("😀", "/./gu", "X", "X"),
             ("a😀b", "/a.b/u", "OK", "OK"),
+            ("😀", r"/\ud83d\ude00/u", "X", "X"),
+            ("😀", r"/[\ud83d\ude00]/u", "X", "X"),
+            ("😀", r"/(?=\ud83d\ude00)./u", "X", "X"),
         ]
         for raw_txt, pat, repl, expected in parity_cases:
             out_meta = tp.apply_single_regex_with_meta(raw_txt, {"find_regex": pat, "replace_string": repl})

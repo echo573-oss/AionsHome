@@ -226,6 +226,9 @@ test('checkRegexSafety and applyRegexRuleWithMeta enforce safety boundaries and 
     ['ab', '/(?:(a)|(b))+/', /(?:(a)|(b))+/, '$1|$2'],
     ['😀', '/./gu', /./gu, 'X'],
     ['a😀b', '/a.b/u', /a.b/u, 'OK'],
+    ['😀', '/\\ud83d\\ude00/u', /\ud83d\ude00/u, 'X'],
+    ['😀', '/[\\ud83d\\ude00]/u', /[\ud83d\ude00]/u, 'X'],
+    ['😀', '/(?=\\ud83d\\ude00)./u', /(?=\ud83d\ude00)./u, 'X'],
   ];
   for (const [input, pat, nativeRe, repl] of parityCases) {
     const ruleRes = preset.applyRegexRuleWithMeta(input, { find_regex: pat, replace_string: repl });
