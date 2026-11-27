@@ -7,6 +7,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import os
 import weakref
 
@@ -33,15 +34,33 @@ _POOLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, httpx.A
     weakref.WeakKeyDictionary()
 )
 _CLOSED_LOOPS: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+_REVOKED_TASKS: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+_LOOP_GENERATION: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, int] = weakref.WeakKeyDictionary()
+_REVOKED_GENERATIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[int]] = (
+    weakref.WeakKeyDictionary()
+)
+_LIFESPAN_TOKEN: contextvars.ContextVar[tuple[asyncio.AbstractEventLoop, int] | None] = (
+    contextvars.ContextVar("http_pool_lifespan_token", default=None)
+)
 
 
-def reopen_http_pool() -> None:
-    """在服务启动或新生命周期开始时解除当前事件循环的连接池停机封锁。"""
+def revoke_http_pool_task(task: asyncio.Task | None) -> None:
+    """将停机超时的残余任务永久拉黑，即使同事件循环开启新一轮生命周期也不得再借用连接池。"""
+    if isinstance(task, asyncio.Task):
+        _REVOKED_TASKS.add(task)
+
+
+def reopen_http_pool() -> int:
+    """在服务启动或新生命周期开始时解除当前事件循环的连接池停机封锁，并签发新的生命周期代际令牌。"""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        return
+        return 0
     _CLOSED_LOOPS.discard(loop)
+    next_gen = _LOOP_GENERATION.get(loop, 0) + 1
+    _LOOP_GENERATION[loop] = next_gen
+    _LIFESPAN_TOKEN.set((loop, next_gen))
+    return next_gen
 
 
 class _TimeoutBoundClient:
@@ -129,6 +148,14 @@ async def acquire_http_client(
     loop = asyncio.get_running_loop()
     if loop in _CLOSED_LOOPS:
         raise RuntimeError("HTTP connection pool is closed during shutdown")
+    cur_task = asyncio.current_task(loop)
+    if cur_task is not None and cur_task in _REVOKED_TASKS:
+        raise RuntimeError("HTTP connection pool access denied for lingering shutdown task")
+    token = _LIFESPAN_TOKEN.get()
+    if token is not None:
+        tok_loop, tok_gen = token
+        if tok_loop is loop and tok_gen in _REVOKED_GENERATIONS.get(loop, ()):
+            raise RuntimeError("HTTP connection pool access denied for revoked lifespan generation")
     loop_pool = _POOLS.setdefault(loop, {})
     client = loop_pool.get(pool_key)
     if client is None or client.is_closed:
@@ -153,6 +180,9 @@ async def close_all_http_clients(*, for_shutdown: bool = False) -> None:
         return
     if for_shutdown:
         _CLOSED_LOOPS.add(loop)
+        cur_gen = _LOOP_GENERATION.get(loop, 0)
+        if cur_gen > 0:
+            _REVOKED_GENERATIONS.setdefault(loop, set()).add(cur_gen)
     loop_pool = _POOLS.pop(loop, None)
     if not loop_pool:
         return

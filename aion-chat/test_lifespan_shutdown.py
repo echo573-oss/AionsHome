@@ -136,13 +136,62 @@ class LifespanShutdownTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("task:stubborn_bg", mgr.lingering_tasks)
             self.assertIn("sync_blocking_stop", mgr.lingering_threads)
 
-            # 依赖关闭后，残余任务再尝试获取连接池必须快速失败而不是新建孤儿连接池
+            # 依赖关闭后、重开前：当前与残余任务都必须快速失败
             try:
                 async with http_pool.acquire_http_client():
                     pass
             except RuntimeError as exc:
                 lingering_acquire_error.append(str(exc))
             self.assertEqual(len(lingering_acquire_error), 1)
+
+            # 同事件循环开启新一轮 lifespan（调用 reopen_http_pool）：
+            # 新一代任务可正常借用连接池，但上一轮未退出的残余任务放行后仍必须被拒绝
+            http_pool.reopen_http_pool()
+            async with http_pool.acquire_http_client():
+                pass
+
+            old_task_outcomes: list[str] = []
+
+            async def _lingering_probe():
+                try:
+                    async with http_pool.acquire_http_client():
+                        old_task_outcomes.append("admitted")
+                except RuntimeError:
+                    old_task_outcomes.append("rejected")
+
+            # 用独立任务模拟同轮遗留任务在放行后尝试访问池（cancel_resistant_bg 本身也在被拉黑的任务内尝试）
+            probe_gate = asyncio.Event()
+
+            async def _lingering_with_pool_access():
+                while not probe_gate.is_set():
+                    try:
+                        await probe_gate.wait()
+                    except asyncio.CancelledError:
+                        pass
+                await _lingering_probe()
+
+            mgr2 = LifespanShutdownManager(logger=logging.getLogger("test_lifespan_revoked_task"))
+            revoked_task = asyncio.create_task(_lingering_with_pool_access())
+            await asyncio.sleep(0)
+            mgr2.register_task("revoked_worker", revoked_task)
+            mgr2.register_dependency(
+                "http_clients",
+                lambda: http_pool.close_all_http_clients(for_shutdown=True),
+                timeout=0.5,
+            )
+            await mgr2.run(task_timeout=0.025)
+            http_pool.reopen_http_pool()
+
+            # 新生命周期正常调用可以取得新池
+            new_ok = False
+            async with http_pool.acquire_http_client():
+                new_ok = True
+            self.assertTrue(new_ok)
+
+            # 放行上一轮遗留任务：即使同一 event loop 已重新打开连接池，残余任务仍被拒绝
+            probe_gate.set()
+            await asyncio.wait_for(revoked_task, timeout=1.0)
+            self.assertEqual(old_task_outcomes, ["rejected"])
         finally:
             sync_gate.set()
             task_gate.set()

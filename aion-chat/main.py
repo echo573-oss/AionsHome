@@ -241,6 +241,16 @@ class LifespanShutdownManager:
         call = getattr(target, "__call__", None)
         return bool(call is not None and inspect.iscoroutinefunction(call))
 
+    def _isolate_lingering_task(self, key: str, task: asyncio.Task) -> None:
+        self.lingering_tasks[key] = task
+        self._record_timeout(key)
+        self._reap_lingering_task(key, task)
+        try:
+            from http_pool import revoke_http_pool_task
+            revoke_http_pool_task(task)
+        except Exception:
+            pass
+
     async def _await_task_hard_deadline(self, key: str, task: asyncio.Task, timeout: float) -> bool:
         done, _ = await asyncio.wait({task}, timeout=max(0.0, float(timeout)))
         if task not in done:
@@ -248,9 +258,7 @@ class LifespanShutdownManager:
                 task.cancel()
             except Exception:
                 pass
-            self.lingering_tasks[key] = task
-            self._record_timeout(key)
-            self._reap_lingering_task(key, task)
+            self._isolate_lingering_task(key, task)
             self._logger.warning(
                 "Lifespan shutdown step timed out after %.3fs; isolating lingering task: %s",
                 timeout,
@@ -355,9 +363,7 @@ class LifespanShutdownManager:
             for name, task in self._tasks:
                 key = f"task:{name}"
                 if task in pending:
-                    self.lingering_tasks[key] = task
-                    self._record_timeout(key)
-                    self._reap_lingering_task(key, task)
+                    self._isolate_lingering_task(key, task)
                     failed.append(key)
                     self._logger.warning(
                         "Lifespan background task timed out after %.3fs and was isolated: %s",
@@ -374,10 +380,19 @@ class LifespanShutdownManager:
             if not await self._run_step(name, fn, timeout):
                 failed.append(name)
 
-        # 3. 关闭共享依赖前再次取消残余任务并留痕，依赖关闭后残余任务若再调用将被快速拒绝
+        # 3. 关闭共享依赖前再次取消并永久吊销残余任务，即使同事件循环开启下一生命周期也不能获取新池
         if self.lingering_tasks:
             lingering_names = list(self.lingering_tasks.keys())
+            try:
+                from http_pool import revoke_http_pool_task
+            except Exception:
+                revoke_http_pool_task = None
             for task in self.lingering_tasks.values():
+                if revoke_http_pool_task is not None:
+                    try:
+                        revoke_http_pool_task(task)
+                    except Exception:
+                        pass
                 try:
                     task.cancel()
                 except Exception:

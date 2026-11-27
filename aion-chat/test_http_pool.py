@@ -78,6 +78,37 @@ class HttpPoolTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNot(raw1, raw2)
             self.assertFalse(raw2.is_closed)
 
+    async def test_revoked_lifespan_generation_blocks_unregistered_child_after_same_loop_reopen(self):
+        # 模拟第 1 轮 lifespan 启动上下文中派生出的未登记子任务：
+        # 在第 1 轮 shutdown 后、即使同事件循环开启第 2 轮 lifespan，旧代际子任务仍不得借用新连接池
+        http_pool.reopen_http_pool()
+        gate = asyncio.Event()
+        child_results = []
+
+        async def gen1_child():
+            await gate.wait()
+            try:
+                async with http_pool.acquire_http_client(httpx, timeout=10):
+                    child_results.append("admitted")
+            except RuntimeError:
+                child_results.append("rejected")
+
+        child_task = asyncio.create_task(gen1_child())
+        await asyncio.sleep(0)
+
+        await http_pool.close_all_http_clients(for_shutdown=True)
+        http_pool.reopen_http_pool()
+        try:
+            async with http_pool.acquire_http_client(httpx, timeout=10) as new_client:
+                self.assertFalse(new_client.is_closed)
+
+            gate.set()
+            await asyncio.wait_for(child_task, timeout=1.0)
+            self.assertEqual(child_results, ["rejected"])
+        finally:
+            await http_pool.close_all_http_clients()
+            http_pool.reopen_http_pool()
+
     async def test_monkeypatched_module_httpx_bypasses_pool_and_keeps_exact_kwargs(self):
         seen_init_kwargs = []
         seen_calls = []
