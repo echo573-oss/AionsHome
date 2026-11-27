@@ -18,7 +18,7 @@ test('profile groups sort by update time and collapse ended entries without chan
       {key:'old',category:'recent',subcategory:'preferences',content:'旧偏好',updated_at:10},
       {key:'done',category:'recent',content:'结束事项',view_status:'done',updated_at:40},
       {key:'new',category:'recent',subcategory:'preferences',content:'新偏好',updated_at:20},
-      {key:'pending',category:'recent',content:'未完成事项',next_step:'明早取药',view_status:'active',updated_at:30},
+      {key:'pending',category:'recent',content:'未完成事项',next_step:'明早取药',view_status:'active',updated_at:30,included:true,delivery_label:'仅Lumi私聊'},
       {key:'person',category:'recent',subcategory:'ideas',content:'个人背景',updated_at:10},
       {key:'fact',category:'recent',subcategory:'ideas',content:'鱼缸养黄金螺',updated_at:20,omission_reason:'按话题选用'}
     ];
@@ -29,7 +29,7 @@ test('profile groups sort by update time and collapse ended entries without chan
   assert.ok(html.indexOf('待办与安排') < html.indexOf('近期偏好')); 
   assert.ok(html.indexOf('新偏好') < html.indexOf('旧偏好'));
   assert.match(html, /data-index="2"[^>]*>[\s\S]*?新偏好/);
-  assert.match(html, /<section class="profile-current"[\s\S]*?当前带入 AI[\s\S]*?未完成事项[\s\S]*?<\/section>\s*<details/);
+  assert.match(html, /<section class="profile-current"[\s\S]*?当前事项[\s\S]*?未完成事项[\s\S]*?仅Lumi私聊[\s\S]*?<\/section>\s*<details/);
   assert.match(html, /<details[^>]*>[\s\S]*?已结束与归档[\s\S]*?1 项[\s\S]*?不再带入 AI[\s\S]*?<\/summary>[\s\S]*?结束事项/);
   assert.doesNotMatch(html, /<details[^>]*\bopen\b/);
   assert.ok(html.indexOf('未完成事项') < html.indexOf('<details'));

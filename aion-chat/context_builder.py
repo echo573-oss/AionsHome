@@ -250,6 +250,7 @@ async def build_context_segments(
     model_key: str | None = None,
     excluded_capabilities: set[str] | None = None,
     profile_query: str = '',
+    profile_audience: str = 'group',
 ) -> list:
     """构建分层上下文片段：能力 / 运行时状态 / 外部资料各自成段。
 
@@ -314,7 +315,7 @@ async def build_context_segments(
             return ""
         try:
             from post_sentinel import build_context as build_profile_context
-            return await build_profile_context(query=profile_query)
+            return await build_profile_context(query=profile_query, audience=profile_audience)
         except Exception:
             return ""
 

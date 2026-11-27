@@ -1400,7 +1400,8 @@ class CameraMonitor:
         profile_context = ""
         try:
             from post_sentinel import build_context as build_profile_context
-            profile_context = await build_profile_context()
+            # 巡逻是独立的输出入口，不是某人的私聊。
+            profile_context = await build_profile_context(audience='group')
         except Exception:
             pass
 

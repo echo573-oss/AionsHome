@@ -9,6 +9,7 @@ from datetime import datetime
 
 import aiosqlite
 import post_sentinel as profile
+from profile_audience import AUDIENCES, source_audiences
 from profile_digest import prepare, store_result, _source
 
 log = logging.getLogger(__name__)
@@ -62,7 +63,6 @@ async def _collect_sources(start=None, end=None):
 async def run():
     from ai_providers import simple_ai_call
     from chatroom import get_chatroom_names
-    from model_json import extract_json_object
     await profile.ensure_schema()
     async with profile.get_db() as db:
         _, document = await profile._read(db)
@@ -79,6 +79,7 @@ async def run():
         await _update_progress(**progress)
     ids, cursor = progress['source_ids'], progress['cursor']
     user_name, ai_name, actor_name = get_chatroom_names()
+    windows = {'aion': f'{user_name}和{ai_name}的私聊', 'connor': f'{user_name}和{actor_name}的私聊', 'group': '群聊'}
     await _update_progress(status='running', model=MODEL, error='')
     try:
         while cursor < len(ids) and profile.enabled():
@@ -97,16 +98,23 @@ async def run():
                                                'connor': actor_name}.get(source['speaker'], source['speaker'])})
                         used += len(source['content'])
                     end += 1
-            if group:
-                context = await prepare(group, actor_name, user_name)
+                audiences = await source_audiences(db, [m['_source_id'] for m in group], user_only=False)
+            # 保存原有读取进度，但按来源分别整理，同一次模型请求不混放私聊与群聊。
+            for lane in AUDIENCES:
+                batch = [m for m in group if audiences.get(m['_source_id']) == lane]
+                if not batch:
+                    continue
+                context = await prepare(batch, actor_name, user_name)
                 if context is None:
-                    break
+                    if not profile.enabled():
+                        break
+                    raise ValueError('本批消息来源已变化，进度保留，可重新继续')
                 # Compact metadata; every original message body stays intact.
-                transcript = '\n'.join(f'[{m["_source_id"]}][{datetime.fromtimestamp(m["created_at"]).isoformat(timespec="minutes")}][{m["name"]}] {m["content"]}' for m in group)
+                transcript = '\n'.join(f'[{m["_source_id"]}][{datetime.fromtimestamp(m["created_at"]).isoformat(timespec="minutes")}][{m["name"]}] {m["content"]}' for m in batch)
                 prompt = (context['prompt'] + '\n本次只整理固定最近7天窗口，不输出memories，只输出profile_updates。'
                           '先通读整批，只留本人明确定下、正在推进或明确持续且仍值得跟进的事项。允许整批为空。'
                           '已经完成且没有后续的事情、稳定身份关系、旧事件回忆、工具使用规则一律不新增。'
-                          '随口想法直接跳过。不要擅自修改别的系统或定时任务。\n【原文】\n' + transcript)
+                          f'随口想法直接跳过。不要擅自修改别的系统或定时任务。\n【原文：{windows[lane]}】\n' + transcript)
                 usage = {}
                 raw = await simple_ai_call([{'role': 'user', 'content': prompt}], MODEL,
                                            trace_label='recent_life_week', usage=usage)
@@ -122,6 +130,8 @@ async def run():
                                                   (context['batch_key'],))).fetchone()
                 if not job or job[0] != 'done':
                     raise ValueError(job[1] if job else '本批未写入，进度保留')
+            if not profile.enabled():
+                break
             cursor = end
             await _update_progress(cursor=cursor)
         await _update_progress(status='done' if cursor >= len(ids) else 'pending',

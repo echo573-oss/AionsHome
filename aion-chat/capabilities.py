@@ -56,7 +56,7 @@ CATEGORY_LABELS = {
 CAPABILITY_DEFS: list[CapabilityDef] = [
     CapabilityDef(
         "post_sentinel", "后置哨兵：近期生活与待办", "context",
-        "后台维护两个 AI 共享的近期生活与待办和活动状态。关闭后停止整理，并停止向聊天与巡逻注入这些资料；已保存内容仍可查看编辑。",
+        "后台整理近期生活、待办与活动状态。私聊近况只带回对应的私聊，群聊近况两人共享。关闭后停止整理和发送，已保存内容仍可查看编辑。",
         default_enabled=True,
     ),
     CapabilityDef(

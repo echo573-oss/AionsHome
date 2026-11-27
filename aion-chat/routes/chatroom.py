@@ -1799,6 +1799,7 @@ async def _build_chatroom_followup_messages(
         include_private_whisper=is_group,
         excluded_capabilities=excluded_capabilities,
         profile_query=profile_query,
+        profile_audience='connor' if (room or {}).get('type') == 'connor_1v1' else 'group',
     )
     for segment in ability_segments:
         if segment.kind in INSTRUCTION_KINDS:

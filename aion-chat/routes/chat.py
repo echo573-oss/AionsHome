@@ -429,6 +429,7 @@ async def _build_private_context_messages(
             whisper_mode=whisper_mode,
             model_key=model_key,
             profile_query=query_text,
+            profile_audience='aion',
             include_kitchen=True,
         ),
         build_health_summary(),
@@ -4032,6 +4033,7 @@ async def perform_private_memory_search(
         model_key=model_key,
         excluded_capabilities={"memory_search"},
         profile_query=resolved_profile_query,
+        profile_audience='aion',
     )
     messages.extend(channel_messages(ability_segments))
     recent_msgs = await _private_memory_recent_messages(conv_id)
@@ -4174,6 +4176,7 @@ async def _build_private_followup_messages(
         model_key=model_key,
         excluded_capabilities=excluded_capabilities,
         profile_query=profile_query,
+        profile_audience='aion',
     )
     messages.extend(channel_messages(ability_segments))
 

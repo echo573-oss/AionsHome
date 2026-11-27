@@ -23,6 +23,8 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
         async with self.connect() as db:
             await db.execute('CREATE TABLE messages (id TEXT,conv_id TEXT,role TEXT,content TEXT,created_at REAL)')
             await db.execute('CREATE TABLE chatroom_messages (id TEXT,room_id TEXT,sender TEXT,content TEXT,created_at REAL)')
+            await db.execute('CREATE TABLE chatroom_rooms (id TEXT PRIMARY KEY,type TEXT)')
+            await db.executemany('INSERT INTO chatroom_rooms VALUES (?,?)', [('room', 'group'), ('lumi-room', 'connor_1v1')])
             await db.commit()
         await service.ensure_schema()
 
@@ -35,16 +37,16 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
     def connect(self):
         return aiosqlite.connect(self.db_path)
 
-    async def message(self, msg_id='one', *, text='明天要取药', scope='private', ts=None):
+    async def message(self, msg_id='one', *, text='明天要取药', scope='private', ts=None, room='room', speaker='user'):
         ts = ts or time.time()
         private = scope == 'private'
         async with self.connect() as db:
             await db.execute(f'INSERT INTO {"messages" if private else "chatroom_messages"} VALUES (?,?,?,?,?)',
-                             (msg_id, 'room', 'user', text, ts))
+                             (msg_id, room, speaker, text, ts))
             await db.commit()
         return {'type': 'msg_created' if private else 'chatroom_msg_created', 'data': {
-            'id': msg_id, 'conv_id' if private else 'room_id': 'room',
-            'role' if private else 'sender': 'user', 'content': text, 'created_at': ts,
+            'id': msg_id, 'conv_id' if private else 'room_id': room,
+            'role' if private else 'sender': speaker, 'content': text, 'created_at': ts,
         }}
 
     def analysis(self, content='明天要取药', source='U1'):
@@ -210,7 +212,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
         model.assert_awaited_once()
         data = await self.service.snapshot()
         self.assertEqual(data['entries'][0]['sources'], ['private:one'])
-        self.assertIn('明天要取药', await self.service.build_context())
+        self.assertIn('明天要取药', await self.service.build_context(audience='aion'))
 
     async def test_shared_chatroom_uses_same_profile_and_short_user_sources(self):
         await self.service.enqueue_event(await self.message(scope='chatroom'))
@@ -220,22 +222,104 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['entries'][0]['sources'], ['chatroom:one'])
         self.assertIn('U1', model.await_args.args[0])
 
-    async def test_manual_edit_allows_future_updates_but_stale_analysis_cannot_overwrite_it(self):
+    async def test_profile_routes_by_window_and_does_not_merge_across_audiences(self):
+        ts = time.time()
+        await self.message('lumi-ai', scope='chatroom', room='lumi-room', speaker='connor',
+                           ts=ts-5, text='周六一起挑图吧？')
+        events = [await self.message('lan', ts=ts-3, text='岚的私聊原话'),
+                  await self.message('lumi', ts=ts-2, text='好，我们定周六', scope='chatroom', room='lumi-room'),
+                  await self.message('group', ts=ts-1, text='三人定周日', scope='chatroom')]
+        labels = ('岚私聊事项', 'Lumi私聊事项', '三人群聊事项')
+        with patch.object(self.service, '_profile_chat_names', return_value=('知', '岚', 'Lumi')):
+            for event, label in zip(events, labels):
+                await self.service.enqueue_event(event)
+                result = {'updates': [{'kind': 'project', 'topic': '同名项目', 'content': label,
+                                       'reason': '有后续', 'sources': ['U1']}], 'state': None}
+                if label == labels[1]:
+                    result['state'] = {'text': 'Lumi私聊活动', 'phase': 'ongoing', 'sources': ['U1']}
+                with patch.object(self.service, '_call_model', AsyncMock(return_value=result)) as model:
+                    await self.service.run_pending_once()
+                prompt = model.await_args.args[0]
+                if label == labels[1]:
+                    self.assertIn('知和Lumi的私聊', prompt)
+                    self.assertIn('"speaker": "Lumi"', prompt)
+                    self.assertNotIn(labels[0], prompt)
+                if label == labels[2]:
+                    self.assertNotIn(labels[0], prompt)
+                    self.assertNotIn(labels[1], prompt)
+                    self.assertNotIn('Lumi私聊活动', prompt)
+            data = await self.service.snapshot()
+        scopes = {'aion': (True, False, True), 'connor': (False, True, True), 'group': (False, False, True)}
+        for audience, visibility in scopes.items():
+            context = await self.service.build_context(audience=audience)
+            self.assertEqual(tuple(t in context for t in labels), visibility)
+            self.assertEqual('Lumi私聊活动' in context, audience == 'connor')
+        self.assertEqual({entry['delivery_label'] for entry in data['entries']}, {'仅岚私聊', '仅Lumi私聊', '两人共享'})
+
+    async def test_legacy_entries_resolve_by_original_sources_and_fail_closed(self):
+        await self.message('private')
+        await self.message('lumi', scope='chatroom', room='lumi-room')
+        await self.message('group', scope='chatroom')
+        now = time.time()
+        items = {'lan': ['private:private'], 'lumi': ['chatroom:lumi'], 'group': ['chatroom:group'],
+                 'mixed': ['private:private', 'chatroom:group'], 'unknown': ['chatroom:missing']}
+        entries = {k: {'key': k, 'content': '旧事项:' + k, 'category': 'recent', 'kind': 'task',
+                       'source_ts': now, 'sources': v} for k, v in items.items()}
+        async with self.connect() as db:
+            await db.execute('UPDATE post_sentinel_document SET payload=?',
+                             (json.dumps({'version': 5, 'entries': entries}),))
+            await db.commit()
+        for lane, own in [('aion', 'lan'), ('connor', 'lumi'), ('group', 'group')]:
+            context = await self.service.build_context(audience=lane)
+            self.assertIn('旧事项:' + own, context)
+            self.assertIn('旧事项:group', context)
+            self.assertNotIn('旧事项:mixed', context)
+            self.assertNotIn('旧事项:unknown', context)
+        await self.service.prune_sources({'private:private'})
+        self.assertNotIn('旧事项:mixed', await self.service.build_context(audience='group'))
+        data = await self.service.snapshot()
+        self.assertFalse(next(e for e in data['entries'] if e['key'] == 'mixed')['included'])
+
+    async def test_realtime_explicit_foreign_key_cannot_update_other_lane(self):
         await self.service.enqueue_event(await self.message())
+        with patch.object(self.service, '_call_model', AsyncMock(return_value=self.analysis('岚私聊待办'))):
+            await self.service.run_pending_once()
+        key = (await self.service.snapshot())['entries'][0]['key']
+        await self.service.enqueue_event(await self.message('group', scope='chatroom'))
+        result = self.analysis('试图改成群聊')
+        result['updates'][0]['key'] = key
+        with patch.object(self.service, '_call_model', AsyncMock(return_value=result)):
+            await self.service.run_pending_once()
+        self.assertNotIn('岚私聊待办', await self.service.build_context(audience='group'))
+        data = await self.service.snapshot()
+        self.assertIn('不能更新其他范围', data['last_error'])
+        self.assertEqual([e['content'] for e in data['entries']], ['岚私聊待办'])
+
+    async def test_manual_edit_allows_future_updates_but_stale_analysis_cannot_overwrite_it(self):
+        now = time.time()
+        await self.service.enqueue_event(await self.message(ts=now-30))
+        with patch.object(self.service, '_call_model', AsyncMock(return_value=self.analysis())):
+            await self.service.run_pending_once()
+        key = (await self.service.snapshot())['entries'][0]['key']
+        await self.service.enqueue_event(await self.message('stale', ts=now-20))
         async def during_call(prompt):
             data = await self.service.snapshot()
             await self.service.save_manual({'entries': [{
-                'key': 'communication.reminders', 'category': 'recent', 'reason': '近期变化有后续价值',
+                'key': key, 'category': 'recent', 'reason': '近期变化有后续价值',
                 'content': '我自己写的提醒偏好', 'locked': True,
             }], 'current_state': None}, data['revision'])
-            return self.analysis()
+            result = self.analysis('旧总结', 'U2')
+            result['updates'][0]['key'] = key
+            return result
         with patch.object(self.service, '_call_model', side_effect=during_call):
             await self.service.run_pending_once()
         data = await self.service.snapshot()
         self.assertEqual(data['entries'][0]['content'], '我自己写的提醒偏好')
         self.assertFalse(data['entries'][0]['locked'])
         await self.service.enqueue_event(await self.message('two'))
-        with patch.object(self.service, '_call_model', AsyncMock(return_value=self.analysis('自动改写', 'U2'))):
+        result = self.analysis('自动改写', 'U3')
+        result['updates'][0]['key'] = key
+        with patch.object(self.service, '_call_model', AsyncMock(return_value=result)):
             await self.service.run_pending_once()
         self.assertEqual((await self.service.snapshot())['entries'][0]['content'], '自动改写')
         self.assertEqual((await self.service.snapshot())['last_error'], '')
@@ -278,8 +362,8 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.service, '_call_model', AsyncMock(return_value=response)):
             await self.service.run_pending_once()
         first = (await self.service.snapshot())['current_state']
-        self.assertIn('正在泡澡', await self.service.build_context(now=now + 60))
-        self.assertNotIn('正在泡澡', await self.service.build_context(now=now + 3600))
+        self.assertIn('正在泡澡', await self.service.build_context(now=now + 60, audience='aion'))
+        self.assertNotIn('正在泡澡', await self.service.build_context(now=now + 3600, audience='aion'))
         await self.service.enqueue_event(await self.message('two', text='哈哈', ts=now + 120))
         with patch.object(self.service, '_call_model', AsyncMock(return_value={'updates': [], 'state': None})):
             await self.service.run_pending_once()
@@ -305,7 +389,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
             await self.service.run_pending_once()
         self.assertEqual((await self.service.snapshot())['entries'], [])
 
-    async def test_api_manual_edit_and_disabled_context_in_shared_prompt(self):
+    async def test_api_keeps_unsourced_manual_item_on_page_without_sending_it(self):
         from fastapi import FastAPI
         from httpx import ASGITransport, AsyncClient
         from routes.user_profile import router
@@ -316,7 +400,9 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
             body = {'revision': data['revision'], 'entries': [{
                 'key': 'preferences.food', 'category': 'recent', 'reason': '近期变化有后续价值', 'content': '手写偏好', 'locked': True,
             }], 'current_state': None}
-            self.assertEqual((await client.put('/api/user-profile', json=body)).status_code, 200)
+            saved = await client.put('/api/user-profile', json=body)
+            self.assertEqual(saved.status_code, 200)
+            self.assertFalse(saved.json()['entries'][0]['included'])
             self.assertEqual((await client.put('/api/user-profile', json=body)).status_code, 409)
         import context_builder
         with patch.object(context_builder, 'build_capability_prompt_items', AsyncMock(return_value=[])), patch.object(
@@ -324,7 +410,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
         ), patch.object(context_builder, 'get_device_context_for_prompt', return_value=''), patch.object(
             context_builder, 'build_cli_file_storage_text', return_value=''
         ):
-            self.assertIn('手写偏好', segments_text(await context_builder.build_context_segments('用户')))
+            self.assertNotIn('手写偏好', segments_text(await context_builder.build_context_segments('用户')))
             with patch.object(self.service, 'enabled', return_value=False):
                 self.assertNotIn('手写偏好', segments_text(await context_builder.build_context_segments('用户')))
 
@@ -435,7 +521,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(data['entries']), 1)
         self.assertIn('内容', data['last_error'])
         self.assertEqual(data['pending'], 1)
-        self.assertIn('尚未完成', await self.service.build_context(now=time.time() + 45*86400))
+        self.assertIn('尚未完成', await self.service.build_context(now=time.time() + 45*86400, audience='aion'))
 
     async def test_same_topic_updates_and_completed_task_leaves_prompt(self):
         available = time.time() + 86400
@@ -459,7 +545,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
         data = await self.service.snapshot()
         self.assertEqual(len(data['entries']), 1)
         self.assertEqual(data['entries'][0]['status'], 'done')
-        self.assertNotIn('取药', await self.service.build_context())
+        self.assertNotIn('取药', await self.service.build_context(audience='aion'))
 
     async def test_background_only_fact_cannot_be_extracted_from_unrelated_latest_message(self):
         old_time = time.time()-3600

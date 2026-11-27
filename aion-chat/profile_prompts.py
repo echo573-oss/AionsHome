@@ -13,10 +13,11 @@ def profile_material(document):
         for n, e in enumerate(document['entries'].values(), 1)]
 
 
-def maintenance_rules(user_name, actor_name=''):
+def maintenance_rules(user_name):
     return (
-        f'你以恋人的身份照看{user_name}最近的生活，记住还在继续的事情，方便自然接续聊天。'
-        f'本人姓名为“{user_name}”。用亲近、简短的事实表达，不写客服建议或人物分析。\n'
+        f'你在整理{user_name}的近期生活。本人姓名为“{user_name}”。用第三人称、简短事实表达。'
+        '按原文的发言人和对话窗口理解“你、我们、一起”。整理者不是默认的对话对象。'
+        '对象无法确认时，不要补成任何一位伴侣；如果对象决定了事项的含义，就跳过该事项。\n'
         '这里只维护近期生活与待办；长期身份、职业、关系、人设、长期价值观和稳定偏好已有个人设定，禁止重复收录。'
         '旧事件、共同回忆、物品清单留在记忆库。不要为了说明一个偏好复述历史案例，也不要在正文追加免责声明。\n'
         '每次先问：隔几天再聊，这件事还有什么具体进展值得接着关心？只采纳本人明确决定的安排'
@@ -46,7 +47,7 @@ def maintenance_rules(user_name, actor_name=''):
     )
 
 
-def sentinel_prompt(document, messages, sources, current_id, user_name):
+def sentinel_prompt(document, messages, sources, current_id, user_name, window=''):
     return maintenance_rules(user_name) + (
         '本次只处理当前触发的这一条本人消息明确带来的变化，最多10项。旧上下文用于理解指代，不单独重提取旧事实。'
         '仍可新增、更新、合并相关条目及结束明确已完成或取消的事项；大模型后续会二次校对和优化。'
@@ -61,6 +62,7 @@ def sentinel_prompt(document, messages, sources, current_id, user_name):
         '"next_step":"按本人确认的时间服用。","continues":true,"sources":["U1"]}],"state":null}。'
         '无变化返回{"updates":[],"state":null}。\n'
         f'本次触发：{next((r for r,s in sources.items() if s == current_id), "")}\n'
+        f'来源窗口：{window}\n'
         f'现有清单：{json.dumps(profile_material(document), ensure_ascii=False)}\n'
         f'此刻活动：{json.dumps(document.get("current_state"), ensure_ascii=False)}\n'
         f'近期对话：{json.dumps(messages, ensure_ascii=False)}'
@@ -78,9 +80,11 @@ def joint_sentinel_prompt(life, kitchen):
     )
 
 
-def digest_prompt(document, actor_name, user_name):
-    return '\n【同时校对近期生活清单】\n' + maintenance_rules(user_name, actor_name) + (
+def digest_prompt(document, _actor_name, user_name):
+    return '\n【同时校对近期生活清单】\n' + maintenance_rules(user_name) + (
         '用本组新增完整聊天校对当前清单：补漏、纠错、合并同一事项，结束已确认完成的步骤。'
+        '这里的第三人称与人物归属规则适用于profile_updates，不沿用原记忆总结的整理者视角。'
+        '其他模块提供的人设、私人想法或外部资料，不是这份清单的事实来源。'
         '原记忆总结正常输出，另在同一JSON顶层加入profile_updates数组，最多24项。'
         'sources使用本组本人消息完整id，如private:...或chatroom:...；仅整理既有内容可省略sources。'
         '即使本组聊天年代久远，也不新建当时已经过时的近况；确有未完后续且仍有效才保留。'

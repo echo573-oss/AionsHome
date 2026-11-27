@@ -15,6 +15,8 @@ import aiosqlite
 
 from config import get_sentinel_config, load_worldbook
 from database import get_db
+from profile_audience import (AION, AUDIENCES, CONNOR, GROUP, document_source_ids,
+                              record_audience, source_audiences, view_for)
 from system_logs import room_log_context
 from user_profile_policy import (CATEGORIES, SUBCATEGORIES, KINDS, STATUSES, PHASES, PROMPT_LIMIT,
                                  MAX_ENTRIES, MAX_SAVED_CHARS, estimate_tokens, subcategory, relevant_fact,
@@ -44,6 +46,12 @@ def enabled() -> bool:
 
 def _profile_user_name():
     return (load_worldbook().get('user_name') or '').strip() or '你'
+
+
+def _profile_chat_names():
+    from chatroom import get_chatroom_names
+    _, ai_name, connor_name = get_chatroom_names()
+    return _profile_user_name(), ai_name, connor_name
 
 
 async def ensure_schema():
@@ -104,6 +112,7 @@ async def _read(db):
 async def snapshot(*, query=''):
     async with get_db() as db:
         row, document = await _read(db)
+        audiences = await source_audiences(db, document_source_ids(document))
         pending = (await (await db.execute(
             "SELECT count(*) FROM post_sentinel_jobs WHERE status IN ('pending','running')"
         )).fetchone())[0]
@@ -115,8 +124,21 @@ async def snapshot(*, query=''):
         digest_pending = (await (await db.execute("SELECT count(*) FROM post_sentinel_digest_jobs WHERE status='pending'")).fetchone())[0]
         digest_error = await (await db.execute("SELECT error FROM post_sentinel_digest_jobs WHERE error!='' AND status='pending' ORDER BY created_at DESC LIMIT 1")).fetchone()
     now = time.time()
-    context, included = render_context(document, _profile_user_name(), now, query=query)
-    within_budget = len(included) <= MAX_ENTRIES and estimate_tokens(context) <= PROMPT_LIMIT
+    user_name, ai_name, connor_name = _profile_chat_names()
+    labels = {AION: f'仅{ai_name}私聊', CONNOR: f'仅{connor_name}私聊', GROUP: '两人共享'}
+    enabled_now = enabled()
+    previews, included = [], set()
+    all_context, all_included = render_context(document, user_name, now, query=query)
+    within_budget = len(all_included) <= MAX_ENTRIES and estimate_tokens(all_context) <= PROMPT_LIMIT
+    if enabled_now:
+        for lane in AUDIENCES:
+            view = view_for(document, audiences, (lane, GROUP))
+            context, keys = render_context(view, user_name, now, query=query)
+            included.update(keys)
+            if context:
+                title = {AION: f'{ai_name}私聊', CONNOR: f'{connor_name}私聊', GROUP: '群聊'}[lane]
+                previews.append((title, context))
+    preview = '\n\n'.join(f'〔{title}〕\n{context}' for title, context in previews)
 
     def visible_error(error):
         # Keep retry diagnostics intact; only hide an obsolete instruction to delete content.
@@ -128,16 +150,16 @@ async def snapshot(*, query=''):
         visible_error(errors[0] if errors else row['last_error']),
         visible_error(digest_error[0] if digest_error else ''),
     )))
-    if not enabled():
-        context, included = '', set()
     entries = [{**normalize(v), 'view_status': lifecycle(v, now), 'included': v['key'] in included,
-                'omission_reason': '' if v['key'] in included else '总开关已关闭' if not enabled()
+                'delivery_label': labels.get(record_audience(v, audiences), ''),
+                'omission_reason': '' if v['key'] in included else '总开关已关闭' if not enabled_now
                                    else '已结束或已淡出' if lifecycle(v, now) in ('done','cancelled','retired')
-                                   else '未列入近期跟进'}
+                                    else '来源不明或混合，仅在此页保留' if not record_audience(v, audiences)
+                                    else '未列入近期跟进'}
                for v in document['entries'].values() if not v.get('deleted')]
     return {
         'version': 5, 'revision': row['revision'], 'entries': entries,
-        'current_state': document.get('current_state'), 'enabled': enabled(),
+        'current_state': document.get('current_state'), 'enabled': enabled_now,
         'updated_at': row['updated_at'], 'last_checked_at': row['last_checked_at'],
         'last_error': last_error,
         'pending': pending, 'failed': failed, 'digest_pending': digest_pending,
@@ -145,10 +167,10 @@ async def snapshot(*, query=''):
         'initialization': {k: v for k, v in document.get('initialization', {}).items() if k != 'source_ids'},
         'model': get_sentinel_config().get('model', ''), 'categories': CATEGORIES, 'phases': PHASES,
         'subcategories': SUBCATEGORIES, 'kinds': KINDS, 'statuses': STATUSES, 'prompt_limit': PROMPT_LIMIT,
-        'prompt_tokens': estimate_tokens(context), 'max_entries': MAX_ENTRIES,
-        'prompt_chars': len(context), 'prompt_preview': context,
+        'prompt_tokens': estimate_tokens(all_context) if enabled_now else 0, 'max_entries': MAX_ENTRIES,
+        'prompt_chars': len(preview), 'prompt_preview': preview,
         'saved_chars': sum(len(v['content']) for v in entries),
-        'omitted': sum(lifecycle(v, now) in ('active', 'unknown', 'stale') and not v['included'] for v in entries) if enabled() else 0,
+        'omitted': sum(lifecycle(v, now) in ('active', 'unknown', 'stale') and not v['included'] for v in entries) if enabled_now else 0,
     }
 
 
@@ -216,7 +238,7 @@ async def save_manual(payload: dict, revision: int):
                                  **extra,
                                  'locked': False, 'deleted': False,
                                  'updated_at': now if changed else old.get('updated_at', now),
-                                 'sources': ['manual'] if changed else old.get('sources', ['manual']),
+                                 'sources': _manual_sources(old) if changed else old.get('sources', ['manual']),
                                  'source_ts': now if changed else old.get('source_ts', now)}
             if category != 'recent' and old.get('category') == 'recent':
                 next_entries[key].pop('retired_at', None)
@@ -240,7 +262,7 @@ async def save_manual(payload: dict, revision: int):
                      'locked': False,
                      'event_at': now if changed else old.get('event_at', now),
                      'updated_at': now if changed else old.get('updated_at', now),
-                     'sources': ['manual'] if changed else old.get('sources', ['manual'])}
+                     'sources': _manual_sources(old) if changed else old.get('sources', ['manual'])}
         document['current_state'] = state
         _check_budget(document)
         await db.execute('UPDATE post_sentinel_document SET payload=?,revision=revision+1,updated_at=? WHERE id=1',
@@ -248,6 +270,11 @@ async def save_manual(payload: dict, revision: int):
         await db.commit()
     await _notify_changed()
     return await snapshot()
+
+
+def _manual_sources(old):
+    # 手动修正正文不应抹掉原本的窗口归属，也不扩大原有发送范围。
+    return list(dict.fromkeys(['manual', *(old.get('sources') or [])]))
 
 
 async def invalidate_pending():
@@ -305,7 +332,9 @@ async def prune_sources(source_ids: set[str] | list[str] = (), *, parent_id: str
                             # 依据全部来源于已删除对话/消息：标记为已删除
                             entries[key] = {**entry, "deleted": True, "locked": True, "sources": [], "updated_at": now}
                         else:
-                            entries[key] = {**entry, "sources": remaining, "updated_at": now}
+                            entries[key] = {**entry, "sources": remaining, "updated_at": now,
+                                            "audience_unverified": entry.get("audience_unverified", False)
+                                            or not entry.get("verified_audience")}
                         changed = True
 
             state = document.get("current_state")
@@ -319,6 +348,8 @@ async def prune_sources(source_ids: set[str] | list[str] = (), *, parent_id: str
                             document["state_cleared_at"] = now
                         else:
                             state["sources"] = remaining_state
+                            state["audience_unverified"] = (state.get("audience_unverified", False)
+                                                            or not state.get("verified_audience"))
                         changed = True
 
             if changed:
@@ -388,9 +419,12 @@ async def _context_for_job(job):
     table, parent, role = ('messages', 'conv_id', 'role') if private else ('chatroom_messages', 'room_id', 'sender')
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
-        current = await (await db.execute(f'SELECT content FROM {table} WHERE id=? AND {role}=?',
-                                          (job['message_id'], 'user'))).fetchone()
+        current = await (await db.execute(f'SELECT content FROM {table} WHERE id=? AND {role}=? AND {parent}=?',
+                                          (job['message_id'], 'user', job['parent_id']))).fetchone()
         if not current or current['content'] != job['content']:
+            return None, None
+        lane = (await source_audiences(db, [job['source_id']])).get(job['source_id'])
+        if not lane:
             return None, None
         rows = await (await db.execute(
             f'SELECT id,{role} AS speaker,content,created_at FROM {table} '
@@ -398,21 +432,28 @@ async def _context_for_job(job):
             (job['parent_id'], job['source_ts'], 'system'),
         )).fetchall()
     sources, messages = {}, []
+    job['_audience'] = lane
     job['_source_times'] = {}
+    user_name, ai_name, connor_name = _profile_chat_names()
+    names = {'user': user_name, 'assistant': ai_name, 'aion': ai_name, 'connor': connor_name}
     for r in reversed(rows):
         label = f'U{len(sources)+1}' if r['speaker'] == 'user' else ''
         if label:
             sources[label] = f"{job['scope']}:{r['id']}"
             job['_source_times'][label] = r['created_at']
-        messages.append({'speaker': r['speaker'], 'source': label,
+        messages.append({'speaker': names.get(r['speaker'], r['speaker']), 'source': label,
                          'time': datetime.fromtimestamp(r['created_at']).astimezone().isoformat(timespec='seconds'),
                          'text': r['content']})
+    if job['source_id'] not in sources.values():
+        return None, None
     return messages, sources
 
 
-def _analysis_prompt(document, messages, sources, current_id):
+def _analysis_prompt(document, messages, sources, current_id, audience=None):
     from profile_prompts import sentinel_prompt
-    return sentinel_prompt(document, messages, sources, current_id, _profile_user_name())
+    user_name, ai_name, connor_name = _profile_chat_names()
+    window = {AION: f'{user_name}和{ai_name}的私聊', CONNOR: f'{user_name}和{connor_name}的私聊', GROUP: '群聊'}
+    return sentinel_prompt(document, messages, sources, current_id, user_name, window.get(audience, ''))
 
 async def _call_model(prompt):
     from memory import _call_sentinel_text
@@ -490,7 +531,12 @@ def _normalize_analysis(parsed, sources):
 
 def _apply_analysis(document, parsed, sources, job):
     parsed = _normalize_analysis(parsed, sources)
-    refs = job.get('_refs') or _profile_refs(document)
+    refs = job['_refs'] if '_refs' in job else _profile_refs(document)
+    lane, audiences = job.get('_audience'), job.get('_audiences', {})
+
+    def same_audience(record):
+        return not lane or record_audience(record, audiences) == lane
+
     user_name = _profile_user_name()
     limit = 24 if job.get('digest') else 10
     errors = [f'本轮超过{limit}项，其余请在重试时继续'] if len(parsed['updates']) > limit else []
@@ -502,6 +548,8 @@ def _apply_analysis(document, parsed, sources, job):
         if not isinstance(refs, list) or not refs or any(not isinstance(r, str) or r not in sources for r in refs):
             raise ValueError('画像更新缺少有效用户来源')
         ids = list(dict.fromkeys(sources[r] for r in refs))
+        if lane and any(audiences.get(sid) != lane for sid in ids):
+            raise ValueError('近期事项不能使用其他窗口范围的来源')
         if not job.get('digest') and job.get('source_id') and job['source_id'] not in ids:
             raise ValueError('本次变动必须有当前用户消息的依据，旧上下文只用于理解')
         confirmed = max(job.get('_source_times', {}).get(r, job['source_ts']) for r in refs)
@@ -532,16 +580,20 @@ def _apply_analysis(document, parsed, sources, job):
                 if old['key'] not in document['entries']:
                     continue  # Another maintenance pass already absorbed this reference.
                 old = document['entries'][old['key']]
+                if old.get('deleted'):
+                    continue
+                if not same_audience(old):
+                    raise ValueError('不能更新其他范围或归属不明的近期事项')
             cat = category(item.get('category', old.get('category', 'recent')))
             topic = personalize_text(item.get('topic', old.get('topic', '')).strip(), user_name)
             if len(topic) > 40:
                 raise ValueError('主题最多40字')
             if not old:
                 old = next((e for e in document['entries'].values()
-                            if e.get('content') == item.get('content') and e.get('category') == cat), {})
+                            if same_audience(e) and e.get('content') == item.get('content') and e.get('category') == cat), {})
             if not old and topic:
                 old = next((e for e in document['entries'].values()
-                            if e.get('category') == cat and e.get('topic', '').strip().casefold() == topic.casefold()
+                            if same_audience(e) and e.get('category') == cat and e.get('topic', '').strip().casefold() == topic.casefold()
                             and (cat != 'facts' or set(e.get('sources', [])) &
                                  {sources[r] for r in item.get('sources', []) if isinstance(r, str) and r in sources})
                             and ((item.get('kind') != 'task' and e.get('kind') != 'task') or e.get('content') == item.get('content'))), {})
@@ -551,6 +603,8 @@ def _apply_analysis(document, parsed, sources, job):
             if not isinstance(merging, list) or any(r not in refs for r in merging):
                 raise ValueError('合并来源标签无效')
             merge_entries = [refs[r] for r in merging]
+            if any(not same_audience(e) for e in merge_entries):
+                raise ValueError('不同范围的近期事项不能合并')
             if any(document['entries'].get(e['key']) != e for e in merge_entries):
                 continue  # Never absorb an item edited/deleted since the model's snapshot.
             if any(e['key'] in absorbed for e in merge_entries):
@@ -624,6 +678,8 @@ def _apply_analysis(document, parsed, sources, job):
                      'kind': kind, 'status': status, 'sustained': bool(item.get('sustained', old.get('sustained', False))),
                      'locked': False, 'deleted': False, 'updated_at': now, 'source_ts': confirmed,
                      'sources': list(dict.fromkeys([*old.get('sources', []), *ids]))}
+            if lane:
+                value['verified_audience'] = lane
             value['next_step'] = item.get('next_step', old.get('next_step', ''))
             if not isinstance(value['next_step'], str) or len(value['next_step']) > 80:
                 raise ValueError('下一步最多80字')
@@ -720,6 +776,8 @@ def _apply_analysis(document, parsed, sources, job):
                 next_state = {'text': text.strip(), 'phase': phase, 'locked': False,
                                              'event_at': confirmed, 'updated_at': now,
                                              'expires_at': confirmed + ttl*60, 'sources': ids}
+                if lane:
+                    next_state['verified_audience'] = lane
                 _check_budget({**document, 'current_state': next_state})
                 document['current_state'] = next_state
                 changed = True
@@ -758,14 +816,18 @@ async def _run_pending_once():
         if not messages or job['epoch'] != row['epoch']:
             status = 'skipped'
         else:
+            lane = job['_audience']
             async with get_db() as db:
                 before_call, _ = await _read(db)
+                job['_audiences'] = await source_audiences(db, document_source_ids(document) | set(sources.values()))
             if not enabled() or before_call['epoch'] != row['epoch']:
                 status = 'skipped'
             elif before_call['revision'] != row['revision']:
                 status = 'pending'
             else:
-                prompt = _analysis_prompt(document, messages, sources, job['source_id'])
+                model_document = view_for(document, job['_audiences'], (lane,))
+                job['_refs'] = _profile_refs(model_document)
+                prompt = _analysis_prompt(model_document, messages, sources, job['source_id'], lane)
                 if job['error']:
                     prompt += f'\n上次未处理完整：{job["error"]}。正确部分已经保存；核对现有资料，修复问题，勿重复新增。'
                 import kitchen_sentinel
@@ -802,7 +864,7 @@ async def _run_pending_once():
                         status = 'failed' if job['attempts'] >= 3 else 'pending'
                 # Earlier user statements may also supply facts or resolve pronouns.
                 after_messages, after_sources = await _context_for_job(job)
-                if after_messages != messages or after_sources != sources:
+                if after_messages != messages or after_sources != sources or job['_audience'] != lane:
                     status, changed = 'skipped', False
     except asyncio.CancelledError:
         raise
@@ -834,15 +896,17 @@ async def _run_pending_once():
     return True
 
 
-async def build_context(*, now=None, query=''):
+async def build_context(*, now=None, query='', audience=GROUP):
     if not enabled():
         return ''
     try:
         async with get_db() as db:
             _, document = await _read(db)
+            audiences = await source_audiences(db, document_source_ids(document))
     except Exception:
         return ''  # Unavailable new tables never block existing reply paths.
-    return render_context(document, _profile_user_name(), now, query=query)[0]
+    view = view_for(document, audiences, (audience, GROUP))
+    return render_context(view, _profile_user_name(), now, query=query)[0]
 
 
 async def run_maintenance_once(*, now=None):

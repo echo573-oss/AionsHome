@@ -6,6 +6,7 @@ import logging
 import time
 
 import post_sentinel as profile
+from profile_audience import AUDIENCES, document_source_ids, source_audiences, view_for
 from profile_prompts import digest_prompt
 from user_profile_policy import maintain
 
@@ -29,9 +30,19 @@ async def prepare(group, actor_name, user_name):
     """Return prompt plus evidence/snapshot; no model call, no memory-anchor changes."""
     if not profile.enabled():
         return None
+    ids = {m.get('_source_id') for m in group}
+    if not ids or any(not isinstance(sid, str) or not sid for sid in ids):
+        return None
     await profile.ensure_schema()
     async with profile.get_db() as db:
+        group_audiences = await source_audiences(db, ids, user_only=False)
+        lanes = set(group_audiences.values())
+        # 长期记忆仍可混合私聊和群聊；不能在能看到私聊的同一轮生成共享近况。
+        if len(lanes) != 1 or group_audiences.keys() != ids:
+            return None
+        lane = next(iter(lanes))
         row, document = await profile._read(db)
+        audiences = await source_audiences(db, document_source_ids(document))
         evidence = {}
         for msg in group:
             if msg.get('sender', msg.get('role')) != 'user':
@@ -43,14 +54,17 @@ async def prepare(group, actor_name, user_name):
         # A malformed profile output must remain recoverable after its memory batch succeeded.
         pending = await (await db.execute(
             "SELECT batch_key,payload,error FROM post_sentinel_digest_jobs WHERE status='pending' "
-            'ORDER BY created_at LIMIT 4')).fetchall()
+            "AND json_extract(payload,'$.audience')=? ORDER BY created_at LIMIT 4", (lane,))).fetchall()
         retries, repair_material = [], []
         for pending_row in pending:
             old = json.loads(pending_row['payload'])
-            if old.get('epoch') != row['epoch']:
+            if old.get('epoch') != row['epoch'] or old.get('audience') != lane:
                 continue
             retries.append(pending_row['batch_key'])
+            old_audiences = await source_audiences(db, old.get('evidence', {}))
             for source_id, source in old.get('evidence', {}).items():
+                if old_audiences.get(source_id) != lane:
+                    continue
                 current = await _source(db, source_id)
                 if not current or current['speaker'] != 'user':
                     continue  # A deleted source must not poison unrelated new evidence.
@@ -61,13 +75,14 @@ async def prepare(group, actor_name, user_name):
                     evidence[source_id] = source
                     repair_material.append({'id': source_id, 'time': source['created_at'], 'text': source['text']})
     maintain(document)
+    document = view_for(document, audiences, (lane,))
     prompt = digest_prompt(document, actor_name, user_name)
     if repair_material:
         prompt += ('\n【之前未完成的画像维护，请一并补处理；这些原文只供画像，不重复生成聊天记忆】\n'
                    + json.dumps(repair_material, ensure_ascii=False))
-    identity = json.dumps([row['epoch'], row['revision'], sorted(evidence.items()), retries], ensure_ascii=False, sort_keys=True)
+    identity = json.dumps([row['epoch'], row['revision'], lane, sorted(evidence.items()), retries], ensure_ascii=False, sort_keys=True)
     return {'batch_key': hashlib.sha256(identity.encode()).hexdigest(), 'prompt': prompt,
-            'epoch': row['epoch'], 'evidence': evidence, 'retry_keys': retries,
+            'epoch': row['epoch'], 'audience': lane, 'evidence': evidence, 'retry_keys': retries,
             'refs': profile._profile_refs(document), 'prepared_at': time.time()}
 
 
@@ -98,18 +113,21 @@ async def apply_pending():
     async with profile.get_db() as db:
         await db.execute('BEGIN IMMEDIATE')
         row, document = await profile._read(db)
-        jobs = await (await db.execute("SELECT * FROM post_sentinel_digest_jobs WHERE status='pending' AND error='' "
+        jobs = await (await db.execute("SELECT * FROM post_sentinel_digest_jobs WHERE status='pending' "
+                                       "AND (error='' OR COALESCE(json_extract(payload,'$.audience'),'')='') "
                                        'ORDER BY created_at LIMIT 20')).fetchall()
         changed = False
         for record in jobs:
             job = json.loads(record['payload'])
             error, status = '', 'done'
-            if job['epoch'] != row['epoch']:
+            lane = job.get('audience')
+            if job['epoch'] != row['epoch'] or lane not in AUDIENCES:
                 status = 'skipped'
             elif not isinstance(job.get('updates'), (list, dict)):
                 status, error = 'pending', '总结未返回有效profile_updates，下次总结时补处理'
             else:
-                valid = True
+                audiences = await source_audiences(db, document_source_ids(document) | job['evidence'].keys())
+                valid = all(audiences.get(sid) == lane for sid in job['evidence'])
                 for source_id, saved in job['evidence'].items():
                     current = await _source(db, source_id)
                     if not current or any(current[k] != saved[k] for k in ('content', 'created_at', 'speaker')):
@@ -121,6 +139,7 @@ async def apply_pending():
                     sources = {source_id: source_id for source_id in job['evidence']}
                     context = {'digest': True, 'consolidation': True, 'source_ts': 0,
                                'defer_budget': True,
+                               '_audience': lane, '_audiences': audiences,
                                '_source_times': {key: val['created_at'] for key, val in job['evidence'].items()},
                                '_refs': job['refs'], '_base_entries': {e['key']: e for e in job['refs'].values()}}
                     updates = job['updates']

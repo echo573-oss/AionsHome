@@ -24,7 +24,9 @@ class ProfileDigestTests(unittest.IsolatedAsyncioTestCase):
         self.enabled_patch.start()
         async with self.connect() as db:
             await db.execute('CREATE TABLE messages (id TEXT,role TEXT,content TEXT,created_at REAL)')
-            await db.execute('CREATE TABLE chatroom_messages (id TEXT,sender TEXT,content TEXT,created_at REAL)')
+            await db.execute('CREATE TABLE chatroom_messages (id TEXT,room_id TEXT,sender TEXT,content TEXT,created_at REAL)')
+            await db.execute('CREATE TABLE chatroom_rooms (id TEXT,type TEXT)')
+            await db.executemany('INSERT INTO chatroom_rooms VALUES (?,?)', [('group', 'group'), ('lumi', 'connor_1v1')])
             await db.commit()
         await post_sentinel.ensure_schema()
 
@@ -49,9 +51,17 @@ class ProfileDigestTests(unittest.IsolatedAsyncioTestCase):
                 'content': '最后一条告别视频达到37万播放', 'sources': ['private:one'],
                 'importance': 0.85, 'keywords': ['告别视频']}], 'memories': []}
 
+    async def room_message(self, room, text, *, speaker='user'):
+        ts = time.time()-60
+        mid = room + '-' + speaker
+        async with self.connect() as db:
+            await db.execute('INSERT INTO chatroom_messages VALUES (?,?,?,?,?)', (mid, room, speaker, text, ts))
+            await db.commit()
+        return {'_source_id': f'chatroom:{mid}', 'sender': speaker, 'content': text, 'created_at': ts}
+
     async def test_persisted_result_replays_after_restart_and_shared_digest_is_idempotent(self):
         context = await self.digest.prepare(await self.batch(), 'Sol', 'Mira')
-        self.assertIn('以恋人的身份', context['prompt'])
+        self.assertIn('用第三人称', context['prompt'])
         self.assertIn('Mira', context['prompt'])
         with patch.object(self.digest, 'apply_pending', side_effect=RuntimeError('temporary failure')):
             await self.digest.store_result(context, self.result())
@@ -67,11 +77,13 @@ class ProfileDigestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len((await post_sentinel.snapshot())['entries']), 1)
 
     async def test_delayed_digest_does_not_overwrite_newer_manual_correction(self):
-        data = await post_sentinel.save_manual({'entries': [
-            {'key': 'event', 'category': 'recent', 'reason': '正在创作有后续', 'subcategory': 'projects', 'content': '旧描述'}]}, 0)
-        context = await self.digest.prepare(await self.batch(), 'Sol', 'Mira')
+        group = await self.batch()
+        await self.digest.store_result(await self.digest.prepare(group, 'Sol', 'Mira'), self.result())
+        data = await post_sentinel.snapshot()
+        context = await self.digest.prepare(group, 'Sol', 'Mira')
+        self.assertEqual(len(context['refs']), 1)
         await post_sentinel.save_manual({'entries': [
-            {'key': 'event', 'category': 'recent', 'reason': '正在创作有后续', 'subcategory': 'projects', 'content': '本人最新纠正'}]}, data['revision'])
+            {**data['entries'][0], 'content': '本人最新纠正'}]}, data['revision'])
         result = self.result()
         result['profile_updates'][0]['ref'] = 'P1'
         await self.digest.store_result(context, result)
@@ -82,7 +94,13 @@ class ProfileDigestTests(unittest.IsolatedAsyncioTestCase):
         context = await self.digest.prepare(group, 'Sol', 'Mira')
         await self.digest.store_result(context, {'memories': []})
         self.assertEqual((await post_sentinel.snapshot())['digest_pending'], 1)
-        retry = await self.digest.prepare([], 'Sol', 'Mira')
+        group_only = await self.digest.prepare([await self.room_message('group', '群聊原文')], 'Sol', 'Mira')
+        self.assertNotIn(group[0]['content'], group_only['prompt'])
+        self.assertFalse(group_only['retry_keys'])
+        async with self.connect() as db:
+            await db.execute("INSERT INTO messages VALUES ('two','user','下一条私聊',?)", (time.time(),))
+            await db.commit()
+        retry = await self.digest.prepare([{'_source_id': 'private:two', 'role': 'user', 'content': '下一条私聊'}], 'Sol', 'Mira')
         self.assertIn(group[0]['content'], retry['prompt'])
         await self.digest.store_result(retry, self.result())
         self.assertEqual((await post_sentinel.snapshot())['digest_pending'], 0)
@@ -121,11 +139,13 @@ class ProfileDigestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['entries'][0]['content'], '周六一起挑图')
 
     async def test_digest_checks_budget_after_all_reductions(self):
-        data = await post_sentinel.save_manual({'entries': [
-            {'key':'a','category':'recent','content':'正在做甲事'},
-            {'key':'b','category':'recent','content':'正在做乙事'}]},0)
         group = await self.batch()
+        entries = {key: {'key': key, 'category': 'recent', 'kind': 'project', 'content': content,
+                         'source_ts': group[0]['created_at'], 'sources': ['private:one']}
+                   for key, content in [('a', '正在做甲事'), ('b', '正在做乙事')]}
         async with self.connect() as db:
+            await db.execute('UPDATE post_sentinel_document SET payload=?',
+                             (json.dumps({'version': 5, 'entries': entries}),))
             await db.execute('UPDATE messages SET created_at=? WHERE id=?',(time.time()+1,'one'))
             await db.commit()
         context = await self.digest.prepare(group, 'Sol','Mira')
@@ -141,6 +161,39 @@ class ProfileDigestTests(unittest.IsolatedAsyncioTestCase):
         data = await post_sentinel.snapshot()
         self.assertEqual(data['digest_pending'],0)
         self.assertEqual(data['entries'][0]['content'],'甲的新阶段')
+
+    async def test_mixed_digest_with_private_ai_line_does_not_generate_shared_profile(self):
+        group = await self.room_message('group', '群聊确认')
+        private = await self.room_message('lumi', '私聊回复', speaker='connor')
+        self.assertIsNone(await self.digest.prepare([group, private], 'Nova', 'Mira'))
+        context = await self.digest.prepare([group], 'Nova', 'Mira')
+        self.assertEqual(context['audience'], 'group')
+        self.assertEqual(set(context['evidence']), {group['_source_id']})
+
+    async def test_legacy_pending_digest_cannot_publish_unscoped_result(self):
+        group = await self.batch()
+        context = await self.digest.prepare(group, 'Sol', 'Mira')
+        context.pop('audience')
+        await self.digest.store_result(context, self.result())
+        data = await post_sentinel.snapshot()
+        self.assertEqual(data['entries'], [])
+        self.assertEqual(data['digest_pending'], 0)
+
+    async def test_week_initialization_sends_each_audience_separately(self):
+        import profile_initialize
+        private = (await self.batch())[0]['content']
+        lumi = (await self.room_message('lumi', '只在Lumi私聊的话'))['content']
+        group = (await self.room_message('group', '只在群里说的话'))['content']
+        model = AsyncMock(return_value='{"profile_updates":[]}')
+        with patch('ai_providers.simple_ai_call', model):
+            await profile_initialize.run()
+        self.assertEqual(model.await_count, 3)
+        for call, own in zip(model.await_args_list, (private, lumi, group)):
+            prompt = call.args[0][0]['content']
+            self.assertIn(own, prompt)
+            for other in {private, lumi, group} - {own}:
+                self.assertNotIn(other, prompt)
+        self.assertEqual((await post_sentinel.snapshot())['initialization']['status'], 'done')
 
     async def test_initialization_only_reads_last_week(self):
         import profile_initialize

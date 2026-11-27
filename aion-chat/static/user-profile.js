@@ -81,7 +81,7 @@ function renderProfileEntries() {
       ? `<span class="entry-progress">${profileEscape(profileData.statuses?.[status] || '')}${entry.kind === 'task' ? ' · 待办' : entry.kind === 'project' ? ' · 项目' : ''}</span>` : '';
     const evidence = [entry.event_at ? `发生于 ${new Date(entry.event_at*1000).toLocaleDateString('zh-CN')}` : '',
       entry.certainty === 'inferred' ? '有依据的推测' : entry.certainty === 'conflict' ? '存在冲突 · 待确认' : '',
-      entry.included ? '发送给 AI' : entry.omission_reason || ''].filter(Boolean).join(' · ');
+      entry.included ? entry.delivery_label || '发送给 AI' : entry.omission_reason || ''].filter(Boolean).join(' · ');
     return `<article class="profile-entry${editingEntry === entry.key ? ' is-editing' : ''}" data-index="${index}">
       ${editingEntry === entry.key ? `<div class="entry-editor">
         <select aria-label="资料分类" data-field="category">${options(categories, entry.category)}</select>
@@ -108,8 +108,8 @@ function renderProfileEntries() {
     }).join('');
     if (!rows.length) return '';
     const body = `<section class="profile-current" aria-label="当前事项">
-      <div class="profile-list-heading"><h4>${profileData.enabled === false ? '当前保留的事项' : '当前带入 AI'}</h4><span class="profile-count">${current.length} 项</span></div>
-      <p class="profile-list-note">${profileData.enabled === false ? '总开关已关闭，以下内容暂不带入 AI。' : '以下是仍在关注的事项，会作为近期背景发送给 AI。'}</p>
+      <div class="profile-list-heading"><h4>当前事项</h4><span class="profile-count">${current.length} 项</span></div>
+      <p class="profile-list-note">${profileData.enabled === false ? '总开关已关闭，以下内容暂不带入 AI。' : '私聊近况只带回各自的私聊，群聊近况两人共享。'}</p>
       ${current.length ? grouped(current) : '<p class="profile-empty">暂无当前事项</p>'}
       </section>`
       + (archive.length ? `<details class="profile-archive" data-section="${cat}-ended"${archiveEditing || openGroups.has(`${cat}-ended`) ? ' open' : ''}>

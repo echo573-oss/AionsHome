@@ -1611,6 +1611,7 @@ async def build_aion_group_context(
         whisper_mode=whisper_mode,
         include_private_whisper=True,
         profile_query=query_text,
+        profile_audience='group',
     )
     for segment in segments:
         if segment.kind in INSTRUCTION_KINDS:
@@ -1764,6 +1765,7 @@ async def build_connor_group_context(
         whisper_mode=whisper_mode,
         include_private_whisper=True,
         profile_query=query_text,
+        profile_audience='group',
     )
     for segment in segments:
         if segment.kind in INSTRUCTION_KINDS:
@@ -1923,6 +1925,7 @@ async def build_connor_1v1_context(
     segments = await build_context_segments(
         user_name, who="connor", whisper_mode=whisper_mode,
         include_kitchen=include_kitchen, profile_query=query_text,
+        profile_audience='connor',
     )
     for segment in segments:
         if segment.kind in INSTRUCTION_KINDS:
