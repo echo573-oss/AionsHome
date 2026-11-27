@@ -90,7 +90,7 @@ async def _publish_location_update(status: dict, *, state_changed: bool) -> None
 
         await manager.broadcast(_build_location_update_event(target, state_changed=target_changed))
 
-        for _ in range(16):
+        while True:
             latest_now = _read_latest_committed_status()
             latest_seq_now = int(latest_now.get("heartbeat_seq") or 0)
             if latest_seq_now <= last_published_seq:
@@ -1523,6 +1523,8 @@ async def _call_core_location(
         async for chunk in stream_ai(messages, model_key, meta=usage_meta, temperature=_temp):
             if chunk.startswith(CLI_STATUS_PREFIX):
                 continue
+            if not _is_committed_status_current(status):
+                return
             yield chunk
 
     with room_log_context(target_room_id):
@@ -1536,6 +1538,8 @@ async def _call_core_location(
 
         if not full_text.strip() and not safety_notice:
             return
+        if not _is_committed_status_current(status):
+            return
 
         full_text = await _process_background_reply_commands(
             full_text,
@@ -1546,6 +1550,9 @@ async def _call_core_location(
         )
     if safety_notice:
         full_text = f"{full_text}\n\n[{safety_notice}]".strip()
+    if not _is_committed_status_current(status):
+        print(f"[Location] 跳过过时 Core 回复落盘: state={status.get('state')}, seq={status.get('heartbeat_seq')}")
+        return
     reasoning_content = (usage_meta.get("reasoning_content") or "").strip()
     sys_content = f"检测到{user_name}的位置发生变化，拉响警报！"
     if is_chatroom:
@@ -1598,6 +1605,10 @@ async def _call_core_location(
             await loc_tts.flush()
         except Exception:
             pass
+
+    if not _is_committed_status_current(status):
+        print(f"[Location] 跳过过时 Core 监控日志: state={status.get('state')}, seq={status.get('heartbeat_seq')}")
+        return
 
     core_log = {
         "timestamp": now2,

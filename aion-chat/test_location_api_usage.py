@@ -741,6 +741,151 @@ class LocationPromptFreshnessTest(unittest.IsolatedAsyncioTestCase):
             saved_final = json.loads(status_path.read_text(encoding="utf-8"))
             self.assertEqual("at_home", saved_final["state"])
 
+    async def test_core_mid_stream_and_burst_broadcasts_respect_latest_commit(self):
+        import asyncio
+        import ai_providers
+        import autonomy_state
+        import camera
+        import config
+        import context_builder
+        import database
+        import memory
+        import proactive_companionship
+        import schedule
+        from contextlib import ExitStack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "location_config.json"
+            status_path = root / "location_status.json"
+            config_path.write_text(
+                json.dumps({
+                    "enabled": True,
+                    "amap_key": "mock-key",
+                    "home_lng": 100.0,
+                    "home_lat": 30.0,
+                    "home_threshold": 500,
+                }),
+                encoding="utf-8",
+            )
+            status_path.write_text(
+                json.dumps({
+                    **location.DEFAULT_LOCATION_STATUS,
+                    "state": "at_home",
+                    "lng": 100.0,
+                    "lat": 30.0,
+                }),
+                encoding="utf-8",
+            )
+
+            # 1. 超过 16 次连续在广播内插入的新心跳，单飞补发循环必须最终送达 seq=18
+            inserted = 0
+            observed_seqs: list[tuple[int, str]] = []
+
+            async def burst_broadcast(ev: dict):
+                nonlocal inserted
+                if ev.get("type") != "location_update":
+                    return
+                frame = ev["data"]
+                if inserted < 17:
+                    inserted += 1
+                    await asyncio.wait_for(
+                        location.process_heartbeat(
+                            101.0 if inserted == 17 else 100.0,
+                            30.0,
+                            is_gcj02=True,
+                            steps=20 + inserted,
+                        ),
+                        timeout=2.0,
+                    )
+                observed_seqs.append((frame.get("heartbeat_seq", 0), frame.get("state", "")))
+
+            with (
+                patch.object(location, "LOCATION_CONFIG_PATH", config_path),
+                patch.object(location, "LOCATION_STATUS_PATH", status_path),
+                patch.object(location, "_HEARTBEAT_SEQ", 0),
+                patch.object(location, "save_chat_status"),
+                patch.object(location, "amap_regeo", new=AsyncMock(return_value={"address": "模拟路", "adcode": "A"})),
+                patch.object(location, "amap_weather", new=AsyncMock(return_value={"live": {"weather": "晴"}})),
+                patch.object(location, "is_location_quiet_hours", return_value=False),
+                patch.object(location, "_notify_sentinel", new=AsyncMock()),
+                patch.object(location.manager, "broadcast", side_effect=burst_broadcast),
+            ):
+                await asyncio.wait_for(location.process_heartbeat(101.0, 30.0, is_gcj02=True), timeout=3.0)
+
+            self.assertEqual(18, json.loads(status_path.read_text(encoding="utf-8"))["heartbeat_seq"])
+            self.assertEqual((18, "outside"), observed_seqs[-1])
+
+            # 2. Core 已进入流式生成阶段后被更新心跳超车：放行流式生成后必须跳过保存消息与追加/广播监控日志
+            location._HEARTBEAT_SEQ = 0
+            status_path.write_text(
+                json.dumps({**location.DEFAULT_LOCATION_STATUS, "state": "at_home", "lng": 100.0, "lat": 30.0}),
+                encoding="utf-8",
+            )
+            stream_entered = asyncio.Event()
+            release_stream = asyncio.Event()
+            room_writes: list[str] = []
+            core_logs: list[str] = []
+            log_broadcasts: list[str] = []
+
+            async def gated_stream(*a, **kw):
+                stream_entered.set()
+                await release_stream.wait()
+                yield "过时的外出回复"
+
+            async def fake_save_chatroom(*a, **kw):
+                room_writes.append("saved")
+
+            async def core_broadcast(ev: dict):
+                if ev.get("type") == "monitor_log":
+                    log_broadcasts.append(ev["data"]["monitoringlog"])
+
+            with ExitStack() as stack:
+                enter = stack.enter_context
+                db_path = str(root / "test.db")
+                enter(patch.object(config, "DB_PATH", db_path))
+                enter(patch.object(database, "DB_PATH", db_path))
+                enter(patch.object(location, "LOCATION_CONFIG_PATH", config_path))
+                enter(patch.object(location, "LOCATION_STATUS_PATH", status_path))
+                enter(patch.object(location, "_HEARTBEAT_SEQ", 0))
+                enter(patch.object(location, "load_worldbook", return_value={}))
+                enter(patch.object(location, "save_chat_status"))
+                enter(patch.object(location, "amap_regeo", new=AsyncMock(return_value={"address": "模拟路", "adcode": "A"})))
+                enter(patch.object(location, "amap_weather", new=AsyncMock(return_value={"live": {"weather": "晴"}})))
+                enter(patch.object(location, "is_location_quiet_hours", return_value=False))
+                enter(patch.object(location, "_notify_sentinel", new=AsyncMock()))
+                enter(patch.object(location.manager, "any_tts_enabled", return_value=False))
+                enter(patch.object(location.manager, "broadcast", side_effect=core_broadcast))
+                enter(patch.object(camera, "append_monitor_log", side_effect=lambda x: core_logs.append(x["monitoringlog"])))
+                enter(patch.object(memory, "recall_memories", new=AsyncMock(return_value=([], None))))
+                enter(patch.object(context_builder, "fetch_merged_timeline", new=AsyncMock(return_value=[])))
+                enter(patch.object(proactive_companionship, "inject_proactive_ability", lambda *a: None))
+                enter(patch.object(autonomy_state, "inject_autonomy_ability", new=AsyncMock()))
+                enter(patch.object(ai_providers, "stream_ai", side_effect=gated_stream))
+                enter(patch.object(schedule.schedule_mgr, "_resolve_target", return_value={"type": "chatroom", "room_id": "r1"}))
+                enter(patch.object(schedule.schedule_mgr, "_save_to_chatroom", side_effect=fake_save_chatroom))
+                enter(patch.object(schedule, "_process_background_reply_commands", new=AsyncMock(side_effect=lambda full_text, **kw: full_text)))
+
+                await database.init_db()
+                async with database.get_db() as db:
+                    await db.execute(
+                        "INSERT INTO conversations (id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        ("conv-loc-1", "test", "gemini-3-flash", 100.0, 100.0),
+                    )
+                    await db.commit()
+                await location.process_heartbeat(101.0, 30.0, is_gcj02=True)
+                old_outside = location.load_location_status()
+                core_task = asyncio.create_task(location._call_core_location("外出", old_outside, "reason", [], 0))
+                await asyncio.wait_for(stream_entered.wait(), timeout=2.0)
+
+                await asyncio.wait_for(location.process_heartbeat(100.0, 30.0, is_gcj02=True), timeout=2.0)
+                release_stream.set()
+                await asyncio.wait_for(core_task, timeout=2.0)
+
+            self.assertEqual([], room_writes)
+            self.assertEqual([], core_logs)
+            self.assertEqual([], log_broadcasts)
+
 
 if __name__ == "__main__":
     unittest.main()
