@@ -91,6 +91,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 
 - 注释与用户可见文案用中文，代码标识符用英文。
 - 页面保持 HTML / CSS / JS 分离；共享样式与工具放 `common.css` / `common.js`。
+- **先复用、顺手整合（保持各板块体验一致）**：
+  - **写新功能先找现成再动手**：做新板块、新弹窗、新列表或新接口前，先查现有模块有没有同类界面、交互组件或后端能力；能直接复用的优先复用（统一样式、文案口径和交互习惯），不要各板块各自另写一套界面和功能。
+  - **改功能时顺手收口共同架构**：修改或重写功能时，顺便看一眼同类板块是否存在重复实现；若本次改动本来就触及多处且边界清晰，顺手抽成共享模块/共享组件一起整合（涉及核心大文件保留原处兼容导出），避免越改越散；但不要借机把与本次目标无关的老页面大面积推倒重写。
 - 新接口放 `routes/`，不要继续往 `main.py` 堆。
 - **改了 `static/` 下的 js / css，要顺手 bump 引用处的 `?v=` 版本号**（`YYYYMMDD-<sha256[:6]>`，可参考 `scripts/bump-static-versions.py`）：不 bump 会导致浏览器与 Android WebView 继续吃旧缓存。Android 端仅 `common.js` / `common.css` / `video-call.js` 有本地副本，`chat.js` / `chatroom.js` 等走服务端，bump `?v=` 即可生效（守卫：`guard-check.py` `static_version_sync`）。
 - **巨型核心文件渐进式拆分与整合**：`static/chatroom.js`（~357 KB）、`static/chat.js`（~302 KB）、`routes/chatroom.py`（~241 KB）、`routes/chat.py`（~235 KB）以及超过 100 KB 的 `window_toc.py`、`autonomy.py`、`ai_providers.py`、`memory.py` 严禁做冒险的“一次性整文件重写”，但在日常改功能或修 bug 时应顺带观察是否触及清晰可复用的模块边界（如私聊/聊天室共用逻辑、纯算法/存储/索引核与路由/WS 壳分离）；若正好涉及，优先把对应职责渐进抽离或整合到独立小模块，并在原模块保留向后兼容导出，避免继续往大文件堆代码。同时注意 `aion-chat/_ondemand_tts_backup/` 为旧版本备份副本，排查和搜索时勿误改。
