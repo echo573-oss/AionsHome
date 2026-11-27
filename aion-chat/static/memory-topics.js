@@ -13,6 +13,7 @@
       topicsReq: 0,
       detailReq: 0,
       scanReq: 0,
+      previewReq: 0,
       topics: [],
       selectedId: null,
       detail: null,
@@ -42,11 +43,12 @@
         if (serial !== local.topicsReq || getStore() !== store) return;
         local.topics = (res.items || []).filter(t => t.enabled);
         renderTopicList();
-        const targetId = preferredTopicId
+        const preferredMatch = preferredTopicId && local.topics.some(t => t.id === preferredTopicId) ? preferredTopicId : null;
+        const targetId = preferredMatch
           || (local.selectedId && local.topics.some(t => t.id === local.selectedId) ? local.selectedId : null)
           || (!isMobile() && local.topics.length ? local.topics[0].id : null);
         if (targetId) {
-          await openTopicDetail(targetId, { passive: !preferredTopicId });
+          await openTopicDetail(targetId, { passive: !preferredMatch });
         } else {
           local.selectedId = null;
           local.detail = null;
@@ -355,6 +357,7 @@
 
     async function openPreviewModal(topic, { memoryIds = [], inboxLinkIds = [] }) {
       const store = getStore();
+      const pTicket = ++local.previewReq;
       const ticket = modal(
         `预览并归拢 · ${topic.name}`,
         '<p class="note">正在生成预览…</p>',
@@ -365,7 +368,7 @@
         const prev = await request('POST', `${TOPIC_BASE}/${encodeURIComponent(topic.id)}/preview`, {
           store, memory_ids: memoryIds, inbox_link_ids: inboxLinkIds,
         });
-        if (!el('dialog').open) return;
+        if (pTicket !== local.previewReq || !el('dialog').open) return;
         const body = `
           ${prev.will_roll_volume ? `<p class="note" style="color:var(--accent)">当前卷将超字数上限，自动开新卷（第 ${prev.volume_index} 卷）避免向量稀释。</p>` : ''}
           <label class="field">卡片标题<input id="prevTitle" maxlength="120" value="${esc(prev.title)}"></label>

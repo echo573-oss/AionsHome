@@ -112,6 +112,19 @@ test('topics view discards stale store responses when switching store mid-flight
   assert.equal(h.view.local.topics[0].id, 'top_cr');
   assert.ok(h.el('list').innerHTML.includes('Lumi书单'));
   assert.ok(!h.el('list').innerHTML.includes('岚书单'));
+
+  // Passing a topicId from another store / non-existent in current store must NOT trigger a detail fetch for it
+  const foreignLoad = h.view.loadList('top_other_store');
+  h.requests[3].resolve({ items: [{ id: 'top_cr', name: 'Lumi书单', mode: 'collection', scope_mode: 'shared_per_store', enabled: true }] });
+  await new Promise(r => setImmediate(r));
+  assert.ok(h.requests[4].url.includes('/top_cr/detail'));
+  h.requests[4].resolve({
+    topic: { id: 'top_cr', name: 'Lumi书单', mode: 'collection', scope_mode: 'shared_per_store' },
+    store: 'chatroom',
+    cards: [],
+    inbox: [],
+  });
+  await foreignLoad;
 });
 
 test('topics view renders folded members and undo posts to store-scoped endpoint', async () => {

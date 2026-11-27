@@ -105,12 +105,15 @@
             state.view = 'memories'; state.filter = 'all'; renderControls();
             const sr = document.querySelector('.searchrow'); const pg = document.querySelector('.paging');
             if (sr) sr.hidden = false; if (pg) pg.hidden = false;
+            loadList({ keepDetail: true });
             openDetail(memId);
           },
         });
       }
       renderControls();
-      await topicsController.loadList(params.get('topic') || null);
+      const jumpTopic = params.get('topic') || null;
+      if (jumpTopic) params.delete('topic');
+      await topicsController.loadList(jumpTopic);
       return;
     }
     if (quiet && refreshBlocked()) { refreshPending = true; return; }
