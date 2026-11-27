@@ -9,7 +9,7 @@
       "id": "AH-20261127-01",
       "title": "畸形主题字段中断原有日历压缩",
       "severity": "high",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_compression.py",
       "line": 705,
       "trigger": "已启用主题，模型给出合法的日压缩结果，但把可选 topic_extracts 写成单个 JSON 对象。",
@@ -22,13 +22,15 @@
         "result": "dfba017 同样的模型回包正常生成 1 张 day 卡、原卡转 cold；12952b7 抛 TypeError: unhashable type: 'slice'，无输出、原卡 active；12952b7 用正确数组生成 1 张 day 卡和 1 条碎片。",
         "log": "before-malformed.log; after-malformed.log; after-valid.log"
       },
-      "locked_digest": "3ccf6d4dfc46c4e4"
+      "locked_digest": "3ccf6d4dfc46c4e4",
+      "commit": "2c6e078",
+      "fix_note": "【2c6e078】memory_compression.py::_normalize_topic_extracts 先校验 raw_extracts 必须为 list，非数组格式（如 dict）直接返回 [] 并仅跳过分流，日历压缩照常完成；test_memory_topics 补齐错类型整批回归（7/7）。"
     },
     {
       "id": "AH-20261127-02",
       "title": "过期预览可覆盖已保存的主题摘要，撤销后还能重建旧内容",
       "severity": "high",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_topics.py",
       "line": 728,
       "trigger": "两页基于同一张活卡预览不同来源；第一份提交时编辑摘要，第二份未刷新即确认。或预览后在另一页撤销目标卡再确认。",
@@ -41,13 +43,15 @@
         "result": "首次追加返回的摘要含人工润色；第二次 200 后人工润色和 B 摘要消失，但 A/B/C 仍是成员；撤销后用较早预览确认再次 200，新卡含 A/C/D 文字，实际只链接 D。",
         "log": "after-stale.log"
       },
-      "locked_digest": "6dd28bcad40b1991"
+      "locked_digest": "6dd28bcad40b1991",
+      "commit": "2c6e078",
+      "fix_note": "【2c6e078/199814f】database.py 为 memory_topic_cards 增加 version 列（含旧表幂等升级）；preview_topic_consolidation 返回 expected_card_version / base_card_id / base_card_version；commit_topic_consolidation 与 undo_topic_card 在 BEGIN IMMEDIATE 内校验活跃状态与版本号，冲突返回 ConflictError（HTTP 409），绝不静默覆盖或重建已撤销正文。"
     },
     {
       "id": "AH-20261127-03",
       "title": "“只标记已看”返回成功但扫描标记未提交",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_topics.py",
       "line": 533,
       "trigger": "历史回溯得到候选，点“只标记已看”，随后再次回溯同一主题。",
@@ -60,13 +64,15 @@
         "result": "回溯 A/B/C → POST 200、marked=1 → 仍有 A/B/C；重复 POST 仍 marked=1；另开连接查询 scan_mark 为零行。",
         "log": "after-mark.log"
       },
-      "locked_digest": "d052e9e59f2c7b5c"
+      "locked_digest": "d052e9e59f2c7b5c",
+      "commit": "2c6e078",
+      "fix_note": "【2c6e078】memory_topics.py::mark_historical_scanned 校验主题归属并显式 await db.commit() 持久化 scan_mark，重复调用幂等返回 marked=0；已补真实跨连接回读与幂等回归。"
     },
     {
       "id": "AH-20261127-04",
       "title": "同库切换视图时，迟到的时间线请求可覆盖主题页",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/static/memory-library.js",
       "line": 93,
       "trigger": "普通时间线列表请求尚未完成，切到按主题；主题列表与详情先完成，再返回原时间线请求。",
@@ -79,13 +85,15 @@
         "result": "运行两个提交态前端脚本，在 VM 模拟按真实点击路径切换；先断言看到主题列表，放行旧响应后列表出现旧时间线内容，并发送 /main/old。",
         "log": "ui-after-same-store-race.log"
       },
-      "locked_digest": "b8a2ed9ac92e47af"
+      "locked_digest": "b8a2ed9ac92e47af",
+      "commit": "199814f",
+      "fix_note": "【199814f】memory-library.js::loadList 顶部立刻递增 listRequest 并记录 reqStore / reqView，切入按主题时同步递增 detailRequest / sourceRequest、切出时 cancelPending()；openDetail 同样按 store 与 view 校验回包与失败分支；test_memory_topics_ui 补齐同库切页竞态回归（16/16）。"
     },
     {
       "id": "AH-20261127-05",
       "title": "关闭主题预览或回溯后，迟到响应可污染新的弹窗",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/static/memory-topics.js",
       "line": 371,
       "trigger": "启动预览后取消，改开主题编辑，再收到旧预览成功或失败；或关闭回溯改开编辑，再收到旧扫描结果。",
@@ -98,13 +106,15 @@
         "result": "46f0828 两个预览 A 后返回会覆盖 B；12952b7 这条已挡住。但取消 A 再开编辑，A 的成功仍覆盖编辑，失败仍污染错误区；过期回溯响应亦可因 DOM 节点不存在而拒绝。",
         "log": "ui-pre-ui-fix-preview-order.log; ui-after-preview-order.log; ui-after-dialog-identity.log"
       },
-      "locked_digest": "0715761465de4372"
+      "locked_digest": "0715761465de4372",
+      "commit": "199814f",
+      "fix_note": "【199814f】memory-topics.js 通过 openTopicModal 与 isModalCurrent(handle) 绑定宿主 dialogRequest 实例代次与本地 modalSeq，openPreviewModal 与 openScanHistoryModal 的成功、失败分支均严格校验弹窗实例并空判 DOM；已补取消扫描/预览切编辑回归（16/16）。"
     },
     {
       "id": "AH-20261127-06",
       "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_topics.py",
       "line": 459,
       "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
@@ -117,13 +127,15 @@
         "result": "同一个关键词、同一旧周卡正文：卡在最近 600 条外时结果为空；只把它的发生时间改到池内后，精确查询立即返回 A。",
         "log": "after-scan-cap.log"
       },
-      "locked_digest": "10ef3b8901456f84"
+      "locked_digest": "10ef3b8901456f84",
+      "commit": "2c6e078",
+      "fix_note": "【2c6e078】memory_topics.py::scan_historical_candidates 支持同库全文 FTS5（120 条）与全库活跃字面匹配独立并入候选池，突破最近 600 条时间截断，并补充 before_ts / has_more_history / next_before_ts 翻页；test_memory_topics 补 605 条外旧周卡精确召回回归（7/7）。"
     },
     {
       "id": "AH-20261127-07",
       "title": "模型显式给出无效引用时，单源批次仍被标成有效出处",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_compression.py",
       "line": 720,
       "trigger": "日压缩批次仅有一张输入卡；模型给主题碎片显式引用不存在的 M99。",
@@ -136,13 +148,15 @@
         "result": "显式引用 M99 后仍生成 1 张日卡和 1 条主题碎片；碎片记录的 source_memory_ids 为 ['daily_a']。",
         "log": "after-wrong_ref.log"
       },
-      "locked_digest": "4db87dcd5680a859"
+      "locked_digest": "4db87dcd5680a859",
+      "commit": "2c6e078",
+      "fix_note": "【2c6e078】memory_compression.py::_normalize_topic_extracts 区分未传 source_memory_ids 与显式传递错误引用（如 M99）；仅前者允许单源回落，显式引用解析无效即跳过该条摘录、日压缩正常完成。"
     },
     {
       "id": "AH-20261127-08",
       "title": "主题改为仅第二库后，主库仍显示已无效的关联徽标",
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "file": "aion-chat/memory_topics.py",
       "line": 941,
       "trigger": "主库周卡已归入共享主题，然后在编辑主题把适用范围改为仅第二记忆库。",
@@ -155,7 +169,9 @@
         "result": "改范围前后主库周卡徽标数量均为 1；改后主库主题列表为 0 项，GET 主题详情返回 400。",
         "log": "after-badge.log"
       },
-      "locked_digest": "e426371584d312bb"
+      "locked_digest": "e426371584d312bb",
+      "commit": "2c6e078",
+      "fix_note": "【2c6e078】memory_topics.py::linked_topics_for_memories SQL 查询纳入 t.scope_mode IN ('shared_per_store','personal',?)，与列表/详情权限口径严格一致；已补改范围后徽标消失回归。"
     }
   ],
   "_locked_snapshot": {
