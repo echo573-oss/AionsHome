@@ -314,15 +314,18 @@
          </div>
          <p class="note">日历周/月卡仅做只读摘录，绝不修改或冷藏旧日历。</p>
          <div id="scanResultsWrap"><p class="note">正在查找历史候选…</p></div>`,
-        '<button class="secondary" id="scanMarkDoneBtn">只标记已看</button><button class="primary" id="scanNextBtn" disabled>预览归拢</button>',
+        '<button class="secondary" id="scanMarkDoneBtn" disabled>只标记已看</button><button class="primary" id="scanNextBtn" disabled>预览归拢</button>',
       );
       const runScan = async (beforeTs = null, beforeId = null) => {
         const scanTicket = ++local.scanReq;
+        local.lastScan = null;
         local.scanPicked.clear();
         const wrap = el('scanResultsWrap');
         const nextBtn = el('scanNextBtn');
+        const markBtn = el('scanMarkDoneBtn');
         if (wrap) wrap.innerHTML = '<p class="note">正在筛选历史记忆…</p>';
         if (nextBtn) nextBtn.disabled = true;
+        if (markBtn) markBtn.disabled = true;
         try {
           const data = await request('POST', `${TOPIC_BASE}/${encodeURIComponent(topic.id)}/scan-history`, {
             store,
@@ -342,12 +345,12 @@
       };
       el('scanRunBtn').onclick = () => runScan(null, null);
       el('scanMarkDoneBtn').onclick = async () => {
-        if (!isModalCurrent(modalHandle)) return;
+        if (!isModalCurrent(modalHandle) || !local.lastScan) return;
         const allIds = [
           ...(local.lastScan?.standalone_candidates || []).map(c => c.id),
           ...(local.lastScan?.calendar_candidates || []).map(c => c.id),
         ];
-        if (!allIds.length) { dismissDialog(); return; }
+        if (!allIds.length) return;
         const btn = el('scanMarkDoneBtn');
         if (btn) btn.disabled = true;
         try {
@@ -376,10 +379,12 @@
       if (!wrap) return;
       const sList = data.standalone_candidates || [];
       const cList = data.calendar_candidates || [];
+      const hasCandidates = (sList.length + cList.length) > 0;
+      if (el('scanMarkDoneBtn')) el('scanMarkDoneBtn').disabled = !hasCandidates;
       const moreHtml = (data.has_more_history && data.next_before_ts != null)
         ? `<div style="margin-top:8px"><button class="secondary" id="scanOlderBtn">继续查更早历史</button></div>`
         : '';
-      if (!sList.length && !cList.length) {
+      if (!hasCandidates) {
         wrap.innerHTML = `<p class="note">当前范围没有找到尚未扫描过的新增相关历史卡。可换个关键词或继续翻更早历史。</p>${moreHtml}`;
         if (el('scanOlderBtn') && runScanFn) el('scanOlderBtn').onclick = () => runScanFn(data.next_before_ts, data.next_before_id || null);
         return;

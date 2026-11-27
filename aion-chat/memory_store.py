@@ -173,6 +173,28 @@ async def list_active_memories_for_scan(
     return [normalize_memory_row(row, checked) for row in rows]
 
 
+async def has_active_memories_before(
+    db,
+    store: str | None,
+    *,
+    before_ts: float | None,
+    before_id: str | None = None,
+    include_calendar: bool = True,
+) -> bool:
+    """检查游标之后是否仍有更早的活跃记忆，用于翻页边界判断。"""
+    if before_ts is None:
+        return False
+    rows = await list_active_memories_for_scan(
+        db,
+        store,
+        include_calendar=include_calendar,
+        limit=1,
+        before_ts=before_ts,
+        before_id=before_id,
+    )
+    return bool(rows)
+
+
 async def search_active_memories_literal(
     db,
     store: str | None,

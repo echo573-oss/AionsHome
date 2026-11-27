@@ -87,6 +87,7 @@
       return;
     }
     clearTimeout(searchTimer);
+    refreshPending = false;
     const serial = ++listRequest;
     const reqStore = state.store;
     const reqView = state.view;
@@ -128,7 +129,6 @@
       return;
     }
     if (typeof topicsController !== 'undefined' && topicsController?.cancelPending) topicsController.cancelPending();
-    refreshPending = false;
     const previousPage = state.page;
     renderControls();
     el('list').setAttribute('aria-busy', 'true');

@@ -636,23 +636,75 @@ class MemoryTopicsApiRoutesTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTestC
                 )
             await db.commit()
 
-        # AH-20261127-06: 同秒 601 条游标翻页不跳过 m_tie_0000，且带 query 翻页不重复返回第 1 页 m_tie_0600
+        # AH-20261127-06: 同秒 601 条
         with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
-            p1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={"store": "main", "query": "核对关键字"}).json()
+            # 1) 默认 limit=40 带词查询：首页同时返回第 600 与第 601 张命中卡且 has_more_history=False
+            full_q = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main", "query": "核对关键字", "limit": 40,
+            }).json()
+            self.assertEqual([c["id"] for c in full_q["standalone_candidates"]], ["m_tie_0600", "m_tie_0000"])
+            self.assertFalse(full_q["has_more_history"])
+            self.assertIsNone(full_q["next_before_id"])
+
+            # 2) limit=1 带词游标翻页：第 1 页返回 m_tie_0600，第 2 页返回 m_tie_0000，绝不跨页重复
+            p1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main", "query": "核对关键字", "limit": 1,
+            }).json()
             self.assertTrue(p1["has_more_history"])
-            self.assertIsNotNone(p1["next_before_ts"])
-            self.assertEqual(p1["next_before_id"], "m_tie_0001")
+            self.assertEqual([c["id"] for c in p1["standalone_candidates"]], ["m_tie_0600"])
             p2 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
                 "store": "main",
                 "query": "核对关键字",
+                "limit": 1,
                 "before_ts": p1["next_before_ts"],
                 "before_id": p1["next_before_id"],
             }).json()
-        p1_ids = {c["id"] for c in p1["standalone_candidates"]}
-        p2_ids = {c["id"] for c in p2["standalone_candidates"]}
-        self.assertIn("m_tie_0600", p1_ids)
-        self.assertIn("m_tie_0000", p2_ids)
-        self.assertNotIn("m_tie_0600", p2_ids)
+            self.assertEqual([c["id"] for c in p2["standalone_candidates"]], ["m_tie_0000"])
+            self.assertFalse(p2["has_more_history"])
+
+            # 3) 禁用 FTS + 空查询同秒 601 条窗口翻页：第 1 页游标指向第 600 条(m_tie_0001)，第 2 页找回 m_tie_0000
+            with patch.object(memory_topics, "search_records_fts", AsyncMock(return_value={})):
+                e1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                    "store": "main", "query": "",
+                }).json()
+                self.assertTrue(e1["has_more_history"])
+                self.assertEqual(e1["next_before_id"], "m_tie_0001")
+                self.assertEqual([c["id"] for c in e1["standalone_candidates"]], ["m_tie_0600"])
+                e2 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                    "store": "main",
+                    "query": "",
+                    "before_ts": e1["next_before_ts"],
+                    "before_id": e1["next_before_id"],
+                }).json()
+                self.assertEqual([c["id"] for c in e2["standalone_candidates"]], ["m_tie_0000"])
+                self.assertFalse(e2["has_more_history"])
+
+        # 4) 增加第 602 张更早旧卡并开启 FTS，确认带词回溯跨页严格互斥
+        older_ts = same_ts - 60
+        async with database.get_db() as db:
+            await db.execute(
+                "INSERT INTO memories (id, type, content, keywords, importance, created_at, source_start_ts, source_end_ts, archive_state) "
+                "VALUES ('m_tie_older', 'important', '第602条更早记录 核对关键字', '[\"核对关键字\"]', 0.8, ?, ?, ?, 'active')",
+                (older_ts, older_ts, older_ts),
+            )
+            await db.commit()
+        with patch.object(memory, "get_embedding", AsyncMock(return_value=None)):
+            q1 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main", "query": "核对关键字", "limit": 2,
+            }).json()
+            self.assertTrue(q1["has_more_history"])
+            q2 = self.client.post(f"/api/memory-topics/{topic['id']}/scan-history", json={
+                "store": "main",
+                "query": "核对关键字",
+                "limit": 2,
+                "before_ts": q1["next_before_ts"],
+                "before_id": q1["next_before_id"],
+            }).json()
+        q1_ids = {c["id"] for c in q1["standalone_candidates"]}
+        q2_ids = {c["id"] for c in q2["standalone_candidates"]}
+        self.assertEqual(q1_ids, {"m_tie_0600", "m_tie_0000"})
+        self.assertEqual(q2_ids, {"m_tie_older"})
+        self.assertTrue(q1_ids.isdisjoint(q2_ids))
 
 
 if __name__ == "__main__":

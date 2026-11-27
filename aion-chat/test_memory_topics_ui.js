@@ -569,3 +569,181 @@ test('scan-history pagination passes before_id and clears page-1 selections (AH-
   el('scanNextBtn').onclick();
   assert.deepEqual([...reqs[4].b.memory_ids], ['m_page2_only']);
 });
+
+test('topics view clears refreshPending after deferred refresh runs on dialog close (AH-20261127-04)', async () => {
+  const nodes = new Map();
+  const listeners = new Map();
+  const el = id => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        open: false,
+        disabled: false,
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {},
+        removeAttribute() {},
+        querySelectorAll() { return []; },
+        querySelector() { return null; },
+        addEventListener(ev, fn) {
+          if (!listeners.has(`${id}:${ev}`)) listeners.set(`${id}:${ev}`, []);
+          listeners.get(`${id}:${ev}`).push(fn);
+        },
+        close() {
+          this.open = false;
+          for (const fn of listeners.get(`${id}:close`) || []) fn();
+        },
+        showModal() { this.open = true; },
+      });
+    }
+    return nodes.get(id);
+  };
+  let topicLoadCount = 0;
+  const ctx = vm.createContext({
+    state: { store: 'main', view: 'topics', filter: 'all', page: 1, limit: 20, selected: null, detail: null },
+    listRequest: 0,
+    detailRequest: 0,
+    sourceRequest: 0,
+    dialogRequest: 0,
+    refreshPending: false,
+    searchTimer: null,
+    topicsController: { loadList: async () => { topicLoadCount += 1; } },
+    innerWidth: 1024,
+    URLSearchParams,
+    params: new URLSearchParams(),
+    window: { MemoryTopicsView: {} },
+    document: { querySelector: () => null },
+    el,
+    esc: s => String(s ?? ''),
+    base: () => '/api/memory-library/main',
+    endpoint: id => `/api/memory-library/main/${id}`,
+    request: async () => ({ items: [] }),
+    clearTimeout() {},
+    renderControls() {},
+    restoreSnapshot: () => false,
+    saveSnapshot() {},
+    renderList() {},
+    closeDetail() {},
+    openDetail() {},
+    refreshBlocked: () => el('dialog').open,
+    status() {},
+  });
+  vm.runInContext(
+    librarySource.slice(
+      librarySource.indexOf('  async function loadList('),
+      librarySource.indexOf('  function closeDetail()'),
+    ),
+    ctx,
+  );
+  el('dialog').addEventListener('close', () => {
+    if (ctx.refreshPending) ctx.loadList({ keepPosition: true });
+  });
+
+  // 1) Modal open + quiet event -> defers and sets refreshPending = true
+  el('dialog').open = true;
+  await ctx.loadList({ quiet: true });
+  assert.equal(ctx.refreshPending, true);
+  assert.equal(topicLoadCount, 0);
+
+  // 2) First modal closes -> triggers one refresh AND clears refreshPending = false
+  el('dialog').close();
+  await new Promise(r => setImmediate(r));
+  assert.equal(topicLoadCount, 1);
+  assert.equal(ctx.refreshPending, false);
+
+  // 3) Opening and closing another modal with NO new events must NOT refresh again
+  el('dialog').open = true;
+  el('dialog').close();
+  await new Promise(r => setImmediate(r));
+  assert.equal(topicLoadCount, 1);
+});
+
+test('mark-scanned stays disabled during older scan page load and ignores stale page-1 click (AH-20261127-06)', async () => {
+  const nodes = new Map();
+  const el = id => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        open: false,
+        disabled: false,
+        setAttribute() {},
+        querySelectorAll() { return []; },
+        querySelector() { return null; },
+        close() { this.open = false; },
+        showModal() { this.open = true; },
+      });
+    }
+    return nodes.get(id);
+  };
+  let ticket = 0;
+  const reqs = [];
+  const win = {};
+  vm.runInContext(topicsSource, vm.createContext({ window: win, URLSearchParams, encodeURIComponent, confirm: () => true, el }));
+  const v = win.MemoryTopicsView.createTopicsView({
+    el,
+    esc: s => String(s ?? ''),
+    request: (m, u, b) => new Promise((resolve, reject) => reqs.push({ m, u, b, resolve, reject })),
+    notify() {},
+    modal: (title, body, actions) => {
+      ticket += 1;
+      el('dialogTitle').textContent = title;
+      el('dialogBody').innerHTML = body;
+      el('dialogActions').innerHTML = actions || '';
+      el('dialog').open = true;
+      return ticket;
+    },
+    isDialogTicketActive: t => Boolean(el('dialog').open && t === ticket),
+    dismissDialog: () => { ticket += 1; el('dialog').open = false; },
+    submitDialog: (_, fn) => fn(),
+    day: () => '2026-11-27',
+    getStore: () => 'main',
+    getFilter: () => 'all',
+    isMobile: () => false,
+    openDrawer() {},
+    openMemoryDetail() {},
+  });
+
+  const pLoad = v.loadList();
+  reqs[0].resolve({ items: [{ id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store', enabled: true }] });
+  await new Promise(r => setImmediate(r));
+  reqs[1].resolve({ topic: { id: 'top_1', name: '读书', mode: 'collection', scope_mode: 'shared_per_store' }, store: 'main', cards: [], inbox: [] });
+  await pLoad;
+
+  // Start scan -> Page 1 loads
+  const scan1 = el('topicScanBtn').onclick();
+  reqs[2].resolve({
+    standalone_candidates: [{ id: 'm_p1', content: '第1页', is_calendar: false, occurred_ts: 100, score: 0.9 }],
+    calendar_candidates: [],
+    has_more_history: true,
+    next_before_ts: 100,
+    next_before_id: 'm_p1',
+  });
+  await scan1;
+  assert.equal(el('scanMarkDoneBtn').disabled, false);
+
+  // Trigger Page 2: button MUST disable & lastScan clears, clicking mark-scanned mid-flight must do nothing
+  const scan2 = el('scanOlderBtn').onclick();
+  assert.equal(el('scanMarkDoneBtn').disabled, true);
+  await el('scanMarkDoneBtn').onclick();
+  assert.equal(reqs.length, 4); // only scan1, detail, scan1-req, scan2-req; NO mark-scanned!
+  assert.equal(el('dialog').open, true);
+
+  // Page 2 resolves -> re-enables and marks only Page 2 IDs
+  reqs[3].resolve({
+    standalone_candidates: [{ id: 'm_p2', content: '第2页', is_calendar: false, occurred_ts: 90, score: 0.8 }],
+    calendar_candidates: [],
+    has_more_history: false,
+    next_before_ts: null,
+    next_before_id: null,
+  });
+  await scan2;
+  assert.equal(el('scanMarkDoneBtn').disabled, false);
+  const markP = el('scanMarkDoneBtn').onclick();
+  assert.equal(reqs.length, 5);
+  assert.deepEqual([...reqs[4].b.source_ids], ['m_p2']);
+  reqs[4].resolve({ ok: true, marked: 1 });
+  await markP;
+});

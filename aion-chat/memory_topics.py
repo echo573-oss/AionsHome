@@ -20,6 +20,7 @@ from database import ensure_memory_topics_schema, get_db
 from memory_fts import search_records_fts
 from memory_store import (
     fetch_memories_by_ids,
+    has_active_memories_before,
     list_active_memories_for_scan,
     require_store,
     search_active_memories_literal,
@@ -455,11 +456,19 @@ async def scan_historical_candidates(
     from memory_ranking import _MAIN_SELF_EN_TOKENS, _CHATROOM_SELF_EN_TOKENS, sanitize_fts_query_for_recall
     from memory_vectors import current_embedding_model_key, embedding_model_compatible, embedding_model_of
 
-    seed_text = " ".join(part for part in (query.strip(), topic["name"], topic["description"]) if part).strip()
-    query_terms = [
-        t for t in re.split(r"[\s,，、;；。！？《》【】]+", f"{query} {topic['name']} {topic['description']}")
-        if len(t.strip()) >= 2
-    ]
+    clean_query = query.strip()
+    if clean_query:
+        seed_text = clean_query
+        query_terms = [
+            t for t in re.split(r"[\s,，、;；。！？《》【】]+", clean_query)
+            if len(t.strip()) >= 2
+        ] or [clean_query]
+    else:
+        seed_text = " ".join(part for part in (topic["name"], topic["description"]) if part).strip()
+        query_terms = [
+            t for t in re.split(r"[\s,，、;；。！？《》【】]+", f"{topic['name']} {topic['description']}")
+            if len(t.strip()) >= 2
+        ]
 
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
@@ -480,10 +489,10 @@ async def scan_historical_candidates(
         recent_raw = await list_active_memories_for_scan(
             db, checked, include_calendar=True, limit=601, before_ts=before_ts, before_id=before_id
         )
-        has_more_history = len(recent_raw) > 600
-        rows = recent_raw[:600]
-        next_before_ts = rows[-1]["occurred_ts"] if (has_more_history and rows) else None
-        next_before_id = rows[-1]["id"] if (has_more_history and rows) else None
+        has_more_in_window = len(recent_raw) > 600
+        rows_window = recent_raw[:600]
+        win_tail = (rows_window[-1]["occurred_ts"], rows_window[-1]["id"]) if rows_window else None
+        rows = list(rows_window)
         rows_by_id = {r["id"]: r for r in rows}
 
         exclude_en = _MAIN_SELF_EN_TOKENS if checked == "main" else _CHATROOM_SELF_EN_TOKENS
@@ -530,9 +539,9 @@ async def scan_historical_candidates(
             "store": checked,
             "standalone_candidates": [],
             "calendar_candidates": [],
-            "has_more_history": has_more_history,
-            "next_before_ts": next_before_ts,
-            "next_before_id": next_before_id,
+            "has_more_history": has_more_in_window,
+            "next_before_ts": win_tail[0] if (has_more_in_window and win_tail) else None,
+            "next_before_id": win_tail[1] if (has_more_in_window and win_tail) else None,
         }
 
     model_key = current_embedding_model_key()
@@ -574,8 +583,29 @@ async def scan_historical_candidates(
         }
         scored.append(item)
 
-    scored.sort(key=lambda x: (x["score"], x["occurred_ts"]), reverse=True)
-    capped = scored[: max(1, min(int(limit), MAX_SCAN_CANDIDATES))]
+    scored.sort(key=lambda x: (float(x["occurred_ts"]), str(x["id"])), reverse=True)
+    cap = max(1, min(int(limit), MAX_SCAN_CANDIDATES))
+    capped = scored[:cap]
+    if len(scored) > cap:
+        has_more_history = True
+        next_before_ts = capped[-1]["occurred_ts"]
+        next_before_id = capped[-1]["id"]
+    elif not has_more_in_window or not win_tail:
+        has_more_history = False
+        next_before_ts = None
+        next_before_id = None
+    elif capped and (float(capped[-1]["occurred_ts"]), str(capped[-1]["id"])) < (float(win_tail[0]), str(win_tail[1])):
+        frontier = (capped[-1]["occurred_ts"], capped[-1]["id"])
+        async with get_db() as db:
+            db.row_factory = aiosqlite.Row
+            has_more_history = await has_active_memories_before(
+                db, checked, before_ts=frontier[0], before_id=frontier[1]
+            )
+        next_before_ts, next_before_id = frontier if has_more_history else (None, None)
+    else:
+        has_more_history = True
+        next_before_ts, next_before_id = win_tail
+
     return {
         "topic": topic,
         "store": checked,
