@@ -30,7 +30,7 @@
       "id": "AH-20261127-02",
       "title": "过期预览可覆盖已保存的主题摘要，撤销后还能重建旧内容",
       "severity": "high",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_topics.py",
       "line": 728,
       "trigger": "两页基于同一张活卡预览不同来源；第一份提交时编辑摘要，第二份未刷新即确认。或预览后在另一页撤销目标卡再确认。",
@@ -38,20 +38,20 @@
       "found_by": "Codex 独立审阅",
       "fix_hint": "预览返回目标卡版本并纳入提交请求；事务中校验作用域、活跃状态与版本。目标失效或版本变化返回冲突，要求重新预览，不应把查无目标视为主动开新卷。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\run_backend.ps1' -Revision both -Case stale,initial_race,scope_race\"",
-        "result": "原场景：双页、撤销后旧确认从 200/200/200 改为 200/409/409，保留 A 的人工定稿和 a/b 两条来源，撤销后无活卡；首次创建的两个并发预览由两次 200 改为 200/409。残留【高】【aion-chat/memory_topics.py:743、767】主库确认已完成事务外范围校验、等待向量时，另一页把主题切成仅第二库；两版均切换 200、确认 200，主库详情 400，但主库摘要被覆盖且落入 b 折叠。建议在 BEGIN IMMEDIATE 后重读主题范围，不符合则拒绝且不写。",
+        "verification": "mutation-tested",
+        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before conflicts; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after conflicts",
+        "result": "真实 ASGI 接口＋临时 SQLite：两份快照均拒绝首次创建的重复预览、已更新或已撤销卡的旧预览；定稿保留，撤销后 0 张活卡。真实 PUT 与确认请求并发，在确认进入取向量且尚未开启写事务时，分别改为「仅第二库」或停用；均为修前修改 200/确认 200（覆盖既有摘要、增加 b 折叠）→ 修后修改 200/确认 409（原摘要、原 a 折叠不变）。before-conflicts.log / after-conflicts.log。",
         "log": "after-stale.log"
       },
       "locked_digest": "6dd28bcad40b1991",
       "commit": "09d1af2",
-      "fix_note": "【09d1af2】memory_topics.py::commit_topic_consolidation 在 BEGIN IMMEDIATE 写事务内重读 memory_topics，校验记录存在、enabled==1 及 topic_applies_to_store(live_topic, checked)，变更即抛 ConflictError（HTTP 409）回滚拒绝写入；preview_topic_consolidation 与提交入口同步拒绝停用主题（test_commit_revalidates_topic_scope_and_enabled_in_write_tx 回归通过）。"
+      "fix_note": "【09d1af2】memory_topics.py::commit_topic_consolidation 在 BEGIN IMMEDIATE 写事务内重读 memory_topics，校验记录存在、enabled==1 及 topic_applies_to_store(live_topic, checked)，变更即抛 ConflictError（HTTP 409）回滚拒绝写入；preview_topic_consolidation 与提交入口同步拒绝停用主题（test_commit_revalidates_topic_scope_and_enabled_in_write_tx 回归通过）。\n独立复核 verified（46d6037 → 8a154d1）：真实 ASGI 接口＋临时 SQLite：两份快照均拒绝首次创建的重复预览、已更新或已撤销卡的旧预览；定稿保留，撤销后 0 张活卡。真实 PUT 与确认请求并发，在确认进入取向量且尚未开启写事务时，分别改为「仅第二库」或停用；均为修前修改 200/确认 200（覆盖既有摘要、增加 b 折叠）→ 修后修改 200/确认 409（原摘要、原 a 折叠不变）。before-conflicts.log / after-conflicts.log。\n复现命令：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before conflicts; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after conflicts"
     },
     {
       "id": "AH-20261127-03",
       "title": "“只标记已看”返回成功但扫描标记未提交",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_topics.py",
       "line": 533,
       "trigger": "历史回溯得到候选，点“只标记已看”，随后再次回溯同一主题。",
@@ -59,20 +59,20 @@
       "found_by": "Codex 独立审阅",
       "fix_hint": "独立 mark-scanned 入口成功后明确提交；加入真实数据库回读以及重复请求返回 marked=0 的测试。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\run_backend.ps1' -Revision both -Case mark,mark_race,mark_barrier\"",
-        "result": "顺序操作从 marked=1/1、0 行、候选仍见，改为 1/0、1 行、默认回溯隐藏且 include_scanned=true 仍可见。新持久化路径并发反例【中】【aion-chat/memory_topics.py:582-610】六并发实测出现重复；两请求用真实 SQLite 读取但同步等待两个空结果后继续，修前两次 marked=1 最终 0 行，修后仍两次 marked=1 且同一来源持久化 2 行。建议用事务锁做读写原子化，或唯一约束配合冲突忽略并按真实插入计数。",
+        "verification": "mutation-tested",
+        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before marks; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after marks",
+        "result": "4 个真实 HTTP 请求并发标记同一卡，修前同步放行 4 次已读空结果后各返回 marked=1、实存 4 行；修后 [0,0,0,1]、实存 1 行。重发返回 0、默认回溯隐藏、include_scanned=true 可见。模拟历史重复后执行实际启动迁移，只去重同主题同库 active 记录，保留另一库和 undone 记录。before-marks.log / after-marks.log。",
         "log": "after-mark.log"
       },
       "locked_digest": "d052e9e59f2c7b5c",
       "commit": "09d1af2",
-      "fix_note": "【09d1af2】database.py 为 memory_topic_links(topic_id, source_store, source_id) WHERE target_kind='scan_mark' AND status='active' 建部分唯一索引（建前先清理已有重复行）；mark_historical_scanned 开启 BEGIN IMMEDIATE 事务并经 _mark_scanned_in_tx 使用 INSERT OR IGNORE + rowcount 真实计数，彻底消除并发重复写入（test_concurrent_mark_scanned_deduplicated_atomically 验证通过）。"
+      "fix_note": "【09d1af2】database.py 为 memory_topic_links(topic_id, source_store, source_id) WHERE target_kind='scan_mark' AND status='active' 建部分唯一索引（建前先清理已有重复行）；mark_historical_scanned 开启 BEGIN IMMEDIATE 事务并经 _mark_scanned_in_tx 使用 INSERT OR IGNORE + rowcount 真实计数，彻底消除并发重复写入（test_concurrent_mark_scanned_deduplicated_atomically 验证通过）。\n独立复核 verified（46d6037 → 8a154d1）：4 个真实 HTTP 请求并发标记同一卡，修前同步放行 4 次已读空结果后各返回 marked=1、实存 4 行；修后 [0,0,0,1]、实存 1 行。重发返回 0、默认回溯隐藏、include_scanned=true 可见。模拟历史重复后执行实际启动迁移，只去重同主题同库 active 记录，保留另一库和 undone 记录。before-marks.log / after-marks.log。\n复现命令：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before marks; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after marks"
     },
     {
       "id": "AH-20261127-04",
       "title": "同库切换视图时，迟到的时间线请求可覆盖主题页",
       "severity": "medium",
-      "status": "fixed",
+      "status": "open",
       "file": "aion-chat/static/memory-library.js",
       "line": 93,
       "trigger": "普通时间线列表请求尚未完成，切到按主题；主题列表与详情先完成，再返回原时间线请求。",
@@ -81,19 +81,19 @@
       "fix_hint": "用统一的视图加载代次，或对列表与详情成功和失败回包同时检查请求序号、当前 store 和 view；切入与切出主题视图时使旧请求失效。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' before sameStore; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' after sameStore; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' before reverse; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' after reverse; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' before quiet; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' after quiet",
-        "result": "原竞态：修前同库双向切页被迟到列表覆盖并发出旧详情请求；修后双向不覆盖、旧成功／失败不回写。新回归【中】【aion-chat/static/memory-library.js:85-86、127】在时间线点第 2 页后收到 memory_added，被暂缓的 quiet 刷新先增代次、再提前返回；第 2 页成功回包被丢弃，aria-busy=true 且跳页和上一页仍禁用。修前第 2 页正常显示且控件恢复。建议非主题视图先做 quiet 暂缓判断，再使实际发出的请求取得新代次。",
+        "cmd": "node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before topicRefresh; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after topicRefresh",
+        "result": "同库双向切页拦住迟到响应；修前 memory_added 让在途第 2 页回包失效且忙状态/分页按钮卡住，修后第 2 页显示、控件恢复（1024/420 模拟视口亦验证）。新回归【中】【aion-chat/static/memory-library.js:85-86、125-131、525；aion-chat/static/memory-topics.js:132-135】主题页在编辑弹窗期间收到一次 memory_added，关闭弹窗后已刷新，再勾选待整理碎片、打开并取消另一编辑弹窗；没有第二次消息或保存，修后却再次拉列表、重载详情并清掉勾选。累计主题列表请求（弹窗期间/第一次关/第二次关）修前 2/2/2、勾选保留 → 修后 1/2/3、勾选丢失。建议实际发起主题列表刷新时消费 refreshPending，勿在后续普通关闭重刷。",
         "log": "ui-after-same-store-race.log"
       },
       "locked_digest": "b8a2ed9ac92e47af",
       "commit": "c37f75d",
-      "fix_note": "【c37f75d】memory-library.js::loadList 将 quiet 暂缓判断前置到 clearTimeout(searchTimer) 与 ++listRequest 之前（按主题视图判 dialog.open，非主题视图判 refreshBlocked()），不再作废在途分页请求也不再卡死 aria-busy/翻页按钮；已补 quiet 暂缓不取消第 2 页在途翻页回归。"
+      "fix_note": "【c37f75d】memory-library.js::loadList 将 quiet 暂缓判断前置到 clearTimeout(searchTimer) 与 ++listRequest 之前（按主题视图判 dialog.open，非主题视图判 refreshBlocked()），不再作废在途分页请求也不再卡死 aria-busy/翻页按钮；已补 quiet 暂缓不取消第 2 页在途翻页回归。\n独立复核 open（46d6037 → 8a154d1）：同库双向切页拦住迟到响应；修前 memory_added 让在途第 2 页回包失效且忙状态/分页按钮卡住，修后第 2 页显示、控件恢复（1024/420 模拟视口亦验证）。新回归【中】【aion-chat/static/memory-library.js:85-86、125-131、525；aion-chat/static/memory-topics.js:132-135】主题页在编辑弹窗期间收到一次 memory_added，关闭弹窗后已刷新，再勾选待整理碎片、打开并取消另一编辑弹窗；没有第二次消息或保存，修后却再次拉列表、重载详情并清掉勾选。累计主题列表请求（弹窗期间/第一次关/第二次关）修前 2/2/2、勾选保留 → 修后 1/2/3、勾选丢失。建议实际发起主题列表刷新时消费 refreshPending，勿在后续普通关闭重刷。\n复现命令：node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineSwitch; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after timelineQuiet; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before topicRefresh; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after topicRefresh"
     },
     {
       "id": "AH-20261127-05",
       "title": "关闭主题预览或回溯后，迟到响应可污染新的弹窗",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/static/memory-topics.js",
       "line": 371,
       "trigger": "启动预览后取消，改开主题编辑，再收到旧预览成功或失败；或关闭回溯改开编辑，再收到旧扫描结果。",
@@ -101,20 +101,20 @@
       "found_by": "Codex 独立审阅",
       "fix_hint": "使用宿主 modal 返回的实例代次，关闭、替换弹窗即失效；预览、回溯的成功和失败分支都校验代次，避免只判断 dialog.open。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' before modalRace; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' after modalRace; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' before markRace; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' after markRace",
-        "result": "原场景：取消后打开编辑，修前旧预览成功覆盖、失败写旧错误，旧回溯成功/失败均抛未处理异常；修后四种都被挡住。残留【中】【aion-chat/static/memory-topics.js:342-352】点「只标记已看」期间关闭回溯，再打开编辑，两版在迟到 mark-scanned 成功时均把新编辑框关闭，可丢未保存输入。建议对标记成功和失败也校验当前弹窗句柄，过期请求不得关闭新弹窗。",
+        "verification": "mutation-tested",
+        "cmd": "node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before modal; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after modal; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before modalMark; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after modalMark",
+        "result": "执行完整记忆库与主题 JS、驱动真实事件处理器，模拟网络迟到响应。两版的预览/扫描成功与失败共四种均不会写入随后打开的编辑弹窗。修前：关闭回溯再开编辑，迟到 mark-scanned 成功会关闭编辑，迟到失败出现未处理拒绝。修后：成功或失败都保留编辑框及未保存输入，错误区为空，未处理拒绝 0。",
         "log": "ui-pre-ui-fix-preview-order.log; ui-after-preview-order.log; ui-after-dialog-identity.log"
       },
       "locked_digest": "0715761465de4372",
       "commit": "c37f75d",
-      "fix_note": "【c37f75d】memory-topics.js 对 scanMarkDoneBtn（及 openTopicEditor / commitPreview）的异步成功与失败路径补齐 isModalCurrent(...) 弹窗实例句柄守卫，过期 mark-scanned 请求既不再关闭新弹窗也不再写错提示，并补回归测试。"
+      "fix_note": "【c37f75d】memory-topics.js 对 scanMarkDoneBtn（及 openTopicEditor / commitPreview）的异步成功与失败路径补齐 isModalCurrent(...) 弹窗实例句柄守卫，过期 mark-scanned 请求既不再关闭新弹窗也不再写错提示，并补回归测试。\n独立复核 verified（46d6037 → 8a154d1）：执行完整记忆库与主题 JS、驱动真实事件处理器，模拟网络迟到响应。两版的预览/扫描成功与失败共四种均不会写入随后打开的编辑弹窗。修前：关闭回溯再开编辑，迟到 mark-scanned 成功会关闭编辑，迟到失败出现未处理拒绝。修后：成功或失败都保留编辑框及未保存输入，错误区为空，未处理拒绝 0。\n复现命令：node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before modal; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after modal; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before modalMark; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after modalMark"
     },
     {
       "id": "AH-20261127-06",
       "title": "旧卡即使精确命中，也无法回溯最近 600 条之外的记忆",
       "severity": "medium",
-      "status": "fixed",
+      "status": "open",
       "file": "aion-chat/memory_topics.py",
       "line": 459,
       "trigger": "基于旧周卡做历史回溯，同库中至少有 600 张比它更新的活跃卡；输入只在旧卡出现的完整关键词。",
@@ -123,19 +123,19 @@
       "fix_hint": "将同库同作用域的 FTS 命中作为独立候选并集，再按扫描状态排除；对于无全文索引或长历史，支持可推进的时间范围或分页而非固定前缀。",
       "evidence": {
         "verification": "reproduced",
-        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\run_backend.ps1' -Revision both -Case deep,paginate_tie,paginate_repeat\"; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' before pagedSelection; node 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\verify_ui.cjs' after pagedSelection",
-        "result": "原场景：625 条更新卡遮挡后，修前 FTS 已命中却返回空；修后真实 FTS 与禁用 FTS 的字面路径均找到同库旧周卡，冷藏/替代/其他作用域不混入。新分页缺陷【中】【aion-chat/memory_store.py:152-160；aion-chat/memory_topics.py:471、500】关闭 FTS 后 601 卡同秒，第一页宣告有更多，第二页跳过第 601 张匹配卡；带词翻页时，全库字面补入绕过游标，limit=1 连续两页都是同一张新卡。另【aion-chat/static/memory-topics.js:355、389】第二页只显示并勾选 older_page，却连同不可见的 first_page 提交预览。建议游标用时间+ID，补入候选遵守翻页边界或独立分区，并明确展示或清空跨页选择。",
+        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before pagination; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after pagination; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanMarkStale; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanMarkStale",
+        "result": "601 同秒活卡：禁用 FTS 时修前下一页漏掉 p0000、limit=1 重出 p0600；修后下一页找到 p0000，limit=1 第 1/2 页分别 p0600/p0000。UI 修前预览提交 PAGE1+PAGE2，修后传 before_id 且只提交 PAGE2。仍有【中】【aion-chat/memory_topics.py:480-518、577-578】带词、limit=40 时，修前第 1/2 页都是 p0600+p0000；修后 p0600+p0000 → p0000，旧卡在相邻两页重复（真实 SQLite FTS 和禁用 FTS 的字面兜底均复现）。建议让排序、游标与每一页已展示结果一致，或将全库命中结果和时间翻页单独呈现。另【中】【aion-chat/static/memory-topics.js:319-356】两版点「继续查更早历史」后延迟回包，页面已经显示加载提示却仍可点「只标记已看」；实际提交不可见的 PAGE1 并关闭弹窗。建议加载时清空 lastScan 并禁用标记，仅当前代次成功渲染且有候选才恢复。",
         "log": "after-scan-cap.log"
       },
       "locked_digest": "10ef3b8901456f84",
       "commit": "c37f75d",
-      "fix_note": "【09d1af2/c37f75d】memory_store.py、memory_topics.py 与 routes/memory_topics.py 增加 (before_ts, before_id) 复合游标并下推至 list_active_memories_for_scan、search_active_memories_literal 及 FTS 补入过滤（_within_cursor），消除同秒 601 卡漏页与带词翻页重出首页问题；memory-topics.js 翻页或重新搜索时清空 scanPicked、禁用 scanNextBtn 并透传 next_before_id（后端/前端单测均通过）。"
+      "fix_note": "【09d1af2/c37f75d】memory_store.py、memory_topics.py 与 routes/memory_topics.py 增加 (before_ts, before_id) 复合游标并下推至 list_active_memories_for_scan、search_active_memories_literal 及 FTS 补入过滤（_within_cursor），消除同秒 601 卡漏页与带词翻页重出首页问题；memory-topics.js 翻页或重新搜索时清空 scanPicked、禁用 scanNextBtn 并透传 next_before_id（后端/前端单测均通过）。\n独立复核 open（46d6037 → 8a154d1）：601 同秒活卡：禁用 FTS 时修前下一页漏掉 p0000、limit=1 重出 p0600；修后下一页找到 p0000，limit=1 第 1/2 页分别 p0600/p0000。UI 修前预览提交 PAGE1+PAGE2，修后传 before_id 且只提交 PAGE2。仍有【中】【aion-chat/memory_topics.py:480-518、577-578】带词、limit=40 时，修前第 1/2 页都是 p0600+p0000；修后 p0600+p0000 → p0000，旧卡在相邻两页重复（真实 SQLite FTS 和禁用 FTS 的字面兜底均复现）。建议让排序、游标与每一页已展示结果一致，或将全库命中结果和时间翻页单独呈现。另【中】【aion-chat/static/memory-topics.js:319-356】两版点「继续查更早历史」后延迟回包，页面已经显示加载提示却仍可点「只标记已看」；实际提交不可见的 PAGE1 并关闭弹窗。建议加载时清空 lastScan 并禁用标记，仅当前代次成功渲染且有候选才恢复。\n复现命令：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before pagination; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after pagination; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanSelect; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" before scanMarkStale; node \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\verify_ui.cjs\" after scanMarkStale"
     },
     {
       "id": "AH-20261127-07",
       "title": "模型显式给出无效引用时，单源批次仍被标成有效出处",
       "severity": "medium",
-      "status": "fixed",
+      "status": "verified",
       "file": "aion-chat/memory_compression.py",
       "line": 720,
       "trigger": "日压缩批次仅有一张输入卡；模型给主题碎片显式引用不存在的 M99。",
@@ -143,14 +143,14 @@
       "found_by": "Codex 独立审阅",
       "fix_hint": "区分未给引用和显式给错引用；显式引用无法解析时跳过摘录，不要补挂到唯一来源，日历压缩照常完成。",
       "evidence": {
-        "verification": "reproduced",
-        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\Temp\\codex-review-20261127-140049-4a882f\\verify\\run_backend.ps1' -Revision both -Case wrong_ref,null_ref,empty_ref,mixed_ref,valid_ref,omitted_ref\"",
-        "result": "M99、空列表、M1+M99 均由修前生成 1 条错挂碎片改为修后 0 条，日压缩完成；合法及缺省引用仍保留。残留【中】【aion-chat/memory_compression.py:715-717】模型显式返回 JSON source_memory_ids:null，修前、修后都把它当缺省，仍存 1 条并挂到唯一来源；不符合显式错类型须跳过。建议仅键缺失时兜底，存在的字段一律按合法非空引用数组验证。",
+        "verification": "mutation-tested",
+        "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before references; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after references",
+        "result": "真实日历压缩＋SQLite，仅替换模型/向量/通知 I/O。显式 null 修前落 1 条错误摘录并挂到单源，修后落 0；缺键或有效 M1 仍各落 1 条，M99、M1+M99、空列表、字符串两版均落 0。7 种各成功写入 1 张日卡、各自源卡转 cold。before-references.log / after-references.log。",
         "log": "after-wrong_ref.log"
       },
       "locked_digest": "4db87dcd5680a859",
       "commit": "09d1af2",
-      "fix_note": "【09d1af2】memory_compression.py::_normalize_topic_extracts 改为仅 \"source_memory_ids\" not in item（键缺失）时单源兜底，显式返回 source_memory_ids: null 一律按非法引用数组校验并跳过摘录，日压缩照常完成（test_malformed_topic_extracts_and_wrong_explicit_refs_in_daily_compression 已覆盖）。"
+      "fix_note": "【09d1af2】memory_compression.py::_normalize_topic_extracts 改为仅 \"source_memory_ids\" not in item（键缺失）时单源兜底，显式返回 source_memory_ids: null 一律按非法引用数组校验并跳过摘录，日压缩照常完成（test_malformed_topic_extracts_and_wrong_explicit_refs_in_daily_compression 已覆盖）。\n独立复核 verified（46d6037 → 8a154d1）：真实日历压缩＋SQLite，仅替换模型/向量/通知 I/O。显式 null 修前落 1 条错误摘录并挂到单源，修后落 0；缺键或有效 M1 仍各落 1 条，M99、M1+M99、空列表、字符串两版均落 0。7 种各成功写入 1 张日卡、各自源卡转 cold。before-references.log / after-references.log。\n复现命令：powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" before references; powershell -NoProfile -ExecutionPolicy Bypass -File \"D:\\Temp\\codex-review-20261127-142940-8cba79\\verify\\run_backend.ps1\" after references"
     },
     {
       "id": "AH-20261127-08",
