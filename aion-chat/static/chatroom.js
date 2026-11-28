@@ -2467,7 +2467,7 @@ function crBuildSystemLogDetailHtml(d) {
     detailHtml += `<h4>🔍 向量匹配查询</h4><div class="debug-recall-query">${esc(d.recall_query)}</div>`;
   }
   const top6 = Array.isArray(d.debug_top6) ? d.debug_top6 : [];
-  if (top6.length) {
+  if (!d.recall_verdict && top6.length) {
     const topItems = top6.map(m => {
       const score = Number(m.score || 0);
       const passed = score >= 0.45;
@@ -2475,7 +2475,7 @@ function crBuildSystemLogDetailHtml(d) {
     }).join('');
     detailHtml += `<h4>📊 记忆库 Top6 得分 (阈值 0.45)</h4>${topItems}`;
   }
-  if (mems.length) {
+  if (!d.recall_verdict && mems.length) {
     const envObj = d?.runtime_info?.environment;
     const hasFilterOrBackfill = !!(
       envObj && ((Number(envObj.deduped_recalled_count || 0) > 0) || (Number(envObj.backfilled_recalled_count || 0) > 0))
@@ -2486,6 +2486,7 @@ function crBuildSystemLogDetailHtml(d) {
     const memItems = mems.map(m => `<div class="debug-mem-item"><span class="score">${crFixed(m.score)}</span><span class="type">${esc(m.type || '')}</span><span class="content">${esc(m.content || '')}</span></div>`).join('');
     detailHtml += `<h4>${recalledHeading}</h4>${memItems}`;
   }
+  if (d.recall_verdict) detailHtml += RecallVerdict.html(d.recall_verdict);
   detailHtml += crBuildCarriedMemoriesSectionHtml(d);
   const prompts = Array.isArray(d.prompt_messages) ? d.prompt_messages : [];
   if (prompts.length) {
@@ -2526,23 +2527,24 @@ function crFormatSystemLogForCopy(d) {
   if (d.recall_topic) lines.push(`话题: ${d.recall_topic}`);
   if (d.recall_keywords) lines.push(`关键词: ${d.recall_keywords}`);
   if (d.recall_query) lines.push(`向量匹配查询:\n${d.recall_query}`);
-  if (Array.isArray(d.debug_top6) && d.debug_top6.length) {
+  if (!d.recall_verdict && Array.isArray(d.debug_top6) && d.debug_top6.length) {
     lines.push('记忆库 Top6:');
     d.debug_top6.forEach((m, i) => {
       lines.push(`${i + 1}. score=${m.score} vec=${m.vec_sim} kw=${m.kw_score} imp=${m.importance}\n${m.content || ''}`);
     });
   }
+  if (d.recall_verdict) lines.push(RecallVerdict.copy(d.recall_verdict));
   const envForCopy = d?.runtime_info?.environment;
   const dedupCntCopy = Number(envForCopy?.deduped_recalled_count || 0) || 0;
   const backfillCntCopy = Number(envForCopy?.backfilled_recalled_count || 0) || 0;
-  if (Array.isArray(d.recalled_memories) && d.recalled_memories.length) {
+  if (!d.recall_verdict && Array.isArray(d.recalled_memories) && d.recalled_memories.length) {
     lines.push((dedupCntCopy > 0 || backfillCntCopy > 0) ? '召回候选记忆:' : '实际召回记忆:');
     d.recalled_memories.forEach((m, i) => {
       lines.push(`${i + 1}. score=${m.score} type=${m.type || ''}\n${m.content || ''}`);
     });
   }
   const sentForCopy = Array.isArray(envForCopy?.sent_recalled_memories) ? envForCopy.sent_recalled_memories : [];
-  if ((dedupCntCopy > 0 || backfillCntCopy > 0) && sentForCopy.length) {
+  if (!d.recall_verdict && (dedupCntCopy > 0 || backfillCntCopy > 0) && sentForCopy.length) {
     lines.push('本次实际发送记忆(含补位):\n' + sentForCopy.map((m, i) => `${i + 1}. ${m.backfilled ? '[补位] ' : ''}${m.content || ''}`).join('\n'));
   }
   const carriedForCopy = Array.isArray(envForCopy?.carried_memories) ? envForCopy.carried_memories : [];

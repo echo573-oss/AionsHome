@@ -18,6 +18,7 @@ from typing import Optional, List, Any
 from config import DEFAULT_MODEL, MODELS, load_worldbook, SETTINGS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, PUBLIC_DIR, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
 from ws import manager
+from memory_observability import RecallTrace
 from system_logs import (
     append_tool_executions,
     collect_turn_tools,
@@ -159,6 +160,7 @@ def _insert_private_recalled_memory(
     recalled: list,
     detail_text: str = "",
     limit: int = 4,
+    recall_trace=None,
 ) -> int:
     """插入私聊 `[相关记忆]` 块，并附上整卡结构化条目与达标候选行供热会话去重补位。"""
     inserted = insert_context_message(history, insert_at, CTX_MEMORY, mem_block)
@@ -174,6 +176,7 @@ def _insert_private_recalled_memory(
                 "[记忆来源原文]\n以下是相关记忆挂载的来源原文；旧记忆没有精确来源时才会按时间范围回退筛选原文：\n"
                 f"{detail_text}"
             )
+        backup, backup_lines = [], []
         if matched_mems:
             valid = [
                 m for m in matched_mems
@@ -189,6 +192,8 @@ def _insert_private_recalled_memory(
                 backup_lines = [format_recalled_memories_for_prompt([m]) for m in backup if m]
                 if backup_lines:
                     msg_ref["_backup_memory_lines"] = backup_lines
+        if recall_trace is not None:
+            recall_trace.bind_prompt(recalled or [], entries, backup, backup_lines)
     return inserted
 
 
@@ -2038,6 +2043,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
     debug_top6 = []
     debug_top6_data = []
     debug_recalled = []
+    recall_trace = None
 
     digest_result = await instant_digest(actual_recent)
     recall_keywords = digest_result.get("keywords", [])
@@ -2054,11 +2060,12 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
     )
 
     surfacing_topic = "" if recall_query else topic
+    recall_trace = RecallTrace("main") if recall_query else None
     async def _do_surfacing():
         return await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
     async def _do_recall():
         if recall_query:
-            return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
+            return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"), recall_trace=recall_trace)
         return [], []
 
     (surfaced, surfaced_ids), (matched_mems, debug_top6) = await asyncio.gather(
@@ -2067,7 +2074,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
 
     if recall_query:
         recalled = select_recalled_memories(
-            matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
+            matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids, recall_trace=recall_trace,
         )
         if (is_search_needed or digest_result.get("require_detail")) and recalled:
                             # 原文只挂最相关的那一条，避免把无关召回的长回复一起塞进 prompt。
@@ -2108,12 +2115,15 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             surfaced_ids=surfaced_ids,
             recalled=recalled,
             detail_text=detail_text,
+            recall_trace=recall_trace,
         )
 
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
     usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
+    if recall_trace is not None:
+        usage_meta["_recall_trace"] = recall_trace
 
     _q: asyncio.Queue = GenerationQueue()
 
@@ -2560,12 +2570,12 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 "is_search_needed": is_search_needed,
                 "recalled_memories": debug_recalled,
                 "debug_top6": debug_top6_data,
-                "usage": usage_meta if usage_meta else None,
+                "usage": {k: v for k, v in usage_meta.items() if k != "_recall_trace"} or None,
                 "tool_executions": _tool_recs,
                 "has_error": has_error,
                 "error_text": error_text if has_error else None,
             }
-            await emit_chat_debug(_q, debug_data, manager)
+            await emit_chat_debug(_q, debug_data, manager, recall_meta=usage_meta)
         except Exception:
             import traceback
             traceback.print_exc()
@@ -2800,6 +2810,7 @@ async def send_message(conv_id: str, body: MsgCreate):
     debug_top6 = []
     debug_top6_data = []
     debug_recalled = []
+    recall_trace = None
 
     if body.fast_mode:
         # ── 快速模式：当前时间已在上下文构建里注入，跳过哨兵和记忆 ──
@@ -2822,13 +2833,14 @@ async def send_message(conv_id: str, body: MsgCreate):
         )
 
         surfacing_topic = "" if recall_query else topic
+        recall_trace = RecallTrace("main") if recall_query else None
 
         async def _do_surfacing():
             return await build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona"))
 
         async def _do_recall():
             if recall_query:
-                return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
+                return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"), recall_trace=recall_trace)
             return [], []
 
         (surfaced, surfaced_ids), (matched_mems, debug_top6) = await asyncio.gather(
@@ -2838,7 +2850,7 @@ async def send_message(conv_id: str, body: MsgCreate):
         # RAG 精确召回（与背景记忆去重，使用已并行获取的结果）
         if recall_query:
             recalled = select_recalled_memories(
-                matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
+                matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids, recall_trace=recall_trace,
             )
             # 如果需要补充记忆证据
             if (is_search_needed or digest_result.get("require_detail")) and recalled:
@@ -2881,11 +2893,14 @@ async def send_message(conv_id: str, body: MsgCreate):
             surfaced_ids=surfaced_ids,
             recalled=recalled,
             detail_text=detail_text,
+            recall_trace=recall_trace,
         )
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
     usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
+    if recall_trace is not None:
+        usage_meta["_recall_trace"] = recall_trace
 
     # ── 后台任务 + SSE 转发：AI 生成和保存在后台任务中完成，即使客户端断开也不丢失 ──
     _q: asyncio.Queue = GenerationQueue()
@@ -3395,7 +3410,7 @@ async def send_message(conv_id: str, body: MsgCreate):
                 "is_search_needed": is_search_needed,
                 "recalled_memories": debug_recalled,
                 "debug_top6": debug_top6_data,
-                "usage": usage_meta if usage_meta else None,
+                "usage": {k: v for k, v in usage_meta.items() if k != "_recall_trace"} or None,
                 "tool_executions": _tool_recs,
                 "has_error": has_error,
                 "error_text": error_text if has_error else None,
@@ -3406,7 +3421,7 @@ async def send_message(conv_id: str, body: MsgCreate):
                 tu_data = {'type': 'theater_update', 'updates': theater_updates, 'session_id': body.theater_session_id, 'msg_id': ai_msg_id}
                 await _q.put(tu_data)
 
-            await emit_chat_debug(_q, debug_data, manager)
+            await emit_chat_debug(_q, debug_data, manager, recall_meta=usage_meta)
         except Exception:
             import traceback
             traceback.print_exc()
@@ -4957,6 +4972,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
     debug_top6 = []
     debug_top6_data = []
     debug_recalled = []
+    recall_trace = None
 
     if fast_mode:
         # ── 快速模式：当前时间已在上下文构建里注入，跳过记忆召回 ──
@@ -4978,6 +4994,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             status=digest_result.get("status", ""),
         )
         surfacing_topic = "" if recall_query else topic
+        recall_trace = RecallTrace("main") if recall_query else None
 
         # 4. 召回背景与相关记忆
         async def _do_surfacing():
@@ -4985,7 +5002,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
 
         async def _do_recall():
             if recall_query:
-                return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"))
+                return await recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=wb.get("ai_persona"), recall_trace=recall_trace)
             return [], []
 
         (surfaced, surfaced_ids), (matched_mems, debug_top6) = await asyncio.gather(
@@ -4994,7 +5011,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
 
         if recall_query:
             recalled = select_recalled_memories(
-                matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids,
+                matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids, recall_trace=recall_trace,
             )
             if (is_search_needed or digest_result.get("require_detail")) and recalled:
                                 # 原文只挂最相关的那一条，避免把无关召回的长回复一起塞进 prompt。
@@ -5036,11 +5053,14 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             surfaced_ids=surfaced_ids,
             recalled=recalled,
             detail_text=detail_text,
+            recall_trace=recall_trace,
         )
 
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
     usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
+    if recall_trace is not None:
+        usage_meta["_recall_trace"] = recall_trace
 
     # ── 后台任务 + SSE 转发：AI 生成和保存在后台任务中完成，即使客户端断开也不丢失 ──
     _q: asyncio.Queue = GenerationQueue()
@@ -5496,12 +5516,12 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 "is_search_needed": is_search_needed,
                 "recalled_memories": debug_recalled,
                 "debug_top6": debug_top6_data,
-                "usage": usage_meta if usage_meta else None,
+                "usage": {k: v for k, v in usage_meta.items() if k != "_recall_trace"} or None,
                 "tool_executions": _tool_recs,
                 "has_error": has_error,
                 "error_text": error_text if has_error else None,
             }
-            await emit_chat_debug(_q, debug_data, manager)
+            await emit_chat_debug(_q, debug_data, manager, recall_meta=usage_meta)
         except Exception:
             import traceback
             traceback.print_exc()

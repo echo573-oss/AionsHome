@@ -1170,3 +1170,28 @@ test('private & chatroom render carried hot-session memories, dedup stats, and n
   assert.match(entryHtmlAfterCold, /🔄 新建会话 \(断连重建\)/);
   assert.doesNotMatch(entryHtmlAfterCold, /本次实际发送（含补位）/);
 });
+
+test('private and room logs render and copy the final recall verdict', () => {
+  const shared = fs.readFileSync(require('node:path').join(__dirname, 'static/recall-verdict.js'), 'utf8');
+  const roomSource = fs.readFileSync(require('node:path').join(__dirname, 'static/chatroom.js'), 'utf8');
+  const privatePage = page();
+  const room = vm.createContext({console, esc: String});
+  vm.runInContext(roomSource.slice(roomSource.indexOf('function crHandleDebug('), roomSource.indexOf('async function fetchChatroomModels()')), room);
+  const verdict = {counts:{injected:1, session_deduped:1, rewoken:1, cap_cut:2}, backfilled_count:1,
+    entries:[{id:'one',final_state:'rewoken',score:.71234,reason:'隔了多轮，再次送入',preview:'<b>记忆卡</b>'}]};
+  for (const [ctx, render, copy] of [
+    [privatePage, '_buildSystemLogDetailHtml', '_formatSystemLogForCopy'],
+    [room, 'crBuildSystemLogDetailHtml', 'crFormatSystemLogForCopy'],
+  ]) {
+    vm.runInContext(shared, ctx);
+    const html = ctx[render]({recall_verdict:verdict});
+    const text = ctx[copy]({recall_verdict:verdict});
+    for (const output of [html,text]) {
+      assert.match(output, /本轮召回详情.*送入 2 条 · 跳过重复 1 条 · 补位 1 条 · 再次提醒 1 条 · 落选 2 条/);
+      assert.match(output, /0\.7123.*隔了多轮，再次送入/);
+    }
+    assert.match(html, /&lt;b&gt;记忆卡&lt;\/b&gt;/);
+    assert.match(text, /<b>记忆卡<\/b>/);
+    assert.doesNotMatch(ctx[copy]({}), /本轮召回详情/);
+  }
+});

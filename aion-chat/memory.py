@@ -503,12 +503,18 @@ def _main_fetch_rows_builder(current_model: str):
 async def recall_memories(query_text: str, query_keywords: list[str] = None,
                           top_k: int = 5, threshold: float = DEFAULT_RECALL_THRESHOLD, *,
                           worldbook_persona: str | None = None,
-                          exclude_ids: set[str] | None = None) -> tuple[list[dict], list[dict]]:
+                          exclude_ids: set[str] | None = None,
+                          recall_trace=None) -> tuple[list[dict], list[dict]]:
     """
     综合评分 = 向量相似度 + 词法/FTS 命中 + RRF 融合 + 时间意图 + 重要度。
     当 query embedding 超时/失败时自动降级为关键词/FTS 词法召回，避免完全失忆。
     返回 (matched, debug_top6): matched 为达标且去重后的结果, debug_top6 为得分最高的前6条（含未达标）
     """
+    if recall_trace is not None:
+        if recall_trace.store == "main":
+            recall_trace.attempted = True
+        else:
+            recall_trace = None
     clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
     anchor_excluded = worldbook_anchor_memory_ids(worldbook_persona)
     if query_keywords is None:
@@ -580,9 +586,10 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
         exclude_en_tokens=_MAIN_SELF_EN_TOKENS,
         threshold=threshold,
         time_payload_fn=_memory_time_payload,
+        recall_trace=recall_trace,
     )
     debug_top6 = all_scored[:6]
-    matched = dedupe_memories(passed, exclude_ids=exclude_ids)[:top_k]
+    matched = dedupe_memories(passed, exclude_ids=exclude_ids, recall_trace=recall_trace)[:top_k]
     return matched, debug_top6
 
 

@@ -19,6 +19,7 @@ from contextvars import ContextVar
 
 from fastapi import APIRouter, HTTPException
 from config import BASE_DIR, DB_PATH
+from memory_observability import begin_recall_dispatch, finish_recall
 from system_logs_archive import (
     archive_snapshot_guard,
     clear_archive_logs,
@@ -1214,10 +1215,14 @@ def enrich_debug(data):
     return result
 
 
-async def emit_chat_debug(queue, payload, manager):
+async def emit_chat_debug(queue, payload, manager, *, recall_meta=None):
     if _private_model_call.get():
         await queue.put(payload)
         return
+    if recall_meta and not payload.get("has_error"):
+        verdict = await finish_recall(recall_meta)
+        if verdict is not None:
+            payload = {**payload, "recall_verdict": verdict}
     try:
         payload = enrich_debug(payload)
     except Exception:
@@ -1410,6 +1415,7 @@ def logged_ai_call(provider, *, model=None):
                     meta = {}
                     bound.arguments["meta"] = meta
                 meta["system_log_id"] = entry["log_id"]
+                begin_recall_dispatch(meta)
                 if meta.get("_model_key"):
                     entry["model_key"] = str(meta["_model_key"])
                 for link_key, meta_key in (

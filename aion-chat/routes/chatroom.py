@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from config import DEFAULT_MODEL, DATA_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, MODELS, SETTINGS, get_sentinel_config, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
 from ws import manager
+from memory_observability import RecallTrace
 from system_logs import (
     append_tool_executions,
     collect_turn_tools,
@@ -2868,14 +2869,17 @@ async def _maybe_handle_connor_browser_context(
         pass
 
 
-async def _call_room_context_builder(builder, *args, toc_meta: dict, **kwargs):
+async def _call_room_context_builder(builder, *args, toc_meta: dict, recall_trace=None, **kwargs):
     try:
         sig = inspect.signature(builder)
         accepts_meta = "toc_refresh_out" in sig.parameters
+        accepts_trace = "recall_trace" in sig.parameters
     except (TypeError, ValueError):
-        accepts_meta = False
+        accepts_meta = accepts_trace = False
     if accepts_meta:
         kwargs["toc_refresh_out"] = toc_meta
+    if accepts_trace and recall_trace is not None:
+        kwargs["recall_trace"] = recall_trace
     return await builder(*args, **kwargs)
 
 
@@ -3020,8 +3024,8 @@ def _chatroom_debug_payload(
     }
 
 
-async def _emit_chatroom_debug(_q: asyncio.Queue, payload: dict):
-    await emit_chat_debug(_q, payload, manager)
+async def _emit_chatroom_debug(_q: asyncio.Queue, payload: dict, *, recall_meta=None):
+    await emit_chat_debug(_q, payload, manager, recall_meta=recall_meta)
 
 
 def _ambient_voice_debug_payload(
@@ -4934,6 +4938,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
 
     await _q.put({"type": "preparing", "sender": "connor"})
     toc_meta: dict = {}
+    recall_trace = RecallTrace("chatroom")
     connor_messages, digest_out = await _call_room_context_builder(
         build_connor_1v1_context,
         room_id, msgs,
@@ -4942,6 +4947,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         include_kitchen=True,
         whisper_mode=whisper_mode,
         toc_meta=toc_meta,
+        recall_trace=recall_trace,
     )
     _process_voice_attachments(connor_messages)
 
@@ -4957,6 +4963,8 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
+    if recall_trace is not None:
+        usage_meta["_recall_trace"] = recall_trace
     transport_mode = resolve_model_transport_mode(_resolve_connor_model(connor_model_key))
     live_tts = None
     if transport_mode == "safe_live" and tts_enabled and tts_connor_voice:
@@ -5106,7 +5114,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         turn_id=turn_id,
         has_error=has_error,
         error_text=error_text,
-    ))
+    ), recall_meta=usage_meta)
 
     # 触发后续动作
     _fire_chatroom_followups(triggered, room_id, "connor", connor_model_key, connor_msg_id)
@@ -5363,6 +5371,7 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     connor_label = _name_for_identity("connor")
     await _q.put({"type": "preparing", "sender": "connor"})
     toc_meta: dict = {}
+    recall_trace = RecallTrace("chatroom") if not ambient_context else None
     connor_history, digest_out = await _call_room_context_builder(
         build_connor_group_context,
         room_id, msgs, context_limit, query_text,
@@ -5371,6 +5380,7 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         digest_result=digest_result,
         whisper_mode=whisper_mode,
         toc_meta=toc_meta,
+        recall_trace=recall_trace,
     )
     if ambient_context:
         connor_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
@@ -5386,6 +5396,8 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
+    if recall_trace is not None:
+        usage_meta["_recall_trace"] = recall_trace
     transport_mode = resolve_model_transport_mode(_resolve_connor_model(connor_model_key))
     live_tts = None
     if transport_mode == "safe_live" and tts_enabled and tts_voice:
@@ -5538,7 +5550,7 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         turn_id=turn_id,
         has_error=has_error,
         error_text=error_text,
-    ))
+    ), recall_meta=usage_meta)
 
     # 触发后续动作
     _fire_chatroom_followups(triggered, room_id, "connor", connor_model_key, connor_msg_id)

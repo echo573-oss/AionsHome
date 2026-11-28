@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from routes import memory_library as library
 import memory_compression
+from memory_observability import init_recall_stats
 
 
 class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
@@ -39,6 +40,7 @@ class MemoryLibraryTests(unittest.IsolatedAsyncioTestCase):
                                      [('one','花市','cold','["private:m"]'), ('two','早餐','active',None)])
                 await db.execute(f"INSERT INTO {table} (id,content,compression_stage,compression_batch_id,source_memory_ids) VALUES ('summary','花市摘要',1,'batch','[\"one\"]')")
                 await db.execute(f"INSERT INTO {table} (id,content,period_kind,compression_batch_id,source_memory_ids) VALUES ('fact','提炼事实','fact','batch','[\"one\"]')")
+            await init_recall_stats(db)
             await db.execute("INSERT INTO chatroom_memories (id,content,scope) VALUES ('other','旧群聊库','group')")
             await db.execute('CREATE TABLE memory_compression_batch_inputs (batch_id TEXT, store TEXT, memory_id TEXT)')
             await db.execute('CREATE TABLE messages (id TEXT, conv_id TEXT, role TEXT, content TEXT, created_at REAL)')

@@ -457,6 +457,7 @@ async def build_memory_blocks(
     always_include_recalled: bool = False,
     include_source_details: bool = True,
     max_recalled_memories: int = 8,
+    recall_trace=None,
 ) -> dict:
     """
     执行 instant_digest + 记忆召回，返回注入用的文本块和调试信息。
@@ -529,11 +530,20 @@ async def build_memory_blocks(
     tasks = []
     task_labels = []  # 跟踪每个 task 对应的功能
 
+    # 只允许单库的正常回复携带观测；不为混合上下文登记卡片。
+    if recall_trace is not None and (
+        (use_main_memories and (chatroom_recall_fn or recall_trace.store != "main"))
+        or (not use_main_memories and recall_trace.store != "chatroom")
+    ):
+        recall_trace = None
     if use_main_memories:
         tasks.append(build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=worldbook_persona))
         task_labels.append("main_surfacing")
         if recall_query:
-            tasks.append(recall_memories(recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=worldbook_persona))
+            tasks.append(recall_memories(
+                recall_query, query_keywords=recall_keywords, top_k=10, worldbook_persona=worldbook_persona,
+                **({"recall_trace": recall_trace} if recall_trace is not None else {}),
+            ))
         else:
             async def _empty_recall():
                 return ([], [])
@@ -602,6 +612,7 @@ async def build_memory_blocks(
                 None,
                 surfaced=surfaced,
                 surfaced_ids=surfaced_ids,
+                recall_trace=recall_trace,
             )
             recalled_ids = {m.get("id") for m in recalled if m.get("id")}
             valid_main = [
@@ -619,10 +630,13 @@ async def build_memory_blocks(
                 m for m in chatroom_mems
                 if ("score" not in m) or float(m.get("score") or 0.0) >= 0.50
             ]
+            if recall_trace is not None:
+                recall_trace.mark((m for m in chatroom_mems if "score" in m and float(m.get("score") or 0.0) < 0.50), "low_score")
             combined = dedupe_memories(
                 recalled + valid_chatroom,
                 existing=surfaced,
                 exclude_ids=surfaced_ids,
+                recall_trace=recall_trace,
             )
             recalled = combined[:max_recalled_memories]
             backup_recalled = combined[max_recalled_memories:max_recalled_memories + 4]
@@ -638,6 +652,8 @@ async def build_memory_blocks(
         for m in recalled
         if m
     ]
+    if recall_trace is not None and recall_query:
+        recall_trace.bind_prompt(recalled, recalled_memory_entries, backup_recalled, backup_memory_lines)
     recalled_memory_header = "[相关记忆]\n你脑海中与当前话题相关的记忆：" if recalled_memory_entries else ""
     recalled_memory_source_block = ""
     if recalled:
