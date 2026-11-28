@@ -147,18 +147,19 @@ async function init() {
     renderModelSelect();
     if (selected) $("modelSelect").value = selected;
   }).catch(e => console.warn('加载模型列表失败:', e));
-  const bootstrap = Promise.all([
-    api("GET", "/api/worldbook").catch(error => {
-      if (!window.AionOfflineChat?.supported?.() || (error.status && error.status < 500)) throw error;
-      return {};
-    }),
-    api("GET", "/api/conversations"),
-  ]);
+  const settings = api("GET", "/api/worldbook").then(result => { worldBook = result || {}; });
+  const conversationList = api("GET", "/api/conversations");
   api("GET", "/api/chatroom/config")
     .then(config => { chatroomConfig = config; })
     .catch(() => { chatroomConfig = {}; });
   loadProactiveCompanionshipStatus();
-  [worldBook, conversations] = await bootstrap;
+  if (window.AionOfflineChat?.supported?.()) {
+    // 手机可读本机聊天时，不能让非必需的世界书请求挡住首屏。
+    settings.catch(error => console.warn('暂未加载聊天显示设置:', error));
+    conversations = await conversationList;
+  } else {
+    [, conversations] = await Promise.all([settings, conversationList]);
+  }
   // 先恢复上下文条数设置，避免首屏选择会话时先按默认值 30 请求目录
   const savedCtx = localStorage.getItem('aion_context_limit');
   if (savedCtx && $("contextSlider")) {

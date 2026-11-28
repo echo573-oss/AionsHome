@@ -3,8 +3,11 @@
   const scopePattern = /^(?:private|room):[A-Za-z0-9_-]{1,160}$/;
   const voicePattern = /^\/(?:uploads\/|cr-uploads\/(?:\d{4}-\d{2}-\d{2}\/)?)[A-Za-z0-9_-]{1,100}\.[A-Za-z0-9]{2,8}$/;
   const requests = new Map();
+  const reader = root.AionOfflineChatReadV2 || root.AionOfflineChatRead;
   let sequence = 0;
   let offline = false;
+  let statusLabel = null;
+  const savedStatus = '当前离线，显示这台手机已保存的消息';
 
   function setOffline() {
     if (offline) return;
@@ -17,7 +20,8 @@
     banner.className = 'offline-chat-banner';
     banner.setAttribute('role', 'status');
     const label = doc.createElement('span');
-    label.textContent = '当前离线，显示这台手机已保存的消息';
+    label.textContent = savedStatus;
+    statusLabel = label;
     const retry = doc.createElement('button');
     retry.type = 'button';
     retry.textContent = '重新连接';
@@ -33,37 +37,42 @@
     if (parsed.pathname === '/api/chatroom/rooms') return { kind: 'room' };
     const match = parsed.pathname.match(/^\/api\/(conversations|chatroom\/rooms)\/([A-Za-z0-9_-]{1,160})\/messages$/);
     if (!match) return null;
-    if (parsed.searchParams.has('after') || parsed.searchParams.has('after_id')) return null;
     const kind = match[1] === 'conversations' ? 'private' : 'room';
-    return {
+    const query = {
       kind, scope: kind + ':' + match[2], limit: Number(parsed.searchParams.get('limit') || 50),
       before: parsed.searchParams.get('before'), beforeId: parsed.searchParams.get('before_id') || '',
     };
+    if (parsed.searchParams.has('after_id') && !parsed.searchParams.has('after')) return null;
+    if (parsed.searchParams.has('after')) {
+      if (!root.AionOfflineChatReadV2 || query.before !== null) return null;
+      query.after = parsed.searchParams.get('after');
+      query.afterId = parsed.searchParams.get('after_id') || '';
+    }
+    return query;
   }
 
   function readLocal(query) {
-    const bridge = root.AionOfflineChatRead;
-    if (!bridge) return Promise.reject(new Error('本机聊天不可用'));
+    if (!reader) return Promise.reject(new Error('本机聊天不可用'));
     return new Promise((resolve, reject) => {
       const id = String(++sequence);
       const timer = setTimeout(() => { requests.delete(id); reject(new Error('读取本机聊天超时')); }, 3000);
-      requests.set(id, rows => {
+      requests.set(id, ({rows, error}) => {
         clearTimeout(timer);
         if (Array.isArray(rows)) resolve(rows);
-        else reject(new Error('这个连接地址没有本机聊天副本'));
+        else reject(new Error(error || '这个连接地址没有本机聊天副本'));
       });
-      try { bridge.postMessage(JSON.stringify({ requestId: id, ...query })); }
+      try { reader.postMessage(JSON.stringify({ requestId: id, ...query })); }
       catch (error) { clearTimeout(timer); requests.delete(id); reject(error); }
     });
   }
 
-  if (root.AionOfflineChatRead) {
-    root.AionOfflineChatRead.onmessage = event => {
+  if (reader) {
+    reader.onmessage = event => {
       try {
         const response = JSON.parse(event.data);
         const callback = requests.get(response.requestId);
         requests.delete(response.requestId);
-        callback?.(response.rows);
+        callback?.(response);
       } catch (_) {}
     };
     root.addEventListener?.('offline', setOffline);
@@ -107,11 +116,11 @@
   }
   const api = {
     isOffline: () => offline,
-    supported: () => !!root.AionOfflineChatRead,
-    handles: path => !!root.AionOfflineChatRead && !!parseRead(path),
+    supported: () => !!reader,
+    handles: path => !!reader && !!parseRead(path),
     async read(path, request) {
       const query = parseRead(path);
-      if (!root.AionOfflineChatRead || !query) return request();
+      if (!reader || !query) return request();
       if (!offline) {
         try {
           const result = await request();
@@ -122,9 +131,15 @@
           if (error?.status && error.status < 500) throw error;
         }
       }
-      const rows = await readLocal(query);
       setOffline();
-      return rows;
+      try {
+        const rows = await readLocal(query);
+        if (statusLabel) statusLabel.textContent = savedStatus;
+        return rows;
+      } catch (error) {
+        if (statusLabel) statusLabel.textContent = '当前离线，暂时读不到本机聊天副本';
+        throw error;
+      }
     },
     page(scope, title, rows, {older = false, limit = 50, roomType} = {}) {
       send(scope, title, rows, older ? 'older' : 'head', !older && rows?.length < limit, roomType);

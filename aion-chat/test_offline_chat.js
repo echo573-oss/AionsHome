@@ -45,17 +45,18 @@ test('旧消息页不清除已有副本，错会话或临时消息不当成权�
   assert.equal(saved[2].messages[0].text, '编辑后');
 });
 
-function setupRead({ online = true } = {}) {
+function setupRead({ online = true, v2 = false, fail = false } = {}) {
   const reads = [], saves = [];
   const bridge = {
     postMessage(data) {
       const query = JSON.parse(data);
       reads.push(query);
-      queueMicrotask(() => bridge.onmessage({data: JSON.stringify({requestId: query.requestId, rows: [{id: 'saved'}]})}));
+      const response = fail ? {error: '暂时读不到本机聊天副本'} : {rows: [{id: 'saved'}]};
+      queueMicrotask(() => bridge.onmessage({data: JSON.stringify({requestId: query.requestId, ...response})}));
     },
   };
   const window = {
-    navigator: {onLine: online}, AionOfflineChatRead: bridge,
+    navigator: {onLine: online}, [v2 ? 'AionOfflineChatReadV2' : 'AionOfflineChatRead']: bridge,
     AionOfflineChatSink: {postMessage: data => saves.push(JSON.parse(data))},
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'static/offline-chat.js'), 'utf8'),
@@ -77,6 +78,58 @@ test('原聊天读不到网络才读本机，离线副本不会回写成权威�
   ]);
   archive.page('private:m', '标题', []);
   assert.deepEqual(saves, []);
+});
+
+test('仅新版本本机桥接收向后翻页，不把旧版返回的最新一页当成后续消息', async () => {
+  const path = '/api/chatroom/rooms/room0/messages?limit=50&after=123&after_id=m1';
+  assert.equal(setupRead({online: false}).archive.handles(path), false);
+  const {archive, reads} = setupRead({online: false, v2: true});
+  assert.ok(archive.handles(path));
+  await archive.read(path, () => assert.fail('不能联网'));
+  assert.equal(reads[0].after, '123');
+  assert.equal(reads[0].afterId, 'm1');
+});
+
+test('本机副本读取失败不会让聊天继续看起来像在线', async () => {
+  const {archive} = setupRead({fail: true});
+  await assert.rejects(archive.read('/api/conversations', () => { throw new TypeError('断网'); }), /读不到本机/);
+  assert.ok(archive.isOffline());
+});
+
+test('手机私聊不必等世界书请求，就能打开本机会话', async () => {
+  const source = fs.readFileSync(path.join(__dirname, 'static/chat.js'), 'utf8');
+  const start = source.indexOf('async function init() {');
+  const body = source.slice(start, source.indexOf('  // 恢复温度设置', start));
+  let opened;
+  const context = {
+    window: {AionOfflineChat: {supported: () => true, isOffline: () => true}},
+    api: async (_method, p) => p === '/api/worldbook' ? new Promise(() => {}) : p === '/api/conversations' ? [{id: 'saved'}] : [],
+    $: () => ({}), localStorage: {getItem: () => null}, currentConvId: null, conversations: [],
+    loadProactiveCompanionshipStatus() {}, renderModelSelect() {}, consumeLaunchQueryParams: () => ({}),
+    selectConv: async id => { opened = id; }, console,
+  };
+  vm.runInNewContext(body + '}', context);
+  const pending = context.init();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened, 'saved');
+  await pending;
+});
+
+test('手机客户端聊天室不必等设置请求，就能显示本机会话列表', async () => {
+  const source = fs.readFileSync(path.join(__dirname, 'static/chatroom.js'), 'utf8');
+  const start = source.indexOf('(async function init() {');
+  const body = source.slice(start, source.indexOf('function consumeLaunchQueryParams', start));
+  let shown;
+  const context = {
+    window: {AionOfflineChat: {supported: () => true}}, rooms: [],
+    api: async p => p === '/config' ? new Promise(() => {}) : [{id: 'saved'}],
+    crAmbientRefreshListenerState: async () => {}, crAmbientSyncRunning() {},
+    fetchCurrentModel: async () => {}, crLoadProactiveCompanionshipStatus: async () => {},
+    renderRoomList() { shown = context.rooms[0]?.id; },
+  };
+  vm.runInNewContext(body + '})();', context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shown, 'saved');
 });
 
 test('已断网时从原聊天室分页，鉴权失败时不暴露本机数据', async () => {

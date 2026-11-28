@@ -124,17 +124,20 @@ final class OfflineChatStore extends SQLiteOpenHelper {
         return rows;
     }
     List<Message> page(String chat, Message before) {
-        return page(chat, before == null ? null : before.sent, before == null ? "" : before.id, 50);
+        return page(chat, before == null ? null : before.sent, before == null ? "" : before.id, 50, false);
     }
 
-    private List<Message> page(String chat, Double before, String beforeId, int limit) {
+    private List<Message> page(String chat, Double cursor, String cursorId, int limit, boolean newer) {
         List<Message> rows = new ArrayList<>();
-        boolean hasId = before != null && !beforeId.isEmpty();
-        String where = before == null ? "" : hasId ? " AND (sent < ? OR (sent = ? AND id < ?))" : " AND sent < ?";
-        String[] args = before == null ? new String[]{chat} : hasId
-                ? new String[]{chat, before.toString(), before.toString(), beforeId} : new String[]{chat, before.toString()};
+        String op = newer ? ">" : "<";
+        String order = newer ? " ASC" : " DESC";
+        boolean hasId = cursor != null && !cursorId.isEmpty();
+        String where = cursor == null ? "" : hasId
+                ? " AND (sent " + op + " ? OR (sent = ? AND id " + op + " ?))" : " AND sent " + op + " ?";
+        String[] args = cursor == null ? new String[]{chat} : hasId
+                ? new String[]{chat, cursor.toString(), cursor.toString(), cursorId} : new String[]{chat, cursor.toString()};
         try (Cursor c = getReadableDatabase().rawQuery("SELECT id,sender,body,sent,voices FROM messages WHERE chat=?"
-                + where + " ORDER BY sent DESC,id DESC LIMIT " + limit, args)) {
+                + where + " ORDER BY sent" + order + ",id" + order + " LIMIT " + limit, args)) {
             while (c.moveToNext()) {
                 List<String> voices;
                 try { voices = voicePaths(new JSONArray(c.getString(4))); }
@@ -170,11 +173,15 @@ final class OfflineChatStore extends SQLiteOpenHelper {
         if (!validScope(scope) || !scope.startsWith(kind + ":")) return result;
         String owner = scope.substring(kind.length() + 1);
         double before = request.optDouble("before");
+        double after = request.optDouble("after");
+        boolean newer = request.has("after");
+        if (newer && (!Double.isFinite(after) || Double.isFinite(before))) return result;
         int limit = Math.max(1, Math.min(100, request.optInt("limit", 50)));
-        List<Message> messages = page(scope, Double.isFinite(before) ? before : null, request.optString("beforeId"), limit);
+        List<Message> messages = page(scope, newer ? Double.valueOf(after) : Double.isFinite(before) ? Double.valueOf(before) : null,
+                request.optString(newer ? "afterId" : "beforeId"), limit, newer);
+        if (!newer) java.util.Collections.reverse(messages);
         boolean room = "room".equals(kind);
-        for (int i = messages.size() - 1; i >= 0; --i) {
-            Message message = messages.get(i);
+        for (Message message : messages) {
             if (!message.id.matches("[A-Za-z0-9_-]{1,160}")) continue;
             String sender = "我".equals(message.sender) ? "user" : "系统".equals(message.sender) ? "system"
                     : "Connor".equals(message.sender) && room ? "connor" : room ? "aion" : "assistant";

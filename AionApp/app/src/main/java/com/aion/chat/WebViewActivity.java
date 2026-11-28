@@ -991,8 +991,7 @@ public class WebViewActivity extends AppCompatActivity
                         catch (Exception error) { android.util.Log.w("OfflineChat", "保存离线聊天副本失败", error); }
                     });
                 });
-        androidx.webkit.WebViewCompat.addWebMessageListener(webView, "AionOfflineChatRead",
-                java.util.Collections.singleton("*"), (view, message, origin, mainFrame, reply) -> {
+        androidx.webkit.WebViewCompat.WebMessageListener readArchive = (view, message, origin, mainFrame, reply) -> {
                     if (!isOfflineChatOrigin(view, origin) || message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING) return;
                     String payload = message.getData();
                     if (payload == null || payload.length() > 2048) return;
@@ -1001,13 +1000,24 @@ public class WebViewActivity extends AppCompatActivity
                         try {
                             org.json.JSONObject request = new org.json.JSONObject(payload);
                             org.json.JSONObject result = new org.json.JSONObject().put("requestId", request.optString("requestId"));
-                            if (bound) result.put("rows", OfflineChatStore.shared(getApplicationContext()).read(request));
+                            if (bound) {
+                                try { result.put("rows", OfflineChatStore.shared(getApplicationContext()).read(request)); }
+                                catch (Exception error) {
+                                    result.put("error", "暂时读不到本机聊天副本");
+                                    android.util.Log.w("OfflineChat", "读取离线聊天副本失败", error);
+                                }
+                            }
                             view.post(() -> {
                                 if (!isFinishing() && isOfflineChatOrigin(view, origin)) reply.postMessage(result.toString());
                             });
                         } catch (Exception error) { android.util.Log.w("OfflineChat", "读取离线聊天副本失败", error); }
                     });
-                });
+                };
+        // 旧缓存的网页仍可读；新网页只在识别到新桥时发送向后翻页的游标。
+        androidx.webkit.WebViewCompat.addWebMessageListener(webView, "AionOfflineChatRead",
+                java.util.Collections.singleton("*"), readArchive);
+        androidx.webkit.WebViewCompat.addWebMessageListener(webView, "AionOfflineChatReadV2",
+                java.util.Collections.singleton("*"), readArchive);
     }
 
     private boolean isOfflineChatOrigin(WebView view, Uri origin) {

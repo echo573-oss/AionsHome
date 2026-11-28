@@ -8421,8 +8421,7 @@ function crToyCloseEditor() { document.getElementById('crToyEditorOverlay').clas
   fetchCurrentModel(configPromise).catch(() => null).finally(() => { crStartupModelsReady = true; });
   crLoadProactiveCompanionshipStatus().catch(() => null);
 
-  try {
-    const cfg = await configPromise;
+  const namesReady = configPromise.then(cfg => {
     applyChatroomNames(cfg);
     crTtsEnabled = !!cfg.tts_enabled;
     crTtsAionVoice = cfg.tts_aion_voice || '';
@@ -8430,7 +8429,8 @@ function crToyCloseEditor() { document.getElementById('crToyEditorOverlay').clas
     chatroomConnorModel = cfg.connor_model || 'Codex';
     chatroomReplyOrder = cfg.reply_order || 'random';
     crApplyAmbientVoiceConfig(cfg);
-  } catch(e) {}
+  }).catch(() => {});
+  if (!window.AionOfflineChat?.supported?.()) await namesReady;
   try {
     rooms = await roomPromise;
     renderRoomList();
