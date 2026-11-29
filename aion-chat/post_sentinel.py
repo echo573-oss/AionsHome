@@ -31,6 +31,58 @@ _worker: asyncio.Task | None = None
 _enqueue_tasks: set[asyncio.Task] = set()
 _processing = asyncio.Lock()
 _wake: asyncio.Event | None = None
+_RATE_LIMIT_MIN_WAIT = 5 * 60
+_RATE_LIMIT_MAX_WAIT = 60 * 60
+_RATE_LIMIT_CODES = {'429', 'usage_limit_exceeded', 'usagelimitexceeded', 'rate_limit_exceeded',
+                     'ratelimitexceeded', 'quota_exceeded', 'resource_exhausted', 'insufficient_quota'}
+_RATE_LIMIT_TEXT = re.compile(
+    r'\b(?:429|(?:rate|usage)[ _-]limit(?:[ _-]exceeded)?|too many requests|quota exceeded|resource[ _-]exhausted)\b|限流',
+    re.IGNORECASE,
+)
+# 只暂停这条队列使用的模型线路，不暂停私聊、生活日记等其它调用方。
+_model_cooldowns: dict[tuple[str, str, str], tuple[float, float]] = {}
+
+
+def _model_route(cfg):
+    return cfg.get('provider', ''), cfg.get('base_url', ''), cfg.get('model', '')
+
+
+def _rate_limit_hint(error: Exception) -> float | None:
+    """返回限流建议等待时长；没有提示为 0，非限流异常为 None。"""
+    from codex_app_server import CodexAppServerError
+    from httpx import HTTPStatusError
+
+    if isinstance(error, CodexAppServerError):
+        codes = {str(code).strip().lower().replace('-', '_')
+                 for code in (error.error_code, error.error_type, *error.error_codes)}
+        if codes & _RATE_LIMIT_CODES:
+            return 0
+        if codes & {'401', '402', '403', 'unauthorized', 'unauthenticated', 'forbidden', 'permission_denied'}:
+            return None
+        return 0 if _RATE_LIMIT_TEXT.search(str(error)) else None
+    if isinstance(error, HTTPStatusError) and error.response.status_code == 429:
+        hint = error.response.headers.get('Retry-After', '').strip()
+        if hint.isascii() and hint.isdecimal():
+            # HTTP 延时秒数；限制位数以防畸形响应头。
+            return float(hint) if len(hint) <= 9 else 0
+        if hint:
+            from email.utils import parsedate_to_datetime
+            try:
+                return max(0, parsedate_to_datetime(hint).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        return 0
+    # OpenAI 兼容哨兵把 HTTP 状态封装成这一固定前缀。
+    return 0 if str(error).startswith('Sentinel API 429:') else None
+
+
+def _pause_model_route(route, hint):
+    now = time.time()
+    until, previous = _model_cooldowns.get(route, (0, 0))
+    if now > until + _RATE_LIMIT_MAX_WAIT:
+        previous = 0
+    delay = max(_RATE_LIMIT_MIN_WAIT, min(previous * 2, _RATE_LIMIT_MAX_WAIT))
+    _model_cooldowns[route] = (now + max(delay, hint), delay)
 
 
 class _Analysis(dict):
@@ -146,7 +198,14 @@ async def snapshot(*, query=''):
             error = re.sub(r'(?:画像：|状态：|ValueError：)?' + re.escape(BUDGET_ERROR), '', error)
         return '；'.join(part for part in error.split('；') if part)
 
+    cfg = get_sentinel_config()
+    retry_at, _ = _model_cooldowns.get(_model_route(cfg), (0, 0))
+    wait_note = ''
+    if enabled_now and pending and retry_at > now:
+        retry_text = datetime.fromtimestamp(retry_at).strftime('%m-%d %H:%M')
+        wait_note = f'模型达到用量限制，待整理消息已保留，将在 {retry_text} 后再试。'
     last_error = '；'.join(filter(None, (
+        wait_note,
         visible_error(errors[0] if errors else row['last_error']),
         visible_error(digest_error[0] if digest_error else ''),
     )))
@@ -165,7 +224,7 @@ async def snapshot(*, query=''):
         'pending': pending, 'failed': failed, 'digest_pending': digest_pending,
         'last_digest_at': document.get('last_digest_at'), 'needs_initialization': document.get('needs_initialization', False),
         'initialization': {k: v for k, v in document.get('initialization', {}).items() if k != 'source_ids'},
-        'model': get_sentinel_config().get('model', ''), 'categories': CATEGORIES, 'phases': PHASES,
+        'model': cfg.get('model', ''), 'categories': CATEGORIES, 'phases': PHASES,
         'subcategories': SUBCATEGORIES, 'kinds': KINDS, 'statuses': STATUSES, 'prompt_limit': PROMPT_LIMIT,
         'prompt_tokens': estimate_tokens(all_context) if enabled_now else 0, 'max_entries': MAX_ENTRIES,
         'prompt_chars': len(preview), 'prompt_preview': preview,
@@ -455,10 +514,10 @@ def _analysis_prompt(document, messages, sources, current_id, audience=None):
     window = {AION: f'{user_name}和{ai_name}的私聊', CONNOR: f'{user_name}和{connor_name}的私聊', GROUP: '群聊'}
     return sentinel_prompt(document, messages, sources, current_id, user_name, window.get(audience, ''))
 
-async def _call_model(prompt):
+async def _call_model(prompt, *, config=None):
     from memory import _call_sentinel_text
     from model_json import extract_json_object
-    cfg = get_sentinel_config()
+    cfg = get_sentinel_config() if config is None else config
     if not cfg.get('ready'):
         raise RuntimeError('哨兵模型未配置')
     if cfg.get('provider') == 'codex':
@@ -795,6 +854,10 @@ async def run_pending_once():
 async def _run_pending_once():
     if not enabled():
         return False
+    cfg = get_sentinel_config()
+    model_route = _model_route(cfg)
+    if _model_cooldowns.get(model_route, (0, 0))[0] > time.time():
+        return False
     from sentinel_dispatch import queue_lock
     async with queue_lock, get_db() as db:
         await db.execute('BEGIN IMMEDIATE')
@@ -811,6 +874,7 @@ async def _run_pending_once():
                          (job['attempts'], job['source_id']))
         await db.commit()
     status, error, changed, output = 'done', '', False, ''
+    calling_model = rate_limited = False
     try:
         messages, sources = await _context_for_job(job)
         if not messages or job['epoch'] != row['epoch']:
@@ -849,7 +913,10 @@ async def _run_pending_once():
                         from profile_prompts import joint_sentinel_prompt
                         prompt = joint_sentinel_prompt(prompt,prepared['prompt'])
                     with room_log_context((job.get('parent_id') or None) if job.get('scope') == 'chatroom' else None):
-                        parsed = await _call_model(prompt)
+                        calling_model = True
+                        parsed = await _call_model(prompt, config=cfg)
+                        calling_model = False
+                    _model_cooldowns.pop(model_route, None)
                     output = getattr(parsed, 'raw', '') or json.dumps(parsed, ensure_ascii=False)[:12000]
                     if prepared:
                         try:
@@ -869,26 +936,38 @@ async def _run_pending_once():
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        status, error, changed = ('failed' if job['attempts'] >= 3 else 'pending'), f'{type(exc).__name__}：{exc}'[:1000], False
-        output = getattr(exc, 'model_output', '') or output
-        log.warning('Post-sentinel analysis failed: %s', error)
+        hint = _rate_limit_hint(exc) if calling_model else None
+        if hint is not None:
+            rate_limited = True
+            _pause_model_route(model_route, hint)
+            log.info('近期生活哨兵触发模型限流，待整理消息留队')
+        else:
+            status, error, changed = ('failed' if job['attempts'] >= 3 else 'pending'), f'{type(exc).__name__}：{exc}'[:1000], False
+            output = getattr(exc, 'model_output', '') or output
+            log.warning('Post-sentinel analysis failed: %s', error)
     async with get_db() as db:
         await db.execute('BEGIN IMMEDIATE')
         latest, _ = await _read(db)
         if not enabled() or latest['epoch'] != row['epoch']:
             status, changed = 'skipped', False
-        elif latest['revision'] != row['revision']:
+            rate_limited = False
+        elif not rate_limited and latest['revision'] != row['revision']:
             # A user edit is not a reason to permanently lose the queued message.
             status, changed, error = 'pending', False, ''
             job['attempts'] -= 1
-        if changed:
-            await db.execute('UPDATE post_sentinel_document SET payload=?,revision=revision+1,updated_at=? WHERE id=1',
-                             (json.dumps(document, ensure_ascii=False), time.time()))
-        await db.execute('UPDATE post_sentinel_document SET last_checked_at=?,last_error=? WHERE id=1',
-                         (time.time(), error))
-        delay = (30 if job['attempts'] < 2 else 120) if status == 'pending' else 0
-        await db.execute('UPDATE post_sentinel_jobs SET status=?,error=?,attempts=?,next_attempt_at=?,model_output=? WHERE source_id=?',
-                         (status, error, job['attempts'], time.time()+delay, output if error else '', job['source_id']))
+        if rate_limited:
+            # 还原领取前状态，不消耗尝试次数，也不把限流塞进下次的整理提示。
+            await db.execute("UPDATE post_sentinel_jobs SET status='pending',attempts=? WHERE source_id=?",
+                             (job['attempts'] - 1, job['source_id']))
+        else:
+            if changed:
+                await db.execute('UPDATE post_sentinel_document SET payload=?,revision=revision+1,updated_at=? WHERE id=1',
+                                 (json.dumps(document, ensure_ascii=False), time.time()))
+            await db.execute('UPDATE post_sentinel_document SET last_checked_at=?,last_error=? WHERE id=1',
+                             (time.time(), error))
+            delay = (30 if job['attempts'] < 2 else 120) if status == 'pending' else 0
+            await db.execute('UPDATE post_sentinel_jobs SET status=?,error=?,attempts=?,next_attempt_at=?,model_output=? WHERE source_id=?',
+                             (status, error, job['attempts'], time.time()+delay, output if error else '', job['source_id']))
         await db.commit()
     await _notify_changed()
     from kitchen_sentinel import wake as wake_kitchen
@@ -995,4 +1074,5 @@ async def stop():
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     _enqueue_tasks.clear()
+    _model_cooldowns.clear()
     _worker, _wake = None, None

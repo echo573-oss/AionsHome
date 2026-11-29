@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
@@ -302,7 +303,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
             await self.service.run_pending_once()
         key = (await self.service.snapshot())['entries'][0]['key']
         await self.service.enqueue_event(await self.message('stale', ts=now-20))
-        async def during_call(prompt):
+        async def during_call(prompt, *, config):
             data = await self.service.snapshot()
             await self.service.save_manual({'entries': [{
                 'key': key, 'category': 'recent', 'reason': '近期变化有后续价值',
@@ -332,7 +333,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.service.build_context(), '')
             model.assert_not_awaited()
         await self.service.enqueue_event(event)
-        async def during_call(prompt):
+        async def during_call(prompt, *, config):
             await self.service.invalidate_pending()
             return self.analysis()
         with patch.object(self.service, '_call_model', side_effect=during_call):
@@ -473,7 +474,7 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
     async def test_source_edit_during_model_call_discards_extraction(self):
         await self.message('old', text='我喜欢苹果', ts=time.time()-20)
         await self.service.enqueue_event(await self.message(text='对，就是那种水果'))
-        async def during_call(prompt):
+        async def during_call(prompt, *, config):
             async with self.connect() as db:
                 await db.execute('UPDATE messages SET content=? WHERE id=?', ('我喜欢香蕉', 'old'))
                 await db.commit()
@@ -573,6 +574,85 @@ class PostSentinelTests(unittest.IsolatedAsyncioTestCase):
             await self.service.run_pending_once()
         self.assertEqual((await self.service.snapshot())['pending'], 0)
         self.assertEqual((await self.service.snapshot())['last_error'], '')
+
+    async def test_rate_limit_defers_ten_jobs_without_spending_attempts_or_replaying_failures(self):
+        from ai_providers import call_codex_sentinel
+        from codex_app_server import CodexAppServerError
+
+        now = time.time()
+        for index in range(11):
+            await self.service.enqueue_event(await self.message(f'job-{index:02}', ts=now - 15 + index))
+        async with self.connect() as db:
+            await db.execute("UPDATE post_sentinel_jobs SET status='failed', attempts=3, error='历史失败' "
+                             "WHERE message_id='job-00'")
+            # 第一次仍可能是已重试过的队首；限流不能把它变成第三次失败。
+            await db.execute("UPDATE post_sentinel_jobs SET attempts=2 WHERE message_id='job-01'")
+            await db.commit()
+
+        cfg = {'provider': 'codex', 'model': 'fixture-luna', 'ready': True}
+        limited = CodexAppServerError('临时拒绝', error_code=-32000, error_codes=('429',))
+        success = '{"updates":[],"state":null}'
+        model = AsyncMock(spec=call_codex_sentinel, side_effect=[limited, limited, *([success] * 10)])
+        with patch.object(self.service, 'time', SimpleNamespace(time=lambda: now)), patch.object(
+            self.service, 'get_sentinel_config', return_value=cfg
+        ), patch('ai_providers.call_codex_sentinel', model):
+            self.assertTrue(await self.service.run_pending_once())
+            self.assertFalse(await self.service.run_pending_once())
+            model.assert_awaited_once()
+            data = await self.service.snapshot()
+            self.assertEqual((data['pending'], data['failed']), (10, 1))
+            self.assertIn('模型达到用量限制，待整理消息已保留', data['last_error'])
+            async with self.connect() as db:
+                rows = await (await db.execute('SELECT status,attempts,error FROM post_sentinel_jobs ORDER BY message_id')).fetchall()
+            self.assertEqual(rows, [('failed', 3, '历史失败'), ('pending', 2, ''), *([('pending', 0, '')] * 9)])
+
+            now += 300
+            self.assertTrue(await self.service.run_pending_once())
+            now += 300  # 再次限流后要等 10 分钟，此时还不能试。
+            self.assertFalse(await self.service.run_pending_once())
+            self.assertEqual(model.await_count, 2)
+            now += 300
+            for _ in range(10):
+                self.assertTrue(await self.service.run_pending_once())
+            self.assertFalse(await self.service.run_pending_once())
+            self.assertEqual(model.await_count, 12)
+            data = await self.service.snapshot()
+            self.assertEqual((data['pending'], data['failed'], data['last_error']), (0, 1, '历史失败'))
+
+    async def test_switching_the_sentinel_route_does_not_inherit_cooldown(self):
+        from codex_app_server import CodexAppServerError
+
+        await self.service.enqueue_event(await self.message())
+        cfg = {'provider': 'codex', 'model': 'fixture-luna', 'ready': True}
+        rejected = AsyncMock(side_effect=CodexAppServerError("You've hit your usage limit"))
+        original = AsyncMock(return_value='{"updates":[],"state":null}')
+        with patch.object(self.service, 'get_sentinel_config', side_effect=lambda: cfg), patch(
+            'ai_providers.call_codex_sentinel', rejected
+        ), patch('memory._call_sentinel_text', original):
+            self.assertTrue(await self.service.run_pending_once())
+            cfg = {'provider': 'gemini', 'model': 'fixture-flash', 'ready': True}
+            self.assertTrue(await self.service.run_pending_once())
+            self.assertEqual((await self.service.snapshot())['pending'], 0)
+        rejected.assert_awaited_once()
+        original.assert_awaited_once()
+
+    def test_only_provider_rate_limit_errors_have_a_cooldown_hint(self):
+        from codex_app_server import CodexAppServerError
+        from httpx import HTTPStatusError, Request, Response
+
+        request = Request('POST', 'https://example.invalid')
+        cases = (
+            (HTTPStatusError('HTTP error', request=request,
+                             response=Response(429, headers={'Retry-After': '900'})), 900),
+            (HTTPStatusError('HTTP error', request=request, response=Response(503)), None),
+            (Exception('Sentinel API 429: 限流'), 0),
+            (Exception('Sentinel API 403: insufficient quota info'), None),
+            (CodexAppServerError('usage limit unavailable without login', error_code=401), None),
+            (ValueError('用户消息含 rate limit'), None),
+        )
+        for error, expected in cases:
+            with self.subTest(error=error):
+                self.assertEqual(self.service._rate_limit_hint(error), expected)
 
     async def test_consolidation_cannot_retire_or_merge_away_unfinished_task(self):
         import copy

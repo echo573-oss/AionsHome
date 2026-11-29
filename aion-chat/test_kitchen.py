@@ -643,6 +643,23 @@ class JointSentinelTests(KitchenFixture):
         self.assertEqual((await self.k.snapshot())['items'][0]['quantity'],4)
         self.assertEqual((await self.profile.snapshot())['last_error'],'')
 
+    async def test_joint_rate_limit_keeps_both_queued_without_calling_kitchen_again(self):
+        from codex_app_server import CodexAppServerError
+
+        await self.dispatch.enqueue_event(await self.event('吃了两颗鸡蛋'))
+        limited = AsyncMock(side_effect=CodexAppServerError('rate limit exceeded', error_code=429))
+        with patch.object(self.profile,'_model_cooldowns',{}), patch.object(self.profile,'_call_model',limited), \
+             patch.object(self.sentinel,'_call_model',AsyncMock()) as kitchen_model:
+            self.assertTrue(await self.profile.run_pending_once())
+            self.assertFalse(await self.profile.run_pending_once())
+            self.assertFalse(await self.sentinel.run_pending_once())
+        limited.assert_awaited_once()
+        kitchen_model.assert_not_awaited()
+        async with self.connect() as db:
+            for table in ('post_sentinel_jobs', 'kitchen_jobs'):
+                jobs = await (await db.execute(f'SELECT status,error FROM {table}')).fetchall()
+                self.assertEqual(jobs, [('pending','')])
+
     async def test_missing_kitchen_output_retries_only_kitchen(self):
         await self.dispatch.enqueue_event(await self.event('吃了两颗鸡蛋'))
         with patch.object(self.profile,'_call_model',AsyncMock(return_value={'life':self.answer()['life']})) as profile_model, \
@@ -659,7 +676,7 @@ class JointSentinelTests(KitchenFixture):
                 await self.k.set_enabled(True)
                 await self.dispatch.enqueue_event(await self.event('吃了两颗鸡蛋',feature))
                 active = True
-                async def model(_):
+                async def model(_, *, config):
                     nonlocal active
                     if feature=='kitchen':
                         await self.k.set_enabled(False)
