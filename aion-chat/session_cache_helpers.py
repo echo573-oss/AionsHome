@@ -14,6 +14,7 @@ from context_blocks import (
     context_kind,
 )
 
+RECALLED_MEMORY_DEDUP_WINDOW_TURNS = 12
 RECALLED_MEMORIES_HEADER = "[相关记忆]"
 MEMORY_SOURCE_DETAILS_MARKER = "\n\n[记忆来源原文]"
 
@@ -122,6 +123,10 @@ def parse_recalled_memory_block(clean_body: str) -> tuple[str, list[str], str]:
     return header, [it for it in items if it], detail_suffix
 
 
+def recalled_memory_in_cooldown(record: dict, current_turn: int, window: int | None) -> bool:
+    return window is None or window <= 0 or current_turn - int(record.get("turn") or 0) < window
+
+
 def dedup_recalled_memory_block(
     clean_body: str,
     *,
@@ -132,13 +137,15 @@ def dedup_recalled_memory_block(
     structured_entries: list[str] | None = None,
     structured_header: str | None = None,
     structured_source_block: str | None = None,
+    expired_fps: set[str] | None = None,
+    skipped_fps: set[str] | None = None,
 ) -> tuple[str | None, list[dict], list[dict], int, int, int]:
     """按整张记忆卡去重 `[相关记忆]`，在去重出空位时从达标候选补位。
 
     优先使用结构化字段（``structured_entries`` / ``structured_header`` / ``structured_source_block``），
     避免记忆正文里的顶格 `- ` 列表或 `[记忆来源原文]` 文本干扰边界。
     返回 ``(new_body_or_none, sent_items, new_items, deduped_count, backfilled_count, saved_chars)``，
-    显式区分「本轮实际发送」与「首次登记到会话」两份记忆列表。
+    显式区分「本轮实际发送」与「登记或更新到会话」两份记忆列表。
     """
     if structured_entries is not None:
         header = str(structured_header or "").strip()
@@ -174,11 +181,14 @@ def dedup_recalled_memory_block(
 
     kept_items: list[str] = []
     local_seen = set(seen_fps)
+    expired_fps = expired_fps or set()
     deduped_count = 0
 
     for item in items:
         fp = memory_entry_fingerprint(item)
         if fp in local_seen:
+            if skipped_fps is not None and fp in seen_fps:
+                skipped_fps.add(fp)
             deduped_count += 1
             continue
         local_seen.add(fp)
@@ -189,6 +199,8 @@ def dedup_recalled_memory_block(
             "content": memory_entry_preview(item),
             "backfilled": False,
         }
+        if fp in expired_fps:
+            entry["rewoken"] = True
         sent_items.append(dict(entry))
         new_items.append(entry)
 
@@ -204,6 +216,8 @@ def dedup_recalled_memory_block(
                 line = f"- {line}"
             fp = memory_entry_fingerprint(line)
             if fp in local_seen:
+                if skipped_fps is not None and fp in seen_fps:
+                    skipped_fps.add(fp)
                 continue
             local_seen.add(fp)
             kept_items.append(line)
@@ -213,6 +227,8 @@ def dedup_recalled_memory_block(
                 "content": memory_entry_preview(line),
                 "backfilled": True,
             }
+            if fp in expired_fps:
+                entry["rewoken"] = True
             sent_items.append(dict(entry))
             new_items.append(entry)
             backfilled_count += 1
@@ -234,29 +250,25 @@ def merge_session_recalled_memories(
     *,
     max_records: int = 32,
 ) -> list[dict]:
-    """按指纹去重合并会话内已召回记忆，保留最早轮次并限制上限。"""
-    merged: list[dict] = []
-    seen_fps: set[str] = set()
+    """首次发送登记；滑窗唤醒的条目更新轮次并移到最新端。"""
+    merged: dict[str, dict] = {}
+    for records, allow_refresh in ((prev_records, False), (new_items, True)):
+        for rec in records or ():
+            if not isinstance(rec, dict):
+                continue
+            fp = str(rec.get("fp") or "").strip()
+            content = str(rec.get("content") or "").strip()
+            if not fp or not content:
+                continue
+            turn = int(rec.get("turn") or 1)
+            if fp in merged:
+                if not (allow_refresh and rec.get("rewoken") and turn > merged[fp]["turn"]):
+                    continue
+                del merged[fp]
+            merged[fp] = {"fp": fp, "turn": turn, "content": content}
 
-    for rec in list(prev_records or ()) + list(new_items or ()):
-        if not isinstance(rec, dict):
-            continue
-        fp = str(rec.get("fp") or "").strip()
-        content = str(rec.get("content") or "").strip()
-        if not fp or not content or fp in seen_fps:
-            continue
-        seen_fps.add(fp)
-        merged.append(
-            {
-                "fp": fp,
-                "turn": int(rec.get("turn") or 1),
-                "content": content,
-            }
-        )
-
-    if max_records > 0 and len(merged) > max_records:
-        merged = merged[-max_records:]
-    return merged
+    ordered = list(merged.values())
+    return ordered[-max_records:] if max_records > 0 else ordered
 
 
 def extract_carried_memories(
@@ -264,6 +276,7 @@ def extract_carried_memories(
     *,
     current_turn: int,
     max_items: int = 24,
+    dedup_window_turns: int | None = RECALLED_MEMORY_DEDUP_WINDOW_TURNS,
 ) -> list[dict]:
     """提取热会话前序轮次留下来的记忆，供日志展示（不含当前轮新召回）。"""
     carried: list[dict] = []
@@ -274,7 +287,8 @@ def extract_carried_memories(
         content = str(rec.get("content") or "").strip()
         if turn <= 0 or turn >= current_turn or not content:
             continue
-        carried.append({"turn": turn, "content": content})
+        if recalled_memory_in_cooldown(rec, current_turn, dedup_window_turns):
+            carried.append({"turn": turn, "content": content})
     if max_items > 0 and len(carried) > max_items:
         carried = carried[-max_items:]
     return carried

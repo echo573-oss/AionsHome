@@ -5,7 +5,7 @@
   const params = new URLSearchParams(location.search);
   const names = {main:'主AI', chatroom:'第二AI'};
   const state = {store:params.get('store') === 'chatroom' || params.get('store') === 'second' ? 'chatroom' : 'main',
-    view:['unresolved','atoms','topics'].includes(params.get('view')) ? params.get('view') : 'memories', filter:['friend','lan_thought','lumi_thought','unresolved'].includes(params.get('kind')) ? params.get('kind') : 'all', page:1, limit:20, total:0, items:[], selected:null, detail:null,
+    view:['unresolved','atoms','topics','stats'].includes(params.get('view')) ? params.get('view') : 'memories', filter:['friend','lan_thought','lumi_thought','unresolved'].includes(params.get('kind')) ? params.get('kind') : 'all', page:1, limit:20, total:0, items:[], selected:null, detail:null,
     pane:'source', sources:[], sourcePage:0, sourceTotal:0, sourceExact:true, sourceMore:false};
   let listRequest = 0, detailRequest = 0, sourceRequest = 0, dialogRequest = 0, searchTimer, dialogBusy = false, refreshPending = false;
   let initialDraft = null;
@@ -25,8 +25,8 @@
   function renderControls() {
     document.querySelectorAll('[data-store]').forEach(b => b.setAttribute('aria-pressed', b.dataset.store === state.store));
     document.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-selected', b.dataset.view === state.view));
-    el('viewHelp').textContent = state.view === 'topics' ? '按主题折叠归拢，不改时间线原文' : state.view === 'atoms' ? '活跃与归档原文' : state.view === 'unresolved' || state.filter === 'unresolved' ? '含已归档的未完成记忆' : '当前参与召回';
-    const filters = state.view === 'topics'
+    el('viewHelp').textContent = state.view === 'stats' ? '' : state.view === 'topics' ? '按主题折叠归拢，不改时间线原文' : state.view === 'atoms' ? '活跃与归档原文' : state.view === 'unresolved' || state.filter === 'unresolved' ? '含已归档的未完成记忆' : '当前参与召回';
+    const filters = state.view === 'stats' ? [] : state.view === 'topics'
       ? [['all','全部主题'],['collection','收集活卡'],['thought','思想话题']]
       : (state.view === 'atoms' ? [['all','全部'],['active','活跃'],['cold','已归档']] : [['all','全部'],['daily','日常'],['long_term','长期重要'],['friend','朋友记忆'],...(state.store === 'main' ? [['lan_thought','岚的想法']] : [['lumi_thought','Lumi的想法']]),...(state.view === 'memories' ? [['unresolved','当前未完成']] : [])]);
     el('chips').innerHTML = filters.map(([id,label]) => `<button class="chip" data-filter="${id}" aria-pressed="${state.filter === id}">${label}</button>`).join('');
@@ -38,6 +38,7 @@
     return `<strong class="entry-title">${esc(anchor[1])}</strong><p class="bodytext">${esc(text.slice(anchor[0].length))}</p>`;
   }
   function renderList() {
+    if (state.view === 'stats') return;
     el('count').textContent = `${state.total} 条`;
     const pages = Math.max(1, Math.ceil(state.total / state.limit));
     el('pageInput').value = state.page;
@@ -81,6 +82,41 @@
     el('list').scrollTop = 0;
     loadList();
   }
+  function renderStats(result) {
+    const {summary = {}, frequent = [], runner_up: runnerUp = [], dormant = [], recent_verdicts: recent = []} = result;
+    const overview = [['活跃记忆','active_total'], ['搜到过','ever_matched'], ['用上过','ever_injected'], ['一直没用过','dormant_count']];
+    const section = (title, items, empty, hint = '') => `<section class="recall-stat-group"><h3>${title}</h3>${hint ? `<p class="note">${esc(hint)}</p>` : ''}${items.length ? items.map(m => `
+      <article class="entry" data-id="${esc(m.id)}"><button class="entry-open">
+        <div class="entry-head"><time>${esc(day(m.source_start_ts || m.created_at))}</time><span class="pill">${kindLabel(m)}</span></div>
+        <p class="bodytext">${esc(m.preview)}</p><div class="entry-foot">搜到 ${Number(m.matched_count) || 0} 次 · 用上 ${Number(m.injected_count) || 0} 次${m.last_injected_at ? ` · 上次 ${esc(stamp(m.last_injected_at))}` : ''}</div>
+      </button></article>`).join('') : `<p class="note">${empty}</p>`}</section>`;
+    return `<div class="recall-stat-overview">${overview.map(([label,key]) => `<div><strong>${Number(summary[key]) || 0}</strong><span>${label}</span></div>`).join('')}</div>
+      <p class="note">累计搜到 ${Number(summary.total_matched) || 0} 次 · 用上 ${Number(summary.total_injected) || 0} 次 · 跳过重复 ${Number(summary.total_session_deduped) || 0} 次</p>
+      ${section('高频用到', frequent, '还没有用上过的记忆。')}
+      ${section('常搜到但没排上', runnerUp, '暂时没有反复搜到却没用上的记忆。')}
+      ${section('一直没用过', dormant, '没有符合条件的记忆。', `只看创建超过 ${Number(result.dormant_days) || 14} 天、还没被搜到的活跃记忆。`)}
+      <details class="recall-stat-recent"><summary>最近几轮召回记录</summary>${recent.length ? recent.map(v => RecallVerdict.html(v, {title: stamp(v.created_at), link: true})).join('') : '<p class="note">当前服务还没有记录。</p>'}</details>`;
+  }
+  async function loadStats(serial, reqStore, quiet) {
+    const current = () => serial === listRequest && state.store === reqStore && state.view === 'stats';
+    const list = el('list');
+    list.setAttribute('aria-busy', 'true');
+    if (!quiet) list.innerHTML = '<div class="empty">正在读取召回统计…</div>';
+    try {
+      const result = await request('GET', `/api/memory-library/recall-stats?store=${encodeURIComponent(reqStore)}`);
+      if (current()) {
+        if (quiet && refreshBlocked()) { refreshPending = true; return; }
+        list.innerHTML = renderStats(result);
+      }
+    } catch (e) {
+      if (current()) {
+        if (quiet) status('暂未更新召回统计。');
+        else list.innerHTML = `<div class="empty">${esc(e.message)}<br><button class="secondary" data-retry>重新加载</button></div>`;
+      }
+    } finally {
+      if (current()) list.setAttribute('aria-busy', 'false');
+    }
+  }
   async function loadList({keepDetail = false, quiet = false, keepPosition = false} = {}) {
     if (quiet && (state.view === 'topics' ? Boolean(el('dialog')?.open) : (typeof refreshBlocked === 'function' && refreshBlocked()))) {
       refreshPending = true;
@@ -92,12 +128,14 @@
     const reqStore = state.store;
     const reqView = state.view;
     if (typeof document !== 'undefined' && document.querySelector) {
-      const isTopics = state.view === 'topics';
+      const hideListControls = ['topics','stats'].includes(state.view);
       const searchRow = document.querySelector('.searchrow');
       const pagingEl = document.querySelector('.paging');
-      if (searchRow) searchRow.hidden = isTopics;
-      if (isTopics) el('filters').hidden = true;
-      if (pagingEl) pagingEl.hidden = isTopics;
+      if (searchRow) searchRow.hidden = hideListControls;
+      if (hideListControls) el('filters').hidden = true;
+      if (pagingEl) pagingEl.hidden = hideListControls;
+      const metaBar = document.querySelector('.meta-bar');
+      if (metaBar) metaBar.hidden = state.view === 'stats';
     }
     if (state.view === 'topics' && typeof window !== 'undefined' && window.MemoryTopicsView) {
       if (typeof detailRequest === 'number') ++detailRequest;
@@ -129,6 +167,11 @@
       return;
     }
     if (typeof topicsController !== 'undefined' && topicsController?.cancelPending) topicsController.cancelPending();
+    if (state.view === 'stats') {
+      renderControls();
+      await loadStats(serial, reqStore, quiet || keepPosition);
+      return;
+    }
     const previousPage = state.page;
     renderControls();
     el('list').setAttribute('aria-busy', 'true');
@@ -218,13 +261,17 @@
     const supAction = (m.archive_state !== 'cold' && !isSuperseded)
       ? `<div style="margin-top:10px"><button class="secondary" data-supersede="${esc(m.id)}">⇄ 标记替代旧记忆…</button></div>`
       : '';
+    const recall = m.recall_stats;
+    const recallNote = !recall ? '' : recall.matched_count > 0
+      ? `<p class="note">召回记录：搜到 ${Number(recall.matched_count)} 次 · 用上 ${Number(recall.injected_count)} 次${recall.last_injected_at ? ` · 上次用到 ${esc(stamp(recall.last_injected_at))}` : ''}</p>`
+      : '<p class="note">暂未被对话召回过</p>';
     const topicBadges = linkedTopics.length
       ? `<div class="topic-link-pills">${linkedTopics.map(t => `<button class="topic-link-pill" data-jump-topic="${esc(t.topic_id)}">📚 ${esc(t.name)} ↗</button>`).join('')}</div>`
       : '';
     const relCount = related.length + originals.length + (validLatest ? 1 : 0) + supersedes.length;
     el('detailBody').innerHTML = `<div class="eyebrow">${esc(names[state.store])} · ${m.is_atom ? '原子记忆' : periodLabel(m)}</div><p class="detail-text">${esc(m.content)}</p>
       <div class="kv"><div><label>发生时间</label>${esc(m.memory_time_label || stamp(m.source_start_ts || m.created_at))}</div><div><label>状态</label>${statusText}</div><div><label>分类</label>${kindLabel(m)}${m.unresolved ? ' · 当前未完成' : ''}</div><div><label>关键词</label>${esc(keywords(m.keywords) || '无')}</div></div>
-      ${topicBadges}${supNotice}${supAction}
+      ${recallNote}${topicBadges}${supNotice}${supAction}
       <div class="detail-tabs"><button data-pane="source" class="${state.pane === 'source' ? 'active' : ''}">聊天原文</button><button data-pane="related" class="${state.pane === 'related' ? 'active' : ''}">关联记忆${relCount ? ` · ${relCount}` : ''}</button></div><div id="detailPane"></div>`;
     if (state.pane === 'related') {
       const links = (rows, title) => rows.length ? `<p class="note">${title}</p>` + rows.map(r => `<button class="related" data-related="${esc(r.id)}"><small>${r.lineage_exact === false ? '同批次候选 · ' : ''}${kindLabel(r)} · ${esc(day(r.source_start_ts || r.created_at))}${r.archive_state === 'cold' ? (r.superseded_by ? ' · 已过期' : ' · 已归档') : ''}</small>${esc(r.content)}</button>`).join('') : '';
@@ -457,7 +504,12 @@
       });
     });
   }
-  function resetView() { state.page = 1; closeDetail(); state.selected = null; state.detail = null; loadList(); }
+  function resetView() {
+    state.page = 1; closeDetail(); state.selected = null; state.detail = null;
+    el('detailBody').innerHTML = '<p class="note">选择一条记忆，查看内容和来源。</p>';
+    el('edit').disabled = el('delete').disabled = true;
+    loadList();
+  }
   // The preview called the companion "second"; production uses the existing backend store key.
   document.querySelector('[data-store="second"]').dataset.store = 'chatroom';
   document.querySelectorAll('[data-store]').forEach(b => b.onclick = () => {

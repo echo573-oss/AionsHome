@@ -59,7 +59,10 @@ from codex_chat_profile import prepare_chat_model_catalog
 import antigravity_cli
 import antigravity_acp
 from config import antigravity_model_supports_audio
+from memory_observability import note_session_recall
 from session_cache_helpers import (
+    RECALLED_MEMORY_DEDUP_WINDOW_TURNS,
+    recalled_memory_in_cooldown,
     RECALLED_MEMORIES_HEADER,
     dedup_recalled_memory_block,
     extract_carried_memories,
@@ -1696,6 +1699,7 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
         )
         if resolve_turn is not None:
             async def _on_agy_turn_resolved(_turn_prompt, _turn_images, reused, next_meta):
+                note_session_recall(meta, next_meta)
                 update_runtime_info({
                     "environment": _build_session_runtime_environment(reused, next_meta)
                 })
@@ -1782,6 +1786,7 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
                     meta["reasoning_content"] = meta.get("reasoning_content", "") + data
                 elif kind == "session":
                     reused, state = data
+                    note_session_recall(meta, state)
                     update_runtime_info({"environment": _build_session_runtime_environment(reused, state)})
                 elif kind == "usage" and isinstance(data, dict) and data:
                     # 实测 AGY ACP 把未命中输入和缓存读取分开回报。日志的输入总数必须包含两者，
@@ -2458,13 +2463,21 @@ def _dedup_incremental_recalled_memories(
     *,
     current_turn: int,
     enabled: bool,
+    dedup_window_turns: int | None = RECALLED_MEMORY_DEDUP_WINDOW_TURNS,
+    skipped_fps: set[str] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict], int, int, int, bool]:
     """对资料通道里的 `[相关记忆]` 按条去重并支持候选补位。"""
-    seen_fps = {
-        str(rec.get("fp") or "").strip()
-        for rec in (prev_records or ())
-        if isinstance(rec, dict) and rec.get("fp")
-    }
+    seen_fps: set[str] = set()
+    expired_fps: set[str] = set()
+    for rec in prev_records or ():
+        if not isinstance(rec, dict) or not rec.get("fp"):
+            continue
+        fp = str(rec["fp"]).strip()
+        if recalled_memory_in_cooldown(rec, current_turn, dedup_window_turns):
+            seen_fps.add(fp)
+        else:
+            expired_fps.add(fp)
+    expired_fps.difference_update(seen_fps)
     sent_fps: set[str] = set()
     kept_data: list[dict] = []
     collected_sent: list[dict] = []
@@ -2493,6 +2506,8 @@ def _dedup_incremental_recalled_memories(
             backup_lines=backup_lines if isinstance(backup_lines, list) else None,
             current_turn=current_turn,
             enabled=enabled,
+            expired_fps=expired_fps,
+            skipped_fps=skipped_fps,
             structured_entries=structured_entries if isinstance(structured_entries, list) else None,
             structured_header=structured_header if isinstance(structured_header, str) else None,
             structured_source_block=structured_source_block if isinstance(structured_source_block, str) else None,
@@ -2707,6 +2722,7 @@ def _build_cli_session_resolver(
                                 active_state.get("session_recalled_memories") or ()
                             )
                             next_turn = prev_turns + 1
+                            skipped_recalled_fps: set[str] = set()
                             (
                                 kept_data,
                                 sent_recalled_items,
@@ -2720,6 +2736,7 @@ def _build_cli_session_resolver(
                                 prev_recalled_records,
                                 current_turn=next_turn,
                                 enabled=dedup_enabled,
+                                skipped_fps=skipped_recalled_fps,
                             )
                             if deduped_recalled_count > 0:
                                 if "recalled_memories" not in deduped_slots:
@@ -2742,6 +2759,7 @@ def _build_cli_session_resolver(
                                 {
                                     "content": item["content"],
                                     "backfilled": bool(item.get("backfilled")),
+                                    **({"rewoken": True} if item.get("rewoken") else {}),
                                 }
                                 for item in sent_recalled_items
                                 if item.get("content")
@@ -2774,6 +2792,11 @@ def _build_cli_session_resolver(
                                     "session_recalled_memories": next_recalled_records,
                                     "carried_memories": carried_memories,
                                     "sent_recalled_memories": sent_recalled_memories,
+                                    "_recall_sent_flags": {
+                                        item["fp"]: (bool(item.get("backfilled")), bool(item.get("rewoken")))
+                                        for item in sent_recalled_items
+                                    },
+                                    "_recall_skipped_fps": sorted(skipped_recalled_fps),
                                     "deduped_recalled_count": deduped_recalled_count,
                                     "backfilled_recalled_count": backfilled_recalled_count,
                                     "ever_injected_revocable_slots": sorted(
@@ -2819,6 +2842,7 @@ def _build_cli_session_resolver(
             "session_recalled_memories": merge_session_recalled_memories(None, initial_new_items),
             "carried_memories": [],
             "sent_recalled_memories": initial_sent_recalled,
+            "_recall_sent_flags": {item["fp"]: (False, False) for item in initial_sent_items},
             "deduped_recalled_count": 0,
             "backfilled_recalled_count": 0,
             "ever_injected_revocable_slots": sorted(_extract_revocable_slots(fresh_slow_hashes)),
@@ -2983,6 +3007,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 async def _on_turn_resolved(turn_prompt, turn_images, reused, next_meta):
                     nonlocal prompt_logged
                     prompt_logged = True
+                    note_session_recall(meta, next_meta)
                     await record_cli_prompt(
                         turn_prompt,
                         instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,

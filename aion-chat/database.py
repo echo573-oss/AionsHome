@@ -865,6 +865,9 @@ async def init_db():
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_mem_room ON chatroom_memories(room_id, created_at)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_mem_scope ON chatroom_memories(scope)")
+        from memory_observability import init_recall_stats
+
+        await init_recall_stats(db)
         try:
             await db.execute("ALTER TABLE chatroom_memories ADD COLUMN source_msg_id TEXT")
         except:

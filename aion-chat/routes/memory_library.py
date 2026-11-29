@@ -16,6 +16,7 @@ from memory import (
     memory_kind_for_type, _source_ids_for_memory, batch_cosine_similarities,
 )
 from memory_compression import normalize_downgraded_fact, resolve_source_memories
+from memory_observability import STAT_FIELDS, recent_verdicts
 from memory_topics import linked_topics_for_memories
 from memory_fts import search_records_fts
 from memory_ranking import (
@@ -52,6 +53,21 @@ def _table(store):
 
 def _scope(store, alias=''):
     return f"{alias}scope='connor'" if store == 'chatroom' else '1=1'
+
+
+def _recall_active_where(store, alias=''):
+    return f"{_scope(store, alias)} AND COALESCE({alias}archive_state,'active')='active'"
+
+
+async def _detail_recall_stats(db, store, mem_id):
+    fields = ','.join('s.' + field for field in STAT_FIELDS)
+    row = await (await db.execute(
+        f'SELECT {fields} FROM memory_recall_stats s '
+        f'INNER JOIN {_table(store)} m ON m.id=s.memory_id '
+        f'WHERE s.store=? AND s.memory_id=? AND {_recall_active_where(store, "m.")}',
+        (store, mem_id),
+    )).fetchone()
+    return dict(row) if row else {key: 0 if key.endswith('_count') else None for key in STAT_FIELDS}
 
 
 def _fields(store):
@@ -214,6 +230,82 @@ async def mailbox_unread():
             row = await (await db.execute(f'SELECT COUNT(*) FROM {_table(store)} WHERE {clause}', args)).fetchone()
             counts[store] = int(row[0] or 0) if row else 0
     return {'count': counts['main'] + counts['chatroom'], **counts}
+
+
+@router.get('/recall-stats')
+async def recall_stats(
+    store: Store = 'main',
+    dormant_days: int = Query(14, ge=1, le=3650),
+    limit: int = Query(15, ge=1, le=50),
+):
+    active = _recall_active_where(store, 'm.')
+    table = _table(store)
+    kind = 'm.type' if store == 'main' else 'm.memory_kind'
+    cte = f"""
+        WITH active AS (
+            SELECT m.id, substr(m.content, 1, 120) AS preview, {kind} AS kind,
+                   m.created_at, m.source_start_ts
+            FROM {table} m WHERE {active}
+        ),
+        valid_stats AS (
+            SELECT s.* FROM memory_recall_stats s
+            INNER JOIN active a ON a.id=s.memory_id WHERE s.store=?
+        ),
+        cards AS (
+            SELECT a.*, COALESCE(s.matched_count, 0) AS matched_count,
+                   COALESCE(s.injected_count, 0) AS injected_count,
+                   COALESCE(s.session_deduped_count, 0) AS session_deduped_count,
+                   s.last_matched_at, s.last_injected_at
+            FROM active a LEFT JOIN valid_stats s ON a.id=s.memory_id
+        )
+    """
+    cutoff = time.time() - dormant_days * 86400
+    verdicts = recent_verdicts(store)
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute('BEGIN')
+        summary = await (await db.execute(cte + """
+            SELECT COUNT(*) AS active_total,
+                   COUNT(NULLIF(matched_count, 0)) AS ever_matched,
+                   COUNT(NULLIF(injected_count, 0)) AS ever_injected,
+                   COUNT(CASE WHEN matched_count=0 AND created_at<? THEN 1 END) AS dormant_count,
+                   COALESCE(SUM(matched_count), 0) AS total_matched,
+                   COALESCE(SUM(injected_count), 0) AS total_injected,
+                   COALESCE(SUM(session_deduped_count), 0) AS total_session_deduped
+            FROM cards
+        """, (store, cutoff))).fetchone()
+
+        async def section(predicate, order, args=()):
+            rows = await (await db.execute(
+                cte + f'SELECT * FROM cards WHERE {predicate} ORDER BY {order}, id LIMIT ?',
+                (store, *args, limit),
+            )).fetchall()
+            items = [dict(row) for row in rows]
+            for item in items:
+                raw_kind = item.pop('kind')
+                item['memory_kind'] = memory_kind_for_type(raw_kind) if store == 'main' else raw_kind or 'long_term'
+            return items
+
+        frequent = await section('injected_count>0', 'injected_count DESC, last_injected_at DESC')
+        runner_up = await section(
+            'matched_count>=2 AND matched_count>injected_count',
+            '(matched_count-injected_count) DESC, 1.0*injected_count/matched_count ASC, last_matched_at DESC',
+        )
+        dormant = await section('matched_count=0 AND created_at<?', 'created_at ASC', (cutoff,))
+        ids = sorted({item['id'] for v in verdicts for item in v['entries']})
+        if ids:
+            marks = ','.join('?' for _ in ids)
+            rows = await (await db.execute(
+                f'SELECT m.id FROM {table} m WHERE {active} AND m.id IN ({marks})', ids,
+            )).fetchall()
+            valid_ids = {row['id'] for row in rows}
+            for verdict in verdicts:
+                # 汇总保留当时的结果，但不再显示已删除或已归档的卡片正文。
+                verdict['entries'] = [item for item in verdict['entries'] if item['id'] in valid_ids]
+    return {
+        'summary': dict(summary), 'frequent': frequent, 'runner_up': runner_up,
+        'dormant': dormant, 'dormant_days': dormant_days, 'recent_verdicts': verdicts,
+    }
 
 
 @router.get('/{store}')
@@ -519,6 +611,7 @@ async def memory_detail(store: Store, mem_id: str):
         db.row_factory = aiosqlite.Row
         await _ensure_review_columns(db, _table(store))
         item = await _get(db, store, mem_id)
+        item['recall_stats'] = await _detail_recall_stats(db, store, mem_id)
         related = await _related(db, store, mem_id)
         sup_id = str(item.get('superseded_by') or '').strip()
         sup_info = await resolve_supersede_chain(

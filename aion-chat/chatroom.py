@@ -549,8 +549,15 @@ async def recall_chatroom_memories(
     top_k: int = 5,
     threshold: float = DEFAULT_RECALL_THRESHOLD,
     min_results: int = 0,
+    *,
+    recall_trace=None,
 ) -> list[dict]:
     """从 Connor 记忆库召回相关摘要记忆（所有聊天窗口共享）；向量超时时降级词法召回。"""
+    if recall_trace is not None:
+        if scope == "connor" and recall_trace.store == "chatroom":
+            recall_trace.attempted = True
+        else:
+            recall_trace = None
     base_cols = (
         "id, room_id, scope, scope AS type, content, keywords, importance, "
         "embedding, source_start_ts, source_end_ts, created_at, unresolved, source_msg_id, evidence_summary"
@@ -665,8 +672,9 @@ async def recall_chatroom_memories(
         threshold=threshold,
         time_payload_fn=_memory_time_payload,
         row_to_item_fn=_chatroom_row_to_item,
+        recall_trace=recall_trace,
     )
-    matched = dedupe_memories(passed)[:top_k]
+    matched = dedupe_memories(passed, recall_trace=recall_trace)[:top_k]
 
     target_min = min(top_k, min_results) if min_results > 0 else 0
     if target_min > len(matched):
@@ -1734,6 +1742,7 @@ async def build_connor_group_context(
     whisper_mode: bool = False,
     include_cross_messages: bool | None = None,
     toc_refresh_out: dict | None = None,
+    recall_trace=None,
 ) -> list[dict]:
     """为 Connor 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。
@@ -1807,7 +1816,10 @@ async def build_connor_group_context(
 
     # 3. 记忆召回（Connor 只读聊天室记忆，不读 Aion 主记忆库）
     async def _chatroom_recall(query, keywords):
-        return await recall_chatroom_memories(query, room_id, "connor", keywords, top_k=10, min_results=0)
+        return await recall_chatroom_memories(
+            query, room_id, "connor", keywords, top_k=10, min_results=0,
+            **({"recall_trace": recall_trace} if recall_trace is not None else {}),
+        )
 
     async def _chatroom_surfacing(topic, keywords):
         return await build_surfacing_chatroom_memories(topic, keywords)
@@ -1820,6 +1832,7 @@ async def build_connor_group_context(
         recent_messages=actual_recent,
         use_main_memories=False,
         chatroom_recall_fn=_chatroom_recall,
+        **({"recall_trace": recall_trace} if recall_trace is not None else {}),
         chatroom_surfacing_fn=_chatroom_surfacing,
         chatroom_source_fn=_chatroom_source,
         digest_result=digest_result,
@@ -1900,6 +1913,7 @@ async def build_connor_1v1_context(
     whisper_mode: bool = False,
     include_cross_messages: bool | None = None,
     toc_refresh_out: dict | None = None,
+    recall_trace=None,
 ) -> tuple[list[dict], dict]:
     """为 Connor 1v1 聊天构建 messages 列表（含本地路由、背景浮现、原文追溯、附件图片）。
     返回 (messages, digest_result)。"""
@@ -1972,7 +1986,10 @@ async def build_connor_1v1_context(
 
     # 记忆召回（走统一 build_memory_blocks，含本地路由 + 背景浮现 + 原文追溯）
     async def _chatroom_recall(query, keywords):
-        return await recall_chatroom_memories(query, room_id, "connor", keywords, top_k=10, min_results=0)
+        return await recall_chatroom_memories(
+            query, room_id, "connor", keywords, top_k=10, min_results=0,
+            **({"recall_trace": recall_trace} if recall_trace is not None else {}),
+        )
 
     async def _chatroom_surfacing(topic, keywords):
         return await build_surfacing_chatroom_memories(topic, keywords)
@@ -1985,6 +2002,7 @@ async def build_connor_1v1_context(
         recent_messages=actual_recent,
         use_main_memories=False,
         chatroom_recall_fn=_chatroom_recall,
+        **({"recall_trace": recall_trace} if recall_trace is not None else {}),
         chatroom_surfacing_fn=_chatroom_surfacing,
         chatroom_source_fn=_chatroom_source,
         digest_result=digest_result,

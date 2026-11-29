@@ -253,6 +253,7 @@ def dedupe_memories(
     *,
     exclude_ids: set[str] | None = None,
     overlap_threshold: float = DEFAULT_MEMORY_OVERLAP_THRESHOLD,
+    recall_trace=None,
 ) -> list[dict]:
     """按 ID 与内容 3-gram 重合度对记忆列表去重（同时对比已入选的 existing 列表）。"""
     seen_ids = set(exclude_ids or set())
@@ -268,12 +269,16 @@ def dedupe_memories(
     for cand in candidates or []:
         cid = cand.get("id")
         if cid and cid in seen_ids:
+            if recall_trace is not None:
+                recall_trace.mark([cand], "content_deduped")
             continue
         content = str(cand.get("content") or "").strip()
         if content and any(
             memories_content_overlap(content, prev) >= overlap_threshold
             for prev in accepted_texts
         ):
+            if recall_trace is not None:
+                recall_trace.mark([cand], "content_deduped")
             continue
         if cid:
             seen_ids.add(cid)
@@ -289,12 +294,15 @@ def _filter_salient_recall(
     threshold: float = DEFAULT_RECALL_THRESHOLD,
     corpus_size: int | None = None,
     top_dropoff: float = 0.065,
+    recall_trace=None,
 ) -> list[dict]:
     """按总分门槛、语料显著度基线与相对落差筛选真正相关的召回记忆。"""
     if not all_scored:
         return []
     n = corpus_size if corpus_size is not None else len(all_scored)
     passed = [r for r in all_scored if float(r.get("score", 0.0)) >= threshold]
+    if recall_trace is not None:
+        recall_trace.mark_low(r for r in all_scored if float(r.get("score", 0.0)) < threshold)
     if not passed:
         return []
     # 仅在真实规模语料库启用相对显著度与落差过滤，避免影响 1-5 条的小型测试夹具
@@ -328,15 +336,22 @@ def _filter_salient_recall(
                     or (lex_score >= 0.45 and gap >= 0.02)
                 ):
                     salient.append(item)
+                elif recall_trace is not None:
+                    recall_trace.mark([item], "salience_filtered")
             passed = salient
     if not passed:
         return []
     if top_dropoff > 0 and n >= 15:
         top_score = float(passed[0].get("score", 0.0))
+        if recall_trace is not None:
+            recall_trace.mark((item for item in passed
+                               if float(item.get("score", 0.0)) < top_score - top_dropoff), "dropoff_cut")
         passed = [
             item for item in passed
             if float(item.get("score", 0.0)) >= top_score - top_dropoff
         ]
+    if recall_trace is not None:
+        recall_trace.mark(passed, "cap_cut", matched=True)
     return passed
 
 
@@ -348,6 +363,7 @@ def select_recalled_memories(
     surfaced_ids: set[str] | None = None,
     min_score: float = DEFAULT_RECALL_THRESHOLD,
     limit: int = 5,
+    recall_trace=None,
 ) -> list[dict]:
     """合并精确召回与候选列表，按阈值过滤并与背景记忆做 ID + 3-gram 去重。"""
     seen_ids = {m.get("id") for m in (matched_mems or []) if m.get("id")}
@@ -356,7 +372,7 @@ def select_recalled_memories(
         if item.get("id") not in seen_ids
     ]
     valid = [item for item in pool if float(item.get("score", 0.0)) >= min_score]
-    return dedupe_memories(valid, existing=surfaced, exclude_ids=surfaced_ids)[:limit]
+    return dedupe_memories(valid, existing=surfaced, exclude_ids=surfaced_ids, recall_trace=recall_trace)[:limit]
 
 
 # ── RRF 融合、时间意图加权与 FTS 清洗 ─────────────────
@@ -602,6 +618,7 @@ def score_and_rank_memories(
     kw_df: dict[str, int] | None = None,
     top_dropoff: float = 0.065,
     now: datetime | None = None,
+    recall_trace=None,
 ) -> tuple[list[dict], list[dict]]:
     """统一计算向量 + 词法/FTS + RRF + 时间意图得分并过滤显著召回项。
 
@@ -797,5 +814,6 @@ def score_and_rank_memories(
         threshold=threshold,
         corpus_size=corpus_size,
         top_dropoff=top_dropoff,
+        recall_trace=recall_trace,
     )
     return all_scored, passed
