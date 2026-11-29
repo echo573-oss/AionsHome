@@ -2161,7 +2161,10 @@ function messagesForDisplay(messages) {
   let pendingLegacyNotices = [];
   const list = _dedupeMessagesById(messages || []);
   const indexById = new Map(list.map((m, idx) => [m?.id, idx]));
-  const inlinePats = window.AionPat?.collectInlineNotices(list) || {
+  // 流式正文会被下一帧替换；等消息定稿再把拍拍嵌进去。
+  const inlinePats = window.AionPat?.collectInlineNotices(
+    list, m => m?.role === 'assistant' && m.id !== streamingAiId,
+  ) || {
     bySourceId: new Map(), noticeIds: new Set(),
   };
 
@@ -2367,7 +2370,7 @@ function renderPrivateMessageHTML(m) {
   const hasVoiceAtt = messageAttachments.some(a => typeof a === 'object' && (a.type === 'voice' || a.type === 'video_clip'));
   const hasWishFulfillmentAtt = messageAttachments.some(a => typeof a === 'object' && a.type === 'wish_fulfillment');
   const hasStandaloneCard = messageAttachments.some(a => typeof a === 'object' && (a.type === 'date_summary' || a.type === 'lounge_visit_report'));
-  const isEmptyMessage = !displayContent && messageAttachments.length === 0;
+  const isEmptyMessage = !displayContent && messageAttachments.length === 0 && !m._inlinePatNotices?.length;
   const items = privateMessageContentItemsWithInlinePats(displayContent, isUser, m._inlinePatNotices, messageAttachments);
   const textHtml = items.map(item => item.type === 'kitchen_lookup'
     ? window.KitchenCards.lookupHTML(item.lookup,roleLabel)
@@ -2378,12 +2381,11 @@ function renderPrivateMessageHTML(m) {
       : `<div class="${isUser ? 'msg-bubble' : 'private-ai-message-content'} markdown-body">${privateMarkdownMessageHtml(item.text, isUser)}</div>`
   ).join('');
   let contentHtml = textHtml;
-  if (hasStandaloneCard) {
-    contentHtml = `<div class="private-message-attachments date-summary-bubbles">${renderAttachments(messageAttachments)}</div>`;
+  if (hasStandaloneCard || (hasVoiceAtt && !displayContent && !hasWishFulfillmentAtt)) {
+    const patHtml = items.filter(item => item.type === 'pat_notice').map(item => privateSystemMessageHTML(item.message)).join('');
+    contentHtml = `<div class="private-message-attachments${hasStandaloneCard ? ' date-summary-bubbles' : ''}">${renderAttachments(messageAttachments)}</div>${patHtml}`;
   } else if (hasWishFulfillmentAtt) {
     contentHtml = `<div class="private-message-attachments wish-card-bubbles">${renderAttachments(messageAttachments)}${isUser ? '' : textHtml}</div>`;
-  } else if (hasVoiceAtt && !displayContent) {
-    contentHtml = `<div class="private-message-attachments">${renderAttachments(messageAttachments)}</div>`;
   } else {
     contentHtml += renderAttachments(messageAttachments);
   }

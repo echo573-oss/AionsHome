@@ -23,9 +23,9 @@
     };
   }
 
-  function collectInlineNotices(messages) {
+  function collectInlineNotices(messages, canInline = () => true) {
     const list = Array.isArray(messages) ? messages : [];
-    const sourceIds = new Set(list.map(message => String(message?.id || '')).filter(Boolean));
+    const sourceIds = new Set(list.filter(canInline).map(message => String(message?.id || '')).filter(Boolean));
     const bySourceId = new Map();
     const noticeIds = new Set();
     list.forEach(message => {

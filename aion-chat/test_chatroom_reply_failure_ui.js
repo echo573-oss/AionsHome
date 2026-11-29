@@ -49,6 +49,7 @@ function harness() {
   for (const [name, next] of [
     ['crCancelTTSMessage', 'function crSuppressTTSMsg'],
     ['crRequireModels', 'let pendingAttachments'],
+    ['crPaintMessageRow', 'function appendMessage'],
     ['endStreamingBubble', 'const crMemoryRecordMsgIds'],
     ['crHandleReplyFailure', 'function handleSSE'],
     ['crCanEditMessage', 'function cancelChatroomEdit'],

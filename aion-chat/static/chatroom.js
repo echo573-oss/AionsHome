@@ -3577,7 +3577,7 @@ function crMessagesForDisplay(msgs) {
   let pendingLegacyNotices = [];
   const list = msgs || [];
   const indexById = new Map(list.map((m, idx) => [m?.id, idx]));
-  const inlinePats = window.AionPat?.collectInlineNotices(list) || {
+  const inlinePats = window.AionPat?.collectInlineNotices(list, m => crIsAiSender(m?.sender)) || {
     bySourceId: new Map(), noticeIds: new Set(),
   };
 
@@ -4299,6 +4299,9 @@ function msgHTML(m, nextMessage = null) {
   const hasWishFulfillmentAtt = messageAttachments.some(a => typeof a === 'object' && a.type === 'wish_fulfillment');
   const hasDateSummaryAtt = messageAttachments.some(a => typeof a === 'object' && a.type === 'date_summary');
   const hasLoungeReportAtt = messageAttachments.some(a => typeof a === 'object' && a.type === 'lounge_visit_report');
+  const rendersText = !imageRetry && !isVoiceOnly && !hasDateSummaryAtt && !hasLoungeReportAtt && (!hasWishFulfillmentAtt || !isUser);
+  // 专用卡片不渲染正文，但仍需展示随回复保存的拍拍。
+  const cardPatHtml = rendersText ? '' : (m._inlinePatNotices || []).map(({message}) => msgHTML(message)).join('');
 
   // Markdown 负责正文排版；现有 [[image:...]] 与转账卡片仍走专用安全渲染。
   const fmt = isUser ? escWithTransfer : escWithImages;
@@ -4333,7 +4336,7 @@ function msgHTML(m, nextMessage = null) {
       deleteOnly: true,
       preBubbleHtml: attHtml,
     })}</div>`;
-  } else if (!hasDateSummaryAtt && !hasLoungeReportAtt && (!hasWishFulfillmentAtt || !isUser)) {
+  } else if (rendersText) {
     const items = crMessageContentItemsWithInlinePats(raw, isUser, m._inlinePatNotices, messageAttachments);
     bubblesHtml = items.length
       ? `<div class="message-stack">${crRenderMessageItems(items, { sender, name, avatar, msgId: m.id || '', msg: m, fmt, isUser })}</div>`
@@ -4355,6 +4358,7 @@ function msgHTML(m, nextMessage = null) {
           ${bubblesHtml}
           ${toyHtml}
           ${hasWishFulfillmentAtt || hasDateSummaryAtt || hasLoungeReportAtt || isVoiceOnly ? '' : attHtml}
+          ${cardPatHtml}
           ${bandVibrationHtml}
           ${crPrivateWhisperNoteHtml(m)}
           ${inlineToy?.noticeHtml ? `<div class="system-notice">${inlineToy.noticeHtml}</div>` : ''}
@@ -4570,9 +4574,7 @@ const _crControl = new ChatGenerationControl({
       crMessagesById[msg.id] = msg;
       const row = document.getElementById(`streaming-${msg.id}`) || messagesEl.querySelector(`[data-msg-id="${msg.id}"]`);
       if (row) {
-        const div = document.createElement('div');
-        div.innerHTML = msgHTML(msg);
-        row.replaceWith(div.firstElementChild);
+        crPaintMessageRow(msg, row);
       } else appendMessage(msg);
     }
   },
@@ -4653,8 +4655,7 @@ function editChatroomAiMsg(msgId) {
     updated => {
       if (currentRoom?.id !== roomId || !crMessagesById[msgId]) return;
       if (updated) { crMessagesById[msgId] = updated; crMessageRevision++; }
-      const displayMsg = crMessagesForDisplay(Object.values(crMessagesById)).find(m => m.id === msgId) || crMessagesById[msgId];
-      if (row?.isConnected) row.outerHTML = msgHTML(displayMsg);
+      if (row?.isConnected) crPaintMessageRow(crMessagesById[msgId], row);
     });
 }
 
@@ -4799,6 +4800,34 @@ document.addEventListener('click', (e) => {
   document.querySelectorAll('.msg-menu-dropdown.show').forEach(d => d.classList.remove('show'));
 });
 
+function crPaintMessageRow(m, replacing = null) {
+  const patUI = window.AionPat;
+  const notices = crIsAiSender(m.sender)
+    ? patUI?.collectInlineNotices(Object.values(crMessagesById), source => source.id === m.id).bySourceId.get(String(m.id))
+    : null;
+  const div = document.createElement('div');
+  div.innerHTML = msgHTML(notices?.length ? {...m, _inlinePatNotices: notices} : m);
+  const row = div.firstElementChild;
+  if (replacing) replacing.replaceWith(row);
+  else messagesEl.appendChild(row);
+
+  for (const {message} of notices || []) {
+    // 只清掉此前单独显示的拍拍，不碰新行里已经嵌入的副本。
+    messagesEl.querySelector(`:scope > ${crMsgSelector(message.id)}`)?.remove();
+  }
+  // SSE 和 WS 谁先到不固定；如果是拍拍后到，只补画它对应的已定稿回复。
+  const order = m.sender === 'system' ? patUI?.inlineOrder(m) : null;
+  if (order) {
+    const source = crMessagesById[order.sourceId];
+    const sourceRow = messagesEl.querySelector(`:scope > .message-row${crMsgSelector(order.sourceId)}`);
+    if (sourceRow && crIsAiSender(source?.sender) && !sourceRow.classList.contains('ai-text-editing')) {
+      crPaintMessageRow(source, sourceRow);
+      crRenderMusicCards(source.id);
+    }
+  }
+  return row;
+}
+
 function appendMessage(m) {
   window.AionRps?.onInvite(m);
   crMessageRevision++;
@@ -4810,10 +4839,7 @@ function appendMessage(m) {
   const typing = messagesEl.querySelector('.typing-indicator');
   if (typing && !window.AionPat?.isPat(m)) typing.remove();
 
-  const div = document.createElement('div');
-  div.innerHTML = msgHTML(m);
-  const row = div.firstElementChild;
-  messagesEl.appendChild(row);
+  const row = crPaintMessageRow(m);
   if (m?.id === crSongGenMsgId) crApplySongGenIndicator();
   if (crHasGeneratedSongAttachment(m)) crDismissSongGenIndicator({ room_id: m.room_id });
   if (crIsAiSender(m?.sender)) crMovePrecedingRelatedSystemNoticesAfter(row, m.id || '');
@@ -5027,23 +5053,10 @@ function endStreamingBubble(messageOrAttachments) {
     return;
   }
   if (finalMsg?.id && streamRow) {
-    const div = document.createElement('div');
-    div.innerHTML = msgHTML(finalMsg);
-    const renderedRow = div.firstElementChild;
-    if (renderedRow) {
-      streamRow.replaceWith(renderedRow);
-      if (crIsAiSender(finalMsg.sender)) crMovePrecedingRelatedSystemNoticesAfter(renderedRow, finalMsg.id || '');
-      if (crMemoryRecordMsgIds.has(finalMsg.id)) crApplyMemoryHint(finalMsg.id);
-      crShowToyCapsule(finalMsg.id, crToyCommandsFromAttachments(finalMsg.attachments));
-      const inlinePats = window.AionPat?.collectInlineNotices(Object.values(crMessagesById));
-      if (inlinePats?.bySourceId.has(String(finalMsg.id))) {
-        const messages = Object.values(crMessagesById).sort(
-          (a, b) => Number(a.created_at || 0) - Number(b.created_at || 0),
-        );
-        renderMessages(messages);
-        scrollToBottom();
-      }
-    }
+    const renderedRow = crPaintMessageRow(finalMsg, streamRow);
+    if (crIsAiSender(finalMsg.sender)) crMovePrecedingRelatedSystemNoticesAfter(renderedRow, finalMsg.id || '');
+    if (crMemoryRecordMsgIds.has(finalMsg.id)) crApplyMemoryHint(finalMsg.id);
+    crShowToyCapsule(finalMsg.id, crToyCommandsFromAttachments(finalMsg.attachments));
     streamingBubble = null;
     streamingText = '';
     return;
@@ -6575,9 +6588,7 @@ function crApplyReceivedMessage(msg) {
     endStreamingBubble(msg);
   } else if (row || streamRow) {
     if (!streamRow && JSON.stringify(old) === JSON.stringify(msg)) return;
-    const holder = document.createElement('div');
-    holder.innerHTML = msgHTML(msg);
-    (row || streamRow).replaceWith(holder.firstElementChild);
+    crPaintMessageRow(msg, row || streamRow);
   } else if (!reconcileLocalUserEcho(msg)) appendMessage(msg);
   crMessageRevision++;
 }
@@ -6770,9 +6781,7 @@ function connectWS() {
           crMessagesById[msg.id] = msg;
           const row = document.querySelector(`[data-msg-id="${msg.id}"]`);
           if (row && !row.classList.contains('ai-text-editing')) {
-            const div = document.createElement('div');
-            div.innerHTML = msgHTML(msg);
-            row.replaceWith(div.firstElementChild);
+            crPaintMessageRow(msg, row);
           }
         }
       }
