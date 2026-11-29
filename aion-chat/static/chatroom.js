@@ -3,6 +3,7 @@
 const API = '/api/chatroom';
 const CHATROOM_THEME_KEY = 'aion_chat_theme';
 let currentRoom = null;
+let crPeerDmSelected = false;
 let rooms = [];
 let isSending = false;
 let isAiChatting = false;
@@ -1279,7 +1280,7 @@ function crAmbientOwnerLabel(listener = crAmbientOwner) {
 }
 
 function crAmbientDesired() {
-  return crAmbientVoiceEnabled && crAmbientLocalArmed && currentRoom && currentRoom.type === 'group';
+  return !crPeerDmSelected && crAmbientVoiceEnabled && crAmbientLocalArmed && currentRoom && currentRoom.type === 'group';
 }
 
 function crAmbientIsCapturing() {
@@ -1332,6 +1333,10 @@ async function crAmbientClaim(takeover = false) {
     if (result.claimed) {
       crAmbientOwner = result.listener;
       crAmbientOwned = true;
+      if (crPeerDmSelected) {
+        await crAmbientRelease();
+        return false;
+      }
       crAmbientStartHeartbeat();
       crAmbientUpdateToggleView();
       return true;
@@ -1593,7 +1598,7 @@ async function crAmbientSyncRunning(options = {}) {
     crAmbientUpdateToggleView();
     return;
   }
-  if (!currentRoom || currentRoom.type !== 'group') {
+  if (crPeerDmSelected || !currentRoom || currentRoom.type !== 'group') {
     await crAmbientRelease();
     crAmbientStop(false);
     crAmbientSetStatus('切到群聊后生效', 'warn');
@@ -1964,7 +1969,7 @@ async function crAmbientHandleTranscript(text) {
 }
 
 async function crAmbientEvaluate(transcript, forced) {
-  if (!currentRoom || currentRoom.type !== 'group' || crAmbientEvaluating) return;
+  if (crPeerDmSelected || !currentRoom || currentRoom.type !== 'group' || crAmbientEvaluating) return;
   if (!crAmbientOwned) {
     crAmbientSetStatus('等待接管', 'warn');
     return;
@@ -3032,6 +3037,21 @@ async function loadRooms() {
 
 let activeTab = 'group';
 
+function crSetPeerDmSurface(open) {
+  if (open && activeTab !== 'group') return;
+  if (crPeerDmSelected === open) return;
+  crPeerDmSelected = open;
+  document.body.classList.toggle('peer-dm-surface', open);
+  for (const [id, active] of [['peerDmGroupTab', !open], ['peerDmOpen', open]]) {
+    const tab = document.getElementById(id);
+    tab?.classList.toggle('active', active);
+    tab?.setAttribute('aria-pressed', String(active));
+  }
+  window.PeerDmRoom?.setVisible(open);
+  if (!open) renderRoomList();
+  crAmbientSyncRunning().catch(() => {});
+}
+
 function crApplyRoomSurface(type) {
   activeTab = type === 'connor_1v1' ? type : 'group';
   const lumi = activeTab === 'connor_1v1';
@@ -3049,14 +3069,14 @@ function crApplyRoomSurface(type) {
 function switchTab(tab) {
   activeTab = tab;
   document.querySelectorAll('.room-tab').forEach(el => {
-    el.classList.toggle('active', el.dataset.tab === tab);
+    if (el.dataset.tab) el.classList.toggle('active', !crPeerDmSelected && el.dataset.tab === tab);
   });
   renderRoomList();
 }
 
 function renderRoomList() {
   const filtered = rooms.filter(r => r.type === activeTab);
-  if (typeof window !== 'undefined') window.WindowTocUI?.setListCount?.(filtered.length);
+  if (!crPeerDmSelected && typeof window !== 'undefined') window.WindowTocUI?.setListCount?.(filtered.length);
   roomListEl.innerHTML = filtered.map(r => {
     const active = currentRoom && currentRoom.id === r.id ? 'active' : '';
     const typeBadge = r.type === 'connor_1v1'
@@ -3279,6 +3299,7 @@ async function selectRoom(roomId) {
   document.getElementById('chatroomReplyPreparation')?.remove();
   const room = rooms.find(r => r.id === roomId);
   if (!room) return;
+  crSetPeerDmSurface(false);
   if (room.type !== activeTab) crApplyRoomSurface(room.type);
   if (currentRoom?.id !== roomId) {
     crSystemLogs = [];
@@ -8575,6 +8596,7 @@ window.ExpressiveVoice?.configure((url, text) => {
 }, { audio: _ttsEngine.audio, isPlaying: () => _ttsEngine.playing, stop: crStopTTS });
 
 window.AionMessageNotifications?.watchConversation('chatroom', messagesEl, () => {
+  if (crPeerDmSelected) return null;
   if (crRenderedRoomId !== currentRoom?.id) return null;
   if (typeof crHistoryPager !== 'undefined' && (crHistoryPager?.jumping || crHistoryPager?.hasNewer)) return null;
   return { id: currentRoom?.id, kind: currentRoom?.type === 'connor_1v1' ? 'lumi' : 'chatroom', messages: Object.values(crMessagesById) };
