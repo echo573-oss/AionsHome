@@ -9,6 +9,7 @@
 * 恢复脚本能还原数据，且拒绝越界路径
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -20,7 +21,7 @@ import unittest
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import backup_service
@@ -241,6 +242,23 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(backup_service.select_keep_set([], now=time.time()), set())
 
 
+class BackupScheduleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_loop_waits_for_next_1300_shanghai_slot(self):
+        tz = ZoneInfo("Asia/Shanghai")
+        for hour, minute, expected in ((12, 59, 60), (13, 1, 23 * 3600 + 59 * 60)):
+            with self.subTest(hour=hour, minute=minute), patch.object(
+                backup_service, "datetime", wraps=datetime,
+            ) as clock, patch.object(backup_service, "needs_catchup", return_value=False), patch.object(
+                backup_service.asyncio, "sleep", new_callable=AsyncMock, side_effect=asyncio.CancelledError,
+            ) as sleep, patch.object(backup_service, "_do_one_backup", new_callable=AsyncMock) as backup:
+                clock.now.return_value = datetime(2026, 11, 29, hour, minute, tzinfo=tz)
+                with self.assertRaises(asyncio.CancelledError):
+                    await backup_service.backup_loop()
+                clock.now.assert_called_once_with(tz)
+                sleep.assert_awaited_once_with(expected)
+                backup.assert_not_awaited()
+
+
 class CatchupTests(unittest.TestCase):
     """关机 / 服务未运行时，错过预定时间点的补备份逻辑。"""
 
@@ -269,17 +287,17 @@ class CatchupTests(unittest.TestCase):
 
     def test_todays_backup_does_not_need_catchup(self):
         """今天已经备过 —— 不该重复备份。"""
-        self._make("aionshome-backup-today.zip", self._at(0, 3))
-        self.assertFalse(backup_service.needs_catchup(backup_dir=self.backup_dir))
+        self._make("aionshome-backup-today.zip", self._at(0, 13))
+        self.assertFalse(backup_service.needs_catchup(now=self._at(0, 14), backup_dir=self.backup_dir))
 
     def test_yesterdays_backup_does_not_need_catchup(self):
-        """昨天备过、今天还没到 3 点 —— 属于正常情况，不补。"""
-        self._make("aionshome-backup-yesterday.zip", self._at(-1, 3))
-        self.assertFalse(backup_service.needs_catchup(backup_dir=self.backup_dir))
+        """昨天备过、今天还没到 13 点 —— 属于正常情况，不补。"""
+        self._make("aionshome-backup-yesterday.zip", self._at(-1, 13))
+        self.assertFalse(backup_service.needs_catchup(now=self._at(0, 12), backup_dir=self.backup_dir))
 
     def test_two_days_old_backup_needs_catchup(self):
         """关机一整夜、隔天才开机 —— 必须补一份。"""
-        self._make("aionshome-backup-old.zip", self._at(-2, 3))
+        self._make("aionshome-backup-old.zip", self._at(-2, 13))
         self.assertTrue(backup_service.needs_catchup(backup_dir=self.backup_dir))
 
     def test_latest_snapshot_time_picks_newest(self):

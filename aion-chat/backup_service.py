@@ -1128,12 +1128,17 @@ def sync_log_archive_to_nas(
 
 # ── 定时任务 ──────────────────────────────────────
 
+BACKUP_RUN_HOUR = 13
+BACKUP_RUN_MINUTE = 0
 
-def _loop_sleep_seconds(now: float | None = None) -> float:
-    """距离下一次凌晨 3 点还有多少秒。"""
+
+def _loop_sleep_seconds(
+    now: float | None = None, *, run_hour: int = BACKUP_RUN_HOUR, run_minute: int = BACKUP_RUN_MINUTE,
+) -> float:
+    """距离下一次自动备份还有多少秒（上海时间）。"""
     tz = ZoneInfo("Asia/Shanghai")
-    ref = datetime.fromtimestamp(now, tz) if now else datetime.now(tz)
-    target = ref.replace(hour=3, minute=0, second=0, microsecond=0)
+    ref = datetime.fromtimestamp(now, tz) if now is not None else datetime.now(tz)
+    target = ref.replace(hour=run_hour, minute=run_minute, second=0, microsecond=0)
     if target <= ref:
         target = target + timedelta(days=1)
     return (target - ref).total_seconds()
@@ -1167,11 +1172,11 @@ def needs_catchup(
     场景：机器关机 / 服务没跑，导致预定时间点被整个跳过。
 
     判定用**日期**而不是"距今多少小时"：
-    每天 3 点跑一次，正常情况下最新备份的日期就是"昨天或今天"；
+    每天跑一次，正常情况下最新备份的日期就是"昨天或今天"；
     如果最新备份的日期早于昨天，说明中间整天都没备份（关机过夜 / 服务没起），
     这才需要补。
 
-    为什么不用小时阈值：每天 3 点备份，间隔本来就接近 24 小时，
+    为什么不用小时阈值：两次定时备份间隔本来就接近 24 小时，
     用"超过 20 小时就补"会让每次下午重启都多出一份重复备份。
     用日期判定则只有真正缺了一整天才会补。
 
@@ -1183,7 +1188,7 @@ def needs_catchup(
     latest = latest_snapshot_date(backup_dir)
     if latest is None:
         return True
-    # 今天的备份算数；昨天的备份说明今天还没备（今天 3 点还没到也算正常）
+    # 今天或昨天备份过，就不另作启动补备份。
     return latest < (ref - timedelta(days=1)).date()
 
 
@@ -1213,11 +1218,10 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "") -> Snap
         return SnapshotResult(ok=False, error=repr(exc))
 
 
-async def backup_loop(run_hour: int = 3, run_minute: int = 0) -> None:
+async def backup_loop(run_hour: int = BACKUP_RUN_HOUR, run_minute: int = BACKUP_RUN_MINUTE) -> None:
     """每天在指定时间跑一次备份。NAS 失败不影响下一轮，也不影响服务。
 
-    另外在服务启动时会检查一次：若最新备份距今超过 ``CATCHUP_MAX_GAP_HOURS``，
-    说明关机 / 服务未运行错过了预定时间点，立刻补一份。
+    服务启动时，若没有备份或最近一次早于昨天，立刻补一份。
     """
     # 启动补备份：开机晚了或关机过夜时，把缺的那次补上
     if needs_catchup():
@@ -1226,12 +1230,7 @@ async def backup_loop(run_hour: int = 3, run_minute: int = 0) -> None:
         print("[backup] 最近备份仍在有效期内，无需补备份", flush=True)
 
     while True:
-        tz = ZoneInfo("Asia/Shanghai")
-        now = datetime.now(tz)
-        target = now.replace(hour=run_hour, minute=run_minute, second=0, microsecond=0)
-        if target <= now:
-            target = target + timedelta(days=1)
-        await asyncio.sleep((target - now).total_seconds())
+        await asyncio.sleep(_loop_sleep_seconds(run_hour=run_hour, run_minute=run_minute))
         await _do_one_backup()
 
 
