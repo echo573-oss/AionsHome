@@ -661,6 +661,12 @@ test('SysLogArchive builds filter queries, exports, renders legacy unknown field
     document: { getElementById: id => elements[id] || null },
     fetch: async (url) => {
       fetchCalls.push(url);
+      if (url === '/api/system-logs/automatic-tasks') {
+        return { ok: true, json: async () => ({ items: [{
+          label: '空闲压缩 <窗口>', status: 'skipped', reason: '窗口尚未空闲',
+          retry: '稍后再检查', last_success_at: 1794310406.5,
+        }] }) };
+      }
       if (url.startsWith('/api/system-logs/archive/filters')) {
         return {
           ok: true,
@@ -741,6 +747,18 @@ test('SysLogArchive builds filter queries, exports, renders legacy unknown field
   assert.ok(fetchCalls.some(u => u.includes('/api/system-logs/archive/filters')));
   assert.ok(fetchCalls.some(u => u.includes('/api/system-logs/archive?page=1&page_size=20')));
 
+  await Arc.switchMode('private', 'tasks');
+  assert.equal(elements.sysLogCacheActions.classList.contains('is-hidden'), true);
+  assert.equal(elements.sysLogArchiveActions.classList.contains('is-hidden'), false);
+  assert.match(elements.sysLogArchivePane.innerHTML, /空闲压缩 &lt;窗口&gt;.*跳过/s);
+  assert.match(elements.sysLogArchivePane.innerHTML, /最近成功：.*窗口尚未空闲.*重试方式：稍后再检查/s);
+  await Arc.loadArchivePage('private', 1); // 档案请求晚返回时，不能把任务页盖掉。
+  assert.match(elements.sysLogArchivePane.innerHTML, /空闲压缩/);
+  assert.doesNotMatch(elements.sysLogArchivePane.innerHTML, /导出 JSONL/);
+  await Arc.switchMode('private', 'cache');
+  assert.equal(elements.sysLogCachePane.classList.contains('is-hidden'), false);
+  assert.equal(elements.sysLogArchiveActions.classList.contains('is-hidden'), true);
+
   // Confirm 403 renders explicit localhost-only explanation in archive pane
   const remoteCtx = {
     console, Date, Math, URLSearchParams, Set, WeakSet,
@@ -756,6 +774,9 @@ test('SysLogArchive builds filter queries, exports, renders legacy unknown field
   await remoteCtx.SysLogArchive.loadArchivePage('private', 1);
   assert.match(elements.sysLogArchivePane.innerHTML, /localhost:8080/);
   assert.match(elements.sysLogArchivePane.innerHTML, /手机与局域网/);
+  await remoteCtx.SysLogArchive.switchMode('private', 'tasks');
+  assert.match(elements.sysLogArchivePane.innerHTML, /localhost:8080 查看自动任务状态/);
+  assert.doesNotMatch(elements.sysLogArchivePane.innerHTML, /长期档案包含/);
 
   // Confirm clicking export triggers fetch and renders localhost-only hint on 403
   let exportFetchCalled = false;

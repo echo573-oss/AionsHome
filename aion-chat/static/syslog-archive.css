@@ -13,6 +13,7 @@
 }
 .syslog-mode-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 3px;
@@ -131,6 +132,27 @@
 }
 .syslog-archive-btn.danger:hover:not(:disabled) {
   background: rgba(244, 67, 54, 0.12);
+}
+.syslog-task-list {
+  overflow-y: auto;
+  min-height: 0;
+  color: var(--text2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.syslog-task-card {
+  margin-bottom: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.syslog-task-card header {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: var(--text);
 }
 .syslog-archive-filters {
   display: flex;

@@ -3301,14 +3301,33 @@ class IdleAutonomyManager:
                 self._tasks.pop(actor)
 
     async def _loop(self, actor: str):
+        from automatic_task_status import record as record_task_status
+
+        task_id = f'wake_{actor}'
         while True:
             try:
                 await asyncio.sleep(10 * 60)
-                await self.run_actor_once(actor, manual=False)
+                result = await self.run_actor_once(actor, manual=False)
+                skipped, outcome = result.get('skipped'), result.get('outcome')
+                if skipped == 'disabled':
+                    await record_task_status(task_id, 'skipped', '自主醒来已关闭。', retry='重新开启后恢复检查。')
+                elif skipped == 'not due':
+                    await record_task_status(task_id, 'skipped', '还没到醒来时间。')
+                elif result.get('error') == 'autonomy already running':
+                    await record_task_status(task_id, 'waiting', '已有一次醒来正在进行。')
+                elif outcome in {'rested', 'no_action'}:
+                    await record_task_status(task_id, 'skipped', '本轮醒来没有执行行动。')
+                elif outcome in {'partial', 'started'}:
+                    await record_task_status(task_id, 'partial', '本轮已开始，但未确认全部完成。')
+                elif result.get('ok'):
+                    await record_task_status(task_id, 'success', '本轮自主醒来已完成。')
+                else:
+                    await record_task_status(task_id, 'failed', '本轮自主醒来未完成。')
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 print(f"[idle_autonomy] {actor} error: {exc}")
+                await record_task_status(task_id, 'failed', '本轮自主醒来检查异常。')
 
     async def run_actor_once(self, actor: str, *, manual: bool = False) -> dict:
         if actor not in ACTOR_IDS:

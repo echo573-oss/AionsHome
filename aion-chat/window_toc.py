@@ -1698,8 +1698,11 @@ async def _worker_loop() -> None:
 
 async def run_idle_sweep_once(now_ts: float | None = None) -> int:
     """扫描超过 30 分钟无新消息且溢出 >= 8 条的窗口并触发收尾压缩。"""
+    from automatic_task_status import record as record_task_status
+
     now = time.time() if now_ts is None else now_ts
     triggered = 0
+    completed = failed = 0
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
@@ -1719,7 +1722,7 @@ async def run_idle_sweep_once(now_ts: float | None = None) -> int:
             msgs = await _fetch_scope_messages(db, scope_type, scope_id)
         overflow = _compute_overflow(msgs, st, keep_n, archive_order=archive_order, scope_type=scope_type)
         if _should_trigger_overflow(overflow, msgs, idle=True, now_ts=now, scope_type=scope_type):
-            await process_scope_incremental(
+            result = await process_scope_incremental(
                 scope_type,
                 scope_id,
                 keep_recent=keep_n,
@@ -1727,11 +1730,23 @@ async def run_idle_sweep_once(now_ts: float | None = None) -> int:
                 now_ts=now,
             )
             triggered += 1
+            if result.get('processed_messages'):
+                completed += 1
+            elif not result.get('ok') and not result.get('skipped'):
+                failed += 1
+    if failed:
+        await record_task_status('window_toc', 'partial' if completed else 'failed', '有窗口压缩未完成。')
+    elif completed:
+        await record_task_status('window_toc', 'success', '空闲窗口已压缩。')
+    else:
+        await record_task_status('window_toc', 'skipped', '没有符合条件的窗口，或窗口正在处理或冷却。')
     return triggered
 
 
 async def idle_loop() -> None:
     """每 5 分钟巡检一次停聊 30 分钟空闲窗口。"""
+    from automatic_task_status import record as record_task_status
+
     while True:
         try:
             await asyncio.sleep(5 * 60)
@@ -1740,6 +1755,7 @@ async def idle_loop() -> None:
             break
         except Exception:
             logger.exception("[window_toc] 空闲巡检异常")
+            await record_task_status('window_toc', 'failed', '本轮空闲巡检未完成。')
 
 
 async def stop() -> None:

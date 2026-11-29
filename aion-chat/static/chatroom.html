@@ -13,7 +13,7 @@
 <link rel="stylesheet" href="/static/chatroom.css?v=20261117-0525b9">
 <link rel="stylesheet" href="/static/persona-evolution-panel.css?v=20261123-12d3fe">
 <link rel="stylesheet" href="/static/window-toc.css?v=20261121-56b7a0">
-<link rel="stylesheet" href="/static/syslog-archive.css?v=20261115-1ee245">
+<link rel="stylesheet" href="/static/syslog-archive.css?v=20261129-119ebe">
 <link rel="stylesheet" href="/static/ai-message-editor.css?v=20260920-ed930b">
 <link rel="stylesheet" href="/static/pat.css?v=20260914-87d4ea">
 <link rel="stylesheet" href="/static/memory-editor.css?v=20260905-66f600">
@@ -488,6 +488,7 @@
         <h3>📋 系统日志</h3>
         <div class="syslog-mode-tabs" id="crSysLogModeTabs" role="tablist" aria-label="日志模式切换">
           <button type="button" class="syslog-mode-tab active" data-mode="cache" onclick="typeof SysLogArchive !== 'undefined' && SysLogArchive.switchMode('chatroom','cache')">最近缓存 (100条)</button>
+          <button type="button" class="syslog-mode-tab" data-mode="tasks" onclick="typeof SysLogArchive !== 'undefined' && SysLogArchive.switchMode('chatroom','tasks')">自动任务</button>
           <button type="button" class="syslog-mode-tab" data-mode="archive" onclick="typeof SysLogArchive !== 'undefined' && SysLogArchive.switchMode('chatroom','archive')">长期档案</button>
         </div>
       </div>
@@ -586,7 +587,7 @@
 <script src="/static/kitchen-cards.js?v=20261106-75cf44"></script>
 <script src="/static/music-presence.js?v=20261111-fdf6b2"></script>
 <script src="/static/syslog-filter.js?v=20261116-6dfb80"></script>
-<script src="/static/syslog-archive.js?v=20261116-826864"></script>
+<script src="/static/syslog-archive.js?v=20261129-874703"></script>
 <script src="/static/window-toc.js?v=20261127-f4a403"></script>
 <link rel="stylesheet" href="/static/offline-chat.css?v=20261120-06adf4">
 <script src="/static/offline-chat.js?v=20261128-392a48"></script>

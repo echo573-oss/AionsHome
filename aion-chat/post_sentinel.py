@@ -13,6 +13,7 @@ from datetime import datetime
 
 import aiosqlite
 
+from automatic_task_status import record as record_task_status
 from config import get_sentinel_config, load_worldbook
 from database import get_db
 from profile_audience import (AION, AUDIENCES, CONNOR, GROUP, document_source_ids,
@@ -966,9 +967,22 @@ async def _run_pending_once():
             await db.execute('UPDATE post_sentinel_document SET last_checked_at=?,last_error=? WHERE id=1',
                              (time.time(), error))
             delay = (30 if job['attempts'] < 2 else 120) if status == 'pending' else 0
+            next_attempt_at = time.time() + delay
             await db.execute('UPDATE post_sentinel_jobs SET status=?,error=?,attempts=?,next_attempt_at=?,model_output=? WHERE source_id=?',
-                             (status, error, job['attempts'], time.time()+delay, output if error else '', job['source_id']))
+                             (status, error, job['attempts'], next_attempt_at, output if error else '', job['source_id']))
         await db.commit()
+    if rate_limited:
+        await record_task_status('recent_life', 'waiting', '模型达到用量限制，待整理消息已保留。',
+                                 retry='等待同一线路的冷却结束后继续整理。',
+                                 retry_at=_model_cooldowns[model_route][0])
+    elif status == 'done':
+        await record_task_status('recent_life', 'success', '已处理一条待整理消息。')
+    elif status == 'failed':
+        await record_task_status('recent_life', 'failed', '有一条消息未能整理。',
+                                 retry='这条消息已用完重试次数，不会自动重新入队。')
+    elif status == 'pending' and error:
+        await record_task_status('recent_life', 'failed', '有一条消息暂未整理完成。',
+                                 retry='这条消息仍在队列中，会自动再试。', retry_at=next_attempt_at)
     await _notify_changed()
     from kitchen_sentinel import wake as wake_kitchen
     wake_kitchen()

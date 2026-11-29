@@ -17,6 +17,7 @@ from pathlib import Path
 
 import aiosqlite
 
+from automatic_task_status import record as record_task_status
 from config import SETTINGS, get_sentinel_config, load_worldbook
 from database import get_db
 from life_diary_format import (ALLOWED_FIELDS, BLOCK_TYPES, DATE_RE, merge_document,
@@ -458,12 +459,14 @@ async def _run_batch() -> bool:
                 await db.commit()
             await _set_state('last_run_at', str(now))
             await _set_state('last_error', error)
+            await _record_batch_status(status, '本批消息未能读取。')
             await _notify_changed()
             return True
         async with get_db() as db:
             await db.execute("UPDATE life_diary_jobs SET status='skipped' WHERE source_id IN "
                              '(' + ','.join('?' * len(jobs)) + ')', [job['source_id'] for job in jobs])
             await db.commit()
+        await record_task_status('life_diary', 'skipped', '本批没有可读取的待整理消息。')
         return False
     dates = sorted({datetime.fromtimestamp(ts).date().isoformat()
                     for ts in (_valid_ts(job['source_ts']) for job in jobs) if ts})
@@ -502,8 +505,20 @@ async def _run_batch() -> bool:
         local = datetime.fromtimestamp(now)
         if await _daily_due(now):
             await _set_state('last_daily_run', local.date().isoformat())
+        if days:
+            await record_task_status('life_diary', 'success', '本批生活日记已整理。')
+        else:
+            await record_task_status('life_diary', 'skipped', '本批没有需要写进日记的片段。')
+    else:
+        await _record_batch_status(status, '本批生活日记未能完成。')
     await _notify_changed()
     return True
+
+
+async def _record_batch_status(status: str, reason: str) -> None:
+    retry = ('消息仍在队列，下一次符合整理条件时会再试。' if status == 'pending'
+             else '本批消息已用完重试次数，不会自动重新入队。')
+    await record_task_status('life_diary', 'failed', reason, retry=retry)
 
 
 async def _notify_changed():

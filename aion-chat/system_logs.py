@@ -19,6 +19,7 @@ from contextvars import ContextVar
 
 from fastapi import APIRouter, HTTPException
 from config import BASE_DIR, DB_PATH
+from routes.task_status import router as task_status_router
 from memory_observability import begin_recall_dispatch, finish_recall
 from system_logs_archive import (
     archive_snapshot_guard,
@@ -74,6 +75,7 @@ LOG_CATEGORIES = ("chat", "sentinel", "memory", "proactive", "other")
 _SENTINEL_PROVIDERS = frozenset({"codex_sentinel", "sentinel_text", "sentinel_vision"})
 _CLI_VERSION_CACHE: dict[str, str] = {}
 router = APIRouter()
+router.include_router(task_status_router)
 
 
 def _record_redaction_events(events: list[tuple[str, str]], *, field_hint: str = "") -> None:

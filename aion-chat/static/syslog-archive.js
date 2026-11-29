@@ -113,6 +113,9 @@
         clearing: false,
         migrating: false,
         userTouchedRoom: false,
+        tasks: [],
+        tasksLoading: false,
+        tasksError: '',
       };
     }
     return _states[hostName];
@@ -293,27 +296,27 @@
     const dom = _getDom(hostName);
     const state = _getState(hostName);
     if (!dom) return;
-    const isArchive = state.mode === 'archive';
+    const showCache = state.mode === 'cache';
     if (dom.tabs && typeof dom.tabs.querySelectorAll === 'function') {
       dom.tabs.querySelectorAll('[data-mode]').forEach(btn => {
         btn.classList.toggle('active', btn.getAttribute('data-mode') === state.mode);
       });
     }
     if (dom.cachePane) {
-      dom.cachePane.classList.toggle('is-hidden', isArchive);
-      if (dom.cachePane.style) dom.cachePane.style.display = isArchive ? 'none' : '';
+      dom.cachePane.classList.toggle('is-hidden', !showCache);
+      if (dom.cachePane.style) dom.cachePane.style.display = showCache ? '' : 'none';
     }
     if (dom.archivePane) {
-      dom.archivePane.classList.toggle('is-hidden', !isArchive);
-      if (dom.archivePane.style) dom.archivePane.style.display = isArchive ? '' : 'none';
+      dom.archivePane.classList.toggle('is-hidden', showCache);
+      if (dom.archivePane.style) dom.archivePane.style.display = showCache ? 'none' : '';
     }
     if (dom.cacheActions) {
-      dom.cacheActions.classList.toggle('is-hidden', isArchive);
-      if (dom.cacheActions.style) dom.cacheActions.style.display = isArchive ? 'none' : '';
+      dom.cacheActions.classList.toggle('is-hidden', !showCache);
+      if (dom.cacheActions.style) dom.cacheActions.style.display = showCache ? '' : 'none';
     }
     if (dom.archiveActions) {
-      dom.archiveActions.classList.toggle('is-hidden', !isArchive);
-      if (dom.archiveActions.style) dom.archiveActions.style.display = isArchive ? '' : 'none';
+      dom.archiveActions.classList.toggle('is-hidden', showCache);
+      if (dom.archiveActions.style) dom.archiveActions.style.display = showCache ? 'none' : '';
     }
   }
 
@@ -508,30 +511,74 @@
   }
 
   function _renderArchivePane(hostName) {
+    if (_getState(hostName).mode === 'tasks') return;
     const dom = _getDom(hostName);
     if (!dom || !dom.archivePane) return;
     _bindPaneEvents(hostName, dom.archivePane);
     dom.archivePane.innerHTML = renderArchivePaneHtml(hostName, _getState(hostName));
   }
 
+  function renderTaskPaneHtml(state) {
+    const labels = { success: '成功', skipped: '跳过', failed: '失败', waiting: '等待', partial: '未全部完成' };
+    const toolbar = `<div class="syslog-archive-topbar"><strong>小家后台任务</strong>
+      <button type="button" class="syslog-archive-btn" data-archive-action="refresh-tasks" ${state.tasksLoading ? 'disabled' : ''}>刷新</button></div>`;
+    if (state.tasksLoading || state.tasksError) {
+      return toolbar + `<div class="syslog-task-list" role="status">${_esc(state.tasksError || '正在读取自动任务状态…')}</div>`;
+    }
+    const displayTime = ts => ts ? formatTimestamp(ts).slice(0, 16) : '暂无记录';
+    const cards = state.tasks.map(task => `<article class="syslog-task-card">
+      <header><strong>${_esc(task.label)}</strong><span>${_esc(Object.hasOwn(labels, task.status) ? labels[task.status] : '暂无运行记录')}</span></header>
+      <div>最近成功：${_esc(displayTime(task.last_success_at))}${task.recorded_at ? ` · 状态更新：${_esc(displayTime(task.recorded_at))}` : ''}</div>
+      ${task.reason ? `<div>${_esc(task.reason)}</div>` : ''}
+      <div>重试方式：${_esc(task.retry)}${task.retry_at ? ` 预计再检查：${_esc(displayTime(task.retry_at))}` : ''}</div>
+    </article>`).join('');
+    return toolbar + `<div class="syslog-task-list">${cards || '暂无自动任务状态。'}</div>`;
+  }
+
+  function _renderTaskPane(hostName) {
+    const state = _getState(hostName);
+    const pane = _getDom(hostName)?.archivePane;
+    if (!pane || state.mode !== 'tasks') return;
+    _bindPaneEvents(hostName, pane);
+    pane.innerHTML = renderTaskPaneHtml(state);
+  }
+
+  async function loadTasks(hostName) {
+    const state = _getState(hostName);
+    if (state.tasksLoading) return;
+    state.tasksLoading = true;
+    state.tasksError = '';
+    _renderTaskPane(hostName);
+    try {
+      const data = await _fetchJson('/api/system-logs/automatic-tasks', undefined,
+        '请在运行小家的电脑上通过 localhost:8080 查看自动任务状态。');
+      state.tasks = Array.isArray(data.items) ? data.items : [];
+    } catch (err) {
+      state.tasksError = err?.message || '暂时无法读取自动任务状态。';
+    } finally {
+      state.tasksLoading = false;
+      _renderTaskPane(hostName);
+    }
+  }
+
   const LOCAL_ONLY_ARCHIVE_HINT = '长期档案包含完整运行上下文，仅支持在本机电脑浏览器（http://localhost:8080）查看与导出；手机与局域网访问已按安全限制拦截。';
 
-  async function _readErrorDetail(resp) {
+  async function _readErrorDetail(resp, localOnlyHint = LOCAL_ONLY_ARCHIVE_HINT) {
     let detail = `请求失败 (${resp.status})`;
     try {
       const errData = await resp.json();
       if (errData && errData.detail) detail = String(errData.detail);
     } catch (_) {}
     if (resp.status === 403) {
-      return LOCAL_ONLY_ARCHIVE_HINT;
+      return localOnlyHint;
     }
     return detail;
   }
 
-  async function _fetchJson(url, options) {
+  async function _fetchJson(url, options, localOnlyHint) {
     const resp = await fetch(url, { cache: 'no-store', ...(options || {}) });
     if (!resp.ok) {
-      throw new Error(await _readErrorDetail(resp));
+      throw new Error(await _readErrorDetail(resp, localOnlyHint));
     }
     return resp.json();
   }
@@ -594,6 +641,10 @@
 
     if (action === 'refresh') {
       await Promise.all([loadFilterOptions(hostName), loadArchivePage(hostName)]);
+      return;
+    }
+    if (action === 'refresh-tasks') {
+      await loadTasks(hostName);
       return;
     }
     if (action === 'apply-filters') {
@@ -838,16 +889,22 @@
     _syncModeVisibility(hostName);
     if (state.mode === 'archive') {
       loadFilterOptions(hostName).then(() => loadArchivePage(hostName));
+    } else if (state.mode === 'tasks') {
+      _renderTaskPane(hostName);
+      loadTasks(hostName);
     }
   }
 
   async function switchMode(hostName, mode) {
     const state = _getState(hostName);
-    state.mode = mode === 'archive' ? 'archive' : 'cache';
+    state.mode = ['archive', 'tasks'].includes(mode) ? mode : 'cache';
     _syncModeVisibility(hostName);
     if (state.mode === 'archive') {
       await loadFilterOptions(hostName);
       await loadArchivePage(hostName, 1);
+    } else if (state.mode === 'tasks') {
+      _renderTaskPane(hostName);
+      await loadTasks(hostName);
     }
   }
 

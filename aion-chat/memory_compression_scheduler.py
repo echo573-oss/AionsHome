@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import aiosqlite
 
+from automatic_task_status import record as record_task_status
 from chatroom import load_chatroom_config
 from database import get_db
 from memory_compression import (
@@ -47,6 +48,7 @@ async def recover_interrupted_jobs():
 
 
 async def compress_target(target: str) -> dict:
+    completed = False
     for level in ("daily", "weekly", "monthly"):
         preview = await compression_preview(target, level)
         if not preview["can_run"]:
@@ -65,7 +67,8 @@ async def compress_target(target: str) -> dict:
         job = await get_calendar_compression_job(job_id)
         if not job or job["status"] != "completed":
             return {"ok": False, "message": (job or {}).get("error") or "压缩任务未完成"}
-    return {"ok": True}
+        completed = True
+    return {"ok": True, "no_work": not completed}
 
 
 async def run_due_compression(now_ts: float | None = None):
@@ -113,6 +116,22 @@ async def run_due_compression(now_ts: float | None = None):
                  finished + RETRY_SECONDS, error, target),
             )
             await db.commit()
+        task_id = f'calendar_{target}'
+        retry_at = finished + RETRY_SECONDS
+        can_retry_today = memory_day_for_ts(retry_at) == day
+        if busy:
+            await record_task_status(task_id, 'waiting', '已有压缩正在进行，本轮未重复启动。',
+                                     retry='稍后重新检查，不消耗失败重试次数。',
+                                     retry_at=retry_at if can_retry_today else None)
+        elif not ok:
+            can_retry = attempts < MAX_ATTEMPTS and can_retry_today
+            await record_task_status(task_id, 'failed', '本轮记忆压缩未完成。',
+                                     retry='本记忆日还会再试一次。' if can_retry else '本记忆日不再单独补跑。',
+                                     retry_at=retry_at if can_retry else None)
+        elif result.get('no_work'):
+            await record_task_status(task_id, 'skipped', '没有已到期、需要压缩的记忆。')
+        else:
+            await record_task_status(task_id, 'success', '本轮记忆压缩已完成。')
         if not ok:
             logger.warning("Automatic memory compression %s (%s/%s): %s", target, attempts, MAX_ATTEMPTS, error)
 

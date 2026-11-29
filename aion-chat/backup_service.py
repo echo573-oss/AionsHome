@@ -36,6 +36,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH
+from automatic_task_status import record as record_task_status
 
 # ── 常量 ──────────────────────────────────────────
 
@@ -1192,18 +1193,30 @@ def needs_catchup(
     return latest < (ref - timedelta(days=1)).date()
 
 
-async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "") -> SnapshotResult:
+async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "", *, automatic=False) -> SnapshotResult:
     """执行一次备份：本地快照 -> 清理旧档 -> 同步 NAS -> 清理 NAS 旧档。"""
     label = f"[backup]{(' ' + reason) if reason else ''}"
+    stage = 'backup'
     try:
         result = await asyncio.to_thread(create_snapshot)
         print(f"{label} {result.summary()}", flush=True)
         if result.ok and result.path:
+            if automatic:
+                await record_task_status('backup', 'success', '本地备份已保存。')
+            stage = 'backup_nas'
             removed = await asyncio.to_thread(prune_backups)
             for path in removed:
                 print(f"[backup] 已清理本地旧备份 {path.name}", flush=True)
             ok, detail = await asyncio.to_thread(upload_to_nas, result.path, remote_dir)
             print(f"{label} NAS 同步：{'成功 ' + detail if ok else '跳过/失败 - ' + detail}", flush=True)
+            if automatic:
+                if ok:
+                    await record_task_status('backup_nas', 'success', '备份已同步到 NAS。')
+                elif detail.startswith('缺少 NAS 凭据'):
+                    await record_task_status('backup_nas', 'skipped', '未配置 NAS 同步凭据；本地备份已保存。')
+                else:
+                    await record_task_status('backup_nas', 'failed', 'NAS 未收到这份备份；本地备份已保存。')
+            stage = ''  # 后续归档或清理异常不覆盖已记录的同步结果。
             result.message_counts["nas_sync"] = 1 if ok else 0
             # NAS 端同样按保留策略清理，否则远端会无限堆积
             count, note = await asyncio.to_thread(prune_nas, remote_dir)
@@ -1212,9 +1225,17 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "") -> Snap
             archive_sync = await asyncio.to_thread(sync_log_archive_to_nas)
             print(f"[backup] 长期日志归档 NAS 同步：{archive_sync.get('note', '')}", flush=True)
             result.message_counts["log_archive_synced"] = len(archive_sync.get("synced") or [])
+        elif automatic:
+            await record_task_status('backup', 'failed', '本地备份未完成。')
+            await record_task_status('backup_nas', 'skipped', '本地备份未完成，未同步。')
         return result
     except Exception as exc:  # noqa: BLE001
         print(f"[backup] 本轮异常：{exc!r}", flush=True)
+        if automatic and stage == 'backup':
+            await record_task_status('backup', 'failed', '本地备份未完成。')
+            await record_task_status('backup_nas', 'skipped', '本地备份未完成，未同步。')
+        elif automatic and stage == 'backup_nas':
+            await record_task_status('backup_nas', 'failed', '备份未完成 NAS 同步；本地备份已保存。')
         return SnapshotResult(ok=False, error=repr(exc))
 
 
@@ -1225,13 +1246,13 @@ async def backup_loop(run_hour: int = BACKUP_RUN_HOUR, run_minute: int = BACKUP_
     """
     # 启动补备份：开机晚了或关机过夜时，把缺的那次补上
     if needs_catchup():
-        await _do_one_backup(reason="（启动补备份）")
+        await _do_one_backup(reason="（启动补备份）", automatic=True)
     else:
         print("[backup] 最近备份仍在有效期内，无需补备份", flush=True)
 
     while True:
         await asyncio.sleep(_loop_sleep_seconds(run_hour=run_hour, run_minute=run_minute))
-        await _do_one_backup()
+        await _do_one_backup(automatic=True)
 
 
 async def run_backup_now(remote_dir: str = REMOTE_DIR) -> SnapshotResult:
