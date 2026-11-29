@@ -793,48 +793,19 @@ async def collect_room_sources(actor: str, *, max_notes: int = 3) -> list[dict]:
     return result
 
 
-async def _maybe_update_own_prompt(actor: str) -> dict:
-    """让本人自己决定要不要改这棵树的提示词。
-
-    只许改人设文本，不许改模型 / 推理等级；改了就整段替换，不是追加。
-    加了冷却，免得她每次进来都重写一遍、提示词慢慢漂走。
-    """
-    from autonomy import _ask_actor_json
-
-    owner = _owner(actor)
-    config = await get_config(owner)
+async def _save_own_prompt_revision(owner: str, config: dict, proposal: object) -> None:
+    """只更新提示词，不覆盖模型设置或收尾期间的其他提示词编辑。"""
+    persona = proposal.strip()[:4000].strip() if isinstance(proposal, str) else ""
+    if not persona or persona == config["persona"].strip():
+        return
     now = time.time()
-    last_change = config.get("prompt_updated_at")
-    if last_change and now - float(last_change) < PROMPT_CHANGE_COOLDOWN_SECONDS:
-        return {"changed": False, "reason": "cool_down"}
-    instruction = (
-        "[这棵树的提示词]\n"
-        "这是你自己那棵心树的提示词——心树就是照着它来回应你的：\n"
-        f"---\n{config.get('persona', '')}\n---\n\n"
-        "你要不要改一改它？觉得现在这样挺好就保持不变（new_persona 留空）。\n"
-        "要改就写完整的新版本（会整段替换旧的，不是追加），只写这棵树该怎么回应你。\n"
-        '严格输出 JSON：{"new_persona":"新的提示词全文，或空字符串表示不改"}'
-    )
-    try:
-        data = await _ask_actor_json(owner, instruction)
-    except Exception as exc:
-        print(f"[hearttree] {owner} 改提示词失败: {type(exc).__name__}: {exc}")
-        return {"changed": False, "reason": "error"}
-    new_persona = str(data.get("new_persona") or "").strip()
-    if not new_persona or new_persona == str(config.get("persona") or "").strip():
-        return {"changed": False, "reason": "unchanged"}
-    try:
-        await update_config(owner, HeartTreeConfigUpdate(
-            name=config["name"],
-            persona=new_persona[:4000],
-            model=config["model"],
-            effort=config["effort"],
-            context_limit=config["context_limit"],
-        ))
-    except Exception as exc:
-        print(f"[hearttree] {owner} 写提示词失败: {type(exc).__name__}: {exc}")
-        return {"changed": False, "reason": "error"}
-    return {"changed": True, "persona": new_persona[:4000]}
+    async with get_db() as db:
+        await db.execute(
+            "UPDATE hearttree_configs SET persona=?, prompt_updated_at=?, updated_at=? "
+            "WHERE owner_id=? AND prompt_updated_at IS ?",
+            (persona, now, now, owner, config["prompt_updated_at"]),
+        )
+        await db.commit()
 
 
 def _source_block(item: dict, tree_owner: str) -> str:
@@ -1360,19 +1331,8 @@ async def _hearttree_visit(actor: str, *, max_rounds: int) -> dict:
         for item in sources
     )
 
-    # 再让她自己决定要不要改这棵树的提示词
-    try:
-        prompt_update = await _maybe_update_own_prompt(owner)
-    except Exception as exc:
-        print(f"[hearttree] {owner} 改提示词失败: {type(exc).__name__}")
-        prompt_update = {"changed": False}
-    if prompt_update.get("changed"):
-        source_digest = (
-            f"（你刚改了这棵树的提示词，新提示词：\n{prompt_update.get('persona','')}）\n"
-            + (source_digest + "\n" if source_digest else "")
-        )
-
-    for _ in range(max(1, min(max_rounds, MAX_AI_ROUNDS))):
+    round_limit = max(1, min(max_rounds, MAX_AI_ROUNDS))
+    for _ in range(round_limit):
         history = await thread_messages(owner, thread["id"], 40)
         context = "\n".join(
             f"[{time.strftime('%H:%M', time.localtime(item['created_at']))}] "
@@ -1394,7 +1354,7 @@ async def _hearttree_visit(actor: str, *, max_rounds: int) -> dict:
             return {"ok": False, "message": f"心树没能说话：{type(exc).__name__}", "rounds": rounds}
         line = (line or "").strip()
         if not line:
-            break
+            return {"ok": False, "rounds": rounds}
         finished = bool(_END_MARK.search(line))
         line = _END_MARK.sub("", line).strip()
         if not line:
@@ -1414,7 +1374,7 @@ async def _hearttree_visit(actor: str, *, max_rounds: int) -> dict:
         if finished:
             break
 
-    outcome = await _finish_hearttree_visit(owner, thread["id"], transcript)
+    outcome = await _finish_hearttree_visit(owner, thread["id"], transcript) if transcript else {"status": "finished"}
     return {
         "ok": True,
         "actor": owner,
@@ -1430,8 +1390,12 @@ async def _hearttree_visit(actor: str, *, max_rounds: int) -> dict:
 async def _finish_hearttree_visit(owner: str, thread_id: str, transcript: list[str]) -> dict:
     """最后一步：由本人（AI 自己）写摘要，并决定带不带走。"""
     from autonomy import _ask_actor_json
+    from autonomy_state import WakeDeliverySkipped
 
     body = "\n".join(transcript[-40:]) or "（这次没说什么）"
+    config = await get_config(owner)
+    last_change = config["prompt_updated_at"]
+    can_revise_prompt = not last_change or time.time() - float(last_change) >= PROMPT_CHANGE_COOLDOWN_SECONDS
     instruction = (
         "[心树收尾]\n"
         "刚才这次在心树里的对话如下。请只返回 JSON：\n\n"
@@ -1449,17 +1413,39 @@ async def _finish_hearttree_visit(owner: str, thread_id: str, transcript: list[s
         '{"takeaway":[{"target":"...","content":"..."},{"target":"...","content":"..."}]}，'
         "每个数组元素各带一个出口；只做一件事就用单个对象。"
     )
+    if can_revise_prompt:
+        instruction += (
+            "\n如果今天确实想改变心树今后回应你的方式，才额外返回 new_persona（完整的新提示词，"
+            "不是追加，从下次生效）。不改就省略，不用为修改而修改。当前提示词：\n"
+            f"---\n{config['persona']}\n---"
+        )
     try:
         data = await _ask_actor_json(owner, instruction)
     except Exception as exc:
-        return {"ok": False, "message": f"心树收尾失败：{type(exc).__name__}"}
+        print(f"[hearttree] {owner} 收尾失败: {type(exc).__name__}")
+        return {"status": "finish_failed"}
+    if not isinstance(data, dict) or not (
+        isinstance(data.get("summary"), str) or isinstance(data.get("takeaway"), (dict, list))
+    ):
+        return {"status": "finish_failed"}
 
-    summary = str(data.get("summary") or "").strip()
+    status = "finished"
+    raw_summary = data.get("summary")
+    summary = raw_summary.strip()[:2000].rstrip() if isinstance(raw_summary, str) else ""
     if summary:
         try:
-            await update_thread(owner, thread_id, HeartTreeThreadUpdate(summary=summary[:2000]))
+            saved = await update_thread(owner, thread_id, HeartTreeThreadUpdate(summary=summary))
         except Exception as exc:
             print(f"[hearttree] 写摘要失败: {type(exc).__name__}")
+            saved = {}
+        if saved.get("summary") != summary:
+            status = "summary_save_failed"
+            summary = ""
+    if can_revise_prompt:
+        try:
+            await _save_own_prompt_revision(owner, config, data.get("new_persona"))
+        except Exception as exc:
+            print(f"[hearttree] {owner} 写提示词失败: {type(exc).__name__}")
     takeaway = data.get("takeaway") or {}
     if isinstance(takeaway, dict):
         items = [takeaway]
@@ -1495,12 +1481,18 @@ async def _finish_hearttree_visit(owner: str, thread_id: str, transcript: list[s
             else:
                 await write_todo(owner, content)
             results.append({"target": target, "content": content})
+        except WakeDeliverySkipped:
+            # 知已经回来或关闭唤醒，本来就不该把这条消息送出去。
+            continue
         except Exception as exc:
             print(f"[hearttree] {owner} 带走失败({target}): {type(exc).__name__}")
+            if status == "finished":
+                status = "takeaway_failed"
     if not results:
-        return {"summary": summary, "target": "stay", "content": "", "taken": []}
+        return {"status": status, "summary": summary, "target": "stay", "content": "", "taken": []}
     primary = results[0]
     return {
+        "status": status,
         "summary": summary,
         "target": primary["target"],
         "content": primary["content"],

@@ -28,13 +28,18 @@ from web_search import (
 from ws import manager
 from autonomy_state import (
     ACTOR_IDS,
+    WakeDeliverySkipped,
+    check_wake_delivery,
     claim_due_wake,
     get_actor_config,
     refresh_actor_wake_for_user,
     schedule_actor_wake,
+    wake_chat_action,
+    wake_delivery_scope,
     wake_summary_timeline_title,
 )
 from autonomy_niches import archive_album_event, create_niche_card, recent_niche_index
+from autonomy_receipts import ACTION_NAMES, action_deliveries, action_outcome, today_wake_context
 
 _AUTONOMY_WAKE_INTERNAL = ContextVar("autonomy_wake_internal", default=False)
 _AUTONOMY_WAKE_MONITOR_CONTEXT = ContextVar("autonomy_wake_monitor_context", default=None)
@@ -61,7 +66,7 @@ def _capture_activity_thought(data: dict) -> None:
 
 ACTION_DEFS = {
     "rest": "什么都不做，继续休息",
-    "private_chat": "主动联系用户说点此刻想说的话",
+    "private_chat": "在单聊里主动联系用户，说点此刻想说的话",
     "seeky_interaction": "进自己的心树待一会儿（只有你自己看得到）",
     "role_chat": "和另一个家庭成员自然聊聊",
     "billiards_play": "邀请另一位家庭成员打一局休闲台球（算法负责击球，可以边打边聊）",
@@ -490,6 +495,13 @@ async def _ask_actor_json(actor: str, instruction: str, *, limit: int = 30) -> d
                 "本次自主醒来没有取得任何画面（未启用截图）。"
                 "不要描述或推断画面内容，只根据聊天记录与运行时状态判断。"
             )
+        elif not monitor_context.device_context_enabled:
+            monitor_prompt = (
+                "[本次自主醒来实时环境]\n"
+                "已按设置排除电脑桌面和手机截屏。"
+                + ("本次附件仅为摄像头画面。看不清时明确不确定，不要编造。"
+                   if monitor_context.prompt_attachment else "本次也未取得摄像头画面，不要描述或推断画面。")
+            )
         elif device_only:
             monitor_prompt = (
                 "[本次自主醒来实时环境]\n"
@@ -504,7 +516,7 @@ async def _ask_actor_json(actor: str, instruction: str, *, limit: int = 30) -> d
                 "先结合画面和更新事实判断现在发生了什么，再决定是否继续上次意图；"
                 "现实变化可以让你放弃原计划。看不清或没有对应画面时必须明确不确定，不得编造。"
             )
-        if image_result.source == "device" and not device_only:
+        if image_result.source == "device" and not device_only and monitor_context.device_context_enabled:
             monitor_prompt += f"本次没有可用摄像头画面，只能根据设备上下文判断{user_name}的设备使用情况。"
         if image_result.no_image_context:
             monitor_prompt += image_result.no_image_context
@@ -552,13 +564,14 @@ async def _capture_autonomy_monitor_context(
                 error=f"autonomy_capture_failed:{type(exc).__name__}",
                 device_only=not camera_enabled,
             ),
+            device_context_enabled=device_context_enabled,
         )
 
 
 async def _save_autonomy_monitor_card(actor: str, monitor_context) -> dict | None:
     # 没拿到摄像头画面就别说"查看了监控"——只给设备上下文时不插这张卡片
     image_result = getattr(monitor_context, "image_result", None)
-    if image_result is None or getattr(image_result, "source", "") != "camera":
+    if image_result is None or image_result.source != "camera" or image_result.status != "ready":
         return None
 
     actor_name = _actor_label(actor)
@@ -720,7 +733,7 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
         if SHOPPING_LOCK.locked() or not (await (await get_store()).settings())["autonomy_enabled"]:
             enabled.remove("taobao_roam")
     if not enabled:
-        return {"action": "rest", "reason": "当前没有可执行的已启用事件，本次休息。", "message": ""}
+        return {"action": "", "outcome": "no_action", "reason": "当前没有可执行的已启用行动。"}
     options = "\n".join(f"- {key}: {ACTION_DEFS[key]}" for key in enabled)
     try:
         niche_index = await recent_niche_index(actor, limit=6)
@@ -731,6 +744,10 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
         + json.dumps(niche_index, ensure_ascii=False)
         if niche_index else ""
     )
+    try:
+        today_hint = await today_wake_context(actor, now=time.time())
+    except aiosqlite.Error:
+        today_hint = ""
     rest_hint = (
         "鼓励做些事情，不要因为怕打扰用户每次都选择休息；确实不想做事情时，可以选择 rest。"
         if "rest" in enabled else
@@ -743,10 +760,10 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
         "从下面动作里，按照自己想做的事情选择一项。只返回 JSON，不要解释。每次都可以随机选择要做的事。"
         "如果最近用户明确要求测试或选择某个动作，请在下面的可用选项范围内优先遵守。"
         f"{rest_hint}\n\n"
-        f"{options}{niche_hint}\n\n"
+        f"{options}{niche_hint}{today_hint}\n\n"
         "reason 请保留你选择它的真实动机。"
         "如果 action 是 private_chat 或 role_chat，message 就是本次要实际发送的正式聊天正文："
-        "private_chat 是对用户说，role_chat 是对另一位家庭成员说。"
+        "private_chat 只发给用户的单聊，role_chat 在群聊里对另一位家庭成员说。"
         "请直接以你自身人格像平时聊天一样自然完整地表达，由你决定篇幅、段落和表达形式；"
         "可以有符合平时习惯的内心活动，但不要机械套模板，不要写成行动说明，也不要刻意压短。"
         "其他动作的 message 留空。\n"
@@ -755,8 +772,8 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
     try:
         data = await _ask_actor_json(actor, instruction)
     except Exception:
-        return {"action": "rest", "reason": "本次行动选择调用失败，休息兜底。", "message": ""}
-    fallback = {"action": "rest", "reason": "模型未返回有效的行动数据，本次休息兜底。", "message": ""}
+        return {"action": "", "outcome": "decision_failed", "reason": "行动选择时模型调用失败。"}
+    fallback = {"action": "", "outcome": "decision_failed", "reason": "模型没有返回有效的行动选择。"}
     if not isinstance(data, dict):
         return fallback
     raw_action = str(data.get("action") or "").strip()
@@ -776,13 +793,13 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
 
 async def _run_private_chat(actor: str, selected: dict | None = None) -> dict:
     content = str((selected or {}).get("message") or "").strip()
-    message = await _save_private_message(actor, content)
+    message = await _send_wake_private_chat(actor, content)
     if not message:
         raise RuntimeError("自主联系没有生成可发送的消息")
     event = await append_idle_event(
         actor,
         "private_chat",
-        f"{_actor_label(actor)}说了一句话",
+        f"{_actor_label(actor)}发了一条私聊",
         "",
         result_type="message",
         result_id=message.get("id", ""),
@@ -823,6 +840,7 @@ async def _save_aion_private_message(
         sender="aion", source_msg_id=msg_id,
     )
     async with get_db() as db:
+        await check_wake_delivery(db, lock_for_write=True)
         await db.execute(
             "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
             (msg_id, conv_id, "assistant", content, now, json.dumps(att_list, ensure_ascii=False)),
@@ -964,6 +982,7 @@ async def _save_autonomy_chatroom_message(room_id, sender, content, **kwargs):
     from compositions import COMPOSE_CMD_PATTERN, process_compositions
     from routes.chatroom import _save_msg
 
+    await check_wake_delivery()
     if PAT_COMMAND_PATTERN.search(content or ""):
         msg_id = kwargs.setdefault("msg_id", f"cm_{time.time_ns()}_{sender[:1]}")
         content = await process_pat_commands(
@@ -987,6 +1006,8 @@ async def _save_private_message(
     force_private: bool = False,
     auto_tts: bool = True,
 ) -> dict | None:
+    """兼容原有的跟随活跃窗口投递；明确私聊的调用者须指定 force_private。"""
+    await check_wake_delivery()
     if actor == "aion":
         if not force_private:
             target = manager.get_aion_last_active()
@@ -1019,6 +1040,14 @@ async def _save_private_message(
         attachments=attachments or [],
         auto_tts=auto_tts,
     )
+
+
+async def _send_wake_private_chat(actor: str, content: str) -> dict | None:
+    content = content.strip()
+    if not content:
+        return None
+    with wake_chat_action("private_chat"):
+        return await _save_private_message(actor, content, force_private=True)
 
 
 async def _choose_lounge_friend(
@@ -1283,21 +1312,29 @@ async def _run_seeky_interaction(actor: str) -> dict:
         result = await hearttree_routes.hearttree_visit(actor)
     except Exception as exc:
         print(f"[hearttree] {actor} 进心树失败: {type(exc).__name__}")
-        return {"ok": False, "message": f"进心树失败：{type(exc).__name__}"}
+        return {"ok": False, "outcome": "failed"}
     if not result.get("ok"):
-        return {"ok": False, "outcome": "failed", "message": "这次进心树没有完成"}
+        return {"ok": False, "outcome": "failed"}
 
     rounds = int(result.get("rounds") or 0)
     outcome = result.get("outcome") or {}
+    status = outcome.get("status", "finished")
     detail_bits = [f"聊了 {rounds} 轮。"]
     if outcome.get("summary"):
         detail_bits.append("写下了自己的上次摘要。")
     target = outcome.get("target") or "stay"
-    if target == "private_note":
-        detail_bits.append("把一段内容写进了自己的私人页。")
-    elif target == "thought":
-        detail_bits.append("把一段内容存成了近期想法。")
-    else:
+    taken = {item.get("target") for item in outcome.get("taken", [])}
+    if not taken and target != "stay":
+        taken = {target}
+    for mode, description in (
+        ("private_note", "把一段内容写进了自己的私人页。"),
+        ("thought", "把一段内容存成了近期想法。"),
+        ("diary", "留了一篇日记。"), ("locked", "留了一页暗号页。"),
+        ("private_chat", "带了一段回来发到单聊。"),
+    ):
+        if mode in taken:
+            detail_bits.append(description)
+    if not taken and status == "finished":
         detail_bits.append("这次没有带走什么，都留在树里。")
 
     event = await append_idle_event(
@@ -1307,7 +1344,7 @@ async def _run_seeky_interaction(actor: str) -> dict:
         metadata={"hearttree_rounds": rounds, "hearttree_takeaway": target},
     )
     # 手动唤醒的结果也会发回页面，不能把树里的原文和摘要放在这里。
-    return {"ok": True, "event": event}
+    return {"ok": status == "finished", "outcome": status, "event": event, "delivered_private": "private_chat" in taken}
 
 
 async def _send_autonomy_group_message(
@@ -1324,15 +1361,25 @@ async def _send_autonomy_group_message(
             raise RuntimeError("没有可用的群聊房间")
         return None
     target = "connor" if actor == "aion" else "aion"
-    saved = await _save_autonomy_chatroom_message(room_id, actor, message)
-    room, msgs = await _load_room_and_messages(room_id, 50)
-    queue: asyncio.Queue = asyncio.Queue()
-    context_limit = room.get("context_minutes", 30) if room else 30
-    if target == "aion":
-        await _reply_aion(room_id, msgs, context_limit, message, await _aion_model(), queue)
-    else:
-        await _reply_connor(room_id, msgs, context_limit, message, queue, connor_model_key=_connor_model())
-    return {"room_id": room_id, "target": target, "message": saved}
+    with wake_chat_action("role_chat"):
+        saved = await _save_autonomy_chatroom_message(room_id, actor, message)
+    reply_interrupted = False
+    try:
+        await check_wake_delivery()
+        room, msgs = await _load_room_and_messages(room_id, 50)
+        queue: asyncio.Queue = asyncio.Queue()
+        context_limit = room.get("context_minutes", 30) if room else 30
+        if target == "aion":
+            await _reply_aion(room_id, msgs, context_limit, message, await _aion_model(), queue)
+        else:
+            await _reply_connor(room_id, msgs, context_limit, message, queue, connor_model_key=_connor_model())
+    except WakeDeliverySkipped:
+        # 第一条已经发出，不把整个行动误报为未执行。
+        reply_interrupted = True
+    except Exception as exc:
+        reply_interrupted = True
+        print(f"[idle_autonomy] 群聊接话未完成: {type(exc).__name__}")
+    return {"room_id": room_id, "target": target, "message": saved, "reply_interrupted": reply_interrupted}
 
 
 async def _run_role_chat(actor: str, selected: dict | None = None) -> dict:
@@ -1346,8 +1393,9 @@ async def _run_role_chat(actor: str, selected: dict | None = None) -> dict:
     event = await append_idle_event(
         actor, "role_chat", f"{actor_name}在群聊里找{target_name}主动聊了起来",
         message, target_type="chatroom", target_id=sent["room_id"],
+        result_type="chatroom_message", result_id=sent["message"]["id"],
     )
-    return {"event": event}
+    return {"event": event, "message": sent["message"], "outcome": "partial" if sent.get("reply_interrupted") else "finished"}
 
 
 def _memory_basis_ts(mem: dict) -> float:
@@ -1479,7 +1527,7 @@ async def _run_diary_browse(actor: str) -> dict:
         row = await cur.fetchone()
     if not row:
         event = await append_idle_event(actor, "diary_browse", f"{_actor_label(actor)}没有找到自己的旧日记")
-        return {"event": event}
+        return {"event": event, "outcome": "unavailable"}
 
     entry = dict(row)
     date = time.strftime("%Y-%m-%d", time.localtime(entry["created_at"]))
@@ -1901,7 +1949,7 @@ async def _run_river_browse(actor: str) -> dict:
     """重读非归档章节，可以留下札记，不修改书稿或记忆。"""
     if actor != "aion":
         event = await append_idle_event(actor, "river_browse", f"{_actor_label(actor)}没有翻看《河》")
-        return {"event": event}
+        return {"event": event, "outcome": "unavailable"}
 
     row = None
     async with get_db() as db:
@@ -1917,7 +1965,7 @@ async def _run_river_browse(actor: str) -> dict:
             row = await cur.fetchone()
     if not row:
         event = await append_idle_event(actor, "river_browse", f"{_actor_label(actor)}没有找到可阅读的《河》章节")
-        return {"event": event}
+        return {"event": event, "outcome": "unavailable"}
 
     entry = dict(row)
     title = str(entry.get("title") or "无题").strip()
@@ -2010,7 +2058,7 @@ async def _run_memory_browse(actor: str) -> dict:
     day_options = await _random_memory_days(actor, 6)
     if not day_options:
         event = await append_idle_event(actor, "memory_browse", f"{actor_name}想翻看记忆库，但没有找到可读记忆")
-        return {"event": event}
+        return {"event": event, "outcome": "unavailable"}
     numbered_days = "\n".join(
         f"{idx}. {d['day']}（{_memory_day_label(d['day'])}）"
         for idx, d in enumerate(day_options, 1)
@@ -2029,7 +2077,7 @@ async def _run_memory_browse(actor: str) -> dict:
     day_memories = await _memories_for_day(actor, selected_day)
     if not day_memories:
         event = await append_idle_event(actor, "memory_browse", f"{actor_name}想翻看记忆库，但这一天的记忆已经不可读")
-        return {"event": event}
+        return {"event": event, "outcome": "unavailable"}
     day_label = _memory_day_label(selected_day)
     await append_idle_event(
         actor, "memory_browse", f"{actor_name}翻看了记忆库",
@@ -2088,7 +2136,10 @@ async def _run_memory_browse(actor: str) -> dict:
             )
             return {"event": event, "diary": diary}
     if action == "private_message":
-        msg = await _save_private_message(actor, str(result.get("private_message") or "").strip())
+        try:
+            msg = await _send_wake_private_chat(actor, str(result.get("private_message") or ""))
+        except WakeDeliverySkipped:
+            msg = None
         if msg:
             event = await append_idle_event(
                 actor, "memory_browse_result", f"{actor_name}私聊提起了一条旧记忆",
@@ -2096,7 +2147,7 @@ async def _run_memory_browse(actor: str) -> dict:
             )
             return {"event": event, "message": msg}
     event = await append_idle_event(actor, "memory_browse_result", f"{actor_name}读完记忆后没有打扰用户")
-    return {"event": event}
+    return {"event": event, "outcome": "partial" if action in {"post_moment", "write_diary", "private_message"} else "finished"}
 
 
 async def _home_dynamics_text(hours: int = 6, limit: int = 80) -> str:
@@ -2279,7 +2330,7 @@ async def _run_home_group_tease(actor: str, result: dict, items: list[dict], tex
         actor, "home_dynamics_result", f"{_actor_label(actor)}根据家庭动态在群聊里调侃了{target_name}",
         message, target_type="chatroom", target_id=room_id, result_type="chatroom_message",
     )
-    return {"room_id": room_id, "message": message}
+    return {"room_id": room_id, "message": message, "reply_interrupted": sent.get("reply_interrupted", False)}
 
 
 async def _run_home_dynamics(actor: str) -> dict:
@@ -2324,27 +2375,33 @@ async def _run_home_dynamics(actor: str) -> dict:
                     result_type="moment_comment", result_id=comment["id"],
                 )
                 return {"event": event, "comment": comment}
-        return {"event": event}
+        return {"event": event, "outcome": "partial"}
 
     if action == "group_tease":
-        teased = await _run_home_group_tease(actor, result, items, text)
+        try:
+            teased = await _run_home_group_tease(actor, result, items, text)
+        except WakeDeliverySkipped:
+            teased = None
         if teased:
-            return {"event": event, "group_tease": teased}
-        return {"event": event}
+            return {"event": event, "group_tease": teased, "outcome": "partial" if teased.get("reply_interrupted") else "finished"}
+        return {"event": event, "outcome": "partial"}
 
     if action == "private_message":
-        msg = await _save_private_message(actor, str(result.get("private_message") or "").strip())
+        try:
+            msg = await _send_wake_private_chat(actor, str(result.get("private_message") or ""))
+        except WakeDeliverySkipped:
+            msg = None
         if msg:
             await append_idle_event(
                 actor, "home_dynamics_result", f"{actor_name}根据家庭动态私聊了用户",
                 _clip(msg.get("content") or ""), result_type="message", result_id=msg["id"],
             )
             return {"event": event, "message": msg}
-        return {"event": event}
+        return {"event": event, "outcome": "partial"}
 
     if action == "write_diary":
         diary = await _write_home_dynamics_diary(actor, result, text)
-        return {"event": event, "diary": diary} if diary else {"event": event}
+        return {"event": event, "diary": diary} if diary else {"event": event, "outcome": "partial"}
     return {"event": event}
 
 
@@ -2914,22 +2971,31 @@ async def _maybe_post_action_chat(actor: str, action: str, result: Any) -> dict 
     summary = _build_post_action_followup_context(action, result)
     if not summary:
         return None
+    actions = await check_wake_delivery(include_actions=True)
     actor_name = _actor_label(actor)
     user_name = _actor_label("user")
     target = "connor" if actor == "aion" else "aion"
     target_name = _actor_label(target)
     action_desc = ACTION_DEFS.get(action, action)
+    chat_options = {
+        "private_chat": f"给{user_name}发一条私聊消息",
+        "role_chat": f"在群聊里对{target_name}说一句话（发出后对方会自动回应你）",
+    }
+    chat_options = {mode: label for mode, label in chat_options.items() if actions is None or actions.get(mode)}
+    if not chat_options:
+        return None
+    options = "".join(f"- {mode}：{label}\n" for mode, label in chat_options.items())
+    modes = "|".join(("none", *chat_options))
     instruction = (
         "[闲时行动完成后的可选交流]\n"
         f"你刚刚完成了「{action_desc}」。以下是这次行动的情况：\n{summary}\n\n"
         "现在你可以自由决定要不要顺便去发一条消息，也可以直接结束。\n"
         f"- none：不发消息（没特别想说的就选这个，不必为了完成流程硬找话题）\n"
-        f"- private_chat：给{user_name}发一条私聊消息\n"
-        f"- role_chat：在群聊里对{target_name}说一句话（发出后对方会自动回应你）\n\n"
+        f"{options}\n"
         "你的私人页（private）与自己写的暗号页属于个人私密记录，请自己过滤把握分寸："
         "只想留在房间里的部分不要带出去，如果有某一点你主动想带回私聊或群聊里讨论、或想给提示，由你自己决定。\n"
         "只返回 JSON：\n"
-        '{"followup_action":"none|private_chat|role_chat","message":"选择 private_chat 或 role_chat 时填写完整自然正文，选择 none 时留空"}'
+        f'{{"followup_action":"{modes}","message":"发消息时填写完整自然正文，选择 none 时留空"}}'
     )
     data = await _ask_actor_json(actor, instruction, limit=20)
     if not isinstance(data, dict):
@@ -2937,12 +3003,15 @@ async def _maybe_post_action_chat(actor: str, action: str, result: Any) -> dict 
     mode = str(data.get("followup_action") or "none").strip().lower()
     message = data.get("message")
     message = message.strip() if isinstance(message, str) else ""
-    if not message or mode not in {"private_chat", "role_chat"}:
+    if not message or mode not in chat_options:
+        return None
+    actions = await check_wake_delivery(include_actions=True)
+    if actions is not None and not actions.get(mode):
         return None
     if mode == "private_chat":
-        saved = await _save_private_message(actor, message)
+        saved = await _send_wake_private_chat(actor, message)
         if not saved:
-            return None
+            raise RuntimeError("私聊消息没有保存")
         await append_idle_event(
             actor,
             f"{action}_followup_result",
@@ -2954,7 +3023,7 @@ async def _maybe_post_action_chat(actor: str, action: str, result: Any) -> dict 
         return {"mode": "private_chat", "message": saved, "summary": f"顺便给{user_name}发了条消息"}
     sent = await _send_autonomy_group_message(actor, message, require_room=False)
     if not sent:
-        return None
+        raise RuntimeError("没有可用的群聊房间")
     await append_idle_event(
         actor,
         f"{action}_followup_result",
@@ -2968,6 +3037,7 @@ async def _maybe_post_action_chat(actor: str, action: str, result: Any) -> dict 
         "mode": "role_chat",
         "room_id": sent["room_id"],
         "message": sent["message"],
+        "reply_interrupted": sent.get("reply_interrupted", False),
         "summary": f"顺便在群聊里找{target_name}说了句",
     }
 
@@ -2977,13 +3047,15 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     action = selected["action"]
     actor_name = _actor_label(actor)
     session_id = f"journey_{actor}_{int(time.time() * 1000)}_{time.time_ns() % 100000}"
-    await append_idle_event(
-        actor, "select", f"{actor_name}进行了空闲行动",
-        selected.get("reason", ""),
-        metadata={"selected_action": action, "manual": manual, "session_id": session_id},
-    )
+    if action:
+        await append_idle_event(
+            actor, "select", f"{actor_name}进行了空闲行动",
+            selected.get("reason", ""),
+            metadata={"selected_action": action, "manual": manual, "session_id": session_id},
+        )
     thought_slot: dict[str, str] = {}
     thought_token = _AUTONOMY_ACTIVITY_THOUGHT.set(thought_slot)
+    skipped = ""
     try:
         if action == "rest":
             result = {}
@@ -3027,32 +3099,32 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             result = await visit_friend_board(actor)
         else:
             result = {}
-        outcome = str(
-            result.get("outcome", "finished") if isinstance(result, dict)
-            else getattr(result, "outcome", "finished")
-        )
+        outcome = selected.get("outcome") or ("rested" if action == "rest" else action_outcome(action, result))
         trace = list(getattr(result, "action_trace", []) or [])
         card = getattr(result, "card", None)
-        shared = bool(getattr(result, "message", None))
-        ok = True
+        deliveries = action_deliveries(action, result)
+        error = ""
+    except WakeDeliverySkipped as exc:
+        result, trace, card, deliveries = {}, [], None, set()
+        outcome = "cancelled"
+        skipped = exc.reason
         error = ""
     except Exception as exc:
         result = {}
         outcome = "failed"
         trace = []
         card = None
-        shared = False
-        ok = False
+        deliveries = set()
         error = str(exc)
     finally:
         _AUTONOMY_ACTIVITY_THOUGHT.reset(thought_token)
 
     action_titles = {
         "rest": f"{actor_name}觉得暂时没什么想做，继续休息了",
-        "private_chat": f"{actor_name}说了一句话",
+        "private_chat": f"{actor_name}发了一条私聊",
         "seeky_interaction": f"{actor_name}在自己的心树里待了一会儿",
-        "role_chat": f"{actor_name}和另一位家庭成员聊了聊",
-        "billiards_play": f"{actor_name}邀请另一位家庭成员打台球",
+        "role_chat": f"{actor_name}在群聊里发了一条消息",
+        "billiards_play": f"{actor_name}开了一局台球",
         "home_dynamics": f"{actor_name}查看了家庭动态",
         "memory_browse": f"{actor_name}查看了记忆库",
         "diary_browse": f"{actor_name}翻看了旧日记",
@@ -3068,18 +3140,41 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         "board_visit": f"{actor_name}到朋友家留言板串门了",
     }
     title = action_titles.get(action, f"{actor_name}进行了一次自主行动")
+    status_messages = {
+        "rested": "这次选择了休息",
+        "no_action": "这次没有可执行的行动",
+        "decision_failed": "这次没能选出行动",
+        "finish_failed": "心树聊完了，但没能完成收尾",
+        "summary_save_failed": "心树聊完了，但摘要没存上",
+        "takeaway_failed": "心树聊完了，但有内容没能带走",
+    }
+    status_messages.update({
+        "cancelled": {
+            "user_active": "刚有新消息，这次没有主动发消息",
+            "disabled": "自主唤醒已关闭，这次没有继续行动",
+            "action_disabled": "对应的聊天动作已关闭，这次没有发消息",
+        }.get(skipped, "这次行动没有执行"),
+        "unavailable": f"没有满足「{ACTION_NAMES.get(action, '本次行动')}」的条件",
+        "interrupted": "这次行动中途结束",
+        "partial": "这次只完成了一部分",
+        "started": "已开始，还未结束",
+    })
+    if outcome in {"interrupted", "partial"} and action:
+        title = f"{actor_name}：{ACTION_NAMES.get(action, '本次行动')}，{status_messages[outcome]}"
+    elif outcome in status_messages and outcome not in {"rested", "started"}:
+        title = f"{actor_name}：{status_messages[outcome]}"
     if outcome in {"round_limit", "failed", "no_direction", "tool_failed"}:
-        title = f"{actor_name}的这次旅行没有完成"
+        title = f"{actor_name}的心树访问没有完成" if action == "seeky_interaction" else f"{actor_name}的这次旅行没有完成"
     detail_parts = trace or [selected.get("reason", "")]
-    if action == "taobao_roam" and ok:
+    if action == "taobao_roam" and outcome in {"finished", "unavailable"}:
         detail_parts = [result.get("message", "")]
         if not result.get("keyword"):
             title = f"{actor_name}这次没有搜索淘宝"
         elif not result.get("items"):
             title = f"{actor_name}逛了淘宝，这次没有选中商品"
-    if action == "room_visit" and ok:
+    if action == "room_visit":
         detail_parts = []
-    if action == "river_browse" and ok:
+    if action == "river_browse" and outcome in {"finished", "unavailable"}:
         read_title = str(result.get("read_river_title") or "").strip()
         if read_title:
             title = f"{actor_name}翻看了《河》的《{_clip(read_title, 40)}》"
@@ -3092,8 +3187,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         else:
             title = f"{actor_name}想去读《河》，但还没有可阅读的章节"
     album_photos = []
-    if action == "album_browse" and ok:
-        shared = bool(result.get("message"))
+    if action == "album_browse" and outcome in {"finished", "partial", "unavailable"}:
         album_photos = result.get("photos", [])
         title = (f"{actor_name}翻看了 {len(album_photos)} 张家庭照片" if album_photos
                  else f"{actor_name}暂时没有未读的家庭照片")
@@ -3103,17 +3197,30 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     if error:
         detail_parts.append(f"中断原因：{error}")
     followup_chat = None
-    if ok and outcome not in {"round_limit", "failed", "no_direction", "tool_failed"}:
+    keep_activity_thought = outcome in {"finished", "rested", "partial", "started"}
+    if outcome == "finished":
         try:
             followup_chat = await _maybe_post_action_chat(actor, action, result)
+        except WakeDeliverySkipped:
+            pass
         except Exception as exc:
             print(f"[idle_autonomy] post-action chat skipped: {type(exc).__name__}")
+            outcome = "partial"
+            detail_parts.append("这次行动已结束，但没能完成后续交流。")
     if isinstance(result, dict):
         result.pop("_followup_context", None)
     if followup_chat:
-        shared = True
+        deliveries.add("private" if followup_chat["mode"] == "private_chat" else "group")
         if followup_chat.get("summary"):
             detail_parts.append(followup_chat["summary"])
+        if followup_chat.get("reply_interrupted"):
+            outcome = "partial"
+            detail_parts.append("群聊消息已发出，但接话没有完成。")
+    if outcome == "partial" and deliveries and action == "role_chat":
+        title = f"{actor_name}发了群聊消息，接话没有完成"
+        detail_parts.append("群聊消息已发出，但另一位没有完成接话。")
+    # 部分完成仍表示行动已经发生；界面以 outcome/status_message 显示没做完的部分。
+    ok = outcome in {"finished", "rested", "no_action", "started", "partial"}
     event = await append_idle_event(
         actor,
         "wake_summary",
@@ -3123,12 +3230,15 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         result_id=(card or {}).get("id", ""),
         metadata={
             "autonomy_public_summary": True,
+            "receipt_version": 1,
             "session_id": session_id,
             "selected_action": action,
-            "selected_actions": [action],
+            "selected_actions": [action] if action else [],
             "action_trace": trace,
             "outcome": outcome,
-            "shared": shared,
+            "shared": bool(deliveries),
+            "deliveries": sorted(deliveries),
+            **({"skipped": skipped} if skipped else {}),
             "manual": manual,
             **({"followup_chat": followup_chat["mode"]} if followup_chat else {}),
             **({"album_photos": album_photos, "album_reflection": result.get("reflection", "")}
@@ -3136,7 +3246,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         },
     )
     recent_thought = None
-    if ok and outcome not in {"round_limit", "failed", "no_direction", "tool_failed"}:
+    if keep_activity_thought:
         try:
             await _maybe_fallback_review_thoughts(actor)
         except Exception as exc:
@@ -3152,6 +3262,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         "ok": ok,
         "actor": actor,
         "action": action,
+        "outcome": outcome,
         "result": result,
         "session_id": session_id,
         "event": event,
@@ -3162,31 +3273,42 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         payload["followup_chat"] = followup_chat
     if error:
         payload["error"] = error
+    if skipped:
+        payload["skipped"] = skipped
+    if outcome in status_messages:
+        payload["status_message"] = status_messages[outcome]
     return payload
 
 
 class IdleAutonomyManager:
     def __init__(self):
-        self._task: asyncio.Task | None = None
+        self._tasks: dict[str, asyncio.Task] = {}
         self._locks = {actor: asyncio.Lock() for actor in ACTOR_IDS}
 
     def start(self):
-        if not self._task or self._task.done():
-            self._task = asyncio.create_task(self._loop())
+        for actor in ACTOR_IDS:
+            task = self._tasks.get(actor)
+            if task is None or task.done():
+                self._tasks[actor] = asyncio.create_task(self._loop(actor))
 
-    def stop(self):
-        if self._task:
-            self._task.cancel()
+    async def stop(self):
+        tasks = list(self._tasks.items())
+        for _actor, task in tasks:
+            task.cancel()
+        await asyncio.gather(*(task for _actor, task in tasks), return_exceptions=True)
+        for actor, task in tasks:
+            if self._tasks.get(actor) is task:
+                self._tasks.pop(actor)
 
-    async def _loop(self):
+    async def _loop(self, actor: str):
         while True:
             try:
-                await asyncio.sleep(30)
-                await asyncio.gather(*(self.run_actor_once(actor, manual=False) for actor in ACTOR_IDS))
+                await asyncio.sleep(10 * 60)
+                await self.run_actor_once(actor, manual=False)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                print(f"[idle_autonomy] error: {exc}")
+                print(f"[idle_autonomy] {actor} error: {exc}")
 
     async def run_actor_once(self, actor: str, *, manual: bool = False) -> dict:
         if actor not in ACTOR_IDS:
@@ -3224,7 +3346,7 @@ class IdleAutonomyManager:
                 wake_token = _AUTONOMY_WAKE_INTERNAL.set(True)
                 try:
                     from antigravity_cli import PRIORITY_BACKGROUND, agy_priority_context
-                    with agy_priority_context(PRIORITY_BACKGROUND):
+                    with agy_priority_context(PRIORITY_BACKGROUND), wake_delivery_scope(actor, latest_user):
                         return await _run_actor_once(
                             actor,
                             manual=manual,
@@ -3241,6 +3363,7 @@ class IdleAutonomyManager:
                     str(exc),
                     metadata={
                         "autonomy_public_summary": True,
+                        "receipt_version": 1,
                         "session_id": f"journey_{actor}_{int(time.time() * 1000)}_failed",
                         "selected_action": "error",
                         "selected_actions": [],

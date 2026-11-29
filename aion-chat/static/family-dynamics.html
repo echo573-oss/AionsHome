@@ -205,7 +205,14 @@ async function toggleNicheMention(){const card=currentNicheCard;if(!card||!activ
 async function deleteNicheCard(){const card=currentNicheCard;if(!card||!activeNicheActor)return;if(!confirm(`确定把「${card.title||'这张卡片'}」从壁龛里移除吗？原始图片文件会保留。`))return;try{await api('DELETE',`/api/idle-autonomy/niches/${encodeURIComponent(card.id)}?actor=${encodeURIComponent(activeNicheActor)}`);nicheCardsByActor[activeNicheActor]=(nicheCardsByActor[activeNicheActor]||[]).filter(item=>item.id!==card.id);hideTimelineDetail();renderNicheCards(activeNicheActor);showToast('卡片已经从壁龛里收走了');}catch(e){showToast('删除失败，卡片还在原处');}}
 async function toggleActor(actor,input){const role=autonomyData.roles.find(r=>r.actor===actor);const enabled=input.checked;const warning=enabled?`确定开启 ${role.name} 的自主意识吗？开启后会立即开始独立随机计时。`:`确定关闭 ${role.name} 的自主意识吗？当前计时会立即清除。`;if(!confirm(warning)){input.checked=!enabled;return;}try{await api('PUT',`/api/idle-autonomy/${actor}/config`,{enabled});showToast(enabled?'自主意识已开启，独立计时已经开始':'自主意识已关闭，当前计时已清除');await loadAutonomy();}catch(e){input.checked=!enabled;showToast('操作失败，设置未改变');}}
 async function saveActor(actor){const card=document.querySelector(`[data-actor="${actor}"]`);const actions={};card.querySelectorAll('[data-action]').forEach(x=>actions[x.dataset.action]=x.checked);const monitorToggle=card.querySelector('[data-monitor]');const deviceContextToggle=card.querySelector('[data-device-context]');try{await api('PUT',`/api/idle-autonomy/${actor}/config`,{min_interval_minutes:Number($(`min_${actor}`).value),max_interval_minutes:Number($(`max_${actor}`).value),actions,monitor_enabled:monitorToggle?monitorToggle.checked:true,device_context_enabled:deviceContextToggle?deviceContextToggle.checked:true});const promptBox=$(`htree_${actor}`);if(promptBox){await api('PUT',`/api/hearttree/config/${encodeURIComponent(actor)}`,{persona:promptBox.value});heartTreePrompts[actor]=promptBox.value;promptBox.dataset.loaded='1';}showToast('设置已保存');await loadAutonomy();}catch(e){showToast('保存失败');}}
-async function testWake(actor){try{const r=await api('POST',`/api/idle-autonomy/${actor}/run-once`);showToast(r.ok?'测试唤醒完成':(r.skipped||r.error||'无法唤醒'));await Promise.all([loadAutonomy(),loadTimeline()]);}catch(e){showToast('测试唤醒失败');}}
+async function testWake(actor){
+  try{
+    const r=await api('POST',`/api/idle-autonomy/${actor}/run-once`);
+    const skipped={disabled:'自主唤醒已关闭',user_active:'刚有新消息，这次没有主动发消息'}[r.skipped];
+    showToast(r.status_message||skipped||(r.ok?'测试唤醒完成':(r.error||'这次唤醒没有完成')));
+    await Promise.all([loadAutonomy(),loadTimeline()]);
+  }catch(e){showToast('测试唤醒失败');}
+}
 connectRetainedPageWS(msg=>{
   if(msg.type==='idle_event'||msg.type==='family_event')loadTimeline({quiet:true});
   if(msg.type==='idle_event'&&msg.data?.result_type==='niche_card'&&msg.data.actor===activeNicheActor)loadNicheCards(activeNicheActor,{quiet:true});

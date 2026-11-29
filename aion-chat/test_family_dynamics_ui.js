@@ -104,4 +104,31 @@ assert.match(withReflection, /event-reflection/);
 assert.match(withReflection, /&lt;img/);
 assert.doesNotMatch(withReflection, /<img/);
 
+require('node:test').test('测试唤醒优先显示实际结果，并在结束后刷新两处', async () => {
+  const cases = [
+    [{ok: true, status_message: '这次选择了休息'}, '这次选择了休息'],
+    [{ok: false, status_message: '这次没能选出行动'}, '这次没能选出行动'],
+    [{ok: false, status_message: '心树聊完了，但摘要没存上'}, '心树聊完了，但摘要没存上'],
+    [{ok: false, skipped: 'user_active'}, '刚有新消息，这次没有主动发消息'],
+    [{ok: true}, '测试唤醒完成'],
+  ];
+  const code = family.match(/async function testWake[\s\S]*?\n}/)[0];
+  for (const [result, message] of cases) {
+    const calls = [];
+    const context = {
+      api: async (method, url) => {
+        assert.equal(method, 'POST');
+        assert.equal(url, '/api/idle-autonomy/aion/run-once');
+        return result;
+      },
+      showToast: text => calls.push(text),
+      loadAutonomy: async () => calls.push('设置已刷新'),
+      loadTimeline: async () => calls.push('时间线已刷新'),
+    };
+    vm.runInNewContext(code, context);
+    await context.testWake('aion');
+    assert.deepEqual(calls, [message, '设置已刷新', '时间线已刷新']);
+  }
+});
+
 console.log('family dynamics UI contract passed');

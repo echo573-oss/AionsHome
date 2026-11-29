@@ -66,6 +66,30 @@ class AutonomyJourneyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(summaries))
         self.assertTrue(summaries[0][1]["metadata"]["session_id"])
         self.assertEqual("rest", result["action"])
+        self.assertEqual("rested", result["outcome"])
+
+    async def test_unavailable_or_invalid_decision_does_not_claim_the_actor_rested(self):
+        cases = (({"rest": False}, None, "no_action", True),
+                 ({"rest": True}, {}, "decision_failed", False),
+                 ({"rest": True}, RuntimeError("provider down"), "decision_failed", False))
+        for actions, reply, expected, ok in cases:
+            ask = AsyncMock(side_effect=reply) if isinstance(reply, Exception) else AsyncMock(return_value=reply)
+            append = AsyncMock(return_value={"id": "summary"})
+            with self.subTest(expected=expected, reply_type=type(reply)), \
+                 patch.object(autonomy, "get_actor_config", new=AsyncMock(return_value={"actions": actions})), \
+                 patch.object(autonomy, "_ask_actor_json", new=ask), \
+                 patch.object(autonomy, "append_idle_event", new=append), \
+                 patch.object(autonomy, "_maybe_fallback_review_thoughts", new=AsyncMock()) as review:
+                out = await autonomy._run_actor_once("aion")
+            self.assertEqual(expected, out["outcome"])
+            self.assertIs(ok, out["ok"])
+            self.assertEqual("", out["action"])
+            self.assertEqual(1, append.await_count)
+            self.assertEqual("wake_summary", append.await_args.args[1])
+            self.assertEqual([], append.await_args.kwargs["metadata"]["selected_actions"])
+            self.assertNotIn("休息", append.await_args.args[2])
+            self.assertEqual(0 if expected == "no_action" else 1, ask.await_count)
+            review.assert_not_awaited()
 
     async def test_wake_prompt_includes_only_recent_niche_index(self):
         prompts = []
@@ -149,8 +173,25 @@ class AutonomyJourneyTests(unittest.IsolatedAsyncioTestCase):
             result = await autonomy._run_actor_once("aion")
 
         self.assertEqual("no_direction", result["result"].outcome)
+        self.assertFalse(result["ok"])
         self.assertNotIn("recent_thought", result)
         save.assert_not_awaited()
+
+    async def test_cancelled_or_interrupted_visit_does_not_claim_completion(self):
+        for visit, outcome in (
+            ({"cancelled": True, "reason": "friend_unavailable"}, "cancelled"),
+            ({"status": "interrupted", "turn_count": 1}, "interrupted"),
+        ):
+            with self.subTest(outcome=outcome), \
+                 patch.object(autonomy, "_select_action", new=AsyncMock(return_value={"action": "friend_visit"})), \
+                 patch.object(autonomy, "_run_friend_visit", new=AsyncMock(return_value=visit)), \
+                 patch.object(autonomy, "append_idle_event", new=AsyncMock(return_value={"id": "receipt"})) as append:
+                result = await autonomy._run_actor_once("aion")
+            self.assertFalse(result["ok"])
+            self.assertEqual(outcome, result["outcome"])
+            self.assertEqual(outcome, append.await_args.kwargs["metadata"]["outcome"])
+            self.assertFalse(append.await_args.kwargs["metadata"]["shared"])
+            self.assertNotIn("完成", append.await_args.args[2])
 
     async def test_web_journey_capture_only_finishing_thought(self):
         slot = {}

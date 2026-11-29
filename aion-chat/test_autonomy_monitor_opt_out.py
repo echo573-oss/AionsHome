@@ -2,9 +2,12 @@
 
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiosqlite
+import cv2
+import numpy as np
 
 import autonomy
 import autonomy_state
@@ -178,6 +181,15 @@ class MonitorOptOutPromptTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MonitorOptOutCardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_camera_only_without_a_frame_does_not_insert_a_monitor_card(self):
+        context = camera.MonitorPromptContext(
+            image_result=camera.MonitorImageResult(status="unavailable", source="camera"),
+            device_context_enabled=False,
+        )
+        with patch.object(autonomy, "get_db") as db:
+            self.assertIsNone(await autonomy._save_autonomy_monitor_card("aion", context))
+        db.assert_not_called()
+
     async def test_no_monitor_card_without_a_camera_frame(self):
         context = camera.MonitorPromptContext(
             image_result=camera.MonitorImageResult(
@@ -194,6 +206,49 @@ class MonitorOptOutCardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MonitorOptOutCaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_camera_only_does_not_request_read_or_fall_back_to_device_screens(self):
+        frame = np.full((24, 40, 3), 60, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".jpg", frame)
+        self.assertTrue(ok)
+        jpeg = encoded.tobytes()
+        for source, available in (("local", True), ("local", False), ("phone", True), ("phone", False)):
+            with self.subTest(source=source, available=available):
+                cam = camera.CameraMonitor()
+                cam.cfg = {"active_source": source, "include_pc_screen": True}
+                if available:
+                    cam._latest_frame = frame
+                phone_result = SimpleNamespace(
+                    status="ready" if available else "timeout", request_id="fixture", error="",
+                    path=Mock(is_file=Mock(return_value=True), read_bytes=Mock(return_value=jpeg)),
+                )
+                with patch.object(camera, "cam", cam), \
+                     patch.object(cam, "_combine_with_screen") as combine, \
+                     patch.object(cam, "get_screen_only_jpeg") as screen_only, \
+                     patch.object(camera.phone_camera, "request_capture", new=AsyncMock(return_value=phone_result)) as phone, \
+                     patch("phone_screen.wait_for_phone_screen_after", new=AsyncMock()) as wait, \
+                     patch.object(camera.manager, "broadcast", new=AsyncMock()) as broadcast, \
+                     patch.object(camera, "save_monitor_screenshot") as save, \
+                     patch.object(camera, "save_monitor_camera_snapshot"):
+                    context = await camera.acquire_prompt_monitor_context(
+                        "autonomy_wake", alert_content="仅摄像头", device_context_enabled=False,
+                    )
+                self.assertFalse(context.device_context_enabled)
+                self.assertIs(broadcast.await_args.args[0]["data"]["device_context_enabled"], False)
+                combine.assert_not_called()
+                screen_only.assert_not_called()
+                wait.assert_not_awaited()
+                self.assertEqual(bool(context.prompt_attachment), available)
+                if available:
+                    self.assertEqual(context.image_result.jpeg, jpeg)
+                    self.assertEqual(context.image_result.camera_jpeg, jpeg)
+                    self.assertEqual(save.call_args.args[0], jpeg)
+                else:
+                    save.assert_not_called()
+                if source == "phone":
+                    self.assertIs(phone.await_args.kwargs["device_context_enabled"], False)
+                else:
+                    phone.assert_not_awaited()
+
     async def test_no_capture_at_all_when_device_context_is_off(self):
         with patch.object(camera.manager, "broadcast", new=AsyncMock()) as broadcast, \
              patch.object(camera, "cam") as cam, \

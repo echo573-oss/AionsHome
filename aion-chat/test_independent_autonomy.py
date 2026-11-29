@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -102,7 +103,7 @@ class IndependentAutonomyTests(unittest.IsolatedAsyncioTestCase):
             aion = await autonomy._select_action("aion", manual=True)
             connor = await autonomy._select_action("connor", manual=True)
 
-        self.assertEqual("rest", aion["action"])
+        self.assertEqual("decision_failed", aion["outcome"])
         self.assertEqual("web_roam", connor["action"])
 
     async def test_action_prompt_reports_how_long_user_has_been_silent(self):
@@ -121,7 +122,7 @@ class IndependentAutonomyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("用户已经 1 小时 35 分钟没有发送新消息", prompts[0])
         self.assertNotIn("状态包", prompts[0])
 
-    async def test_disabled_rest_is_not_offered_but_bad_model_responses_still_fall_back(self):
+    async def test_disabled_rest_is_not_offered_or_reported_for_bad_model_responses(self):
         cfg = {"actions": {"rest": False, "home_dynamics": True}}
         for response in ({"action": "home_dynamics"}, {}, None, [], {"action": "rest"}, RuntimeError("offline")):
             ask = AsyncMock(side_effect=response) if isinstance(response, Exception) else AsyncMock(return_value=response)
@@ -132,15 +133,62 @@ class IndependentAutonomyTests(unittest.IsolatedAsyncioTestCase):
                 result = await autonomy._select_action("connor")
                 self.assertNotIn("- rest:", ask.await_args.args[1])
                 self.assertIn("- home_dynamics:", ask.await_args.args[1])
-                self.assertEqual(result["action"], "home_dynamics" if response == {"action": "home_dynamics"} else "rest")
+                if response == {"action": "home_dynamics"}:
+                    self.assertEqual("home_dynamics", result["action"])
+                else:
+                    self.assertEqual("", result["action"])
+                    self.assertEqual("decision_failed", result["outcome"])
                 self.assertEqual(ask.await_count, 1)
 
     async def test_no_enabled_action_avoids_model_call(self):
         with patch.object(autonomy, "get_actor_config", new=AsyncMock(return_value={"actions": {"rest": False}})), \
              patch.object(autonomy, "_ask_actor_json", new=AsyncMock(return_value={})) as ask:
             result = await autonomy._select_action("connor")
-            self.assertEqual(result["action"], "rest")
+            self.assertEqual(result["action"], "")
+            self.assertEqual(result["outcome"], "no_action")
             ask.assert_not_awaited()
+
+    async def test_one_slow_actor_does_not_delay_the_other_and_stop_waits_for_cleanup(self):
+        manager = autonomy.IdleAutonomyManager()
+        ticks = {actor: asyncio.Queue() for actor in autonomy.ACTOR_IDS}
+        entered = {actor: asyncio.Queue() for actor in autonomy.ACTOR_IDS}
+        stopped = asyncio.Event()
+        intervals = []
+
+        async def wait_for_tick(seconds):
+            intervals.append(seconds)
+            actor = next(key for key, task in manager._tasks.items() if task is asyncio.current_task())
+            await ticks[actor].get()
+
+        async def run(actor, *, manual):
+            self.assertFalse(manual)
+            entered[actor].put_nowait(True)
+            if actor == "connor":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+
+        with patch.object(autonomy.asyncio, "sleep", side_effect=wait_for_tick), \
+             patch.object(manager, "run_actor_once", side_effect=run):
+            manager.start()
+            tasks = manager._tasks.copy()
+            manager.start()
+            self.assertEqual(tasks, manager._tasks)
+            try:
+                ticks["connor"].put_nowait(True)
+                await asyncio.wait_for(entered["connor"].get(), 1)
+                for _ in range(2):
+                    ticks["aion"].put_nowait(True)
+                    await asyncio.wait_for(entered["aion"].get(), 1)
+                self.assertFalse(stopped.is_set())
+                self.assertTrue(entered["connor"].empty())
+            finally:
+                await manager.stop()
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(manager._tasks)
+        self.assertTrue(all(task.done() for task in tasks.values()))
+        self.assertEqual({600}, set(intervals))
 
     async def test_run_actor_does_not_touch_other_actor(self):
         manager = autonomy.IdleAutonomyManager()

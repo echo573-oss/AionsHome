@@ -2904,7 +2904,9 @@ public class AionPushService extends Service {
                     if (!nativePhoneCapture) {
                         Log.i(TAG, "monitor cue source=monitor_alert foreground=" + isForegroundActive);
                         startPhoneCameraAlert();
-                        schedulePhoneScreenCapture("monitor_alert");
+                        if (allowsMonitorDeviceContext(data)) {
+                            schedulePhoneScreenCapture("monitor_alert");
+                        }
                     }
                     // The service plays the cue directly, independently of notification settings.
                     showNotif(CH_ALARM, "👁 监控", c, true, true);
@@ -3743,6 +3745,10 @@ public class AionPushService extends Service {
         });
     }
 
+    static boolean allowsMonitorDeviceContext(JSONObject data) {
+        return data == null || data.optBoolean("device_context_enabled", true);
+    }
+
     private void dispatchPhoneCameraCapture(JSONObject data) {
         if (data == null || phoneCameraController == null) return;
         String requestId = data.optString("request_id", "").trim();
@@ -3757,10 +3763,12 @@ public class AionPushService extends Service {
                 data.optString("facing", phoneCameraState.getFacing()));
         float zoom = (float) data.optDouble("zoom", phoneCameraState.getZoom());
         long captureTargetElapsedMs = startPhoneCameraAlert();
-        schedulePhoneScreenSnapshotAt(
-                "phone_camera_capture",
-                captureTargetElapsedMs,
-                true);
+        if (allowsMonitorDeviceContext(data)) {
+            schedulePhoneScreenSnapshotAt(
+                    "phone_camera_capture",
+                    captureTargetElapsedMs,
+                    true);
+        }
         int generation = phoneCameraCaptureGeneration.incrementAndGet();
         attemptPhoneCameraCapture(
                 requestId,

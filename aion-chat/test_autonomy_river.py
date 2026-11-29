@@ -43,7 +43,7 @@ class AutonomyRiverBrowseTests(unittest.IsolatedAsyncioTestCase):
              patch.object(autonomy, "recent_niche_index", new=AsyncMock(return_value=[])), \
              patch.object(autonomy, "_ask_actor_json", new=fake_ask):
             selected = await autonomy._select_action("aion")
-        self.assertEqual("rest", selected["action"])
+        self.assertEqual("decision_failed", selected["outcome"])
         self.assertNotIn("river_browse", prompts[-1])
 
         # 2. Only archived chapter -> river_browse hidden
@@ -62,7 +62,7 @@ class AutonomyRiverBrowseTests(unittest.IsolatedAsyncioTestCase):
              patch.object(autonomy, "recent_niche_index", new=AsyncMock(return_value=[])), \
              patch.object(autonomy, "_ask_actor_json", new=fake_ask):
             selected = await autonomy._select_action("aion")
-        self.assertEqual("rest", selected["action"])
+        self.assertEqual("decision_failed", selected["outcome"])
         self.assertNotIn("river_browse", prompts[-1])
 
         # 3. Non-archived chapter exists -> available for aion, still hidden for connor
@@ -86,7 +86,7 @@ class AutonomyRiverBrowseTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("river_browse", prompts[-1])
 
             connor_selected = await autonomy._select_action("connor")
-            self.assertEqual("rest", connor_selected["action"])
+            self.assertEqual("decision_failed", connor_selected["outcome"])
             self.assertNotIn("river_browse", prompts[-1])
 
     async def test_run_river_browse_reads_chapter_without_mutating_and_records_thought(self):

@@ -1001,6 +1001,7 @@ class CameraMonitor:
         *,
         force_pc_screen: bool = False,
         phone_screen_after: float | None = None,
+        device_context_enabled: bool = True,
     ) -> tuple[bytes | None, bytes | None]:
         with self._lock:
             if self._latest_frame is None:
@@ -1009,6 +1010,9 @@ class CameraMonitor:
         pure_ok, pure_buf = cv2.imencode(".jpg", frame)
         if not pure_ok:
             return None, None
+        if not device_context_enabled:
+            jpeg = pure_buf.tobytes()
+            return jpeg, jpeg
         combined = self._combine_with_screen(
             frame,
             force_pc_screen=force_pc_screen,
@@ -2228,6 +2232,7 @@ class MonitorPromptContext:
     image_result: MonitorImageResult
     prompt_attachment: str = ""
     snapshot_attachment: dict | None = None
+    device_context_enabled: bool = True
 
 
 def _phone_result_to_monitor(
@@ -2235,6 +2240,7 @@ def _phone_result_to_monitor(
     *,
     force_pc_screen: bool = False,
     phone_screen_after: float | None = None,
+    device_context_enabled: bool = True,
 ) -> MonitorImageResult:
     if result.status == "ready" and result.path and result.path.is_file():
         try:
@@ -2259,6 +2265,11 @@ def _phone_result_to_monitor(
                     request_id=result.request_id,
                     no_image_context=PHONE_CAMERA_NO_IMAGE_CONTEXT,
                     error="jpeg_decode_failed",
+                )
+            if not device_context_enabled:
+                return MonitorImageResult(
+                    status="ready", source="phone", jpeg=payload, camera_jpeg=payload,
+                    request_id=result.request_id,
                 )
             combined = cam._combine_with_screen(
                 frame,
@@ -2300,15 +2311,17 @@ async def acquire_monitor_image(
     force_pc_screen: bool = False,
     timeout_seconds: float = 45.0,
     retry_after_seconds: float = 15.0,
+    device_context_enabled: bool = True,
 ) -> MonitorImageResult:
     if cam.cfg.get("active_source", "local") == "phone":
-        phone_screen_requested_at = time.time()
+        phone_screen_requested_at = time.time() if device_context_enabled else None
         try:
             result = await phone_camera.request_capture(
                 reason,
                 manager.send_to_client,
                 timeout_seconds=timeout_seconds,
                 retry_after_seconds=retry_after_seconds,
+                **({} if device_context_enabled else {"device_context_enabled": False}),
             )
         except RuntimeError as error:
             return MonitorImageResult(
@@ -2317,7 +2330,7 @@ async def acquire_monitor_image(
                 no_image_context=PHONE_CAMERA_NO_IMAGE_CONTEXT,
                 error=str(error),
             )
-        if result.status == "ready":
+        if result.status == "ready" and phone_screen_requested_at is not None:
             from phone_screen import wait_for_phone_screen_after
             await wait_for_phone_screen_after(
                 phone_screen_requested_at,
@@ -2327,8 +2340,15 @@ async def acquire_monitor_image(
             result,
             force_pc_screen=force_pc_screen,
             phone_screen_after=phone_screen_requested_at,
+            device_context_enabled=device_context_enabled,
         )
 
+    if not device_context_enabled:
+        jpg, camera_jpg = cam.get_capture_jpegs(device_context_enabled=False)
+        return MonitorImageResult(
+            status="ready" if jpg else "unavailable", source="camera",
+            jpeg=jpg, camera_jpeg=camera_jpg,
+        )
     jpg, camera_jpg = cam.get_capture_jpegs(force_pc_screen=force_pc_screen)
     if jpg:
         return MonitorImageResult(
@@ -2370,12 +2390,15 @@ async def acquire_prompt_monitor_context(
 
     camera_enabled=False 时不碰摄像头，也不广播监控提醒（免得桌面响铃、手机弹通知），
     只取电脑桌面 / 手机截屏这类设备上下文；
-    device_context_enabled=False 时连设备上下文也不给，什么画面都不截。
+    device_context_enabled=False 时不请求、等待或合成设备截图；两项都关时不取任何画面。
     """
     if camera_enabled:
         await manager.broadcast({
             "type": "monitor_alert",
-            "data": build_monitor_alert_data(alert_content, **(alert_extra or {})),
+            "data": build_monitor_alert_data(alert_content, **{
+                **(alert_extra or {}),
+                **({} if device_context_enabled else {"device_context_enabled": False}),
+            }),
         })
 
     if not camera_enabled and not device_context_enabled:
@@ -2406,6 +2429,8 @@ async def acquire_prompt_monitor_context(
             jpeg=device_jpeg,
             device_only=True,
         )
+    elif not device_context_enabled:
+        image_result = await acquire_monitor_image(reason, device_context_enabled=False)
     elif cam.cfg.get("active_source", "local") == "phone":
         image_result = await acquire_monitor_image(reason)
     else:
@@ -2446,6 +2471,7 @@ async def acquire_prompt_monitor_context(
             image_result.camera_jpeg,
             reason,
         ),
+        device_context_enabled=device_context_enabled,
     )
 
 

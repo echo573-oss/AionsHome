@@ -59,6 +59,18 @@ class PhoneCameraCoordinatorTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    async def test_camera_only_request_carries_device_opt_out_for_android(self):
+        sent = []
+        def send_command(_client_id, event):
+            sent.append(event)
+            self.coordinator.accept_upload(event["data"]["request_id"], _jpeg(), {})
+
+        result = await self.coordinator.request_capture(
+            "scheduled_monitor", send_command, device_context_enabled=False,
+        )
+        self.assertEqual("ready", result.status)
+        self.assertIs(sent[0]["data"]["device_context_enabled"], False)
+
     async def test_upload_only_completes_matching_request(self):
         sent = []
 

@@ -9,6 +9,35 @@ from ws import ConnectionManager
 
 
 class WebSocketBroadcastIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_monitor_alert_respects_device_opt_out_on_legacy_android(self):
+        mgr = ConnectionManager()
+        browser, android, unknown_native = AsyncMock(), AsyncMock(), AsyncMock()
+        browser.headers = {"origin": "http://localhost"}
+        android.headers = unknown_native.headers = {}
+        for ws in (browser, android, unknown_native):
+            await mgr.connect(ws)
+        mgr.register_client_id(android, "android-push:fixture")
+
+        alert = {
+            "type": "monitor_alert",
+            "data": {"content": "测试唤醒提醒", "device_context_enabled": False},
+        }
+        await mgr.broadcast(alert)
+        self.assertEqual(alert, json.loads(browser.send_text.await_args.args[0]))
+        android_payload = json.loads(android.send_text.await_args.args[0])
+        self.assertEqual("monitor_alert", android_payload["type"])
+        self.assertIs(android_payload["data"]["phone_camera_native_capture"], True)
+        self.assertIs(android_payload["data"]["device_context_enabled"], False)
+        self.assertNotIn("phone_camera_native_capture", alert["data"])
+        unknown_native.send_text.assert_not_awaited()
+
+        for ws in (browser, android, unknown_native):
+            ws.send_text.reset_mock()
+        default_alert = {"type": "monitor_alert", "data": {"content": "原有监控提醒"}}
+        await mgr.broadcast(default_alert)
+        for ws in (browser, android, unknown_native):
+            self.assertEqual(default_alert, json.loads(ws.send_text.await_args.args[0]))
+
     async def test_broadcast_is_concurrent_and_evicts_stalled_socket_cleanly(self):
         mgr = ConnectionManager()
         mgr._send_timeout = 0.30

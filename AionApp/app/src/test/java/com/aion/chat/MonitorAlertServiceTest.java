@@ -3,6 +3,7 @@ package com.aion.chat;
 import android.content.res.AssetManager;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import org.json.JSONObject;
 import org.junit.Test;
 import static org.junit.Assert.*;
 
@@ -13,6 +14,13 @@ public class MonitorAlertServiceTest {
             playbackAttempts++;
             throw new IllegalStateException("No audio device in unit tests");
         }
+    }
+
+    @Test public void monitorCaptureOnlySkipsScreenWhenServerExplicitlyOptsOut() throws Exception {
+        assertTrue(AionPushService.allowsMonitorDeviceContext(null));
+        assertTrue(AionPushService.allowsMonitorDeviceContext(new JSONObject("{}")));
+        assertTrue(AionPushService.allowsMonitorDeviceContext(new JSONObject("{\"device_context_enabled\":true}")));
+        assertFalse(AionPushService.allowsMonitorDeviceContext(new JSONObject("{\"device_context_enabled\":false}")));
     }
 
     @Test public void serviceStartsBothMonitorCuesWithoutAWebViewInForegroundOrBackground() throws Exception {

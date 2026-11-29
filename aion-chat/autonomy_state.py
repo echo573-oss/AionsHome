@@ -8,6 +8,7 @@ import random
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -54,6 +55,67 @@ def action_allowed_for_actor(action: str, actor: str | None) -> bool:
     return actor in allowed
 
 _AUTONOMY_WAKE_ACTOR = ContextVar("autonomy_wake_actor", default="")
+_WAKE_DELIVERY = ContextVar("autonomy_wake_delivery", default=None)
+_WAKE_CHAT_ACTION = ContextVar("autonomy_wake_chat_action", default="")
+
+
+class WakeDeliverySkipped(Exception):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+@contextmanager
+def wake_delivery_scope(actor: str, latest_user_at: float):
+    token = _WAKE_DELIVERY.set((actor, latest_user_at))
+    try:
+        yield
+    finally:
+        _WAKE_DELIVERY.reset(token)
+
+
+@contextmanager
+def wake_chat_action(action: str):
+    """在带有明确去向的行动写入消息时，复核相应动作开关。"""
+    token = _WAKE_CHAT_ACTION.set(action)
+    try:
+        yield
+    finally:
+        _WAKE_CHAT_ACTION.reset(token)
+
+
+async def check_wake_delivery(
+    db=None, *, lock_for_write: bool = False, include_actions: bool = False,
+) -> dict[str, bool] | None:
+    """只约束本次闲时唤醒及其发起的回复，不影响普通聊天。"""
+    scope = _WAKE_DELIVERY.get()
+    if scope is None:
+        return
+    if db is None:
+        async with connect_db(DB_PATH) as conn:
+            return await check_wake_delivery(conn, include_actions=include_actions)
+    if lock_for_write:
+        # 和接下来的消息写入同一个短事务，避免检查后夹进用户新消息或关停操作。
+        await db.execute("BEGIN IMMEDIATE")
+    actor, latest_user_at = scope
+    cur = await db.execute(
+        """SELECT enabled,
+                  EXISTS(SELECT 1 FROM messages WHERE role='user' AND created_at>?)
+                  OR EXISTS(SELECT 1 FROM chatroom_messages WHERE sender='user' AND created_at>?),
+                  actions_json
+           FROM autonomy_actor_configs WHERE actor_id=?""",
+        (latest_user_at, latest_user_at, actor),
+    )
+    row = await cur.fetchone()
+    if row is None or not row[0]:
+        raise WakeDeliverySkipped("disabled")
+    if row[1]:
+        raise WakeDeliverySkipped("user_active")
+    required_action = _WAKE_CHAT_ACTION.get()
+    actions = _decode_actions(row[2], actor) if required_action or include_actions else None
+    if required_action and not actions.get(required_action):
+        raise WakeDeliverySkipped("action_disabled")
+    return actions if include_actions else None
 
 
 def wake_summary_timeline_title(title: str, actor_name: str, metadata: dict | None) -> str | None:

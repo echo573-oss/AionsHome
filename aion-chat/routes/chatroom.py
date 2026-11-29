@@ -4205,6 +4205,9 @@ async def _save_msg(
     duplicate_msg = None
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
+        if sender in ("aion", "connor"):
+            from autonomy_state import check_wake_delivery
+            await check_wake_delivery(db, lock_for_write=True)
         if dedupe_key:
             duplicate = await reserve_message_ingress(
                 db,
@@ -5278,6 +5281,8 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     raw_model_output = full_text
 
     # 工具指令处理（从文本中剥离并执行）
+    from autonomy_state import check_wake_delivery
+    await check_wake_delivery()
     try:
         with collect_turn_tools(turn_tools):
             clean_text, triggered = await _process_chatroom_commands(
@@ -5459,6 +5464,8 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     raw_model_output = full_text
 
     # 工具指令处理
+    from autonomy_state import check_wake_delivery
+    await check_wake_delivery()
     try:
         with collect_turn_tools(turn_tools):
             clean_text, triggered = await _process_chatroom_commands(

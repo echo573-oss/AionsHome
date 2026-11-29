@@ -89,7 +89,6 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
              patch.object(autonomy, "_maybe_fallback_review_thoughts", AsyncMock()), \
              patch.object(ht, "stream_ai", lambda prompt, *_args: mock_provider(prompt)), \
              patch.object(ht, "collect_room_sources", AsyncMock(return_value=[])), \
-             patch.object(ht, "_maybe_update_own_prompt", AsyncMock(return_value={"changed": False})), \
              patch.object(system_logs, "_publish", AsyncMock()) as publish, \
              patch.object(autonomy.manager, "broadcast", AsyncMock()) as broadcast:
             payload = await autonomy._run_actor_once("connor", manual=True)
@@ -125,7 +124,6 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
         say = AsyncMock(side_effect=["提到心树结束这四个字", "继续说一句", "不该执行第三轮"])
         with patch.object(ht, "MAX_AI_ROUNDS", 2), \
              patch.object(ht, "collect_room_sources", AsyncMock(return_value=[])), \
-             patch.object(ht, "_maybe_update_own_prompt", AsyncMock(return_value={"changed": False})), \
              patch.object(ht, "reply_once", AsyncMock(return_value="测试回复")), \
              patch.object(autonomy, "_call_actor", say), \
              patch.object(autonomy, "_ask_actor_json", AsyncMock(return_value={"summary": "一次就够"})), \
@@ -386,19 +384,40 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("岚的悄悄话", [m["content"] for m in after])
 
     async def test_actor_can_rewrite_own_prompt(self):
-        """本人可以自己改自己的心树提示词；冷却期内不再问第二遍。"""
-        async def fake_ask_json(actor, instruction, **kwargs):
-            return {"new_persona": "我想让这棵树更安静一点。"}
+        """保留本人自改的能力，但不用额外发一轮请求；冷却期拒绝未邀请的改写。"""
+        tree = await self._new_tree("aion")
+        before = await ht.get_config("aion")
+        async with get_db() as db:
+            await db.execute("UPDATE hearttree_configs SET prompt_updated_at=NULL WHERE owner_id='aion'")
+            await db.commit()
+        with patch.object(autonomy, "_ask_actor_json", new=AsyncMock(side_effect=[
+            {"summary": "一次就够", "new_persona": "我想让这棵树更安静一点。"},
+            {"summary": "", "new_persona": "冷却期内不应被接受"},
+        ])) as ask:
+            await ht._finish_hearttree_visit("aion", tree["id"], ["岚：想换环境"])
+            after = await ht.get_config("aion")
+            self.assertEqual("我想让这棵树更安静一点。", after["persona"])
+            self.assertEqual(before["model"], after["model"])
+            self.assertEqual(before["effort"], after["effort"])
+            self.assertIn("new_persona", ask.await_args.args[1])
+            ask.assert_awaited_once()
+            await ht._finish_hearttree_visit("aion", tree["id"], ["岚：又来了"])
+            self.assertNotIn("new_persona", ask.await_args.args[1])
+        self.assertEqual(after["persona"], (await ht.get_config("aion"))["persona"])
 
-        with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
-            result = await ht._maybe_update_own_prompt("aion")
-        self.assertTrue(result["changed"])
-        self.assertEqual((await ht.get_config("aion"))["persona"], "我想让这棵树更安静一点。")
+    async def test_revision_does_not_overwrite_prompt_edited_during_closeout(self):
+        tree = await self._new_tree("aion")
+        async with get_db() as db:
+            await db.execute("UPDATE hearttree_configs SET prompt_updated_at=NULL WHERE owner_id='aion'")
+            await db.commit()
 
-        with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
-            again = await ht._maybe_update_own_prompt("aion")
-        self.assertFalse(again["changed"])
-        self.assertEqual(again["reason"], "cool_down")
+        async def decide(*_args, **_kwargs):
+            await ht.update_config("aion", ht.HeartTreeConfigUpdate(persona="收尾时手动修改"))
+            return {"summary": "", "new_persona": "过时的提议"}
+
+        with patch.object(autonomy, "_ask_actor_json", side_effect=decide):
+            await ht._finish_hearttree_visit("aion", tree["id"], ["岚：有想法"])
+        self.assertEqual("收尾时手动修改", (await ht.get_config("aion"))["persona"])
 
     async def test_unfinished_list_excludes_the_current_thread(self):
         """当前这棵树的摘要已经显示在摘要卡里，未完结清单不能重复列一遍。"""
@@ -437,13 +456,51 @@ class HeartTreeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_actor_prompt_unchanged_when_they_do_not_ask(self):
         async def fake_ask_json(actor, instruction, **kwargs):
-            return {"new_persona": ""}
+            return {"summary": "", "new_persona": ""}
 
         before = await ht.get_config("aion")
+        tree = await self._new_tree("aion")
         with patch.object(autonomy, "_ask_actor_json", fake_ask_json):
-            result = await ht._maybe_update_own_prompt("aion")
-        self.assertFalse(result["changed"])
+            result = await ht._finish_hearttree_visit("aion", tree["id"], ["岚：先这样"])
+        self.assertEqual("finished", result["status"])
+        self.assertEqual("", result["summary"])
         self.assertEqual((await ht.get_config("aion"))["persona"], before["persona"])
+
+    async def test_default_idle_visit_keeps_twenty_round_cap_without_separate_prompt_review(self):
+        with patch.object(ht, "collect_room_sources", new=AsyncMock(return_value=[])), \
+             patch.object(autonomy, "_call_actor", new=AsyncMock(return_value="说点心里话")) as say, \
+             patch.object(ht, "reply_once", new=AsyncMock(return_value="我在")) as reply, \
+             patch.object(autonomy, "_ask_actor_json", new=AsyncMock(return_value={"summary": ""})) as finish:
+            result = await ht.hearttree_visit("connor")
+        self.assertEqual(20, result["rounds"])
+        self.assertEqual(20, say.await_count)
+        self.assertEqual(20, reply.await_count)
+        finish.assert_awaited_once()
+
+    async def test_wake_surfaces_hearttree_closeout_problems_without_leaking_content(self):
+        secret = "PRIVATE_CLOSEOUT_FIXTURE_" + uuid.uuid4().hex
+        cases = (
+            ({}, "finish_failed", "没能完成收尾"),
+            (RuntimeError(secret), "finish_failed", "没能完成收尾"),
+            ({"summary": secret}, "summary_save_failed", "摘要没存上"),
+        )
+        for reply, expected, copy in cases:
+            model = AsyncMock(side_effect=reply) if isinstance(reply, Exception) else AsyncMock(return_value=reply)
+            with self.subTest(expected=expected, reply_type=type(reply)), \
+                 patch.object(autonomy, "_select_action", new=AsyncMock(return_value={"action": "seeky_interaction"})), \
+                 patch.object(ht, "collect_room_sources", new=AsyncMock(return_value=[])), \
+                 patch.object(autonomy, "_call_actor", new=AsyncMock(return_value=secret + " [心树结束]")), \
+                 patch.object(ht, "reply_once", new=AsyncMock(return_value=secret)), \
+                 patch.object(autonomy, "_ask_actor_json", new=model), \
+                 patch.object(ht, "update_thread", new=AsyncMock(side_effect=RuntimeError(secret))), \
+                 patch.object(autonomy.manager, "broadcast", new=AsyncMock()) as send:
+                out = await autonomy._run_actor_once("aion", manual=True)
+                self.assertFalse(out["ok"])
+                self.assertEqual(expected, out["event"]["metadata"]["outcome"])
+                self.assertIn(copy, out["event"]["title"])
+                self.assertIn(copy, out["status_message"])
+                self.assertNotIn(secret, repr(out))
+                self.assertNotIn(secret, repr(send.await_args_list))
 
     async def test_actor_can_bring_a_piece_back_to_private_chat(self):
         """心树聊完，AI 自己挑一段发给知（走单聊通道）。"""

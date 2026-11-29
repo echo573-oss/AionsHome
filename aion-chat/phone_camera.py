@@ -193,7 +193,7 @@ class PhoneCameraCoordinator:
             return pending
 
     @staticmethod
-    def _command_event(pending: _PendingCapture) -> dict:
+    def _command_event(pending: _PendingCapture, *, device_context_enabled: bool = True) -> dict:
         return {
             "type": "phone_camera_capture",
             "data": {
@@ -203,6 +203,7 @@ class PhoneCameraCoordinator:
                 "deadline_at": pending.deadline_at,
                 "facing": pending.facing,
                 "zoom": pending.zoom,
+                **({} if device_context_enabled else {"device_context_enabled": False}),
             },
         }
 
@@ -241,9 +242,10 @@ class PhoneCameraCoordinator:
         *,
         timeout_seconds: float = DEFAULT_CAPTURE_TIMEOUT_SECONDS,
         retry_after_seconds: float = DEFAULT_RETRY_AFTER_SECONDS,
+        device_context_enabled: bool = True,
     ) -> PhoneCameraResult:
         pending = self._create_pending(reason, timeout_seconds)
-        event = self._command_event(pending)
+        event = self._command_event(pending, device_context_enabled=device_context_enabled)
         try:
             delivered = send_command(pending.client_id, event)
             if inspect.isawaitable(delivered):

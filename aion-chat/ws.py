@@ -431,10 +431,24 @@ class ConnectionManager:
         msg = json.dumps(payload, ensure_ascii=False)
         msg_type = payload.get("type", "unknown")
         targets = [ws for ws in self.active.copy() if ws is not exclude]
+        android_notice = None
+        android_targets = set()
+        if msg_type == "monitor_alert" and (payload.get("data") or {}).get("device_context_enabled") is False:
+            # 旧安卓收到普通监控提醒会顺带截屏。原生摄像头标记可跳过截图计时器，
+            # 但仍弹通知；这里只改计时器行为，不会另发摄像头拍摄指令。
+            android_targets = {
+                ws for ws in targets if self.client_ids.get(ws, "").startswith("android-push:")
+            }
+            android_notice = json.dumps({
+                **payload,
+                "data": {**payload["data"], "phone_camera_native_capture": True},
+            }, ensure_ascii=False)
+            # 未注册的原生端可能比该标记还早；不发可能触发截图的旧提醒。
+            targets = [ws for ws in targets if ws in android_targets or ws.headers.get("origin")]
 
         async def _deliver(ws: WebSocket) -> bool:
             try:
-                await self._send_with_timeout(ws, msg)
+                await self._send_with_timeout(ws, android_notice if ws in android_targets else msg)
                 return True
             except Exception as e:
                 log.warning("WS send failed: %s", e)

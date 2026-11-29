@@ -173,7 +173,8 @@ async def archive_album_event(event: dict, db) -> str | None:
     meta = event.get("metadata") or {}
     if (event.get("action") != "wake_summary" or not isinstance(meta, dict)
             or meta.get("selected_action") != "album_browse"
-            or meta.get("outcome", "finished") != "finished"
+            # 看图成功但留言没发成，仍然保留已经完成的看图感想。
+            or meta.get("outcome", "finished") not in {"finished", "partial"}
             or event.get("actor") not in ACTORS or event.get("result_type") == "niche_card"):
         return None
     photos = meta.get("album_photos")

@@ -81,6 +81,7 @@ class AutonomyAlbumTests(unittest.IsolatedAsyncioTestCase):
              patch.object(autonomy, "_save_private_message", new=AsyncMock(side_effect=RuntimeError("offline"))):
             payload = await autonomy._run_actor_once("aion")
             self.assertTrue(payload["ok"])
+            self.assertEqual("partial", payload["outcome"])
             self.assertEqual(payload["result"]["reflection"], "这些瞬间值得留下。")
             self.assertTrue(payload["result"].get("share_error"))
             self.assertIn(payload["result"]["share_error"], event.await_args.args[3])
@@ -105,7 +106,7 @@ class AutonomyAlbumTests(unittest.IsolatedAsyncioTestCase):
              patch.object(autonomy, "_ask_actor_json", new=AsyncMock(return_value={"action": "album_browse"})) as ask:
             self.assertEqual((await autonomy._select_action("aion"))["action"], "album_browse")
             self.store.mark_viewed("aion", [p["id"] for p in self.photos])
-            self.assertEqual((await autonomy._select_action("aion"))["action"], "rest")
+            self.assertEqual((await autonomy._select_action("aion"))["outcome"], "decision_failed")
             self.assertNotIn("- album_browse:", ask.await_args.args[1])
             self.store.save_photo(sample_image(), source="upload")
             self.assertEqual((await autonomy._select_action("aion"))["action"], "album_browse")

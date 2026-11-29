@@ -73,7 +73,7 @@ class AutonomyNicheTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(updated["mentioned"])
         self.assertEqual(1234.5, updated["mentioned_at"])
 
-    async def test_new_album_event_archives_in_same_save_and_preserves_plain_reflection(self):
+    async def test_partial_album_event_archives_successful_read_and_preserves_plain_reflection(self):
         import autonomy
         await self.db.execute("""CREATE TABLE idle_events (
             id TEXT PRIMARY KEY, actor TEXT, action TEXT, title TEXT, detail TEXT,
@@ -89,13 +89,14 @@ class AutonomyNicheTests(unittest.IsolatedAsyncioTestCase):
             event = await autonomy.append_idle_event(
                 "connor", "wake_summary", "翻看了家庭相册", "安静的午后；留言未能送达",
                 metadata={"session_id": "new-album-session", "selected_action": "album_browse",
-                          "outcome": "finished", "album_reflection": "安静的午后",
+                          "outcome": "partial", "album_reflection": "安静的午后",
                           "album_photos": [{"url": "/uploads/album/new.png"}]})
         cards = await autonomy_niches.list_niche_cards("connor", db=self.db)
         self.assertEqual(len(cards), 1)
         self.assertEqual(event["result_id"], cards[0]["id"])
         self.assertEqual(event["result_type"], "niche_card")
         self.assertEqual(cards[0]["reflection"], "安静的午后")
+        self.assertFalse(cards[0]["shared"])
         self.assertEqual(cards[0]["photo_paths"], ["/uploads/album/new.png"])
         self.assertEqual(cards[0]["created_at"], event["created_at"])
 
