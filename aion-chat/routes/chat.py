@@ -1993,7 +1993,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
     merged = await fetch_merged_timeline(
-        "aion", body.context_limit, conv_id=conv_id, include_group=include_group
+        "aion", body.context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_group
     )
     history = render_merged_timeline(merged, "aion", include_note=False)
 
@@ -2714,7 +2714,7 @@ async def send_message(conv_id: str, body: MsgCreate):
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
     merged = await fetch_merged_timeline(
-        "aion", body.context_limit, conv_id=conv_id, include_group=include_group
+        "aion", body.context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_group
     )
     history = render_merged_timeline(merged, "aion", include_note=False)
 
@@ -4903,7 +4903,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
     merged = await fetch_merged_timeline(
-        "aion", context_limit, conv_id=conv_id, include_group=include_group
+        "aion", context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_group
     )
     history = render_merged_timeline(merged, "aion", include_note=False)
     trigger_user = next((row for row in reversed(merged) if row.get("sender") == "user"), {})

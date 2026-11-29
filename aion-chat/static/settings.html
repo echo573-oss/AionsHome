@@ -577,23 +577,29 @@ body[data-theme="light"] .transport-mode-btn.is-active {
     <section class="settings-card" id="messageSoundSettings" style="padding:20px;margin-bottom:16px" hidden>
       <strong>🔔 新消息铃声</strong>
       <div id="browserMessageSoundControls" hidden>
-        <p class="hint">主私聊和聊天室可以各选一种，也可以单独静音。选择后立即保存，只在当前浏览器生效；不补响离线期间的消息。如果浏览器拦截自动播放，先点击页面一次。</p>
+        <p class="hint">岚私聊、Lumi 私聊和群聊可以各选一种，也可以单独静音。选择后立即保存，只在当前浏览器生效；不补响离线期间的消息。如果浏览器拦截自动播放，先点击页面一次。</p>
         <div class="settings-grid">
           <div class="field" data-message-sound="chat">
-            <label class="form-label" for="privateMessageSoundChoice">主私聊</label>
+            <label class="form-label" for="privateMessageSoundChoice">岚私聊</label>
             <select id="privateMessageSoundChoice" class="form-input"></select>
-            <button type="button" class="action-btn secondary" aria-label="试听主私聊铃声">试听</button>
+            <button type="button" class="action-btn secondary" aria-label="试听岚私聊铃声">试听</button>
+            <span class="hint" role="status"></span>
+          </div>
+          <div class="field" data-message-sound="lumi">
+            <label class="form-label" for="lumiMessageSoundChoice">Lumi 私聊</label>
+            <select id="lumiMessageSoundChoice" class="form-input"></select>
+            <button type="button" class="action-btn secondary" aria-label="试听 Lumi 私聊铃声">试听</button>
             <span class="hint" role="status"></span>
           </div>
           <div class="field" data-message-sound="chatroom">
-            <label class="form-label" for="roomMessageSoundChoice">聊天室</label>
+            <label class="form-label" for="roomMessageSoundChoice">群聊</label>
             <select id="roomMessageSoundChoice" class="form-input"></select>
             <button type="button" class="action-btn secondary" aria-label="试听聊天室铃声">试听</button>
             <span class="hint" role="status"></span>
           </div>
         </div>
       </div>
-      <p class="hint" id="androidMessageSoundHint" hidden>安卓 App 的铃声由系统通知管理。到系统设置里的本 App 通知页，打开名称带「消息横幅」的通知类别，即可更换铃声或设为静音。</p>
+      <p class="hint" id="androidMessageSoundHint" hidden>安卓 App 的铃声由系统通知管理。在系统设置的本 App 通知页，打开「Lumi 私聊」通知类别，即可单独更换铃声或静音；其他聊天沿用「消息横幅」。</p>
     </section>
 
     <a class="settings-card" href="/tts-test" style="display:block;padding:20px;color:var(--text);text-decoration:none;margin-bottom:16px">
@@ -1086,7 +1092,7 @@ body[data-theme="light"] .transport-mode-btn.is-active {
 <script src="/static/local-voice.js?v=20261025-8bdcec"></script>
 <script src="/static/image-anchors.js?v=20261127-4488a7"></script>
 <script src="/static/tts-loudness-settings.js?v=20260920-4094e9"></script>
-<script src="/static/message-notifications.js?v=20261126-6ebf32"></script>
+<script src="/static/message-notifications.js?v=20261129-758673"></script>
 <script>
 window.AionMessageNotifications?.mountSoundSettings(document.getElementById('messageSoundSettings'));
 </script>

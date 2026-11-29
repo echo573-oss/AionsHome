@@ -151,6 +151,7 @@ public class AionPushService extends Service {
 
     private static final String CH_KEEPALIVE = "aion_keepalive";
     private static final String CH_MESSAGE   = "aion_message_heads_up_v2";
+    private static final String CH_LUMI_DM   = "aion_lumi_private";
     private static final String CH_ALARM     = "aion_alarm";
 
     private static final int NOTIF_FOREGROUND = 1;
@@ -3382,7 +3383,13 @@ public class AionPushService extends Service {
         String preview = PushServiceStartPolicy.messageNotificationPreview(
                 optNonNullString(data, "content")
         );
-        showNotif(CH_MESSAGE, title, preview, true);
+        boolean lumi = "connor_1v1".equals(optNonNullString(data, "room_type"));
+        String roomId = optNonNullString(data, "room_id");
+        String messageId = optNonNullString(data, "id");
+        String path = lumi && !roomId.isEmpty()
+                ? "/chatroom?view=lumi&room=" + android.net.Uri.encode(roomId)
+                    + (messageId.isEmpty() ? "" : "&msg=" + android.net.Uri.encode(messageId)) : "";
+        showNotif(lumi ? CH_LUMI_DM : CH_MESSAGE, title, preview, true, false, path);
     }
 
     private void showNotif(String ch, String title, String text, boolean high) {
@@ -3396,6 +3403,10 @@ public class AionPushService extends Service {
             boolean high,
             boolean silent
     ) {
+        showNotif(ch, title, text, high, silent, "");
+    }
+
+    private void showNotif(String ch, String title, String text, boolean high, boolean silent, String path) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null) return;
 
@@ -3403,6 +3414,7 @@ public class AionPushService extends Service {
 
         Intent i = new Intent(this, LauncherActivity.class);
         i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (!path.isEmpty()) i.putExtra("url", getHttpBase() + path);
         PendingIntent pi = PendingIntent.getActivity(this, notifCounter, i,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
@@ -4041,6 +4053,18 @@ public class AionPushService extends Service {
         c2.enableVibration(true);
         c2.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(c2);
+
+        if (nm.getNotificationChannel(CH_LUMI_DM) == null) {
+            NotificationChannel original = nm.getNotificationChannel(CH_MESSAGE);
+            NotificationChannel lumi = new NotificationChannel(CH_LUMI_DM, "Lumi 私聊",
+                    original == null ? NotificationManager.IMPORTANCE_HIGH : original.getImportance());
+            if (original != null) {
+                lumi.setSound(original.getSound(), original.getAudioAttributes());
+                lumi.enableVibration(original.shouldVibrate());
+            }
+            lumi.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            nm.createNotificationChannel(lumi);
+        }
 
         NotificationChannel c3 = new NotificationChannel(CH_ALARM, "闹铃与监控",
                 NotificationManager.IMPORTANCE_HIGH);

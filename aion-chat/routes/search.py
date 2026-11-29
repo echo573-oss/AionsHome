@@ -108,7 +108,7 @@ async def search_messages(q: str = Query(..., min_length=1, max_length=80), limi
             "content": _clean_content(row["content"]),
             "attachments_count": _attachments_count(row["attachments"]),
             "created_at": row["created_at"],
-            "url": f"/chatroom?room={row['target_id']}&msg={row['id']}",
+            "url": f"/chatroom?{'view=lumi&' if is_connor_private else ''}room={row['target_id']}&msg={row['id']}",
         })
 
     items.sort(key=lambda item: item.get("created_at") or 0, reverse=True)

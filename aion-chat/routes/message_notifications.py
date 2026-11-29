@@ -23,7 +23,7 @@ async def latest_incoming_messages(response: Response):
                 ORDER BY created_at DESC, id DESC LIMIT 1
               )
             UNION ALL
-            SELECT 'chatroom', r.id, m.id, m.created_at
+            SELECT CASE WHEN r.type='connor_1v1' THEN 'lumi' ELSE 'chatroom' END, r.id, m.id, m.created_at
               FROM chatroom_rooms r JOIN chatroom_messages m ON m.id = (
                 SELECT id FROM chatroom_messages WHERE room_id = r.id AND sender NOT IN ('user', 'system', '')
                 ORDER BY created_at DESC, id DESC LIMIT 1

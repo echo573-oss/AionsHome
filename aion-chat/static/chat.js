@@ -7130,6 +7130,12 @@ function subPagePath(url) {
   try { return new URL(url, location.origin).pathname; } catch(e) { return url || ''; }
 }
 
+function subPageFrameKey(url) {
+  const target = new URL(url, location.origin);
+  return target.pathname === '/chatroom' && target.searchParams.get('view') === 'lumi'
+    ? '/chatroom?view=lumi' : target.pathname;
+}
+
 function shouldNavigatePersistentSubPage(frame, url) {
   try {
     const requested = new URL(url, location.origin);
@@ -7149,7 +7155,7 @@ function shouldNavigatePersistentSubPage(frame, url) {
       current = new URL(frame.src || 'about:blank', location.origin);
     }
     // An old in-frame link may have replaced the preserved app with another page.
-    if (current.pathname !== requested.pathname) return true;
+    if (subPageFrameKey(current.href) !== subPageFrameKey(requested.href)) return true;
     if (!requested.search && !requested.hash) return false;
     return current.search !== requested.search
       || current.hash !== requested.hash;
@@ -7220,7 +7226,8 @@ function getSubPageFrame(url) {
     }
     return transientSubPageFrame;
   }
-  let frame = persistentSubPageFrames.get(path);
+  const key = subPageFrameKey(url);
+  let frame = persistentSubPageFrames.get(key);
   if (!frame) {
     frame = document.createElement('iframe');
     frame.className = 'sub-page-frame';
@@ -7230,11 +7237,11 @@ function getSubPageFrame(url) {
     frame.dataset.persistentPath = path;
     attachSubPageFrameLoad(frame);
     $('subPageFrames').appendChild(frame);
-    persistentSubPageFrames.set(path, frame);
+    persistentSubPageFrames.set(key, frame);
     frame.dataset.pendingSrc = url;
   } else if (shouldNavigatePersistentSubPage(frame, url)) {
     frame = replaceSubPageFrame(frame);
-    persistentSubPageFrames.set(path, frame);
+    persistentSubPageFrames.set(key, frame);
     frame.dataset.pendingSrc = url;
   }
   return frame;
@@ -7244,7 +7251,7 @@ const initialDesktopFrame = document.querySelector('iframe[data-startup-frame="1
 if (initialDesktopFrame) {
   const path = initialDesktopFrame.dataset.startupPath || '/';
   if (isPersistentSubPage(path)) {
-    persistentSubPageFrames.set(path, initialDesktopFrame);
+    persistentSubPageFrames.set(subPageFrameKey(initialDesktopFrame.src || path), initialDesktopFrame);
     attachSubPageFrameLoad(initialDesktopFrame);
   } else {
     transientSubPageFrame.remove();

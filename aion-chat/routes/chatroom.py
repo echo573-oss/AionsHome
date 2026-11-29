@@ -154,6 +154,9 @@ from active_memory_search import (
 )
 
 router = APIRouter(prefix="/api/chatroom", tags=["chatroom"])
+from routes.peer_dm import router as peer_dm_router
+
+router.include_router(peer_dm_router)
 
 
 def _chatroom_memory_search_requests(text: str) -> list[MemorySearchRequest]:

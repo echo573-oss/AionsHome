@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#261F1B">
-<link rel="stylesheet" href="/static/chatroom.css?v=20261117-0525b9">
+<link rel="stylesheet" href="/static/chatroom.css?v=20261129-ae393b">
 <link rel="stylesheet" href="/static/persona-evolution-panel.css?v=20261123-12d3fe">
 <link rel="stylesheet" href="/static/window-toc.css?v=20261121-56b7a0">
 <link rel="stylesheet" href="/static/syslog-archive.css?v=20261129-119ebe">
@@ -32,19 +32,19 @@
     <!-- 侧栏 -->
     <div class="sidebar" id="sidebar">
       <div class="sidebar-header">
-        <button type="button" class="create-room-btn group-btn" onclick="createRoom('group')">+ 群聊</button>
-        <button type="button" class="create-room-btn connor-btn" onclick="createRoom('connor_1v1')">+ 私聊</button>
+        <button type="button" class="create-room-btn group-btn" data-room-surface="group" onclick="createRoom('group')">+ 群聊</button>
+        <button type="button" class="create-room-btn connor-btn" data-room-surface="lumi" onclick="createRoom('connor_1v1')">+ 私聊</button>
       </div>
       <div class="wtoc-sidebar-stack" id="chatroomSidebarStack">
         <section class="wtoc-pane is-open" id="chatroomListPane" data-wtoc-pane="list">
           <button type="button" class="wtoc-pane-header" data-wtoc-toggle="list" aria-expanded="true">
-            <span class="wtoc-pane-title-wrap"><span class="wtoc-pane-chevron" aria-hidden="true">▸</span><span>聊天室列表</span></span>
+            <span class="wtoc-pane-title-wrap"><span class="wtoc-pane-chevron" aria-hidden="true">▸</span><span id="chatroomListTitle">群聊</span></span>
             <span class="wtoc-pane-badge" id="chatroomListCount">0</span>
           </button>
           <div class="wtoc-pane-body">
-            <div class="room-tabs">
+            <div class="room-tabs" data-room-surface="group">
               <button class="room-tab active" data-tab="group" onclick="switchTab('group')">群聊</button>
-              <button class="room-tab" data-tab="connor_1v1" onclick="switchTab('connor_1v1')">私聊</button>
+              <button type="button" class="room-tab" id="peerDmOpen">他们俩</button>
             </div>
             <div class="room-list" id="roomList"></div>
           </div>
@@ -415,6 +415,19 @@
 
   <div class="toast" id="toast"></div>
 
+  <!-- 双人对话 -->
+  <dialog class="peer-dm-dialog" id="peerDmDialog" aria-labelledby="peerDmTitle">
+    <header class="peer-dm-header">
+      <h2 id="peerDmTitle">他们俩</h2>
+      <form method="dialog"><button type="submit" class="room-tab" aria-label="关闭">关闭</button></form>
+    </header>
+    <p>由他们决定开门还是闭门。闭门时，你只会看到门牌。</p>
+    <button type="button" class="create-room-btn group-btn" id="peerDmInvite">请他们聊一会</button>
+    <p id="peerDmStatus" role="status"></p>
+    <section id="peerDmList" aria-label="双人对话记录"></section>
+    <button type="button" class="room-tab" id="peerDmOlder" hidden>更早的对话</button>
+  </dialog>
+
   <!-- 星标消息面板 -->
   <div class="modal-overlay" id="crStarredModal">
     <div class="modal starred-modal">
@@ -593,10 +606,11 @@
 <script src="/static/offline-chat.js?v=20261128-392a48"></script>
 <link rel="stylesheet" href="/static/chat-history-pager.css?v=20261127-f25abb">
 <script src="/static/chat-history-pager.js?v=20261127-0816ec"></script>
-<script src="/static/message-notifications.js?v=20261126-6ebf32"></script>
+<script src="/static/message-notifications.js?v=20261129-758673"></script>
+<script src="/static/peer-dm.js?v=20261129-f61830" defer></script>
 <script src="/static/persona-evolution-panel.js?v=20261123-2e3319"></script>
 <script src="/static/recall-verdict.js?v=20261128-a1da63"></script>
-<script src="/static/chatroom.js?v=20261129-428767"></script>
+<script src="/static/chatroom.js?v=20261129-c20323"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'chatroom', scope_id:currentRoom?.id || ''}));</script>

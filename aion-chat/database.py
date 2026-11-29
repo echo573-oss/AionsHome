@@ -735,6 +735,8 @@ async def init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_msg_room ON chatroom_messages(room_id, created_at)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_msg_created ON chatroom_messages(created_at DESC)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_chatroom_ai_feedback ON chatroom_messages(ai_feedback_updated_at)")
+        from peer_dm import init_storage as init_peer_dm
+        await init_peer_dm(db)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS persona_evolution_runs (
                 id TEXT PRIMARY KEY,

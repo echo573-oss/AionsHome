@@ -8,20 +8,56 @@ test('room messages appear while listener, model and companionship requests are 
   const calls = [];
   const never = new Promise(() => {});
   const context = {
-    api: async path => path === '/config' ? {} : [{ id: 'room-1' }],
+    api: async path => path === '/config' ? {} : [{ id: 'private', type: 'connor_1v1' }, { id: 'room-1', type: 'group' }],
     crAmbientRefreshListenerState: () => never,
     fetchCurrentModel: () => never,
     crLoadProactiveCompanionshipStatus: () => never,
     applyChatroomNames() {}, crApplyAmbientVoiceConfig() {},
     renderRoomList() {}, renderEmptyChat() {}, rooms: [], currentRoom: null,
+    crApplyRoomSurface(type) { context.activeTab = type; },
     selectRoom: async id => { calls.push(id); },
     crAmbientSyncRunning() {}, connectWS() { calls.push('ws'); }, resizeInput() {},
-    URLSearchParams, URL, location: { search: '', href: 'http://localhost:8080/chatroom' }, history: { state: null, replaceState() {} }, console, setTimeout, window: {},
+    URLSearchParams, URL, location: { search: '', href: 'http://localhost:8080/chatroom' }, history: { state: null, replaceState() {} }, console, setTimeout, window: { addEventListener() {} },
   };
   vm.runInNewContext(source.slice(source.lastIndexOf('(async function init()')), context);
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(calls.includes('room-1'), 'messages must not wait for auxiliary requests');
+  assert.ok(!calls.includes('private'), 'plain chatroom must not open a more recent Lumi chat');
   assert.ok(calls.includes('ws'));
+});
+
+test('Lumi 入口与旧消息链接都进入私聊界面，旧链接仍定位原消息', async () => {
+  for (const params of ['?view=lumi', '?room=private&msg=anchor']) {
+    const calls = [];
+    const context = {
+      api: async path => path === '/config' ? {} : [{ id: 'group0', type: 'group' }, { id: 'private', type: 'connor_1v1' }],
+      crAmbientRefreshListenerState: async () => {}, fetchCurrentModel: async () => {},
+      crLoadProactiveCompanionshipStatus: async () => {}, crAmbientSyncRunning() {}, connectWS() {}, resizeInput() {},
+      applyChatroomNames() {}, crApplyAmbientVoiceConfig() {}, renderRoomList() {}, rooms: [], currentRoom: null,
+      crApplyRoomSurface(type) { context.activeTab = type; calls.push(type); },
+      selectRoom: async id => calls.push(id),
+      jumpToChatSearchResult: id => calls.push(id),
+      URL, location: { href: 'http://localhost:8080/chatroom' + params },
+      history: { state: null, replaceState() {} }, setTimeout: fn => fn(), window: { addEventListener() {} },
+    };
+    vm.runInNewContext(source.slice(source.lastIndexOf('(async function init()')), context);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, params.includes('msg=') ? ['connor_1v1', 'private', 'anchor'] : ['connor_1v1', 'private']);
+  }
+});
+
+test('首页保留两个独立聊天页，旧链接切换出来后能再打开群聊', () => {
+  const main = fs.readFileSync(`${__dirname}/static/chat.js`, 'utf8');
+  const context = { URL, location: { origin: 'http://localhost:8080' } };
+  vm.runInNewContext(main.slice(main.indexOf('function subPageFrameKey('), main.indexOf('function isPersistentSubPage(')), context);
+  assert.equal(context.subPageFrameKey('/chatroom?view=lumi&room=x&msg=y'), '/chatroom?view=lumi');
+  assert.equal(context.subPageFrameKey('/chatroom'), '/chatroom');
+  const lumiFrame = {
+    dataset: {}, src: 'http://localhost:8080/chatroom?room=x',
+    contentWindow: { location: { href: 'http://localhost:8080/chatroom?view=lumi' } },
+  };
+  assert.equal(context.shouldNavigatePersistentSubPage(lumiFrame, '/chatroom'), true);
+  assert.equal(context.shouldNavigatePersistentSubPage(lumiFrame, '/chatroom?view=lumi'), false);
 });
 
 test('late model initialization preserves newer model settings', async () => {

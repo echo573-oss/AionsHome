@@ -979,6 +979,8 @@ async def _load_model_visible_merged_timeline(
     connor_room_id: str = None,
     include_group: bool = True,
     include_private: bool = True,
+    include_peer_dm: bool = False,
+    exclude_peer_id: str | None = None,
     since_ts: float = None,
     until_ts: float = None,
     limit: int = None,
@@ -1025,6 +1027,10 @@ async def _load_model_visible_merged_timeline(
                     break
                 cursor = (rows[-1]["created_at"], rows[-1]["_timeline_rowid"])
             results.extend(collected[:limit] if limit is not None else collected)
+        if include_peer_dm:
+            from peer_dm import open_timeline_rows
+
+            results.extend(await open_timeline_rows(db, since_ts, until_ts, limit, exclude_peer_id))
     # Explicit tie order makes equal timestamps stable across page boundaries.
     results.sort(key=lambda m: (m["created_at"], m["source"] == "group", m["_timeline_rowid"]))
     for message in results:
@@ -1042,6 +1048,8 @@ async def fetch_merged_timeline(
     connor_room_id: str = None,
     include_group: bool = True,
     include_private: bool = True,
+    include_peer_dm: bool = False,
+    exclude_peer_id: str | None = None,
     since_ts: float = None,
     until_ts: float = None,
 ) -> list[dict]:
@@ -1061,6 +1069,8 @@ async def fetch_merged_timeline(
         connor_room_id=connor_room_id,
         include_group=include_group,
         include_private=include_private,
+        include_peer_dm=include_peer_dm,
+        exclude_peer_id=exclude_peer_id,
         since_ts=since_ts,
         until_ts=until_ts,
         limit=normalized_limit,
@@ -1205,7 +1215,7 @@ def render_merged_timeline(
         if has_mixed and source != current_source:
             if current_source is not None:
                 # 第二次及以后的切换才需要明示，第一次直接由首条消息的 [群聊/私聊] meta 表明即可
-                label = "群聊" if source == "group" else "私聊"
+                label = {"group": "群聊", "peer_dm": "两人开门对话"}.get(source, "私聊")
                 pending_scene_marker = f"（以下切换到{label}场景）\n"
             current_source = source
 
@@ -1221,7 +1231,7 @@ def render_merged_timeline(
         else:
             speaker = sender or "未知说话人"
 
-        if sender in ("user", "assistant", "aion", "connor"):
+        if source != "peer_dm" and sender in ("user", "assistant", "aion", "connor"):
             def _describe_transfer(match: re.Match) -> str:
                 target, amount = match.groups()
                 # 负数是钱包扣除标记，不描述为向对方转账。
@@ -1243,8 +1253,8 @@ def render_merged_timeline(
         role = "user"
 
         # ── 清洗旧 meta 标签 + 添加精确时间戳 ──
-        if has_mixed:
-            label = "群聊" if source == "group" else "私聊"
+        if has_mixed or source == "peer_dm":
+            label = {"group": "群聊", "peer_dm": "两人开门对话（知未参与）"}.get(source, "私聊")
             content = append_message_meta(content, msg.get("created_at"), label)
         else:
             content = append_message_meta(content, msg.get("created_at"))

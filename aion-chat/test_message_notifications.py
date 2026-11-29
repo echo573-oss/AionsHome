@@ -38,14 +38,14 @@ class MessageNotificationTests(unittest.IsolatedAsyncioTestCase):
                          ("notice", "direct", "system", 13), ("own2", "user-only", "user", 14)],
                     )
                     await db.executemany(
-                        "INSERT INTO chatroom_rooms (id, title, created_at, updated_at) VALUES (?, ?, 1, 1)",
-                        [("group", "群聊"), ("other", "另一间屋子")],
+                        "INSERT INTO chatroom_rooms (id, title, type, created_at, updated_at) VALUES (?, ?, ?, 1, 1)",
+                        [("group", "群聊", "group"), ("other", "Lumi私聊", "connor_1v1")],
                     )
                     await db.executemany(
                         "INSERT INTO chatroom_messages (id, room_id, sender, created_at, content) VALUES (?, ?, ?, ?, '私密正文')",
                         [("aion", "group", "aion", 20), ("connor", "group", "connor", 21),
                          ("user", "group", "user", 22), ("system", "group", "system", 23),
-                         ("blank", "group", "", 24), ("independent", "other", "aion", 25)],
+                         ("blank", "group", "", 24), ("independent", "other", "connor", 25)],
                     )
                     await db.commit()
                 app = FastAPI()
@@ -60,7 +60,7 @@ class MessageNotificationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertCountEqual(snapshot["latest"], [
                     dict(kind="chat", scope_id="direct", id="b", created_at=11),
                     dict(kind="chatroom", scope_id="group", id="connor", created_at=21),
-                    dict(kind="chatroom", scope_id="other", id="independent", created_at=25),
+                    dict(kind="lumi", scope_id="other", id="independent", created_at=25),
                 ])
             finally:
                 if previous is not None:

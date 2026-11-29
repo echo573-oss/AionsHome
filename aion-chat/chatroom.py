@@ -1551,7 +1551,7 @@ async def _fetch_group_timeline(
         else bool(include_cross_messages)
     )
     if cross_enabled:
-        return await fetch_merged_timeline(who, context_limit)
+        return await fetch_merged_timeline(who, context_limit, include_peer_dm=True)
     return await fetch_merged_timeline(
         who,
         context_limit,
@@ -1963,6 +1963,7 @@ async def build_connor_1v1_context(
         context_limit,
         connor_room_id=room_id,
         include_group=include_group,
+        include_peer_dm=include_group,
     )
 
     # 时间线读法说明：紧挨着它描述的对话记录，不要隔着状态和资料两整块。

@@ -80,6 +80,24 @@ def _with_notification_sender(event: dict) -> dict:
     return enriched
 
 
+async def _with_notification_room_type(event: dict) -> dict:
+    if event.get("type") != "chatroom_msg_created":
+        return event
+    data = event.get("data")
+    if not isinstance(data, dict) or not data.get("room_id") or data.get("sender") not in ("aion", "connor"):
+        return event
+    try:
+        from database import get_db
+
+        async with get_db() as db:
+            row = await (await db.execute("SELECT type FROM chatroom_rooms WHERE id=?", (data["room_id"],))).fetchone()
+        if row is not None:
+            return {**event, "data": {**data, "room_type": row[0]}}
+    except Exception as exc:
+        log.warning("消息提醒未能识别窗口类型：%s", type(exc).__name__)
+    return event
+
+
 _with_private_notification_sender = _with_notification_sender
 
 
@@ -412,7 +430,7 @@ class ConnectionManager:
             data, autonomy_changed = await process_persona_message_event(data)
         except Exception as exc:
             log.warning("autonomy state event hook failed: %s", type(exc).__name__)
-        payload = _with_notification_sender(data)
+        payload = await _with_notification_room_type(_with_notification_sender(data))
         if "sync_seq" not in payload:
             try:
                 from sync_events import attach_sync_seq, is_sync_event_type, persist_sync_event

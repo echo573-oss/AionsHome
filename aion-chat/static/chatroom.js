@@ -3032,6 +3032,20 @@ async function loadRooms() {
 
 let activeTab = 'group';
 
+function crApplyRoomSurface(type) {
+  activeTab = type === 'connor_1v1' ? type : 'group';
+  const lumi = activeTab === 'connor_1v1';
+  document.body.dataset.chatroomSurface = lumi ? 'lumi' : 'group';
+  document.title = lumi ? 'Lumi 私聊' : '聊天室';
+  const title = document.getElementById('chatroomListTitle');
+  if (title) title.textContent = document.title;
+  const url = new URL(location.href);
+  if (lumi) url.searchParams.set('view', 'lumi');
+  else url.searchParams.delete('view');
+  if (url.href !== location.href) history.replaceState(history.state, '', url.href);
+  renderRoomList();
+}
+
 function switchTab(tab) {
   activeTab = tab;
   document.querySelectorAll('.room-tab').forEach(el => {
@@ -3041,8 +3055,8 @@ function switchTab(tab) {
 }
 
 function renderRoomList() {
-  if (typeof window !== 'undefined') window.WindowTocUI?.setListCount?.(rooms.length);
   const filtered = rooms.filter(r => r.type === activeTab);
+  if (typeof window !== 'undefined') window.WindowTocUI?.setListCount?.(filtered.length);
   roomListEl.innerHTML = filtered.map(r => {
     const active = currentRoom && currentRoom.id === r.id ? 'active' : '';
     const typeBadge = r.type === 'connor_1v1'
@@ -3265,6 +3279,7 @@ async function selectRoom(roomId) {
   document.getElementById('chatroomReplyPreparation')?.remove();
   const room = rooms.find(r => r.id === roomId);
   if (!room) return;
+  if (room.type !== activeTab) crApplyRoomSurface(room.type);
   if (currentRoom?.id !== roomId) {
     crSystemLogs = [];
     crSysLogHasUnreadError = false;
@@ -4190,7 +4205,7 @@ function crPrivateWhisperNoteHtml(message) {
   const note = (message.attachments || []).find(att => att?.type === 'private_whisper_sent');
   if (!note) return '';
   const path = note.target_type === 'conversation' ? '/chat?conv='
-    : note.target_type === 'room' ? '/chatroom?room=' : '';
+    : note.target_type === 'room' ? '/chatroom?view=lumi&room=' : '';
   if (!path || !note.target_id) return '<div class="private-whisper-note">✉ 已给你发了私聊</div>';
   return `<a class="private-whisper-note" href="${esc(path + encodeURIComponent(note.target_id))}" data-target-type="${esc(note.target_type)}" data-target-id="${esc(note.target_id)}" onclick="crOpenPrivateWhisper(event, this)">✉ 已给你发了私聊 <span aria-hidden="true">›</span></a>`;
 }
@@ -4211,7 +4226,10 @@ async function crOpenPrivateWhisper(event, link) {
         toast('对应的私聊窗口已不存在');
         return;
       }
-      await selectRoom(roomId);
+      if (activeTab !== 'connor_1v1') {
+        if (window.parent !== window && typeof window.parent.openSubPage === 'function') window.parent.openSubPage(link.getAttribute('href'));
+        else location.href = link.href;
+      } else await selectRoom(roomId);
       return;
     }
     if (window.parent === window) return; // Main-chat links stay native on standalone pages.
@@ -6505,14 +6523,15 @@ function crOpenToyControls() {
 }
 
 function renderEmptyChat() {
-  roomTitleEl.textContent = '聊天室';
+  const lumi = activeTab === 'connor_1v1';
+  roomTitleEl.textContent = lumi ? 'Lumi 私聊' : '聊天室';
   currentRoom = null;
   composer.style.display = 'none';
   updateHeaderActions();
   messagesEl.innerHTML = `
     <div class="empty-state">
       <div class="icon">💬</div>
-      <div>选择或创建一个聊天室开始吧</div>
+      <div>${lumi ? '选择或创建一个 Lumi 私聊窗口' : '选择或创建一个群聊开始吧'}</div>
     </div>`;
 }
 
@@ -6758,6 +6777,8 @@ function connectWS() {
           crApplyReceivedMessage(msg);
         }
       }
+
+      if (data.type === 'peer_dm_updated') window.onPeerDmUpdated?.();
 
       if (data.type === 'chatroom_song_gen_start') {
         crHandleSongGenStart(data.data || {});
@@ -8495,14 +8516,20 @@ function consumeLaunchQueryParams(keys) {
 
   // 记忆库「查看原文」带上的 ?room=&msg= 只用这一次，随即从地址栏去掉。
   const { room: targetRoomId, msg: targetMsgId } = consumeLaunchQueryParams(['room', 'msg']);
+  const targetRoom = rooms.find(r => r.id === targetRoomId);
+  const requestedLumi = new URL(location.href).searchParams.get('view') === 'lumi';
+  crApplyRoomSurface(targetRoom?.type || (requestedLumi ? 'connor_1v1' : 'group'));
+  const defaultRoom = rooms.find(r => r.type === activeTab);
   // 默认打开最后一次聊天的房间
-  if (targetRoomId && rooms.some(r => r.id === targetRoomId)) {
+  if (targetRoom) {
     await selectRoom(targetRoomId);
     if (targetMsgId) setTimeout(() => jumpToChatSearchResult(targetMsgId), 100);
-  } else if (!currentRoom && rooms.length > 0) {
-    await selectRoom(rooms[0].id);
+  } else if (!currentRoom && defaultRoom) {
+    await selectRoom(defaultRoom.id);
   } else if (window.AionOfflineChat?.isOffline?.()) {
     messagesEl.textContent = '这台手机还没有保存的聊天室消息。联网打开会话后，下次可在这里查看。';
+  } else if (!currentRoom) {
+    renderEmptyChat();
   }
   crAmbientSyncRunning();
   connectWS();
@@ -8550,5 +8577,5 @@ window.ExpressiveVoice?.configure((url, text) => {
 window.AionMessageNotifications?.watchConversation('chatroom', messagesEl, () => {
   if (crRenderedRoomId !== currentRoom?.id) return null;
   if (typeof crHistoryPager !== 'undefined' && (crHistoryPager?.jumping || crHistoryPager?.hasNewer)) return null;
-  return { id: currentRoom?.id, messages: Object.values(crMessagesById) };
+  return { id: currentRoom?.id, kind: currentRoom?.type === 'connor_1v1' ? 'lumi' : 'chatroom', messages: Object.values(crMessagesById) };
 });

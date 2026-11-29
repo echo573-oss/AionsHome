@@ -417,6 +417,8 @@ async def lifespan(app: FastAPI):
     reopen_http_pool()
     shutdown = LifespanShutdownManager()
     await init_db()
+    from peer_dm import stop as stop_peer_dm
+    shutdown.register_producer("peer_dm", stop_peer_dm)
     shutdown.register_dependency("archive_worker", functools.partial(stop_archive_worker, 5.0), timeout=7.0)
     try:
         archive_init = await asyncio.to_thread(init_and_migrate_archive)

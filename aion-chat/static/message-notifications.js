@@ -11,7 +11,7 @@
     bell: { label: '长铃音', url: '/public/ringbell1.mp3' },
     off: { label: '静音', url: '' },
   };
-  const recommended = { chat: 'glass', chatroom: 'ceramic' };
+  const recommended = { chat: 'glass', chatroom: 'ceramic', lumi: 'ceramic' };
   const nativeApp = /AionChatApp/.test(root.navigator.userAgent);
   const listeners = new Set();
   const fallbackStore = new Map();
@@ -45,17 +45,18 @@
 
   function isIncoming(kind, message) {
     return kind === 'chat' ? message?.role === 'assistant'
-      : kind === 'chatroom' && !!message?.sender && !['user', 'system'].includes(message.sender);
+      : (kind === 'chatroom' || kind === 'lumi') && !!message?.sender && !['user', 'system'].includes(message.sender);
   }
 
-  function readKey(kind, scope) { return `${prefix}read:${kind}:${scope}`; }
+  // 同一批窗口搬家，不重置原来的已读位置。
+  function readKey(kind, scope) { return `${prefix}read:${kind === 'lumi' ? 'chatroom' : kind}:${scope}`; }
 
   function publish() {
     if (!listeners.size) return;
-    const badges = { chat: false, chatroom: false };
+    const badges = { chat: false, chatroom: false, lumi: false };
     const baseline = read(baselineKey);
     for (const item of latest) {
-      if (item.kind !== 'chat' && item.kind !== 'chatroom') continue;
+      if (!Object.hasOwn(badges, item.kind)) continue;
       if (item.created_at >= baseline && newer(cursor(item), read(readKey(item.kind, item.scope_id)))) {
         badges[item.kind] = true;
       }
@@ -120,7 +121,7 @@
         const view = getConversation();
         if (!view?.id) return;
         const rendered = new Set(Array.from(container.querySelectorAll('[data-msg-id]'), row => row.dataset.msgId));
-        markRead(kind, view.id, view.messages.filter(message => rendered.has(message.id)));
+        markRead(view.kind || kind, view.id, view.messages.filter(message => rendered.has(message.id)));
       });
     };
     const previousForeground = root.onAionAppForegroundChanged;
@@ -148,11 +149,17 @@
     if (!Object.hasOwn(recommended, kind)) return 'off';
     const value = read(soundKey(kind));
     if (Object.hasOwn(sounds, value)) return value;
+    if (kind === 'lumi') {
+      const original = getSound('chatroom');
+      write(soundKey('lumi'), original);
+      return original;
+    }
     // 用户在旧版全局静音时，拆分设置也不自行恢复响铃。
     return read(sharedSoundKey) === 'off' ? 'off' : recommended[kind];
   }
 
   function setSound(kind, value) {
+    if (kind === 'chatroom') getSound('lumi');
     if (Object.hasOwn(recommended, kind) && Object.hasOwn(sounds, value)) write(soundKey(kind), value);
   }
 
@@ -192,9 +199,9 @@
       if (listeners.size) queueRefresh();
       return;
     }
-    const kind = event?.type === 'msg_created' ? 'chat'
-      : event?.type === 'chatroom_msg_created' ? 'chatroom' : null;
     const message = event?.data;
+    const kind = event?.type === 'msg_created' ? 'chat'
+      : event?.type === 'chatroom_msg_created' ? (message?.room_type === 'connor_1v1' ? 'lumi' : 'chatroom') : null;
     const scope = kind === 'chat' ? message?.conv_id : message?.room_id;
     if (!kind || !scope || !isIncoming(kind, message) || !cursor(message)) return;
     if (read(baselineKey) == null) earliestLive = Math.min(earliestLive, message.created_at);

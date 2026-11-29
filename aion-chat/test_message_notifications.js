@@ -153,3 +153,26 @@ test('全局静音保留，恢复一种铃声不取消另一种的静音', async
   await flush();
   assert.deepEqual(page.sounds, ['/public/message-vial-shatter.wav']);
 });
+
+test('Lumi 私聊沿用旧已读位置，红点和群聊分开，原群聊静音可以只为 Lumi 解除', async () => {
+  const store = new Map([
+    ['aion_incoming_v1:read:chatroom:dm', '[105,"old"]'],
+    ['aion_incoming_v1:sound:chatroom', '"off"'],
+  ]);
+  const page = fakePage({ store });
+  let shown;
+  page.snapshot.latest = [cursor('lumi', 'dm', 'old', 105)];
+  page.api.watchHome(badges => { shown = [badges.lumi, badges.chatroom]; });
+  await flush();
+  assert.deepEqual(shown, [false, false]);
+  page.snapshot.latest = [cursor('lumi', 'dm', 'new', 106)];
+  await page.api.refresh();
+  assert.deepEqual(shown, [true, false]);
+  assert.equal(page.api.getSound('lumi'), 'off');
+  page.api.setSound('lumi', 'bell');
+  const event = (id, room_type) => ({ type: 'chatroom_msg_created', data: { id, room_type, room_id: id, sender: 'connor', created_at: 106 } });
+  page.api.onLiveEvent(event('lumi', 'connor_1v1'));
+  page.api.onLiveEvent(event('group', 'group'));
+  await flush();
+  assert.deepEqual(page.sounds, ['/public/ringbell1.mp3']);
+});
