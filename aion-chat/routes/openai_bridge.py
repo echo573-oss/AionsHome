@@ -183,13 +183,31 @@ def _extract_content_text(content: Any) -> str:
     return joined
 
 
-def _normalize_openai_messages(raw_messages: Any) -> list[dict]:
-    """归一化 OpenAI messages，保留 SillyTavern 插入在对话深处的 system note 位置。"""
+def _extract_tool_reference_context(raw_tools: Any) -> list[dict]:
+    """兼容把人设/世界书/历史塞进 OpenAI tools.function.description 的预设（如我即浪潮工具搬运）。"""
+    if not isinstance(raw_tools, list):
+        return []
+    blocks: list[dict] = []
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        desc = str(fn.get("description") or "").strip()
+        if not desc:
+            continue
+        header = f"[Tool Reference: {name}]" if name else "[Tool Reference]"
+        blocks.append({"role": "user", "content": f"{header}\n{desc}"})
+    return blocks
+
+
+def _normalize_openai_messages(raw_messages: Any, raw_tools: Any = None) -> list[dict]:
+    """归一化 OpenAI messages：顶部设定（即使夹带 assistant 伪回执）归入系统指令，用户对话后的深度系统提示保持原位。"""
     if not isinstance(raw_messages, list):
         raise ValueError("messages 必须是数组")
 
     normalized: list[dict] = []
-    seen_dialogue = False
+    seen_user = False
 
     for raw in raw_messages:
         if not isinstance(raw, dict):
@@ -200,20 +218,27 @@ def _normalize_openai_messages(raw_messages: Any) -> list[dict]:
             continue
 
         if role in {"system", "developer"}:
-            if not seen_dialogue:
+            if not seen_user:
                 normalized.append({"role": "system", "content": text, "_ctx": CTX_RULES})
             else:
-                # 对话展开后的 depth worldbook / 作者注保持留在原位置，不倒灌回顶部指令区
+                # 真实对话开始后的 depth worldbook / 作者注 / 尾注保持留在原位置，不倒灌回顶部指令区
                 normalized.append({"role": "user", "content": f"[System Note]\n{text}"})
         elif role == "assistant":
-            seen_dialogue = True
             normalized.append({"role": "assistant", "content": text})
         elif role == "tool":
-            seen_dialogue = True
+            seen_user = True
             normalized.append({"role": "user", "content": f"[Tool Output]\n{text}"})
         else:
-            seen_dialogue = True
+            seen_user = True
             normalized.append({"role": "user", "content": text})
+
+    tool_blocks = _extract_tool_reference_context(raw_tools)
+    if tool_blocks:
+        # 插在顶部 system 指令之后、具体对话之前，保证模型能读到通过 tool 搬运的设定和历史
+        insert_at = 0
+        while insert_at < len(normalized) and normalized[insert_at].get("role") == "system":
+            insert_at += 1
+        normalized[insert_at:insert_at] = tool_blocks
 
     if not normalized:
         raise ValueError("messages 不能为空")
@@ -344,7 +369,7 @@ async def openai_chat_completions(request: Request):
         return _openai_error(503, str(exc), err_type="server_error")
 
     try:
-        messages = _normalize_openai_messages(body.get("messages"))
+        messages = _normalize_openai_messages(body.get("messages"), body.get("tools"))
     except ValueError as exc:
         return _openai_error(400, str(exc))
 

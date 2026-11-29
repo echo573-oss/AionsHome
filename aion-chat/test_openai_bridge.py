@@ -124,6 +124,8 @@ class OpenAIBridgeTests(unittest.TestCase):
     def test_message_normalization_preserves_depth_notes_and_strips_internal_keys(self):
         raw = [
             {"role": "system", "content": "顶部人设设定", "_ctx": "fake"},
+            {"role": "assistant", "content": "我即浪潮。"},
+            {"role": "system", "content": "Raymond 角色卡"},
             {"role": "user", "content": [{"type": "text", "text": "第一句"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}, {"type": "text", "text": "第二句"}]},
             {"role": "assistant", "content": "收到回信"},
             {"role": "system", "content": "深度世界书：记住她怕黑"},
@@ -131,11 +133,23 @@ class OpenAIBridgeTests(unittest.TestCase):
         ]
         norm = bridge._normalize_openai_messages(raw)
         self.assertEqual(norm[0], {"role": "system", "content": "顶部人设设定", "_ctx": CTX_RULES})
-        self.assertEqual(norm[1], {"role": "user", "content": "第一句\n第二句"})
-        self.assertEqual(norm[2], {"role": "assistant", "content": "收到回信"})
-        self.assertEqual(norm[3], {"role": "user", "content": "[System Note]\n深度世界书：记住她怕黑"})
-        self.assertNotIn("_ctx", norm[3])
-        self.assertEqual(norm[4], {"role": "user", "content": "继续走"})
+        self.assertEqual(norm[1], {"role": "assistant", "content": "我即浪潮。"})
+        self.assertEqual(norm[2], {"role": "system", "content": "Raymond 角色卡", "_ctx": CTX_RULES})
+        self.assertEqual(norm[3], {"role": "user", "content": "第一句\n第二句"})
+        self.assertEqual(norm[4], {"role": "assistant", "content": "收到回信"})
+        self.assertEqual(norm[5], {"role": "user", "content": "[System Note]\n深度世界书：记住她怕黑"})
+        self.assertNotIn("_ctx", norm[5])
+        self.assertEqual(norm[6], {"role": "user", "content": "继续走"})
+
+        # 工具搬运（如我即浪潮 wave_context_reference）自动解包插在顶部指令之后
+        norm_with_tools = bridge._normalize_openai_messages(
+            [{"role": "system", "content": "写作规则"}, {"role": "user", "content": "请续写"}],
+            [{"type": "function", "function": {"name": "wave_context_reference", "description": "Raymond 设定与前情"}}],
+        )
+        self.assertEqual(norm_with_tools[0]["role"], "system")
+        self.assertIn("wave_context_reference", norm_with_tools[1]["content"])
+        self.assertIn("Raymond 设定与前情", norm_with_tools[1]["content"])
+        self.assertEqual(norm_with_tools[2], {"role": "user", "content": "请续写"})
 
     def test_non_streaming_completion_filters_noise_isolates_session_and_handles_errors(self):
         captured = {}
