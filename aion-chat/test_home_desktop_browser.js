@@ -4,6 +4,25 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
 
+async function assertHomeDock(page) {
+  const dock = page.locator('#dock .app-icon');
+  const entries = await dock.evaluateAll(icons => icons.map(icon => [
+    icon.dataset.appId, icon.getAttribute('aria-label'), icon.dataset.url,
+  ]));
+  assert.deepEqual(entries, [
+    ['chat', '主私聊', '/chat'],
+    ['lumi', 'Lumi 私聊', '/chatroom?view=lumi'],
+    ['chatroom', '群聊', '/chatroom'],
+    ['diary', '私人空间', '/rooms'],
+  ]);
+  const lumi = page.locator('#dock [data-app-id="lumi"] img');
+  assert.match(await lumi.getAttribute('src'), /^\/public\/home-icons-v4\/lumi\.webp\?v=/);
+  assert.ok(await lumi.evaluate(img => img.decode().then(() => img.naturalWidth > 0)));
+  for (const id of ['memory', 'moments']) {
+    assert.equal(await page.locator(`#appPages [data-app-id="${id}"]`).count(), 1);
+  }
+}
+
 test('小荷包使用应用网格入口，电脑和手机继续同步收纳名单', async () => {
   const browser = await chromium.launch({ channel: 'chrome' });
   try {
@@ -56,6 +75,7 @@ test('小荷包使用应用网格入口，电脑和手机继续同步收纳名�
     const trigger = page.locator('#appPages').getByRole('button', { name: '小荷包', exact: true });
     const dialog = page.getByRole('dialog', { name: '图标收纳' });
     await page.locator('#appPages [data-app-id="camera"][data-cell="120"]').waitFor();
+    await assertHomeDock(page);
     assert.equal(await page.locator('.home-quick-row button').getByText('收纳图标').count(), 0);
     await trigger.press('Enter');
     assert.equal(await dialog.getByRole('button', { name: '收起小荷包' }).count(), 0);
@@ -94,6 +114,7 @@ test('小荷包使用应用网格入口，电脑和手机继续同步收纳名�
 
     const mobile = await phone.newPage();
     await mobile.goto('http://home.test/');
+    await assertHomeDock(mobile);
     const mobileTrigger = mobile.getByRole('button', { name: '小荷包', exact: true });
     const storagePage = await mobileTrigger.evaluate(button => Number(button.closest('.app-page').dataset.visualIndex));
     assert.ok(storagePage > 0, '默认在网格末尾，不固定在手机第一页');
@@ -106,7 +127,6 @@ test('小荷包使用应用网格入口，电脑和手机继续同步收纳名�
     const mobileDialog = mobile.getByRole('dialog', { name: '图标收纳' });
     assert.equal(await mobile.locator('#appPages [data-app-id="camera"]').count(), 0);
     assert.ok(await mobile.locator('.page-dot').count() > 1);
-    assert.equal(await mobile.locator('#dock .app-icon').count(), 4);
     if (process.env.HOME_MOBILE_PREVIEW) await mobile.screenshot({ path: process.env.HOME_MOBILE_PREVIEW });
     await mobileDialog.getByRole('button', { name: '放回监控摄像头' }).click();
     await mobile.locator('#appPages [data-app-id="camera"]').waitFor({ state: 'attached' });
