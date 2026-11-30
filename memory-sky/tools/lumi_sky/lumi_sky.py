@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]                    # memory-sky\
 DATA = Path(os.environ.get("LUMI_SKY_DATA") or ROOT / "data")
 AION = Path(os.environ.get("LUMI_SKY_AION", r"D:\AionsHome\aion-chat"))
 SKY_FILE, STATE_FILE, RUNS_LOG = DATA / "sky.json", DATA / "state.json", DATA / "runs.log"
+SOURCE_ROOM_FILE = DATA / "source_room.json"
 HISTORY, RAW, LOCK = DATA / "history", DATA / "raw", DATA / "run.lock"
 FIRST_RUN_FROM = datetime(2026, 11, 15, 0, 0, 0)               # 本地时间，首次运行不早于这一刻
 PER_MESSAGE_CHARS, BATCH_CHARS, MAX_BATCHES = 2200, 32000, 6
@@ -106,12 +107,25 @@ class Lock:
 
 
 # ── 读聊天 ────────────────────────────────────────────────────────────────
-def fetch_messages(db_path: Path, state: dict, model_key: str) -> tuple[list[dict], list[str]]:
-    """只读快照里取 Lumi 私聊（connor_1v1）游标之后的 user / connor 消息。返回 (消息, 用到的房间 id)。
+class SourceRoomError(RuntimeError):
+    """私聊来源没配置或不再有效，不可当成无新增。"""
 
-    纳入的房间：type=connor_1v1，且该房间的 connor_model 为空或等于 Lumi 当前模型。
-    （例如用 Claude 模型的那个私聊房间，说话的不是 Lumi，会被排除；群聊和 system 消息一律不读。）
-    """
+
+def load_source_room() -> str:
+    try:
+        settings = json.loads(SOURCE_ROOM_FILE.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise SourceRoomError("还没有指定要读的 Lumi 私聊窗口，请配置 data/source_room.json。") from None
+    except (OSError, ValueError):
+        raise SourceRoomError("无法读取 data/source_room.json，请检查窗口来源配置。") from None
+    room_id = settings.get("room_id") if isinstance(settings, dict) else None
+    if not isinstance(room_id, str) or not room_id.strip():
+        raise SourceRoomError("data/source_room.json 里缺少有效的 room_id。")
+    return room_id.strip()
+
+
+def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict], list[str]]:
+    """只读指定的 Lumi 私聊；换模型不影响来源，错误配置也不扩大读取范围。"""
     tmp = Path(tempfile.gettempdir()) / f"lumi_sky_{os.getpid()}.db"
     src = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=30)
     try:
@@ -124,24 +138,20 @@ def fetch_messages(db_path: Path, state: dict, model_key: str) -> tuple[list[dic
         src.close()
     conn = sqlite3.connect(f"file:{tmp.as_posix()}?mode=ro", uri=True)
     try:
-        rooms = [r[0] for r in conn.execute(
-            "SELECT id FROM chatroom_rooms WHERE type='connor_1v1' AND (COALESCE(connor_model,'')='' OR connor_model=?)",
-            (model_key,))]
-        if not rooms:
-            return [], []
-        marks = ",".join("?" * len(rooms))
+        if not conn.execute("SELECT 1 FROM chatroom_rooms WHERE id=? AND type='connor_1v1'", (room_id,)).fetchone():
+            raise SourceRoomError("已指定的窗口不存在或不是 Lumi 私聊；未读取其他窗口。")
         last_ts, seen = float(state["last_ts"]), set(state.get("last_ids_at_ts") or [])
         rows = conn.execute(
-            f"SELECT id, room_id, sender, content, created_at FROM chatroom_messages "
-            f"WHERE room_id IN ({marks}) AND sender IN ('user','connor') AND created_at >= ? ORDER BY created_at ASC, id ASC",
-            (*rooms, last_ts)).fetchall()
+            "SELECT id, room_id, sender, content, created_at FROM chatroom_messages "
+            "WHERE room_id=? AND sender IN ('user','connor') AND created_at >= ? ORDER BY created_at ASC, id ASC",
+            (room_id, last_ts)).fetchall()
     finally:
         conn.close()
         for suffix in ("", "-journal"):
             Path(str(tmp) + suffix).unlink(missing_ok=True)
     msgs = [{"id": r[0], "room_id": r[1], "sender": r[2], "content": (r[3] or "").strip(), "created_at": float(r[4])}
             for r in rows if not (float(r[4]) == last_ts and r[0] in seen)]
-    return [m for m in msgs if m["content"]], rooms
+    return [m for m in msgs if m["content"]], [room_id]
 
 
 def make_batches(msgs: list[dict], lumi: str, user: str) -> list[dict]:
@@ -221,11 +231,10 @@ def process_batch(sky: dict, batch: dict, cfg: dict, user: str, args, index: int
 
 
 def run(args) -> int:
-    cfg = llm.lumi_config(AION)
-    user = llm.user_name(AION)
-    sky, state = load_sky(), load_state()
+    source_room = load_source_room()
+    state = load_state()
     db = Path(args.db) if args.db else AION / "data" / "chat.db"
-    msgs, rooms = fetch_messages(db, state, cfg["model_key"])
+    msgs, rooms = fetch_messages(db, state, source_room)
     if not msgs:
         if not args.dry_run:
             state.update(last_run_at=now_iso(), last_decision="skipped")
@@ -233,6 +242,9 @@ def run(args) -> int:
             log_run({"decision": "skipped", "reason": "游标之后没有新的私聊消息", "rooms": rooms})
         print("没有新的私聊消息，跳过。")
         return 0
+    cfg = llm.lumi_config(AION)
+    user = llm.user_name(AION)
+    sky = load_sky()
     batches = make_batches(msgs, cfg["name"], user)
     todo = batches[:MAX_BATCHES]
     print(f"读到 {len(msgs)} 条新消息，分 {len(batches)} 批，本次处理 {len(todo)} 批。")
@@ -274,6 +286,12 @@ def main(argv=None) -> int:
     try:
         with Lock():
             return run(args)
+    except SourceRoomError as exc:
+        reason = f"私聊来源未启用：{exc}"
+        if not args.dry_run:
+            log_run({"decision": "error", "reason": reason})
+        print(reason, file=sys.stderr)
+        return 2
     except Exception as exc:   # 任何意外：记一条 error，游标保持原样
         log_run({"decision": "error", "reason": f"未预期的错误：{type(exc).__name__}: {exc}"})
         print("未预期的错误：", type(exc).__name__, exc, file=sys.stderr)

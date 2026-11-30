@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -159,7 +160,8 @@ class EndToEnd(unittest.TestCase):
         c.execute("create table chatroom_rooms(id text, type text, connor_model text)")
         c.execute("create table chatroom_messages(id text, room_id text, sender text, content text, created_at real)")
         c.executemany("insert into chatroom_rooms values(?,?,?)", [
-            ("r_lumi", "connor_1v1", "AGY · Gemini 4 Argon"), ("r_blank", "connor_1v1", ""),
+            ("r_lumi", "connor_1v1", "AGY ACP · 实验（Argon）"), ("r_blank", "connor_1v1", ""),
+            ("r_same_model", "connor_1v1", "AGY · Gemini 4 Argon"),
             ("r_claude", "connor_1v1", "AGY · Claude Opus 5.5"), ("r_group", "group", "AGY · Gemini 4 Argon")])
         ts = lambda s: datetime.strptime(s, "%Y-%m-%d %H:%M").timestamp()
         rows = [("m0", "r_lumi", "user", "太早了不该读", ts("2026-11-14 23:59")),
@@ -168,12 +170,14 @@ class EndToEnd(unittest.TestCase):
                 ("m3", "r_lumi", "system", "系统消息不该读", ts("2026-11-15 22:02")),
                 ("m4", "r_claude", "connor", "别的模型不该读", ts("2026-11-15 22:03")),
                 ("m5", "r_group", "connor", "群聊不该读", ts("2026-11-15 22:04")),
-                ("m6", "r_blank", "user", "空模型房间会读", ts("2026-11-15 22:05"))]
+                ("m6", "r_blank", "user", "空模型的别的私聊不读", ts("2026-11-15 22:05")),
+                ("m7", "r_same_model", "user", "模型名相同的别的私聊不读", ts("2026-11-15 22:06"))]
         c.executemany("insert into chatroom_messages values(?,?,?,?,?)", rows)
         c.commit()
         c.close()
         import lumi_sky
         self.m = importlib.reload(lumi_sky)
+        self.m.write_json_atomic(self.m.SOURCE_ROOM_FILE, {"room_id": "r_lumi"})
 
     def tearDown(self):
         os.environ.pop("LUMI_SKY_DATA", None)
@@ -189,16 +193,40 @@ class EndToEnd(unittest.TestCase):
         return [json.loads(x) for x in self.m.RUNS_LOG.read_text(encoding="utf-8").splitlines()]
 
     def test_messages_selected_correctly(self):
-        msgs, rooms = self.m.fetch_messages(self.db, self.m.load_state(), "AGY · Gemini 4 Argon")
-        self.assertEqual([m["id"] for m in msgs], ["m1", "m2", "m6"])
-        self.assertEqual(sorted(rooms), ["r_blank", "r_lumi"])
+        msgs, rooms = self.m.fetch_messages(self.db, self.m.load_state(), self.m.load_source_room())
+        self.assertEqual([m["id"] for m in msgs], ["m1", "m2"])
+        self.assertEqual(rooms, ["r_lumi"])
+
+    def test_uses_existing_cursor_when_room_model_no_longer_matches(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            stamp = db.execute("select created_at from chatroom_messages where id='m1'").fetchone()[0]
+        self.m.save_state({"last_ts": stamp, "last_ids_at_ts": ["m1"]})
+        self.assertEqual(self.m.main(["--fake-response", self.fake({"skip": True})]), 0)
+        self.assertEqual(self.runs()[-1]["messages"], 1)
+        self.assertEqual(self.runs()[-1]["rooms"], ["r_lumi"])
+        self.assertEqual(self.m.load_state()["last_ids_at_ts"], ["m2"])
+
+    def test_missing_or_invalid_source_does_not_fall_back_or_advance(self):
+        self.m.save_state(self.m.load_state())
+        before = self.m.STATE_FILE.read_bytes()
+        self.m.SOURCE_ROOM_FILE.unlink()
+        self.assertEqual(self.m.main([]), 2)
+        self.assertIn("还没有指定", self.runs()[-1]["reason"])
+        for room_id in (None, "r_unknown", "r_group"):
+            with self.subTest(room_id=room_id):
+                self.m.write_json_atomic(self.m.SOURCE_ROOM_FILE, {"room_id": room_id})
+                self.assertEqual(self.m.main([]), 2)
+                self.assertEqual(self.runs()[-1]["decision"], "error")
+                self.assertEqual(self.m.STATE_FILE.read_bytes(), before)
+                self.assertFalse(self.m.SKY_FILE.exists())
+                self.assertFalse(self.m.RAW.exists())
 
     def test_skip_advances_cursor_and_no_history(self):
         self.assertEqual(self.m.main(["--fake-response", self.fake({"skip": True, "reason": "平淡的一天"})]), 0)
         self.assertEqual(self.runs()[-1]["decision"], "skipped")
         self.assertEqual(self.m.main([]) if False else 0, 0)
         st = json.loads(self.m.STATE_FILE.read_text(encoding="utf-8"))
-        self.assertEqual(st["last_ids_at_ts"], ["m6"])
+        self.assertEqual(st["last_ids_at_ts"], ["m2"])
         self.assertFalse(self.m.HISTORY.exists())
         # 再跑一次：没有新消息，跳过
         self.assertEqual(self.m.main(["--fake-response", self.fake({"skip": True})]), 0)
