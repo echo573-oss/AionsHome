@@ -1,0 +1,33 @@
+{
+  "mainUnittest": [
+    "test_reply_timing.py",
+    "test_message_paging_cursor.py",
+    "test_cli_prompt_channels.py",
+    "test_active_memory_recall.py",
+    "test_security_access_wiring.py",
+    "test_security_access_middleware.py",
+    "test_autonomy_monitor_opt_out.py",
+    "test_offline_install_verifier.py"
+  ],
+  "mainPytest": [
+    "test_asset_manifest.py",
+    "test_home_authorization.py",
+    "test_lan_device_access.py"
+  ],
+  "mainJs": [
+    "test_chatroom_markdown_messages.js",
+    "test_private_chat_markdown_messages.js",
+    "test_inner_monologue_bracket_fallback.js",
+    "test_message_notifications.js",
+    "test_native_message_sync.js",
+    "test_offline_chat.js",
+    "test_system_logs.js"
+  ],
+  "loungePytest": [
+    "test_identity.py",
+    "test_board.py",
+    "test_quota_repository.py",
+    "test_reception_settings.py",
+    "test_settings_database.py"
+  ]
+}
