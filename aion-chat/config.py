@@ -690,7 +690,7 @@ def _sync_agy_acp_experiment() -> None:
         if slug in available_slugs:
             MODELS[key] = {
                 "provider": "antigravity_acp", "model": slug,
-                "vision": True, "audio": antigravity_model_supports_audio(slug), "video": False,
+                "vision": True, "audio": False, "video": False,
             }
 
 

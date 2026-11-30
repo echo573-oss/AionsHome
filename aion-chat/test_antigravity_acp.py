@@ -201,15 +201,16 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
             config.replace_antigravity_models({config.DEFAULT_MODEL: normal, "AGY · Gemini 4 Argon": official_argon, **extra})
             self.assertEqual(config.resolve_model_key(None), config.DEFAULT_MODEL)
             self.assertEqual(config.MODELS[config.DEFAULT_MODEL]["provider"], "antigravity_cli")
+            self.assertTrue(config.MODELS[config.DEFAULT_MODEL]["audio"])
             self.assertEqual(config.MODELS[hydrogen]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["model"], "gemini-4-argon")
             self.assertTrue(config.MODELS[argon]["vision"])
-            self.assertTrue(config.MODELS[argon]["audio"])
+            self.assertFalse(config.MODELS[argon]["audio"])
             for label in ("Neon", "Carbon"):
                 route = config.MODELS[f"AGY ACP · 实验（{label}）"]
                 self.assertEqual((route["provider"], route["model"], route["audio"]),
-                                 ("antigravity_acp", f"gemini-4-{label.lower()}", True))
+                                 ("antigravity_acp", f"gemini-4-{label.lower()}", False))
             config.refresh_custom_models()
             self.assertIn(argon, config.MODELS)
             config.replace_antigravity_models({config.DEFAULT_MODEL: normal})
@@ -346,6 +347,39 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
                 followup = [r["params"]["prompt"][0]["text"] for r in normal.requests if r.get("method") == "session/prompt"][1]
                 self.assertEqual(followup.count("语音转写"), 1)
                 self.assertNotIn("音频1：", followup)
+
+    async def test_default_acp_voice_sends_transcript_without_opening_audio_worker(self):
+        from routes.chat import _process_voice_attachments_in_history
+        from routes.chatroom import _process_voice_attachments
+
+        uploads = self.box / "uploads"
+        uploads.mkdir()
+        (uploads / "voice.wav").write_bytes(b"synthetic voice fixture")
+        model = "AGY ACP · 实验（Argon）"
+        with patch.dict(config.MODELS, clear=True), patch.dict(config.ANTIGRAVITY_MODELS, clear=True), patch.object(
+            ai_providers, "UPLOADS_DIR", uploads,
+        ):
+            config.replace_antigravity_models({"AGY · Gemini 4 Argon": {"provider": "antigravity_cli", "model": "gemini-4-argon"}})
+            for surface in ("private", "group"):
+                with self.subTest(surface=surface):
+                    message = {"id": "voice", "source": surface, "sender": "user", "content": "", "created_at": 10,
+                               "attachments": [{"type": "voice", "url": "/uploads/voice.wav", "transcript": "只用转写"}]}
+                    messages = render_merged_timeline([message], "aion")
+                    if surface == "private":
+                        _process_voice_attachments_in_history(messages)
+                    else:
+                        _process_voice_attachments(messages)
+                    meta = {"_conv_id": "voice-text"} if surface == "private" else {
+                        "_room_log": {"room_id": "voice-text", "actor": "aion"},
+                    }
+                    chunks = [chunk async for chunk in ai_providers.stream_ai(messages, model, meta, include_device_context=False)]
+                    self.assertIn("正文", chunks)
+                    wire = self.wires[-1]
+                    self.assertEqual(wire.agent, acp.agy.AGENT_NAME)
+                    self.assertEqual(wire.staged_audio, ())
+                    prompt = next(r["params"]["prompt"][0]["text"] for r in wire.requests if r.get("method") == "session/prompt")
+                    self.assertIn("只用转写", prompt)
+                    self.assertNotIn("voice.wav", prompt)
 
     async def test_no_claimed_audio_reply_without_completed_allowlisted_read(self):
         voice = self.box / "voice.wav"
