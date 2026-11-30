@@ -20,6 +20,7 @@ from memory import (
     _select_lineage_source_rows, _resolve_lineage_source_groups, _evidence_filter_keywords,
 )
 from memory_fts import _is_locked_error, _temporary_busy_timeout, search_records_fts, search_records_fts_readonly
+from memory_recall_budget import RecallBudget, run_recall
 from memory_ranking import (
     DEFAULT_RECALL_THRESHOLD,
     _CHATROOM_SELF_EN_TOKENS,
@@ -553,6 +554,19 @@ async def recall_chatroom_memories(
     recall_trace=None,
 ) -> list[dict]:
     """从 Connor 记忆库召回相关摘要记忆（所有聊天窗口共享）；向量超时时降级词法召回。"""
+    return await run_recall(
+        lambda budget: _recall_chatroom_memories(
+            query_text, scope, query_keywords, top_k, threshold, min_results,
+            recall_trace=recall_trace, budget=budget,
+        ),
+        empty_result=[],
+    )
+
+
+async def _recall_chatroom_memories(
+    query_text: str, scope: str, query_keywords: list[str] | None, top_k: int,
+    threshold: float, min_results: int, *, recall_trace, budget: RecallBudget,
+) -> list[dict]:
     if recall_trace is not None:
         if scope == "connor" and recall_trace.store == "chatroom":
             recall_trace.attempted = True
@@ -564,7 +578,7 @@ async def recall_chatroom_memories(
     )
     clean_query = clean_timeline_query_text(query_text) or str(query_text or "").strip()
     model_key = current_embedding_model_key()
-    query_emb = await get_embedding(clean_query, timeout=4)
+    query_emb = await budget.embedding(get_embedding, clean_query)
     if query_emb:
         model_key = embedding_model_of(query_emb, model_key)
     exclude_en = _MAIN_SELF_EN_TOKENS if scope == "aion" else _CHATROOM_SELF_EN_TOKENS
@@ -613,10 +627,10 @@ async def recall_chatroom_memories(
     fts_scores: dict[str, float] = {}
     dirty_ids: set[str] = set()
     fts_ready = False
-    read_timeout_ms = 120 if not query_emb else 250
+    read_timeout_ms = budget.sqlite_timeout_ms(120 if not query_emb else 250)
     try:
         async with get_db() as db:
-            async with _temporary_busy_timeout(db, read_timeout_ms):
+            async with _temporary_busy_timeout(db, read_timeout_ms), budget.guard_sqlite(db):
                 if scope == "connor":
                     rows, sims, _missing_count = await get_vector_index().load_and_score(
                         db,
@@ -640,6 +654,7 @@ async def recall_chatroom_memories(
                     return []
 
                 if fts_query:
+                    fts_timeout_ms = budget.sqlite_timeout_ms(read_timeout_ms)
                     try:
                         fts_scores, dirty_ids, fts_ready = await search_records_fts_readonly(
                             db,
@@ -648,7 +663,7 @@ async def recall_chatroom_memories(
                             archive_state="active",
                             scope=scope,
                             limit=50,
-                            timeout_ms=read_timeout_ms,
+                            timeout_ms=fts_timeout_ms,
                         )
                     except Exception:
                         fts_scores, dirty_ids, fts_ready = {}, set(), False
@@ -673,16 +688,20 @@ async def recall_chatroom_memories(
         time_payload_fn=_memory_time_payload,
         row_to_item_fn=_chatroom_row_to_item,
         recall_trace=recall_trace,
+        check_deadline=budget.check,
     )
-    matched = dedupe_memories(passed, recall_trace=recall_trace)[:top_k]
+    matched = dedupe_memories(
+        passed, recall_trace=recall_trace, check_deadline=budget.check,
+    )[:top_k]
 
     target_min = min(top_k, min_results) if min_results > 0 else 0
     if target_min > len(matched):
         if query_emb:
-            extras = dedupe_memories(all_scored, existing=matched)
+            extras = dedupe_memories(all_scored, existing=matched, check_deadline=budget.check)
         else:
             fallback_pool: list[dict] = []
             for r in rows:
+                budget.check()
                 item = _chatroom_row_to_item(r)
                 item["score"] = 0.0
                 item["vec_sim"] = 0.0
@@ -692,7 +711,7 @@ async def recall_chatroom_memories(
                 item["degraded_recall"] = True
                 item.update(_memory_time_payload(item))
                 fallback_pool.append(item)
-            extras = dedupe_memories(fallback_pool, existing=matched)
+            extras = dedupe_memories(fallback_pool, existing=matched, check_deadline=budget.check)
         for mem in extras:
             if len(matched) >= target_min:
                 break

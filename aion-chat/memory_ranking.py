@@ -105,11 +105,15 @@ def _parse_memory_keywords(value) -> list[str]:
     return [str(item).strip() for item in parsed if str(item).strip()]
 
 
-def _build_keyword_df(rows: list) -> tuple[int, dict[str, int]]:
+def _build_keyword_df(
+    rows: list, *, check_deadline: Callable[[], None] | None = None,
+) -> tuple[int, dict[str, int]]:
     """统计记忆池中清洗后关键词与正文英文词元的文档频次，抑制高频词误命中。"""
     corpus_size = len(rows)
     kw_df: dict[str, int] = {}
     for row in rows:
+        if check_deadline is not None:
+            check_deadline()
         raw_kws = row["keywords"]
         seen = set()
         for kw in _parse_memory_keywords(raw_kws):
@@ -254,6 +258,7 @@ def dedupe_memories(
     exclude_ids: set[str] | None = None,
     overlap_threshold: float = DEFAULT_MEMORY_OVERLAP_THRESHOLD,
     recall_trace=None,
+    check_deadline: Callable[[], None] | None = None,
 ) -> list[dict]:
     """按 ID 与内容 3-gram 重合度对记忆列表去重（同时对比已入选的 existing 列表）。"""
     seen_ids = set(exclude_ids or set())
@@ -267,6 +272,8 @@ def dedupe_memories(
 
     deduped: list[dict] = []
     for cand in candidates or []:
+        if check_deadline is not None:
+            check_deadline()
         cid = cand.get("id")
         if cid and cid in seen_ids:
             if recall_trace is not None:
@@ -619,6 +626,7 @@ def score_and_rank_memories(
     top_dropoff: float = 0.065,
     now: datetime | None = None,
     recall_trace=None,
+    check_deadline: Callable[[], None] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """统一计算向量 + 词法/FTS + RRF + 时间意图得分并过滤显著召回项。
 
@@ -627,8 +635,10 @@ def score_and_rank_memories(
     if not rows:
         return [], []
 
+    if check_deadline is not None:
+        check_deadline()
     if corpus_size is None or kw_df is None:
-        corpus_size, kw_df = _build_keyword_df(rows)
+        corpus_size, kw_df = _build_keyword_df(rows, check_deadline=check_deadline)
 
     degraded = not bool(query_vec)
     q_kws = query_keywords or []
@@ -654,6 +664,8 @@ def score_and_rank_memories(
     fts_df: dict[str, int] = {}
     if fts_tokens and (fts_map or need_mem_fts):
         for row in rows:
+            if check_deadline is not None:
+                check_deadline()
             hay = (str(row.get("content") or "") + "\n" + str(row.get("keywords") or "")).lower()
             for tok in fts_tokens:
                 if tok in hay:
@@ -661,6 +673,8 @@ def score_and_rank_memories(
 
     entries: list[dict] = []
     for row_idx, row in enumerate(rows):
+        if check_deadline is not None:
+            check_deadline()
         row_id = str(row.get("id") or "")
         vec_sim = (
             float(vec_sims[row_idx])
@@ -755,6 +769,8 @@ def score_and_rank_memories(
 
     all_scored: list[dict] = []
     for entry in entries:
+        if check_deadline is not None:
+            check_deadline()
         row_id = entry["id"]
         item = entry["item"]
         vec_sim = entry["vec_sim"]
@@ -808,6 +824,8 @@ def score_and_rank_memories(
         item["importance"] = round(importance, 2)
         all_scored.append(item)
 
+    if check_deadline is not None:
+        check_deadline()
     all_scored.sort(key=lambda x: x["score"], reverse=True)
     passed = _filter_salient_recall(
         all_scored,

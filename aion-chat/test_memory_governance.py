@@ -7,7 +7,6 @@ import atexit
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import time
@@ -621,7 +620,12 @@ class MemoryRankingAndDegradedTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTe
             )
             await db.commit()
 
-        with patch.object(memory, "get_embedding", new=AsyncMock(return_value=None)):
+        extract_window = memory_ranking.extract_query_time_window
+        with (
+            patch.object(memory, "get_embedding", new=AsyncMock(return_value=None)),
+            patch.object(memory_ranking, "extract_query_time_window",
+                         side_effect=lambda query, *, now=None: extract_window(query, now=now or ref)),
+        ):
             recalled, _ = await memory.recall_memories("昨天送修的徕卡相机和快门保养怎么样了", top_k=3)
             self.assertEqual([m["id"] for m in recalled], ["m_cam"])
             self.assertTrue(recalled[0]["degraded_recall"])
@@ -640,32 +644,16 @@ class MemoryRankingAndDegradedTests(_IsolatedDbMixin, unittest.IsolatedAsyncioTe
             await db.execute("UPDATE memory_index_meta SET value='old-stale-ver' WHERE key='fts_records_version'")
             await db.commit()
 
-        q_wait = asyncio.Event()
-
-        def hold_lock():
-            con = sqlite3.connect(str(database.DB_PATH), timeout=15)
-            con.isolation_level = None
-            con.execute("BEGIN IMMEDIATE")
-            time.sleep(1.5)
-            con.rollback()
-            con.close()
-
-        async def hold_writer():
-            await q_wait.wait()
-            await asyncio.sleep(3.8)
-            await asyncio.to_thread(hold_lock)
-
-        async def slow_emb(text, timeout=None):
-            q_wait.set()
-            await asyncio.sleep(min(timeout or 10, 4.0))
-            return None
-
-        t0 = time.monotonic()
-        with patch.object(memory, "get_embedding", side_effect=slow_emb):
-            bg = asyncio.create_task(hold_writer())
-            items, _ = await memory.recall_memories("火山岩石")
-        dur = time.monotonic() - t0
-        await bg
+        # 让写锁确定覆盖整个降级读库阶段，不再靠旧的 4 秒向量等待推算时机。
+        async with database.get_db() as writer:
+            await writer.execute("BEGIN IMMEDIATE")
+            try:
+                t0 = time.monotonic()
+                with patch.object(memory, "get_embedding", new=AsyncMock(return_value=None)):
+                    items, _ = await memory.recall_memories("火山岩石")
+                dur = time.monotonic() - t0
+            finally:
+                await writer.rollback()
         self.assertLess(dur, 4.5)
         self.assertIn("timed_lock", [it["id"] for it in items])
 

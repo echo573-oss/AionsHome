@@ -28,6 +28,7 @@ from memory_coverage import (
     mark_covered,
 )
 from memory_fts import _is_locked_error, _temporary_busy_timeout, search_records_fts, search_records_fts_readonly
+from memory_recall_budget import RecallBudget, run_recall
 from memory_ranking import (
     DEFAULT_MEMORY_OVERLAP_THRESHOLD,
     DEFAULT_RECALL_THRESHOLD,
@@ -510,6 +511,21 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
     当 query embedding 超时/失败时自动降级为关键词/FTS 词法召回，避免完全失忆。
     返回 (matched, debug_top6): matched 为达标且去重后的结果, debug_top6 为得分最高的前6条（含未达标）
     """
+    return await run_recall(
+        lambda budget: _recall_memories(
+            query_text, query_keywords, top_k, threshold,
+            worldbook_persona=worldbook_persona, exclude_ids=exclude_ids,
+            recall_trace=recall_trace, budget=budget,
+        ),
+        empty_result=([], []),
+    )
+
+
+async def _recall_memories(
+    query_text: str, query_keywords: list[str] | None, top_k: int, threshold: float, *,
+    worldbook_persona: str | None, exclude_ids: set[str] | None, recall_trace,
+    budget: RecallBudget,
+) -> tuple[list[dict], list[dict]]:
     if recall_trace is not None:
         if recall_trace.store == "main":
             recall_trace.attempted = True
@@ -520,7 +536,7 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
     if query_keywords is None:
         query_keywords = []
     model_key = current_embedding_model_key()
-    query_vec = await get_embedding(clean_query, timeout=4)
+    query_vec = await budget.embedding(get_embedding, clean_query)
     if query_vec:
         model_key = embedding_model_of(query_vec, model_key)
     fts_query = sanitize_fts_query_for_recall(
@@ -530,10 +546,10 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
     fts_scores: dict[str, float] = {}
     dirty_ids: set[str] = set()
     fts_ready = False
-    read_timeout_ms = 120 if not query_vec else 250
+    read_timeout_ms = budget.sqlite_timeout_ms(120 if not query_vec else 250)
     try:
         async with get_db() as db:
-            async with _temporary_busy_timeout(db, read_timeout_ms):
+            async with _temporary_busy_timeout(db, read_timeout_ms), budget.guard_sqlite(db):
                 all_rows, all_sims, _missing_count = await get_vector_index().load_and_score(
                     db,
                     store_key="main",
@@ -556,6 +572,7 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
                     return [], []
 
                 if fts_query:
+                    fts_timeout_ms = budget.sqlite_timeout_ms(read_timeout_ms)
                     try:
                         fts_scores, dirty_ids, fts_ready = await search_records_fts_readonly(
                             db,
@@ -563,7 +580,7 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
                             fts_query,
                             archive_state="active",
                             limit=50,
-                            timeout_ms=read_timeout_ms,
+                            timeout_ms=fts_timeout_ms,
                         )
                     except Exception:
                         fts_scores, dirty_ids, fts_ready = {}, set(), False
@@ -587,9 +604,12 @@ async def recall_memories(query_text: str, query_keywords: list[str] = None,
         threshold=threshold,
         time_payload_fn=_memory_time_payload,
         recall_trace=recall_trace,
+        check_deadline=budget.check,
     )
     debug_top6 = all_scored[:6]
-    matched = dedupe_memories(passed, exclude_ids=exclude_ids, recall_trace=recall_trace)[:top_k]
+    matched = dedupe_memories(
+        passed, exclude_ids=exclude_ids, recall_trace=recall_trace, check_deadline=budget.check,
+    )[:top_k]
     return matched, debug_top6
 
 

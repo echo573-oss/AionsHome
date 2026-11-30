@@ -1,10 +1,12 @@
 import asyncio
 import json
 import unittest
+from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 import httpx
 import memory
+import memory_recall_budget
 
 
 class EmbeddingClientTests(unittest.IsolatedAsyncioTestCase):
@@ -79,16 +81,109 @@ class EmbeddingClientTests(unittest.IsolatedAsyncioTestCase):
         import chatroom
 
         self.response_delay = 10
+        get_db = memory.get_db
+
+        @asynccontextmanager
+        async def slow_local_read():
+            # 旧实现给 embedding 用满 4 秒，降级读库再加这段时间就会超预算。
+            await asyncio.sleep(0.6)
+            async with get_db() as db:
+                yield db
+
         started = asyncio.get_running_loop().time()
-        try:
+        with (
+            patch.object(memory, "get_db", slow_local_read),
+            patch.object(chatroom, "get_db", slow_local_read),
+        ):
             results = await asyncio.wait_for(asyncio.gather(
                 memory.recall_memories("one"),
                 chatroom.recall_chatroom_memories("two"),
             ), timeout=4.5)
-        except TimeoutError:
-            self.fail("Slow embedding requests still block chat recall beyond four seconds")
+        self.assertEqual(len(self.requests), 2)
         self.assertEqual(results, [([], []), []])
         self.assertLess(asyncio.get_running_loop().time() - started, 4.5)
+
+    async def test_recall_deadline_cancels_stalled_database_reads(self):
+        import chatroom
+
+        self.response_delay = 10
+        started = []
+        cancelled = []
+
+        def stalled_db(store):
+            @asynccontextmanager
+            async def connect():
+                started.append(store)
+                try:
+                    await asyncio.Event().wait()
+                    self.fail("未被取消的降级读库")
+                    yield
+                finally:
+                    cancelled.append(store)
+
+            return connect
+
+        with (
+            patch.object(memory_recall_budget, "RECALL_BUDGET_SECONDS", 0.45),
+            patch.object(memory_recall_budget, "LOCAL_RECALL_RESERVE_SECONDS", 0.25),
+            patch.object(memory, "get_db", stalled_db("private")),
+            patch.object(chatroom, "get_db", stalled_db("chatroom")),
+        ):
+            results = await asyncio.wait_for(asyncio.gather(
+                memory.recall_memories("one"),
+                chatroom.recall_chatroom_memories("two", scope="connor"),
+            ), timeout=1.5)
+        self.assertEqual(results, [([], []), []])
+        self.assertCountEqual(started, ["private", "chatroom"])
+        self.assertCountEqual(cancelled, started)
+
+    async def test_caller_cancellation_is_not_an_empty_recall(self):
+        started = asyncio.Event()
+
+        @asynccontextmanager
+        async def stalled_db():
+            started.set()
+            await asyncio.Event().wait()
+            yield
+
+        with (
+            patch.object(memory, "get_embedding", return_value=None),
+            patch.object(memory, "get_db", stalled_db),
+        ):
+            task = asyncio.create_task(memory.recall_memories("one"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=1)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+    async def test_recall_deadline_interrupts_a_running_sqlite_query(self):
+        import chatroom
+
+        query_started = False
+
+        async def slow_query(db, _table):
+            nonlocal query_started
+            query_started = True
+            await db.execute(
+                "WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL "
+                "SELECT n+1 FROM seq WHERE n<10000000) SELECT sum(n) FROM seq"
+            )
+            self.fail("已超时的 SQLite 查询不应该跑完")
+
+        with (
+            patch.object(memory_recall_budget, "RECALL_BUDGET_SECONDS", 0.3),
+            patch.object(memory_recall_budget, "LOCAL_RECALL_RESERVE_SECONDS", 0.1),
+            patch.object(chatroom, "get_embedding", return_value=None),
+            patch.object(chatroom, "_table_columns", side_effect=slow_query),
+        ):
+            clock = asyncio.get_running_loop().time
+            started = clock()
+            result = await chatroom.recall_chatroom_memories("slow query")
+            self.assertLess(clock() - started, 1.0)
+        self.assertTrue(query_started)
+        self.assertEqual(result, [])
 
     async def test_background_embedding_can_finish_after_chat_recall_deadline(self):
         self.response_delay = 4.2
