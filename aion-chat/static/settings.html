@@ -678,17 +678,18 @@ body[data-theme="light"] .transport-mode-btn.is-active {
       <summary>
         <div class="summary-title">
           <strong>🎙 ElevenLabs 语音</strong>
-          <span>正常朗读线路与主动语音共用账号；主动语音在「工具与能力」单独开关</span>
+          <span>普通朗读和主动语音共用账号，模型可以分开选</span>
         </div>
         <span class="summary-chevron">›</span>
       </summary>
       <div class="card-body settings-grid">
         <div class="field full"><label class="form-label" for="elevenKey">ElevenLabs API Key</label><input class="form-input mono-input" type="password" id="elevenKey" autocomplete="off"></div>
-        <div class="field"><label class="form-label" for="elevenModel">语音模型</label><select class="form-input" id="elevenModel"><option value="eleven_v4">Eleven v4</option><option value="eleven_v3">Eleven v3</option></select></div>
+        <div class="field"><label class="form-label" for="elevenModel">普通朗读模型</label><select class="form-input" id="elevenModel"><option value="eleven_v4">Eleven v4</option><option value="eleven_v4_turbo">Eleven v4 Turbo</option></select></div>
+        <div class="field"><label class="form-label" for="elevenExpressiveModel">主动语音模型</label><select class="form-input" id="elevenExpressiveModel"><option value="eleven_v4">Eleven v4</option><option value="eleven_v4_turbo">Eleven v4 Turbo</option></select></div>
         <div class="field"><label class="form-label" id="elevenAionLabel" for="elevenAion">AI 的主动语音音色</label><input class="form-input" id="elevenAion" list="elevenVoiceOptions" placeholder="选择或粘贴 voice_id"></div>
         <div class="field"><label class="form-label" id="elevenConnorLabel" for="elevenConnor">第二 AI 的主动语音音色</label><input class="form-input" id="elevenConnor" list="elevenVoiceOptions" placeholder="选择或粘贴 voice_id"></div>
         <datalist id="elevenVoiceOptions"></datalist>
-        <div class="field full"><button class="action-btn primary" type="button" onclick="loadElevenVoices()">保存 ElevenLabs 配置并加载音色</button><p id="elevenStatus" class="hint" role="status">保存后，在聊天的音色列表中选择 ElevenLabs 即可全量朗读。主动语音不要求开启全量朗读，表演指导和台词不限字数。</p></div>
+        <div class="field full"><button class="action-btn primary" type="button" onclick="loadElevenVoices()">保存 ElevenLabs 配置并加载音色</button><p id="elevenStatus" class="hint" role="status">普通朗读需在聊天中选用 ElevenLabs 音色；主动语音可单独开启，不用打开普通朗读。</p></div>
       </div>
     </details>
 
@@ -1455,7 +1456,8 @@ async function siwcContinueWithChatGPT() {
   $("sfKeyInput").value = s.siliconflow_key || "";
   $("minimaxTtsKeyInput").value = s.minimax_tts_key || "";
   $("elevenKey").value = s.elevenlabs_tts_key || "";
-  $("elevenModel").value = s.elevenlabs_tts_model || "eleven_v4";
+  applyElevenModel($("elevenModel"), s.elevenlabs_tts_model);
+  applyElevenModel($("elevenExpressiveModel"), s.elevenlabs_expressive_model || s.elevenlabs_tts_model);
   $("elevenAion").value = s.elevenlabs_aion_voice_id || "";
   $("elevenConnor").value = s.elevenlabs_connor_voice_id || "";
   $("elevenAionLabel").textContent = (s.minimax_aion_name || "AI") + " 的主动语音音色";
@@ -1599,8 +1601,20 @@ async function loadMiniMaxVoices() {
   }
 }
 
+function applyElevenModel(select, model) {
+  select.querySelector('option[value="eleven_v3"]')?.remove();
+  if (model === "eleven_v3") {
+    const legacy = document.createElement("option");
+    legacy.value = "eleven_v3";
+    legacy.textContent = "Eleven v3（旧设置）";
+    select.append(legacy);
+  }
+  select.value = model === "eleven_v3" || model === "eleven_v4_turbo" ? model : "eleven_v4";
+}
+
 function elevenSettings() {
   return {elevenlabs_tts_key: $("elevenKey").value.trim(), elevenlabs_tts_model: $("elevenModel").value,
+    elevenlabs_expressive_model: $("elevenExpressiveModel").value,
     elevenlabs_aion_voice_id: $("elevenAion").value.trim(), elevenlabs_connor_voice_id: $("elevenConnor").value.trim()};
 }
 async function loadElevenVoices() {

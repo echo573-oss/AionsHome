@@ -1,5 +1,6 @@
 """Offline checks: no real keys, sentinel calls, or paid audio requests."""
 import asyncio
+import base64
 import json
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 import httpx
+from fastapi import Request
 import elevenlabs_tts as provider
 import expressive_voice as voice
 import tts
@@ -51,18 +53,98 @@ class VoiceContextTests(unittest.TestCase):
 
 
 class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_provider_sends_model_tags_and_never_retries_timeout(self):
+    async def test_legacy_v3_sends_model_tags_and_never_retries_timeout(self):
         conn = AsyncMock()
         conn.post.return_value = httpx.Response(200, content=b'mp3', headers={'content-type':'audio/mpeg'})
-        with patch.object(provider, 'client') as factory, patch.object(provider, 'get_key', return_value='fixture'), patch.dict(provider.SETTINGS, {'elevenlabs_tts_model':'eleven_v4'}):
+        with patch.object(provider, 'client') as factory, patch.object(provider, 'get_key', return_value='fixture'), patch.object(provider, 'SETTINGS', {'elevenlabs_tts_model':'eleven_v3'}):
             factory.return_value.__aenter__.return_value = conn
             self.assertEqual(await tts._request_tts_audio('[softly] 你好。', 'elevenlabs:fixture'), b'mp3')
-            self.assertEqual(conn.post.call_args.kwargs['json'], {'text':'[softly] 你好。', 'model_id':'eleven_v4'})
+            self.assertEqual(conn.post.call_args.kwargs['json'], {'text':'[softly] 你好。', 'model_id':'eleven_v3'})
             conn.post.reset_mock()
             conn.post.side_effect = httpx.ReadTimeout('fixture')
             with self.assertRaises(RuntimeError):
                 await provider.request_audio('你好', 'fixture')
             self.assertEqual(conn.post.await_count, 1)
+
+    async def test_both_v4_models_use_dialogue_socket_and_flush_short_chinese(self):
+        for model in ('eleven_v4', 'eleven_v4_turbo'):
+            with self.subTest(model=model):
+                socket = AsyncMock()
+                socket.recv.side_effect = [json.dumps({'audio': base64.b64encode(b'first').decode()}),
+                                           json.dumps({'audio': base64.b64encode(b'last').decode(), 'is_final': True})]
+                with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
+                    connect.return_value.__aenter__.return_value = socket
+                    self.assertEqual(await provider.request_audio('[softly] 好。', 'voice_A', model=model), b'firstlast')
+                self.assertIn(f'/v1/text-to-dialogue/stream-input?model_id={model}', connect.call_args.args[0])
+                self.assertEqual(connect.call_args.kwargs['additional_headers'], {'xi-api-key': 'fixture'})
+                self.assertEqual([json.loads(call.args[0]) for call in socket.send.await_args_list], [
+                    {'voices': ['voice_A']}, {'inputs': [{'text': '[softly] 好。', 'voice_id': 'voice_A'}]},
+                    {'close_socket': True},
+                ])
+
+    async def test_dialogue_socket_never_retries_or_returns_partial_audio_on_failure(self):
+        socket = AsyncMock()
+        socket.recv.side_effect = ['{"audio":"YWJj"}', '{"error":"rejected"}']
+        with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
+            connect.return_value.__aenter__.return_value = socket
+            with self.assertRaises(RuntimeError):
+                await provider.request_audio('好。', 'voice_A', model='eleven_v4_turbo')
+            connect.assert_called_once()
+
+    async def test_ordinary_reading_announces_first_bytes_and_replays_complete_file(self):
+        from routes import settings
+        release = asyncio.Event()
+        announced = asyncio.Event()
+        queue = asyncio.Queue()
+        async def chunks(text, voice_id, model):
+            self.assertEqual((text, voice_id, model), ('朗读正文。', 'read-aloud', 'eleven_v4'))
+            yield b'first'
+            announced.set()
+            await release.wait()
+            yield b'last'
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            config = {'elevenlabs_tts_model': 'eleven_v4', 'elevenlabs_expressive_model': 'eleven_v4_turbo'}
+            with patch.object(provider, 'dialogue_audio', side_effect=chunks) as stream, patch.object(provider, 'SETTINGS', config, create=True), patch.object(tts, 'TTS_CACHE_DIR', cache), patch.object(settings, 'TTS_CACHE_DIR', cache):
+                streamer = tts.TTSStreamer('live-test', 'elevenlabs:read-aloud', sse_queue=queue, cache_dir=cache)
+                streamer.feed('朗读正文。[语音]不要和正文混在一起。[/语音]')
+                run = asyncio.create_task(streamer.flush())
+                try:
+                    event = await asyncio.wait_for(queue.get(), 2)
+                    self.assertEqual(event['data']['url'], '/api/tts/audio/live-test_s0')
+                    self.assertTrue(streamer.has_emitted_audio)
+                    await asyncio.wait_for(announced.wait(), 2)
+                    self.assertFalse((cache / 'live-test_s0.mp3').exists())
+                    response = await settings.tts_audio('live-test_s0', Request({'type': 'http', 'method': 'GET'}))
+                    self.assertEqual(await anext(response.body_iterator), b'first')
+                    release.set()
+                    await run
+                    self.assertEqual([chunk async for chunk in response.body_iterator], [b'last'])
+                    self.assertEqual((await queue.get())['type'], 'tts_done')
+                    self.assertEqual((cache / 'live-test_s0.mp3').read_bytes(), b'firstlast')
+                    stream.assert_called_once()
+                finally:
+                    release.set()
+                    await run
+
+    async def test_live_stream_failure_is_not_published_as_finished_audio(self):
+        from tts_live_audio import live_response, save_streamed_audio
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'failed.mp3'
+            opened = None
+            async def start():
+                nonlocal opened
+                opened = live_response('failed').body_iterator
+            async def chunks():
+                yield b'only partial'
+                raise RuntimeError('upstream failure')
+            with self.assertRaisesRegex(RuntimeError, 'upstream failure'):
+                await save_streamed_audio(path, chunks(), start)
+            self.assertEqual(await anext(opened), b'only partial')
+            with self.assertRaisesRegex(RuntimeError, '未完整结束'):
+                await anext(opened)
+            self.assertIsNone(live_response('failed'))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
     async def test_voice_catalog_paginates_and_deduplicates(self):
         conn = AsyncMock()
@@ -76,13 +158,20 @@ class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_settings_save_independent_provider_and_reject_bad_model(self):
         from routes import settings
-        configured = {'siliconflow_key':'keep-existing'}
+        configured = {'siliconflow_key':'keep-existing', 'elevenlabs_tts_model':'eleven_v3'}
         with patch.object(settings, 'SETTINGS', configured), patch.object(settings, 'save_settings'):
+            self.assertEqual((await settings.get_settings())['elevenlabs_expressive_model'], 'eleven_v3')
             await settings.update_settings(settings.SettingsUpdate(elevenlabs_tts_key='fixture', elevenlabs_tts_model='eleven_v4', elevenlabs_aion_voice_id='voice_A'))
             self.assertEqual(configured['siliconflow_key'], 'keep-existing')
             self.assertEqual(configured['elevenlabs_aion_voice_id'], 'voice_A')
-            with self.assertRaises(settings.HTTPException):
-                await settings.update_settings(settings.SettingsUpdate(elevenlabs_tts_model='unsupported'))
+            self.assertEqual(configured['elevenlabs_expressive_model'], 'eleven_v3')
+            await settings.update_settings(settings.SettingsUpdate(elevenlabs_expressive_model='eleven_v4_turbo'))
+            persisted = await settings.get_settings()
+            self.assertEqual(persisted['elevenlabs_tts_model'], 'eleven_v4')
+            self.assertEqual(persisted['elevenlabs_expressive_model'], 'eleven_v4_turbo')
+            for field in ('elevenlabs_tts_model', 'elevenlabs_expressive_model'):
+                with self.assertRaises(settings.HTTPException):
+                    await settings.update_settings(settings.SettingsUpdate(**{field: 'unsupported'}))
 
     async def test_normal_picker_only_lists_selected_voices_but_settings_keeps_catalog(self):
         from routes import settings
@@ -189,8 +278,18 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         self.keepsakes.mkdir()
         self.keepsakes_patch = patch.object(voice, 'EXPRESSIVE_VOICE_DIR', self.keepsakes, create=True)
         self.keepsakes_patch.start()
+        self.settings_patch = patch.object(provider, 'SETTINGS', {
+            'elevenlabs_tts_model': 'eleven_v3', 'elevenlabs_expressive_model': 'eleven_v4_turbo',
+        })
+        self.settings_patch.start()
+        async def clips(*_args):
+            yield b'mp3'
+        self.stream_patch = patch.object(provider, 'dialogue_audio', side_effect=clips)
+        self.stream = self.stream_patch.start()
 
     async def asyncTearDown(self):
+        self.stream_patch.stop()
+        self.settings_patch.stop()
         self.keepsakes_patch.stop()
         self.cache_patch.stop(); self.db_patch.stop(); self.tmp.cleanup()
 
@@ -216,7 +315,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
             await voice.prepare_message(event)
             await voice._produce(('messages','aion'), event['data'], manager, False)
             await voice._produce(('messages','aion'), event['data'], manager, False)
-        synth.assert_awaited_once_with('[softly, with a smile]先歇一会儿。', 'fixture')
+        synth.assert_awaited_once_with('[softly, with a smile]先歇一会儿。', 'fixture', model='eleven_v4_turbo')
         self.assertEqual(event['data']['attachments'][0]['synthesis_text'], synth.await_args.args[0])
         manager.send_tts_event.assert_not_awaited()
         self.assertEqual(event['data']['attachments'][0]['status'], 'ready')
@@ -238,7 +337,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
                 await voice._produce(('chatroom_messages', sender), event['data'], AsyncMock(), False)
             self.assertEqual(event['data']['content'], '')
             if sender == 'connor':
-                synth.assert_awaited_once_with('Come here. [breathy]I missed you. [soft moan] Mm…', 'connor-voice')
+                synth.assert_awaited_once_with('Come here. [breathy]I missed you. [soft moan] Mm…', 'connor-voice', model='eleven_v4_turbo')
                 self.assertEqual(event['data']['attachments'][0]['text'].split(), 'Come here. I missed you. Mm…'.split())
             else:
                 # 不限字数：超长脚本照常合成，不再本地拦下
@@ -247,12 +346,42 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scheduled_wakeup_opts_into_autoplay_without_chat_generation(self):
         event = await self.message(); manager = AsyncMock()
-        with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, return_value=b'mp3'):
+        with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'):
             await voice.prepare_message(event)
             voice.start_message(event, manager, autoplay=True)
             await voice._tasks[event['data']['id']]
         self.assertEqual([c.args[0]['type'] for c in manager.send_tts_event.call_args_list], ['tts_chunk', 'tts_done'])
         self.assertEqual(manager.send_tts_event.call_args_list[0].args[0]['data']['text'], '先歇一会儿。')
+        self.stream.assert_called_once_with('[softly, with a smile]先歇一会儿。', 'fixture', 'eleven_v4_turbo')
+
+    async def test_autoplay_announces_audio_before_keepsake_is_saved(self):
+        from routes import settings
+        event = await self.message()
+        release = asyncio.Event()
+        announced = asyncio.Event()
+        manager = AsyncMock()
+        manager.send_tts_event.side_effect = lambda event: announced.set() if event['type'] == 'tts_chunk' else None
+        async def chunks(*_args):
+            yield b'first'
+            await release.wait()
+            yield b'last'
+        self.stream.side_effect = chunks
+        with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'):
+            await voice.prepare_message(event)
+            run = asyncio.create_task(voice._produce(('messages', 'aion'), event['data'], manager, True))
+            try:
+                await asyncio.wait_for(announced.wait(), 2)
+                self.assertFalse((self.keepsakes / 'fixture_expressive.mp3').exists())
+                response = await settings.tts_audio('fixture_expressive', Request({'type': 'http', 'method': 'GET'}))
+                self.assertEqual(await anext(response.body_iterator), b'first')
+                self.assertIn('no-store', response.headers['cache-control'])
+                release.set()
+                await run
+                self.assertEqual([chunk async for chunk in response.body_iterator], [b'last'])
+            finally:
+                release.set()
+                await run
+        self.assertEqual((self.keepsakes / 'fixture_expressive.mp3').read_bytes(), b'firstlast')
 
 
     async def test_autoplay_waits_for_ordinary_tts_and_preserves_queue_protocol(self):
@@ -308,11 +437,12 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         ordinary = Path(self.tmp.name) / 'ordinary.mp3'
         ordinary.write_bytes(b'ordinary')
         with patch.object(settings, 'TTS_CACHE_DIR', Path(self.tmp.name)), patch.object(settings, 'EXPRESSIVE_VOICE_DIR', self.keepsakes, create=True):
-            self.assertEqual((await settings.tts_audio('legacy_expressive')).path, legacy)
+            request = Request({'type': 'http', 'method': 'GET'})
+            self.assertEqual((await settings.tts_audio('legacy_expressive', request)).path, legacy)
             tts.cleanup_tts_cache_dir(Path(self.tmp.name), max_bytes=0)
             self.assertFalse(ordinary.exists())
             self.assertTrue(legacy.exists())
-            self.assertEqual((await settings.tts_audio('saved_expressive')).path, saved)
+            self.assertEqual((await settings.tts_audio('saved_expressive', request)).path, saved)
             self.assertEqual(saved.read_bytes(), b'saved recording')
 
 

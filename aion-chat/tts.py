@@ -331,11 +331,14 @@ def split_text_for_tts(text: str, *, min_chars: int = 300, max_chars: int = 500)
     return segments
 
 
-async def _request_tts_audio(text: str, voice: str, *, seq: int | None = None) -> bytes | None:
+def _read_aloud_text(text: str) -> str:
     # Every ordinary entry point, including background and manual TTS, excludes
     # the complete expressive block. Only the voice attachment calls its provider directly.
-    text = strip_voice_blocks(text).strip()
-    text = _WIDGET_TTS_COMMAND.sub('', text).strip()
+    return _WIDGET_TTS_COMMAND.sub('', strip_voice_blocks(text)).strip()
+
+
+async def _request_tts_audio(text: str, voice: str, *, seq: int | None = None) -> bytes | None:
+    text = _read_aloud_text(text)
     if not text:
         return None
     if voice.startswith("elevenlabs:"):
@@ -953,17 +956,47 @@ class TTSStreamer:
                 log.warning("TTS delayed segment cleanup failed for %s: %s", path, e)
 
     async def _synthesize(self, text: str, seq: int, safe_id: str):
-        """调用所选 TTS 线路合成 → 保存文件 → WS 推送"""
+        """合成普通朗读；支持流式的线路在第一批音频到达后通知播放器。"""
         chunk_name = f"{safe_id}_s{seq}"
         try:
             if self._cancelled:
                 return
-            audio_data = await _request_tts_audio(text, self.voice, seq=seq)
-            if not audio_data or self._cancelled:
-                return
-
             cache_path = self._cache_dir / f"{chunk_name}.mp3"
-            cache_path.write_bytes(audio_data)
+            async def notify_chunk():
+                if self._cancelled:
+                    return
+                # 客户端可能已经收到分段，通知前就标记为不可自动重试。
+                self._emitted_audio_segments += 1
+                await self._notify({
+                    "type": "tts_chunk",
+                    "data": self._with_event_data({
+                        "msg_id": self.msg_id, "seq": seq,
+                        "url": f"{self._audio_url_prefix}/{chunk_name}",
+                        "text": text, "created_at": time.time(),
+                    }),
+                })
+
+            live_model = None
+            if (self.voice.startswith("elevenlabs:") and (self._ws or self._sse_queue)
+                    and self._audio_url_prefix == "/api/tts/audio"
+                    and self._cache_dir.resolve() == TTS_CACHE_DIR.resolve()):
+                from elevenlabs_tts import DIALOGUE_MODELS, dialogue_audio, model_for
+                model = model_for()
+                if model in DIALOGUE_MODELS:
+                    live_model = model
+
+            if live_model:
+                from tts_live_audio import save_streamed_audio
+                speech = _read_aloud_text(text)
+                if not speech:
+                    return
+                voice_id = self.voice.removeprefix("elevenlabs:")
+                await save_streamed_audio(cache_path, dialogue_audio(speech, voice_id, live_model), notify_chunk)
+            else:
+                audio_data = await _request_tts_audio(text, self.voice, seq=seq)
+                if not audio_data or self._cancelled:
+                    return
+                cache_path.write_bytes(audio_data)
             self._segment_paths[seq] = cache_path
             if self._cancelled:
                 self._cleanup_owned_files()
@@ -971,19 +1004,8 @@ class TTSStreamer:
             if self._cache_max_bytes and self._cache_dir.resolve() == TTS_CACHE_DIR.resolve():
                 await asyncio.to_thread(cleanup_tts_cache_dir, self._cache_dir, self._cache_max_bytes, skip={cache_path})
 
-            # Crossing into notification is irreversible: the client may receive
-            # the chunk before this coroutine resumes, so checkpoint first.
-            self._emitted_audio_segments += 1
-            await self._notify({
-                "type": "tts_chunk",
-                "data": self._with_event_data({
-                    "msg_id": self.msg_id,
-                    "seq": seq,
-                    "url": f"{self._audio_url_prefix}/{chunk_name}",
-                    "text": text,
-                    "created_at": time.time(),
-                })
-            })
+            if not live_model:
+                await notify_chunk()
             log.info("TTS chunk pushed: msg=%s seq=%d len=%d", self.msg_id, seq, len(text))
 
         except Exception as e:

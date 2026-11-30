@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel, Field, StrictBool
 from typing import Any, Dict, Optional, Literal
@@ -96,6 +96,7 @@ class SettingsUpdate(BaseModel):
     asr_model: Optional[str] = None
     elevenlabs_tts_key: Optional[str] = None
     elevenlabs_tts_model: Optional[str] = None
+    elevenlabs_expressive_model: Optional[str] = None
     elevenlabs_aion_voice_id: Optional[str] = None
     elevenlabs_connor_voice_id: Optional[str] = None
     gemini_key: Optional[str] = None
@@ -230,7 +231,8 @@ async def get_settings():
         "siliconflow_key": SETTINGS.get("siliconflow_key", ""),
         "minimax_tts_key": SETTINGS.get("minimax_tts_key", ""),
         "elevenlabs_tts_key": SETTINGS.get("elevenlabs_tts_key", ""),
-        "elevenlabs_tts_model": SETTINGS.get("elevenlabs_tts_model", "eleven_v4"),
+        "elevenlabs_tts_model": elevenlabs_tts.model_for(settings=SETTINGS),
+        "elevenlabs_expressive_model": elevenlabs_tts.model_for(expressive=True, settings=SETTINGS),
         "elevenlabs_aion_voice_id": SETTINGS.get("elevenlabs_aion_voice_id", ""),
         "elevenlabs_connor_voice_id": SETTINGS.get("elevenlabs_connor_voice_id", ""),
         "minimax_tts_model": SETTINGS.get("minimax_tts_model", "speech-2.8-hd"),
@@ -305,13 +307,19 @@ async def update_settings(body: SettingsUpdate):
                     raise ValueError("invalid base URL")
             except (httpx.InvalidURL, ValueError):
                 raise HTTPException(status_code=400, detail="生图 API 地址须为 HTTP(S) 地址，不能包含账号、查询参数或片段")
-    if body.elevenlabs_tts_model is not None and body.elevenlabs_tts_model not in elevenlabs_tts.MODELS:
-        raise HTTPException(400, "ElevenLabs 模型无效")
+    for field in (elevenlabs_tts.READ_MODEL_FIELD, elevenlabs_tts.EXPRESSIVE_MODEL_FIELD):
+        value = getattr(body, field)
+        if value is not None and value not in elevenlabs_tts.MODELS:
+            raise HTTPException(400, "ElevenLabs 模型无效")
     for field in ("elevenlabs_aion_voice_id", "elevenlabs_connor_voice_id"):
         value = getattr(body, field)
         if value is not None and value.strip() and not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value.strip()):
             raise HTTPException(400, "ElevenLabs 音色 ID 格式不正确")
-    for field in ("elevenlabs_tts_key", "elevenlabs_tts_model", "elevenlabs_aion_voice_id", "elevenlabs_connor_voice_id"):
+    if body.elevenlabs_tts_model is not None and not SETTINGS.get(elevenlabs_tts.EXPRESSIVE_MODEL_FIELD):
+        # 旧客户端只写朗读模型时，先保存旧的主动语音选择，不能跟着变。
+        SETTINGS[elevenlabs_tts.EXPRESSIVE_MODEL_FIELD] = elevenlabs_tts.model_for(expressive=True, settings=SETTINGS)
+    for field in ("elevenlabs_tts_key", elevenlabs_tts.READ_MODEL_FIELD, elevenlabs_tts.EXPRESSIVE_MODEL_FIELD,
+                  "elevenlabs_aion_voice_id", "elevenlabs_connor_voice_id"):
         value = getattr(body, field)
         if value is not None:
             SETTINGS[field] = value.strip()
@@ -882,11 +890,16 @@ async def tts_segments(msg_id: str):
 
 @router.head("/api/tts/audio/{msg_id}")
 @router.get("/api/tts/audio/{msg_id}")
-async def tts_audio(msg_id: str):
+async def tts_audio(msg_id: str, request: Request):
     import re
     safe_id = re.sub(r'[^a-zA-Z0-9_\-]', '', msg_id)
     if not safe_id:
         return Response(status_code=404)
+    if request.method == "GET" and safe_id == msg_id:
+        from tts_live_audio import live_response
+        live = live_response(safe_id)
+        if live is not None:
+            return live
     cache_path = TTS_CACHE_DIR / f"{safe_id}.mp3"
     is_expressive = safe_id.endswith('_expressive')
     if is_expressive:

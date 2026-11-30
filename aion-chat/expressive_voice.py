@@ -294,7 +294,32 @@ def start_message(event, manager, *, autoplay=False):
 async def _produce(identity, data, manager, autoplay):
     table, sender = identity
     msg_id = data['id']
+    safe_id = re.sub(r'[^A-Za-z0-9_-]', '', msg_id) + '_expressive'
+    target = EXPRESSIVE_VOICE_DIR / f'{safe_id}.mp3'
     path = None
+    clip = None
+    playback_task = None
+    playback_payload = None
+
+    async def publish_playback():
+        nonlocal playback_payload
+        from tts import wait_message_tts
+        try:
+            await wait_message_tts(msg_id)
+        except TimeoutError:
+            return
+        if not enabled():
+            return
+        playback_payload = {'msg_id': safe_id, 'parent_msg_id': msg_id, 'expressive': True,
+                            'seq': 0, 'url': f'/api/tts/audio/{safe_id}', 'text': clip['text'],
+                            'created_at': time.time()}
+        await manager.send_tts_event({'type': 'tts_chunk', 'data': playback_payload})
+
+    async def start_playback():
+        nonlocal playback_task
+        # 已有普通朗读时维持播放顺序，但不能阻塞上游取音频或保存。
+        playback_task = asyncio.create_task(publish_playback())
+
     try:
         # Claim persistently: duplicate events and reconnects must never re-bill.
         async with get_db() as db:
@@ -313,6 +338,10 @@ async def _produce(identity, data, manager, autoplay):
         # A pending attachment created before the upgrade only has plain speech.
         directed = clip.get('synthesis_text') or clip['text']
         clip['synthesis_text'] = directed
+        scope = current_generation()
+        if scope:
+            scope.message_ids.add(safe_id)
+        audio = None
         if provider() == PROVIDER_MINIMAX:
             from tts import _request_minimax_tts_audio, minimax_tts_model
             model = minimax_tts_model()
@@ -325,28 +354,25 @@ async def _produce(identity, data, manager, autoplay):
                 raise ValueError('MiniMax 语音合成失败，请检查 Key、音色与额度')
         else:
             clip['voice_id'] = elevenlabs_tts.voice_for(sender)
-            clip['tts_model'] = elevenlabs_tts.SETTINGS.get('elevenlabs_tts_model') or 'eleven_v4'
+            clip['tts_model'] = model = elevenlabs_tts.model_for(expressive=True)
             clip['tts_provider'] = PROVIDER_ELEVENLABS
-            audio = await elevenlabs_tts.request_audio(directed, clip['voice_id'])
-        safe_id = re.sub(r'[^A-Za-z0-9_-]', '', msg_id) + '_expressive'
-        scope = current_generation()
-        if scope:
-            scope.message_ids.add(safe_id)
-        path = EXPRESSIVE_VOICE_DIR / f'{safe_id}.mp3'
-        path.write_bytes(audio)
+            if autoplay and model in elevenlabs_tts.DIALOGUE_MODELS:
+                from tts_live_audio import save_streamed_audio
+                await save_streamed_audio(target, elevenlabs_tts.dialogue_audio(directed, clip['voice_id'], model), start_playback)
+            else:
+                audio = await elevenlabs_tts.request_audio(directed, clip['voice_id'], model=model)
+        path = target
+        if audio is not None:
+            path.write_bytes(audio)
         clip.update(status='ready', url=f'/api/tts/audio/{safe_id}', error='')
         if not await _update_clip(table, data, clip, manager):
             path.unlink(missing_ok=True)
             return
-        if autoplay and enabled():
-            from tts import wait_message_tts
-            await wait_message_tts(msg_id)
-            if not enabled():
-                return
-            payload = {'msg_id': safe_id, 'parent_msg_id': msg_id, 'expressive': True,
-                       'seq': 0, 'url': clip['url'], 'text': clip['text'], 'created_at': time.time()}
-            await manager.send_tts_event({'type': 'tts_chunk', 'data': payload})
-            await manager.send_tts_event({'type': 'tts_done', 'data': payload})
+        if autoplay:
+            if playback_task is not None:
+                await playback_task
+            else:
+                await publish_playback()
     except asyncio.CancelledError:
         if 'clip' in locals() and clip and clip.get('status') == 'ready':
             # Cancelling auto-play must not destroy the committed replay attachment.
@@ -362,6 +388,12 @@ async def _produce(identity, data, manager, autoplay):
         if 'clip' in locals() and clip and clip.get('status') != 'ready':
             clip.update(status='failed', error=str(exc) if isinstance(exc, ValueError) else '语音未完成，请检查配置、网络和官方用量；未自动重试。')
             await _update_clip(table, data, clip, manager)
+    finally:
+        if playback_task is not None and not playback_task.done():
+            playback_task.cancel()
+            await asyncio.gather(playback_task, return_exceptions=True)
+        if playback_payload is not None:
+            await manager.send_tts_event({'type': 'tts_done', 'data': playback_payload})
 
 
 async def _update_clip(table, data, clip, manager, *, notify=True):
