@@ -77,7 +77,8 @@ class _Wire:
                     self._update(sessionUpdate="tool_call", toolName="read_file", toolCallId=f"audio-{i}",
                                  rawInput={"Path": candidate}, status="in_progress")
                     self._update(sessionUpdate="tool_call_update", toolCallId=f"audio-{i}",
-                                 status="failed" if self.audio_action == "failed" else "completed")
+                                 status="failed" if self.audio_action == "failed" else "completed",
+                                 content=[{"type": "content", "content": {"type": "text", "text": "工具回执不应显示"}}])
             self._message(method="session/update", params={"sessionId": "another", "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "串窗"},
             }})
@@ -127,7 +128,7 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(patch.object(acp.agy, "find_binary", return_value="agy"))
         stack.enter_context(patch.object(acp.agy, "require_chat_permissions"))
         def prepare(workspace, *, vision=False):
-            target = self.box / workspace.name
+            target = workspace if vision else self.box / workspace.name
             target.mkdir(exist_ok=True)
             return target
 
@@ -334,6 +335,7 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(one_shot.returncode, 0)
                 self.assertEqual(one_shot.staged_audio_bytes, (voice.read_bytes(),))
                 self.assertFalse(one_shot.manifest.exists())
+                self.assertFalse(one_shot.workspace.exists())
                 self.assertFalse(any(path.exists() for path in one_shot.staged_audio))
                 self.assertTrue(voice.exists())
                 followup = [r["params"]["prompt"][0]["text"] for r in normal.requests if r.get("method") == "session/prompt"][1]
@@ -363,6 +365,7 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         events = [event async for event in acp.stream("听听", "gemini-4-argon", "low", timeout=3,
                                                      audio_paths=(str(voice),))]
         self.assertIn(("text", "正文"), events)
+        self.assertNotIn(("text", "工具回执不应显示"), events)
         self.audio_action = "foreign"
         with self.assertRaisesRegex(acp.agy.AntigravityError, "只允许读取本轮语音"):
             [event async for event in acp.stream("听听", "gemini-4-argon", "low", timeout=3, audio_paths=(str(voice),))]

@@ -201,18 +201,25 @@ class _Session:
                     yield "text", "".join(waiting_for_audio)
                 yield "done", ("".join(text), result.get("usage") or {})
                 return
-            content = update.get("content") or {}
-            part = content.get("text") if content.get("type") == "text" else None
-            if isinstance(part, str) and part:
-                if update.get("sessionUpdate") == "agent_message_chunk":
-                    text.append(part)
-                    if self.audio_paths == self.audio_read:
-                        yield "text", "".join(waiting_for_audio) + part
-                        waiting_for_audio.clear()
-                    else:
-                        waiting_for_audio.append(part)
-                elif update.get("sessionUpdate") == "agent_thought_chunk":
-                    yield "thought", part
+            kind = update.get("sessionUpdate")
+            # 工具回执的 content 是列表，且已在 _read 中校验，不能当成聊天正文。
+            if kind not in ("agent_message_chunk", "agent_thought_chunk"):
+                continue
+            content = update.get("content")
+            if not isinstance(content, dict) or content.get("type") != "text":
+                continue
+            part = content.get("text")
+            if not isinstance(part, str) or not part:
+                continue
+            if kind == "agent_thought_chunk":
+                yield "thought", part
+                continue
+            text.append(part)
+            if self.audio_paths == self.audio_read:
+                yield "text", "".join(waiting_for_audio) + part
+                waiting_for_audio.clear()
+            else:
+                waiting_for_audio.append(part)
 
 
 _sessions: dict[str, _Session] = {}
@@ -237,7 +244,9 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
         if audio_paths:
             scope, resolve_turn = None, None
             agent = agy.VISION_AGENT_NAME
-            workspace = agy.prepare_chat_workspace(agy.DATA_DIR / "antigravity-acp-audio", vision=True).resolve()
+            # AGY 会尝试识别工作区的 Git 根目录。原声临时会话不应落在小家仓库内。
+            workspace = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="aionshome-acp-audio-")))
+            workspace = agy.prepare_chat_workspace(workspace, vision=True).resolve()
             staged_audio = _stage_audio(stack, workspace, audio_paths)
             header = ("请先用 read_file 或 view_file 读取下列本轮语音，听原音中的说话和非语音声音；"
                       "转写仅供参考。只读取列出的文件，回复不要提及文件路径。\n"
