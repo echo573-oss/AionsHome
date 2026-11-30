@@ -51,6 +51,7 @@ from system_logs import (
     stop_archive_worker,
 )
 from security_access import SecurityAccessMiddleware, SecurityAccessService
+from home_authorization import AccessPolicy, HomeAuthorizationMiddleware
 from camera import cam
 from voice import voice
 from schedule import schedule_mgr
@@ -652,6 +653,10 @@ class NoCacheStaticMiddleware(BaseHTTPMiddleware):
 app.add_middleware(NoCacheStaticMiddleware)
 app.add_middleware(MediaAwareGZipMiddleware, minimum_size=1000, compresslevel=5)
 app.add_middleware(SecurityAccessMiddleware, service=security_access_service)
+# 授权在最外层，覆盖挂载目录与 WebSocket；访问告警继续独立于授权。
+access_policy = AccessPolicy.load()
+if access_policy is not None:
+    app.add_middleware(HomeAuthorizationMiddleware, policy=access_policy)
 
 # 静态文件
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
