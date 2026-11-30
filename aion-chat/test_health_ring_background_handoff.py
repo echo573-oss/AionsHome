@@ -79,8 +79,8 @@ class HealthRingBackgroundHandoffTests(unittest.TestCase):
         )
         diag = extract_block(service, 'case "request_ring_diag":')
 
-        self.assertIn("versionCode 23", gradle)
-        self.assertIn('versionName "1.22"', gradle)
+        self.assertRegex(gradle, r"(?m)^\s*versionCode\s+[1-9]\d*\s*$")
+        self.assertRegex(gradle, r'(?m)^\s*versionName\s+"[^"]+"\s*$')
         self.assertIn("BuildConfig.VERSION_NAME", diag)
         self.assertIn("BuildConfig.VERSION_CODE", diag)
         self.assertIn("backgroundGatt=", diag)

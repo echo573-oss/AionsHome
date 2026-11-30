@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
 
 import chatroom
 import context_builder
-from context_blocks import CTX_ABILITY, ContextSegment
+from context_blocks import CTX_ABILITY, CTX_RUNTIME, ContextSegment
 from routes import chat as chat_routes
 
 
@@ -233,12 +233,9 @@ class ActiveMemoryRecallTests(unittest.IsolatedAsyncioTestCase):
             patch("chatroom.get_chatroom_names", return_value=("User", "MainAI", "Companion")),
             patch("chatroom.build_context_segments", new=AsyncMock(return_value=[
                 ContextSegment(CTX_ABILITY, "[系统能力]\n能力说明"),
+                ContextSegment(CTX_RUNTIME, "【设备当前状态】\n电脑：刚刚有键鼠输入。"),
             ])),
             patch("chatroom.build_memory_blocks", new=AsyncMock(return_value=memory_result)),
-            patch(
-                "activity.get_device_context_for_prompt",
-                return_value="【设备当前状态】\n电脑：刚刚有键鼠输入。",
-            ),
         ):
             history, _ = await chatroom.build_aion_group_context(
                 "room1",

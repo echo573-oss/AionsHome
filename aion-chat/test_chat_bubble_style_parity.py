@@ -64,87 +64,46 @@ class ChatBubbleStyleParityTests(unittest.TestCase):
                     f"{key} should stay aligned with chatroom bubble sizing",
                 )
 
-    def test_main_chat_bubble_tail_radius_matches_chatroom(self):
+    def test_private_bubbles_keep_tail_corners_and_chatroom_bubbles_stay_rounded(self):
         root = ROOT / "static"
         chat_css = (root / "chat.css").read_text(encoding="utf-8")
         chatroom_css = (root / "chatroom.css").read_text(encoding="utf-8")
         theme_start = chat_css.index(".chat-area::before")
         themed_mobile_start = chat_css.index("@media (max-width: 768px)", theme_start)
 
-        chatroom_user = self._decls(
-            self._css_block(chatroom_css, ".message-row.user .msg-content .bubble")
-        )
-        chatroom_aion = self._decls(
-            self._css_block(chatroom_css, ".message-row.aion .msg-content .bubble")
-        )
+        rounded = self._decls(self._css_block(chatroom_css, ".message-row .msg-content .bubble {"))
+        self.assertEqual(rounded.get("border-radius"), "15px")
+        for who, corner in (("user", "right"), ("assistant", "left")):
+            for start in (0, theme_start, themed_mobile_start):
+                with self.subTest(who=who, start=start):
+                    block = self._css_block(chat_css, f".msg-row.{who} .msg-bubble {{", start)
+                    self.assertEqual(self._decls(block).get(f"border-bottom-{corner}-radius"), "4px")
 
-        user_blocks = [
-            self._css_block(chat_css, ".msg-row.user .msg-bubble"),
-            self._css_block(chat_css, ".msg-row.user .msg-bubble", theme_start),
-            self._css_block(chat_css, ".msg-row.user .msg-bubble", themed_mobile_start),
-        ]
-        assistant_blocks = [
-            self._css_block(chat_css, ".msg-row.assistant .msg-bubble"),
-            self._css_block(chat_css, ".msg-row.assistant .msg-bubble", theme_start),
-            self._css_block(chat_css, ".msg-row.assistant .msg-bubble", themed_mobile_start),
-        ]
-
-        for block in user_blocks:
-            self.assertEqual(
-                self._decls(block).get("border-bottom-right-radius"),
-                chatroom_user["border-bottom-right-radius"],
-            )
-        for block in assistant_blocks:
-            self.assertEqual(
-                self._decls(block).get("border-bottom-left-radius"),
-                chatroom_aion["border-bottom-left-radius"],
-            )
-
-    def test_main_chat_assistant_bubble_colors_match_chatroom_aion(self):
+    def test_private_and_chatroom_assistant_bubbles_keep_their_theme_colors(self):
         root = ROOT / "static"
         chat_css = (root / "chat.css").read_text(encoding="utf-8")
         chatroom_css = (root / "chatroom.css").read_text(encoding="utf-8")
 
-        chat_root = self._decls(self._css_block(chat_css, ":root"))
-        chatroom_root = self._decls(self._css_block(chatroom_css, ":root"))
-        self.assertEqual(chat_root["--ai-bg"], chatroom_root["--aion-bg"])
+        chat_selector = ".msg-row.assistant .msg-bubble {"
+        room_selector = ".message-row.aion .msg-content :is(.bubble, .ai-message-content) {"
+        light = 'body[data-theme="light"] '
+        chat_base = self._decls(self._css_block(chat_css, chat_selector))
+        self.assertEqual(chat_base.get("background"), "var(--ai-bg)")
 
-        chat_base_assistant = self._decls(
-            self._css_block(chat_css, ".msg-row.assistant .msg-bubble")
-        )
-        self.assertEqual(chat_base_assistant.get("background"), "var(--ai-bg)")
-
-        chat_theme_start = chat_css.index(".chat-area::before")
-        chatroom_theme_start = chatroom_css.index(".bubble {\n  position: relative")
-        chat_assistant = self._decls(
-            self._css_block(chat_css, ".msg-row.assistant .msg-bubble", chat_theme_start)
-        )
-        chatroom_aion = self._decls(
-            self._css_block(
-                chatroom_css,
-                ".message-row.aion .msg-content .bubble",
-                chatroom_theme_start,
-            )
-        )
-
-        for key in ("background", "border-color", "box-shadow"):
-            self.assertEqual(chat_assistant.get(key), chatroom_aion[key])
-
-        chat_light_assistant = self._decls(
-            self._css_block(
-                chat_css,
-                'body[data-theme="light"] .msg-row.assistant .msg-bubble',
-            )
-        )
-        chatroom_light_aion = self._decls(
-            self._css_block(
-                chatroom_css,
-                'body[data-theme="light"] .message-row.aion .msg-content .bubble',
-            )
-        )
-
-        for key in ("background", "box-shadow"):
-            self.assertEqual(chat_light_assistant.get(key), chatroom_light_aion[key])
+        for theme, private_accent, room_color in (
+            ("dark", "rgba(41,150,136,0.44)", "#FFF3E0"),
+            ("light", "rgba(224,250,239,0.71)", "#EBECD8"),
+        ):
+            with self.subTest(theme=theme):
+                prefix = light if theme == "light" else ""
+                chat_style = self._decls(self._css_block(
+                    chat_css, prefix + chat_selector, chat_css.index(".chat-area::before"),
+                ))
+                room_style = self._decls(self._css_block(chatroom_css, prefix + room_selector))
+                self.assertIn(private_accent, chat_style.get("background", ""))
+                self.assertEqual(room_style.get("background", "").removesuffix(" !important"), room_color)
+                self.assertTrue(chat_style.get("box-shadow"))
+                self.assertTrue(room_style.get("box-shadow"))
 
 
 if __name__ == "__main__":

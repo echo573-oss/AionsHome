@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -47,17 +48,18 @@ class MiBandAiCommandTests(unittest.TestCase):
         self.assertEqual(note_text, "正文  尾巴")
 
     def test_capability_prompt_and_android_consumer_are_wired(self):
-        capabilities = (ROOT / "aion-chat" / "capabilities.py").read_text(encoding="utf-8")
         service = (ROOT / "AionApp" / "app" / "src" / "main" / "java" / "com" / "aion" / "chat" / "AionPushService.java").read_text(encoding="utf-8")
         chat = (ROOT / "aion-chat" / "routes" / "chat.py").read_text(encoding="utf-8")
 
-        self.assertIn('CapabilityDef("band_vibration"', capabilities)
-        self.assertIn("[BAND_NOTE_SINGLE:一句纸条]", capabilities)
-        self.assertIn("[BAND_NOTE_CALL:一句纸条]", capabilities)
-        ability_section = capabilities[capabilities.index('if is_capability_enabled("band_vibration")'):]
-        ability_section = ability_section[:ability_section.index("if include_private_whisper")]
-        self.assertNotIn("[BAND_VIBRATE:single]", ability_section)
-        self.assertNotIn("[BAND_VIBRATE:call]", ability_section)
+        with patch.object(capabilities, "is_capability_enabled", side_effect=lambda key: key == "band_vibration"):
+            prompt = "\n".join(asyncio.run(capabilities.build_capability_prompt_items("星澜")))
+        self.assertIn("[BAND_NOTE_SINGLE:一句纸条]", prompt)
+        self.assertIn("[BAND_NOTE_CALL:一句纸条]", prompt)
+        self.assertNotIn("[BAND_VIBRATE:single]", prompt)
+        self.assertNotIn("[BAND_VIBRATE:call]", prompt)
+        with patch.object(capabilities, "is_capability_enabled", return_value=False):
+            disabled_prompt = "\n".join(asyncio.run(capabilities.build_capability_prompt_items("星澜")))
+        self.assertNotIn("[BAND_NOTE_", disabled_prompt)
         self.assertIn('case "mi_band_command"', service)
         self.assertIn("MiBandCommandInbox", service)
         self.assertIn("offerBandCommand(data)", service)

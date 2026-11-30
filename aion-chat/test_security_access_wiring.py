@@ -12,17 +12,19 @@ class SecurityAccessBackendWiringTests(unittest.TestCase):
         self.assertEqual(1, source.count("app.add_middleware(SecurityAccessMiddleware"))
         self.assertEqual(1, source.count("create_security_access_router(security_access_service)"))
         self.assertIn("security_access_service.start(manager.broadcast)", source)
-        self.assertIn("await security_access_service.stop()", source)
+        self.assertIn('shutdown.register_producer("security_access", security_access_service.stop)', source)
+        self.assertIn("await shutdown.run()", source)
         self.assertIn('@app.get("/")', source)
         self.assertIn('@app.websocket("/ws")', source)
 
 
 class SecurityAccessFrontendWiringTests(unittest.TestCase):
-    def test_existing_websocket_scripts_only_lazy_load_and_forward_security_alerts(self):
+    def test_existing_websocket_scripts_initialize_and_forward_security_alerts(self):
         for relative in ("static/common.js", "static/chat.js"):
             source = (ROOT / relative).read_text(encoding="utf-8")
             with self.subTest(relative=relative):
-                self.assertIn("import('/static/security-alert.js')", source)
+                self.assertRegex(source, r"import\('/static/security-alert\.js(?:\?v=[^']+)?'\)")
+                self.assertIn("AionSecurityAlerts?.init()", source)
                 self.assertIn("msg.type === 'security_alert'", source)
                 self.assertIn("handleMessage(msg)", source)
                 self.assertNotIn("strangealert.mp3", source)

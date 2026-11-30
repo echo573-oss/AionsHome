@@ -228,13 +228,17 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.object(voice, "get_key", return_value="fixture"), \
              patch.dict(voice.SETTINGS, {"expressive_voice_provider": "elevenlabs"}), \
              patch.object(voice.elevenlabs_tts, "voice_for", return_value="el-voice"), \
+             patch.object(voice.elevenlabs_tts, "model_for", return_value="eleven_v4") as model_for, \
              patch.object(voice.elevenlabs_tts, "request_audio", new_callable=AsyncMock,
                           return_value=b"mp3") as synth:
             await voice.prepare_message(event)
             await voice._produce(("messages", "aion"), event["data"], AsyncMock(), False)
 
-        synth.assert_awaited_once_with("[breathy]先歇一会儿。", "el-voice")
-        self.assertEqual(event["data"]["attachments"][0]["tts_provider"], "elevenlabs")
+        model_for.assert_called_with(expressive=True)
+        synth.assert_awaited_once_with("[breathy]先歇一会儿。", "el-voice", model="eleven_v4")
+        clip = event["data"]["attachments"][0]
+        self.assertEqual(clip["tts_provider"], "elevenlabs")
+        self.assertEqual(clip["tts_model"], "eleven_v4")
 
 
 if __name__ == "__main__":

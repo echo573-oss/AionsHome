@@ -27,8 +27,17 @@ class ImageLongPressSaveTests(unittest.TestCase):
         self.assertGreaterEqual(js.count("imageInteractionAttrs()"), 3)
 
     def test_both_pages_use_android_image_saver_bridge(self):
-        self.assertIn("AionImageSaver", read_static("chat.js"))
-        self.assertIn("AionImageSaver", read_static("chatroom.js"))
+        for name in ("chat", "chatroom"):
+            with self.subTest(page=name):
+                self.assertIn('src="/static/image-viewer.js?v=', read_static(f"{name}.html"))
+                js = read_static(f"{name}.js")
+                self.assertIn("saveImage(url).catch", js)
+                self.assertIn("return window.AionImageViewer.saveOriginal(url", js)
+        viewer = read_static("image-viewer.js")
+        self.assertIn("frame.AionImageSaver?.save", viewer)
+        self.assertIn("saver.save(data,filename)", viewer)
+        activity = ROOT.parent / "AionApp/app/src/main/java/com/aion/chat/WebViewActivity.java"
+        self.assertIn('}, "AionImageSaver");', activity.read_text(encoding="utf-8"))
 
 
 

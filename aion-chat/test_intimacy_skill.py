@@ -123,6 +123,7 @@ class PrivateIntimacyInjectionTests(unittest.TestCase):
             patch.object(chat_routes, "build_context_segments", new=AsyncMock(return_value=[])),
             patch.object(chat_routes, "build_play_prompt", return_value=""),
             patch.object(chat_routes, "build_health_summary", new=AsyncMock(return_value="")),
+            patch.object(chat_routes, "build_now_playing_block", new=AsyncMock(return_value="")),
         ):
             result = asyncio.run(chat_routes._build_private_context_messages(
                 user_name="Ithil",
@@ -131,8 +132,8 @@ class PrivateIntimacyInjectionTests(unittest.TestCase):
                 conv_id="conv-1",
             ))
 
-        # 玩法提示为空时只剩时间线说明与运行时状态（当前时间），没有伪造的确认回复
-        self.assertEqual([message["_ctx"] for message in result], [CTX_RULES, CTX_RUNTIME])
+        # 历史读法由外层对话组装添加；这里只应留下当前时间。
+        self.assertEqual([message["_ctx"] for message in result], [CTX_RUNTIME])
         self.assertFalse(any(message.get("role") == "assistant" for message in result))
 
     def test_private_context_adds_active_play_prompt_as_a_rule_message(self):

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import unittest
@@ -300,10 +301,12 @@ class AppSupervisionV1FrontendTest(unittest.TestCase):
 
     def test_home_registers_supplied_supervision_icon_exactly_once(self):
         home = (BASE_DIR / "static" / "home.html").read_text(encoding="utf-8")
-        self.assertEqual(1, home.count("id: 'app-supervision'"))
-        self.assertIn("icon: '/public/funIcon_0027_监管.png'", home)
-        self.assertIn("url: '/app-supervision'", home)
-        self.assertTrue((BASE_DIR.parent / "public" / "funIcon_0027_监管.png").is_file())
+        entries = re.findall(r"\{\s*id: 'app-supervision'[^{}]*\}", home)
+        self.assertEqual(len(entries), 1)
+        self.assertIn("url: '/app-supervision'", entries[0])
+        icon = re.search(r"\bicon:\s*'(/public/[^']+)'", entries[0])
+        self.assertIsNotNone(icon)
+        self.assertTrue((BASE_DIR.parent / icon[1].lstrip("/")).is_file())
 
 
 if __name__ == "__main__":

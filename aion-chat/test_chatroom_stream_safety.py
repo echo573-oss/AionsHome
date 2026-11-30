@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, patch
 from contextlib import ExitStack, asynccontextmanager
 from unittest.mock import MagicMock
 import aiosqlite
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 import routes.chatroom as chatroom_routes
 
 from routes.chatroom import (
@@ -215,6 +217,9 @@ class ChatroomStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("tts_done", remaining)
 
     async def test_persisted_failed_reply_can_be_loaded_and_regenerated_by_same_ai(self):
+        app = FastAPI()
+        app.include_router(chatroom_routes.router)
+        messages_url = app.url_path_for("list_messages", room_id="room")
         async with aiosqlite.connect(":memory:") as db:
             await db.executescript("""
                 CREATE TABLE chatroom_rooms (id TEXT, type TEXT, updated_at REAL);
@@ -244,21 +249,25 @@ class ChatroomStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
                     "room", "aion", asyncio.Queue(), "idle_timeout",
                     partial_text="已收到的回复", msg_id="failed",
                 )
-                messages = await chatroom_routes.list_messages("room", limit=50, before=None)
-                self.assertEqual(messages[-1]["sender"], "aion")
-                self.assertIn("已收到的回复", messages[-1]["content"])
-                self.assertEqual(messages[-1]["attachments"][0]["type"], "chatroom_reply_failure")
-                synthesize.assert_not_called()
-                response = await chatroom_routes.regenerate_chatroom_message.__wrapped__(
-                    "failed", chatroom_routes.MsgRegenerate(),
-                )
-                async for _ in response.body_iterator:
-                    pass
-                aion.assert_awaited_once()
-                connor.assert_not_awaited()
-                self.assertEqual(aion.call_args.args[3], "hello")
-                remaining = await chatroom_routes.list_messages("room", limit=50, before=None)
-                self.assertEqual([msg["id"] for msg in remaining], ["user"])
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+                    listed = await client.get(messages_url, params={"limit": 50})
+                    self.assertEqual(listed.status_code, 200)
+                    messages = listed.json()
+                    self.assertEqual(messages[-1]["sender"], "aion")
+                    self.assertIn("已收到的回复", messages[-1]["content"])
+                    self.assertEqual(messages[-1]["attachments"][0]["type"], "chatroom_reply_failure")
+                    synthesize.assert_not_called()
+                    response = await chatroom_routes.regenerate_chatroom_message.__wrapped__(
+                        "failed", chatroom_routes.MsgRegenerate(),
+                    )
+                    async for _ in response.body_iterator:
+                        pass
+                    aion.assert_awaited_once()
+                    connor.assert_not_awaited()
+                    self.assertEqual(aion.call_args.args[3], "hello")
+                    remaining = await client.get(messages_url, params={"limit": 50})
+                    self.assertEqual(remaining.status_code, 200)
+                    self.assertEqual([msg["id"] for msg in remaining.json()], ["user"])
 
     async def test_connor_1v1_regenerate_routes_to_private_reply_not_group(self):
         async with aiosqlite.connect(":memory:") as db:
