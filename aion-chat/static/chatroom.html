@@ -11,6 +11,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#261F1B">
 <link rel="stylesheet" href="/static/chatroom.css?v=20261129-7bceb7">
+<link rel="stylesheet" href="/static/chat-quota.css?v=20261130-e72b0a">
+<script src="/static/chat-quota.js?v=20261130-919dee" defer></script>
 <link rel="stylesheet" href="/static/persona-evolution-panel.css?v=20261123-12d3fe">
 <link rel="stylesheet" href="/static/window-toc.css?v=20261121-56b7a0">
 <link rel="stylesheet" href="/static/syslog-archive.css?v=20261129-119ebe">
@@ -111,6 +113,7 @@
           <button id="chatSearchBtn" onclick="openChatSearch()" title="搜索聊天记录" hidden aria-hidden="true">搜索</button>
           <button type="button" class="room-settings-btn" onclick="openSettings()" aria-label="聊天室设置">&#9881;</button>
         </div>
+        <button type="button" class="chat-quota-trigger" data-chat-quota aria-label="查看账号额度" title="查看账号额度" aria-haspopup="dialog"></button>
       </div>
 
       <section class="peer-dm-pane" id="peerDmRoom" data-peer-only aria-labelledby="peerDmTitle">

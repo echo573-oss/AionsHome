@@ -668,6 +668,8 @@ app.mount("/aion-pet", StaticFiles(directory=str(BASE_DIR.parent / "AionPet")), 
 
 # 路由
 app.include_router(chat.router)
+from routes.chat_quota import router as chat_quota_router
+app.include_router(chat_quota_router)
 app.include_router(system_logs_router)
 app.include_router(cam_routes.router)
 app.include_router(files.router)
