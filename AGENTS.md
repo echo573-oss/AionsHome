@@ -16,7 +16,7 @@
   - 停服或修改启停脚本（`*.bat`、`scripts/stop-*.ps1`、`restart-home-qq.ps1`）；
   - 修改 `AGENTS.md` 等全局工程规则文件；
   - 更改页面整体视觉风格或主视觉方向（先出 2~3 版样稿给用户挑，细节配色/间距/修样式直接做）；
-  - 跑全量测试（`run-tests.ps1` 不加过滤或 `-Suite all`）；
+  - 跑任一套件的全量测试（包括不带有效过滤条件的 `run-tests.ps1` 或三套件全量回归）；
   - `git push` 或任何对外发送消息（QQ / 外部接口 / 公开平台）；
   - 新增或修改密钥、凭据、权限、付费接口配置。
 - **直接做清单（清单之外且目标明确时一路做到位）**：
@@ -55,26 +55,32 @@
 
 - **改哪里就只跑哪里**：优先跑被改模块自己的单测 + 直接相关的回归测试（`-Name test_xxx` 最快；跨模块改动要跑遍直接 `import` 它的模块测试）。
 - **发现问题再扩范围**：定位到问题后再扩大到受影响的上游 / 下游。
-- **默认不跑全量，跑前先向用户确认**：全量（unittest 约 9 分钟 + pytest + JS）耗时且占着全局串行的 AGY CLI 通道。**"要提交了"不算理由**，提交前验收指的是核对 diff、文件名与跑 `scripts/guard-check.py`，不是重跑全量测试。
+- **禁止擅自跑全量**：日常执行 `scripts/run-tests.ps1` 必须带有效的 `-Name` 或 `-Filter`，只跑直接相关的测试。仅在用户明确授权后才跑全量。**“要提交了”不算理由**，提交前验收是核对 diff、文件名与跑 `scripts/guard-check.py`，不是重跑全量测试。
 - **每个功能只测一次，写完即测，之后不再重复跑**：一轮改动的增量测试全绿即视为已验证；只有代码又发生新改动时才重跑受影响部分。
 - **多 Agent 并行期间避开全量测试**：主工作区会被其它会话 / 工作树同时写入，前端断言容易受别人未提交改动干扰。排查失败先在干净 worktree 上对比 `HEAD` 复现归因。
 
-常用命令：
+- **默认精简输出、统一 UTF-8**：优先用测试脚本，它会设好 `PYTHONIOENCODING=utf-8` 和 PowerShell 的 UTF-8 输出编码，只保留套件汇总与简短失败信息。pytest 默认用 `-q --tb=short --disable-warnings`；排障需要完整日志时才加 `-VerboseOutput`。必须绕过脚本直跑 Python 测试时，先设 `$env:PYTHONIOENCODING='utf-8'`，并保留精简输出和测试数据隔离。
+- **如实汇报结果**：交付时用 1～2 句话说明实际运行的测试命令（长命令可略去固定启动前缀）和实际通过、失败数量；有跳过、未匹配到用例或未运行的范围，明确指出，不得报成通过。质检通过不等于业务测试通过。
+
+定向测试示例（从仓库根目录按本次改动选用，不必全跑）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1 -Name test_reply_timing
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1 -Suite pytest -Filter test_asset_manifest
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1 -Suite js -Filter test_message_notifications
 ```
 
 | 用法 | 说明 |
 | --- | --- |
 | 默认 | 只跑 Python（stdlib `unittest`） |
-| `-Suite pytest` | 只跑依赖 pytest 的模块（扫描 `import pytest`） |
-| `-Suite js` | 只跑 JavaScript（Node 24 内置 `node:test`） |
+| `-Suite pytest` | 由 pytest 收集匹配文件里的用例，不要求显式导入 pytest；排除由 unittest 套件运行的 `unittest.TestCase` |
+| `-Suite js` | 只跑 JavaScript（Node 24 内置 `node:test`）；找不到 Node 会报错并返回非零退出码 |
 | `-Suite all` | unittest + pytest + JavaScript |
-| `-Name test_reply_timing` / `-Filter "test_theater*"` | 单个模块 / 按前缀子集 |
-| `-Quiet` / `-FailFast` | 只出摘要 / 首个失败即停 |
+| `-Name test_reply_timing` / `-Filter "test_theater*"` | `-Name` 仅筛 unittest；`-Filter` 按不带扩展名的文件名筛选所选套件，支持通配符 |
+| `-VerboseOutput` / `-Quiet` | 查看完整日志 / 保留旧用法，默认已精简 |
+| `-FailFast` | Python 套件在首个失败后停止；`-Suite all` 有套件失败时不再运行后续套件，不会中止已启动的 JS 套件 |
 
-- **pytest 现状**：`pytest`（9.2.0）已装进 `.venv` 但**不在 `vendor/`**（新机器离线安装后需联网补装）。像 `test_asset_manifest.py` 这类仅用夹具、没写 `import pytest` 的文件不会被 `-Suite pytest` 扫到，需直接跑 `$env:TEMP='D:\Temp'; $env:TMP='D:\Temp'; D:\AionsHome\.venv\Scripts\python.exe -m pytest aion-chat/test_asset_manifest.py -v`。
+- **pytest 环境**：`pytest` 已装进 `.venv` 但**不在 `vendor/`**（新机器离线安装后需联网补装）。
 - **规模与基线**：当前约 283 个 `test_*.py` + 113 个 `test_*.js`。历史有一小批随页面演进产生漂移的既有失败用例，排查时对照 `HEAD` 区分是否本次引入。
 - **手工脚本勿改名**：`simulate_home.py` / `simulate_outside.py` 带 `__main__` 守卫只能手动执行，不要改回 `test_` 前缀。
 - **测试数据与临时目录完全隔离**：`config._is_test_process()` 与 `run-tests.ps1` 的 `AIONSHOME_DATA_DIR` 会把 `DATA_DIR` 重定向到临时目录，优先使用非系统盘 `D:\Temp`（C 盘空间紧张；手动跑测试脚本也请先设 `$env:TEMP='D:\Temp'; $env:TMP='D:\Temp'`）。
@@ -103,7 +109,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1
 - **动手前列全同类一起改**：改动涉及成对结构时必须一起核对——「私聊（`chat.js`/`routes/chat.py`）vs 聊天室（`chatroom.js`/`routes/chatroom.py`）」「PC 网页 vs 手机端 / Android WebView（含本地副本 `common.js`/`common.css`/`video-call.js`）」「29 对同名模块（`X.py` vs `routes/X.py`）」「界面文案与文档旧说法反搜（“暂无/仅支持/旧入口”等）」。给 B 补齐 A 的能力时，先用 `git grep` 找出 A 的全部落点照单补齐，不改的说明理由。
 - **交付前照用户用法走一遍**：涉及界面改动时，除单测外须从真实入口打开页面核实（桌面与手机视口、按钮交互、接口真实返回），重启服务后核对 `/api/capabilities` 等实际响应。
 - **纠错转机械守卫**：每次被用户指出或 Review 打回的问题，优先沉淀为 `scripts/guard-check.py` 机械检查或最小回归单测（历史存量记入 `scripts/guard-baseline.json` 欠账，新代码零容忍）；已由检查守住的规则在本文件只留一句话并标明检查项。
-- **测试务实口径**：改业务判断逻辑、或曾出过错/被纠正/被 Review 退回的改动，一律配增量单测或守卫检查；纯文案或简单样式微调可不硬凑单测，但须做界面核实与 `?v=` 同步。
+- **按需补测试**：改业务判断逻辑，或修复曾出错、被纠正或被 Review 退回的问题，一律配增量单测或守卫检查。核心业务、安全鉴权、数据库或备份恢复、严重 Bug 修复，须用最小回归覆盖核心路径和关键异常。纯文案、简单样式或不涉及业务判断的边缘交互，不硬凑冗长单测；仍须核实界面，静态资源按规则同步 `?v=`。
 - **提交前跑一次质检**：`D:\AionsHome\.venv\Scripts\python.exe scripts\guard-check.py --staged`（或 `--paths <本次改动文件>`）。
 
 ## 已知结构陷阱（动手前先确认路径）
