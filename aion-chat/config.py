@@ -574,6 +574,8 @@ BUILTIN_MODELS = {
     
 }
 
+BUILTIN_MODELS["Kiro ACP · 默认模型"] = {"provider": "kiro_acp", "model": "kiro-default", "vision": False, "audio": False}
+
 if VERTEX_CREDENTIALS_PATH.is_file():
     for label, model_id in (("Vertex · 3.8 Flash", "gemini-3.8-flash"), ("Vertex · 4 Argon", "gemini-4-argon")):
         BUILTIN_MODELS[label] = {"provider": "vertex", "model": model_id, "vision": True, "audio": True}

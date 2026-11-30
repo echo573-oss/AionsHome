@@ -58,6 +58,8 @@ from codex_app_server import (
 from codex_chat_profile import prepare_chat_model_catalog
 import antigravity_cli
 import antigravity_acp
+import kiro_acp
+from acp_stdio import AcpProtocolError
 from config import antigravity_model_supports_audio
 from memory_observability import note_session_recall
 from session_cache_helpers import (
@@ -1809,6 +1811,28 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
                 yield StreamActivity()
     except (antigravity_cli.AntigravityError, OSError) as error:
         yield f"[AntigravityCLI错误] ACP：{error}"
+
+
+@logged_ai_call("kiro_acp")
+async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *, timeout: float = 120):
+    prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
+    record_runtime_info(provider="kiro_acp", endpoint="stdio://kiro-cli", api_interface="kiro_acp_v3")
+    record_generation_params(unsupported=("temperature", "top_p", "max_tokens", "seed", "reasoning_effort"))
+    await record_cli_prompt(prompt)
+    yield f"{CLI_STATUS_PREFIX}Kiro ACP 正在回复…"
+    try:
+        async with aclosing(kiro_acp.stream(prompt, timeout=timeout)) as source:
+            async for kind, data in source:
+                if kind == "text":
+                    yield data
+                else:
+                    if kind == "model":
+                        update_runtime_info({"model_id": data})
+                    elif kind == "thought" and meta is not None:
+                        meta["reasoning_content"] = meta.get("reasoning_content", "") + data
+                    yield StreamActivity()
+    except (AcpProtocolError, OSError) as error:
+        yield f"[Kiro错误] {error}"
 
 
 # ── Codex CLI ─────────────────────────────────────
@@ -3593,6 +3617,10 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
                 yield chunk
         elif cfg["provider"] == "antigravity_acp":
             async with aclosing(call_antigravity_acp(normalized, cfg["model"], call_meta)) as source:
+                async for chunk in source:
+                    yield chunk
+        elif cfg["provider"] == "kiro_acp":
+            async with aclosing(call_kiro_acp(normalized, cfg["model"], call_meta, timeout=request_timeout)) as source:
                 async for chunk in source:
                     yield chunk
         elif cfg["provider"] == "codex_cli":

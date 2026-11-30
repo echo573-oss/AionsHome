@@ -19,6 +19,17 @@ AionsHome 是一个运行在自己电脑上的 AI 伴侣小家。你可以和两
 
 ACP 最多保留 4 个热会话，空闲满 30 分钟后下次不再复用。想对比速度时，两条线路选同样的思考档，各试一次新窗口和几轮续聊。在系统日志的运行环境里，可用 `session_reuse` 确认 ACP 是否复用，`acp_first_text_ms` 是 ACP 等到首段正文的耗时，并非整条回复时间。
 
+### 试用 Kiro ACP
+
+Windows 11 上先安装 [Kiro CLI 原生版](https://kiro.dev/docs/cli/)，不需要安装 Kiro IDE。打开新的 PowerShell，在小家的独立 Kiro 目录下手动登录：
+
+```powershell
+$env:KIRO_HOME = Join-Path $env:LOCALAPPDATA 'AionsHome\Kiro'
+kiro-cli login
+```
+
+然后在聊天模型列表选择 `Kiro ACP · 默认模型`。首次先试普通文字。小家只在空工作区启动无工具的聊天模式，不给 Kiro 开放仓库、命令、MCP 或本地附件读取。此线路每次重建 Kiro 会话，不复用 AGY 的热会话；Kiro 自己的登录和会话记录保存在专用目录，选用此线路时聊天上下文会交给 Kiro 处理。
+
 ## 小家里有什么
 
 | 想做什么 | 从这里读 |

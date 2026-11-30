@@ -12,6 +12,7 @@ import tempfile
 import time
 
 import antigravity_cli as agy
+from acp_stdio import AcpProtocolError, StdioRpc
 from generation_control import terminate_process_tree
 from system_logs import record_cli_prompt
 
@@ -49,9 +50,9 @@ def _stage_audio(stack, workspace, paths):
 class _Session:
     def __init__(self, process, workspace, audio_paths=()):
         self.process = process
+        self.rpc = StdioRpc(process)
         self.stderr = asyncio.create_task(agy._read_stderr(process.stderr))
         self.session_id = None
-        self.request_id = 0
         self.commands = {}
         self.last_used = time.monotonic()
         self.state = None
@@ -93,29 +94,17 @@ class _Session:
             self.stderr.cancel()
             await asyncio.gather(self.stderr, return_exceptions=True)
 
-    async def _send(self, **message):
-        wire = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False)
-        self.process.stdin.write((wire + "\n").encode("utf-8"))
-        await self.process.stdin.drain()
-
-    async def _request(self, method, params):
-        self.request_id += 1
-        await self._send(id=self.request_id, method=method, params=params)
-        return self.request_id
-
     async def _read(self):
-        raw = await self.process.stdout.readline()
-        if not raw:
-            raise agy.AntigravityError("ACP 连接已关闭，请检查登录和网络")
-        message = json.loads(raw)
-        if not isinstance(message, dict):
-            raise ValueError("invalid ACP message")
+        try:
+            message = await self.rpc.read()
+        except AcpProtocolError as error:
+            raise agy.AntigravityError(str(error)) from error
         method = message.get("method")
         if method and "id" in message:
             if method == "session/request_permission":
-                await self._send(id=message["id"], result={"outcome": {"outcome": "cancelled"}})
+                await self.rpc.send(id=message["id"], result={"outcome": {"outcome": "cancelled"}})
             else:
-                await self._send(id=message["id"], error={"code": -32601, "message": "Unsupported method"})
+                await self.rpc.send(id=message["id"], error={"code": -32601, "message": "Unsupported method"})
             return {}, {}
         if method == "session/update":
             params = message["params"]
@@ -145,7 +134,7 @@ class _Session:
         return message["result"]
 
     async def _rpc(self, method, params):
-        request_id = await self._request(method, params)
+        request_id = await self.rpc.request(method, params)
         while True:
             message, _ = await self._read()
             if message.get("id") == request_id:
@@ -192,7 +181,7 @@ class _Session:
             ))
         deadline = asyncio.get_running_loop().time() + timeout
         async with asyncio.timeout_at(deadline):
-            request_id = await self._request("session/prompt", {
+            request_id = await self.rpc.request("session/prompt", {
                 "sessionId": self.session_id, "prompt": blocks,
             })
         text = []
