@@ -32,7 +32,10 @@ public class HomecomingLauncherContractTest {
     @Test
     public void normalThreeButtonsKeepExistingLaunchWebViewPath() throws Exception {
         String source = read("src/main/java/com/aion/chat/LauncherActivity.java");
-        assertTrue(listenerBlock(source, "btnHome").contains("launchWebView(URL_HOME)"));
+        String home = listenerBlock(source, "btnHome");
+        assertTrue(home.contains("homeAddress(prefs)"));
+        assertTrue(home.contains("launchWebView(url)"));
+        assertTrue(source.contains("return saved != null ? saved : URL_HOME"));
         String cloudflare = listenerBlock(source, "btnCloudflare");
         assertTrue(cloudflare.contains("cloudflareAddress(prefs)"));
         assertTrue(cloudflare.contains("showCloudflareAddressEditor(prefs, tvCloudflare)"));

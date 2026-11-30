@@ -10,6 +10,17 @@ import static org.junit.Assert.assertTrue;
 public class ConnectionEndpointTest {
     private static final String CONFIGURED_URL = "https://family.example.net/chat";
     @Test
+    public void pairedLanUsesConfiguredHttpsOriginAndExactSessionCookie() {
+        String lan = ConnectionEndpoint.parseHttpsPageUrl("lan.example.test");
+        assertEquals("https://lan.example.test/chat", lan);
+        assertTrue(ConnectionEndpoint.isPairedLanUrl("https://lan.example.test/device-access", lan));
+        assertFalse(ConnectionEndpoint.isPairedLanUrl("http://lan.example.test/chat", lan));
+        assertFalse(ConnectionEndpoint.isPairedLanUrl("https://another.example.test/chat", lan));
+        String token = "abcdefghijklmnopqrstuvwxyz0123456789abcdefg";
+        assertTrue(ConnectionEndpoint.hasLanSessionCookie("theme=dark; aion_lan_session=" + token));
+        assertFalse(ConnectionEndpoint.hasLanSessionCookie("aion_security_device=" + token));
+    }
+    @Test
     public void migratesLegacyCloudflareHost() {
         assertEquals(ConnectionEndpoint.CLOUDFLARE_PAGE_URL,
                 ConnectionEndpoint.normalizePageUrl("https://legacy-ws.example.com/chat"));

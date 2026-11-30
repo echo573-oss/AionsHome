@@ -52,6 +52,7 @@ from system_logs import (
 )
 from security_access import SecurityAccessMiddleware, SecurityAccessService
 from home_authorization import AccessPolicy, HomeAuthorizationMiddleware
+from routes import lan_device_access
 from camera import cam
 from voice import voice
 from schedule import schedule_mgr
@@ -657,6 +658,8 @@ app.add_middleware(SecurityAccessMiddleware, service=security_access_service)
 access_policy = AccessPolicy.load()
 if access_policy is not None:
     app.add_middleware(HomeAuthorizationMiddleware, policy=access_policy)
+    if access_policy.lan_host:
+        app.include_router(lan_device_access.router)
 
 # 静态文件
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")

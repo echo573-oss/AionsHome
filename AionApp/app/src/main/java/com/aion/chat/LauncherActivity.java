@@ -58,7 +58,7 @@ public class LauncherActivity extends AppCompatActivity {
         prepareHomecomingBackup();
 
         // 如果上次勾选了"记住选择"，直接跳转
-        if (prefs.getBoolean(KEY_AUTO, false)) {
+        if (!forceAddressPicker && prefs.getBoolean(KEY_AUTO, false)) {
             String savedUrl = ConnectionEndpoint.normalizePageUrl(
                     prefs.getString(KEY_URL, URL_HOME));
             prefs.edit().putString(KEY_URL, savedUrl).apply();
@@ -82,7 +82,7 @@ public class LauncherActivity extends AppCompatActivity {
         Button   btnHomecoming= findViewById(R.id.btnHomecoming);
         CheckBox cbRemember   = findViewById(R.id.cbRemember);
 
-        tvHome.setText(URL_HOME);
+        tvHome.setText(homeAddress(prefs) + "\n点击设置内网 HTTPS 地址");
         renderCloudflareAddress(tvCloudflare, cloudflareAddress(prefs));
         tvOutdoor.setText(URL_OUTDOOR);
         boolean pendingReturn = false;
@@ -99,10 +99,12 @@ public class LauncherActivity extends AppCompatActivity {
         }
 
         btnHome.setOnClickListener(v -> {
-            saveIfNeeded(prefs, cbRemember.isChecked(), URL_HOME);
-            refreshHomecomingBackup(URL_HOME, true);
-            launchWebView(URL_HOME);
+            String url = homeAddress(prefs);
+            saveIfNeeded(prefs, cbRemember.isChecked(), url);
+            refreshHomecomingBackup(url, true);
+            launchWebView(url);
         });
+        tvHome.setOnClickListener(v -> showHttpsAddressEditor(prefs, tvHome, true));
 
         btnCloudflare.setOnClickListener(v -> {
             String url = cloudflareAddress(prefs);
@@ -138,37 +140,50 @@ public class LauncherActivity extends AppCompatActivity {
                 BuildConfig.AION_CLOUDFLARE_HOST);
     }
 
+    private String homeAddress(SharedPreferences prefs) {
+        String saved = ConnectionEndpoint.parseHttpsPageUrl(
+                prefs.getString(ConnectionEndpoint.PREF_LAN_HTTPS_URL, null));
+        return saved != null ? saved : URL_HOME;
+    }
+
     private void renderCloudflareAddress(TextView label, String url) {
         label.setText(url == null ? "点击设置 Cloudflare 地址" : url + "\n点击修改地址");
     }
 
     private void showCloudflareAddressEditor(SharedPreferences prefs, TextView label) {
+        showHttpsAddressEditor(prefs, label, false);
+    }
+
+    private void showHttpsAddressEditor(SharedPreferences prefs, TextView label, boolean lan) {
         final EditText input = new EditText(this);
         input.setSingleLine(true);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setHint("例如 chat.example.com");
-        input.setText(cloudflareAddress(prefs));
+        input.setText(lan ? prefs.getString(ConnectionEndpoint.PREF_LAN_HTTPS_URL, "") : cloudflareAddress(prefs));
         input.selectAll();
         FrameLayout wrapper = new FrameLayout(this);
         int margin = Math.round(24 * getResources().getDisplayMetrics().density);
         wrapper.setPadding(margin, 0, margin, 0);
         wrapper.addView(input);
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Cloudflare 地址")
-                .setMessage("填已启用 Access 登录保护的小家 HTTPS 域名。")
+                .setTitle(lan ? "家庭 Wi-Fi 安全地址" : "Cloudflare 地址")
+                .setMessage(lan ? "填电脑上配置好的内网 HTTPS 地址，首次打开时需要配对。"
+                        : "填已启用 Access 登录保护的小家 HTTPS 域名。")
                 .setView(wrapper)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", null)
                 .create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
-                    String url = ConnectionEndpoint.parseCloudflarePageUrl(input.getText().toString());
+                    String url = ConnectionEndpoint.parseHttpsPageUrl(input.getText().toString());
                     if (url == null) {
                         input.setError("请输入域名，或不带参数的 HTTPS 小家地址");
                         return;
                     }
-                    prefs.edit().putString(ConnectionEndpoint.PREF_CLOUDFLARE_URL, url).apply();
-                    renderCloudflareAddress(label, url);
+                    prefs.edit().putString(lan ? ConnectionEndpoint.PREF_LAN_HTTPS_URL
+                            : ConnectionEndpoint.PREF_CLOUDFLARE_URL, url).apply();
+                    if (lan) label.setText(url + "\n点击设置内网 HTTPS 地址");
+                    else renderCloudflareAddress(label, url);
                     dialog.dismiss();
                 }));
         dialog.show();

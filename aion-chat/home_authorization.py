@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hmac
 import importlib
 import ipaddress
 import json
@@ -14,8 +15,10 @@ import shutil
 import time
 
 import httpx
-from starlette.datastructures import Headers
-from starlette.responses import JSONResponse
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.responses import JSONResponse, RedirectResponse
+
+from lan_devices import LanDevices, session_cookie, session_token
 
 _LOCAL_HOSTS = frozenset(
     host + port for host in ("localhost", "127.0.0.1", "[::1]") for port in ("", ":8080")
@@ -23,6 +26,7 @@ _LOCAL_HOSTS = frozenset(
 _PROXY_HEADERS = frozenset({
     "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
     "cf-connecting-ip", "cf-connecting-ipv6", "cf-ray", "cf-ipcountry", "cf-access-jwt-assertion",
+    "x-aionshome-lan-proxy",
 })
 _TAILNETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -46,6 +50,9 @@ class AccessPolicy:
     email: str = ""
     tailscale_ip: str = ""
     tailscale_nodes: frozenset[str] = frozenset()
+    lan_host: str = ""
+    lan_proxy_token: str = field(default="", repr=False)
+    lan_devices_path: Path | None = None
 
     @classmethod
     def load(cls):
@@ -54,15 +61,18 @@ class AccessPolicy:
             return None
         try:
             data = json.loads(Path(filename).read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or not data or set(data) - {"cloudflare", "tailscale"}:
+            if not isinstance(data, dict) or not data or set(data) - {"cloudflare", "tailscale", "lan"}:
                 raise ValueError()
             cloud = data.get("cloudflare", {})
             tail = data.get("tailscale", {})
-            if not isinstance(cloud, dict) or not isinstance(tail, dict):
+            lan = data.get("lan", {})
+            if not all(isinstance(section, dict) for section in (cloud, tail, lan)):
                 raise ValueError()
             if "cloudflare" in data and set(cloud) != {"host", "team", "aud", "email"}:
                 raise ValueError()
             if "tailscale" in data and set(tail) != {"local_ip", "nodes"}:
+                raise ValueError()
+            if "lan" in data and set(lan) != {"host", "proxy_token"}:
                 raise ValueError()
             host, team, aud, email = (
                 cloud.get(key, "").strip().lower() for key in ("host", "team", "aud", "email")
@@ -84,7 +94,18 @@ class AccessPolicy:
                 and all(isinstance(n, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", n) for n in nodes)
             ):
                 raise ValueError()
-            return cls(host, team, aud, email, str(local_ip) if local_ip else "", frozenset(nodes))
+            lan_host = lan.get("host", "").strip().lower()
+            lan_proof = lan.get("proxy_token", "")
+            if lan and not (
+                re.fullmatch(rf"(?:{_DNS_LABEL}\.)+{_DNS_LABEL}", lan_host)
+                and len(lan_host) <= 253 and not lan_host.rsplit(".", 1)[-1].isdigit()
+                and lan_host != host
+                and re.fullmatch(r"[A-Za-z0-9_-]{43,128}", lan_proof)
+            ):
+                raise ValueError()
+            lan_path = Path(filename).resolve().with_name("lan-devices.json") if lan else None
+            return cls(host, team, aud, email, str(local_ip) if local_ip else "", frozenset(nodes),
+                       lan_host, lan_proof, lan_path)
         except (AttributeError, OSError, TypeError, ValueError):
             # 配置写错不是关闭授权的理由；也不把邮箱、AUD 等写进异常日志。
             raise RuntimeError("小家授权配置缺失或无效，已拒绝启动") from None
@@ -195,11 +216,12 @@ class TailnetIdentity:
 class HomeAuthorizationMiddleware:
     """同一层覆盖 HTTP 页面、API、静态挂载和 WebSocket 握手。"""
 
-    def __init__(self, app, policy, *, cloudflare=None, tailnet=None):
+    def __init__(self, app, policy, *, cloudflare=None, tailnet=None, lan_devices=None):
         self.app = app
         self.policy = policy
         self.cloudflare = cloudflare or (CloudflareIdentity(policy) if policy.cloudflare_host else None)
         self.tailnet = tailnet or TailnetIdentity(policy.tailscale_nodes)
+        self.lan = lan_devices or (LanDevices(policy.lan_devices_path) if policy.lan_devices_path else None)
 
     async def _authorize(self, scope, headers):
         host_list = headers.getlist("host")
@@ -231,32 +253,126 @@ class HomeAuthorizationMiddleware:
                 return scheme, None
         return None, None
 
+    @staticmethod
+    def _cross_origin(scope, headers, scheme):
+        if scope["type"] != "websocket" and scope.get("method") in _SAFE_METHODS:
+            return False
+        origins = headers.getlist("origin")
+        host = headers.get("host", "").lower()
+        standard_port = ":443" if scheme == "https" else ":80"
+        if host.endswith(standard_port):
+            host = host[:-len(standard_port)]
+        return (headers.get("sec-fetch-site") in {"cross-site", "same-site"}
+                or bool(origins and origins != [f"{scheme}://{host}"]))
+
+    @staticmethod
+    async def _deny(kind, scope, receive, send):
+        if kind == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+        else:
+            await JSONResponse(
+                {"detail": "请从已授权的小家入口访问"}, status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )(scope, receive, send)
+
+    async def _lan_socket(self, scope, receive, send, token):
+        closed = False
+
+        async def checked_receive():
+            message = await receive()
+            if not self.lan.authorize(token):
+                return {"type": "websocket.disconnect", "code": 1008}
+            return message
+
+        async def checked_send(message):
+            nonlocal closed
+            if closed:
+                return
+            if message["type"] in {"websocket.accept", "websocket.send"} and not self.lan.authorize(token):
+                closed = True
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            closed = message["type"] == "websocket.close"
+            await send(message)
+
+        async def watch():
+            while not closed and self.lan.authorize(token):
+                await asyncio.sleep(1)
+
+        app_task = asyncio.create_task(self.app(scope, checked_receive, checked_send))
+        watch_task = asyncio.create_task(watch())
+        try:
+            done, _ = await asyncio.wait({app_task, watch_task}, return_when=asyncio.FIRST_COMPLETED)
+            if app_task in done:
+                await app_task
+            elif not closed:
+                closed = True
+                await send({"type": "websocket.close", "code": 1008})
+        finally:
+            app_task.cancel()
+            watch_task.cancel()
+            await asyncio.gather(app_task, watch_task, return_exceptions=True)
+
+    async def _lan_request(self, scope, headers, receive, send):
+        kind = scope["type"]
+        relay = headers.getlist("x-aionshome-lan-proxy")
+        valid = (self.lan is not None
+                 and len(headers.getlist("host")) == 1
+                 and tuple(scope.get("server") or ("", 0)) in {("127.0.0.1", 8080), ("::1", 8080)}
+                 and scope.get("scheme") in {"https", "wss"}
+                 and len(relay) == 1
+                 and hmac.compare_digest(relay[0].encode("latin1"), self.policy.lan_proxy_token.encode("ascii"))
+                 and not self._cross_origin(scope, headers, "https"))
+        if not valid:
+            await self._deny(kind, scope, receive, send)
+            return
+        path, method = scope.get("path", ""), scope.get("method", "")
+        state = scope.setdefault("state", {})
+        state.update(home_access_entry="lan", lan_devices=self.lan)
+        if kind == "http" and (
+            (method == "GET" and path in {"/device-access", "/device-access/style.css"})
+            or (method == "POST" and path == "/device-access/pair")
+        ):
+            await self.app(scope, receive, send)
+            return
+        token = session_token(headers)
+        access = self.lan.authorize(token, refresh=kind == "http")
+        if access is None:
+            if kind == "http" and method == "GET" and (
+                path in {"/", "/chat", "/chatroom"} or headers.get("sec-fetch-dest") == "document"
+            ):
+                await RedirectResponse("/device-access", status_code=303,
+                                       headers={"Cache-Control": "no-store"})(scope, receive, send)
+            else:
+                await self._deny(kind, scope, receive, send)
+            return
+        if kind == "websocket":
+            await self._lan_socket(scope, receive, send, token)
+            return
+
+        async def renew_cookie(message):
+            if message["type"] == "http.response.start" and access.renewed:
+                MutableHeaders(scope=message).append("Set-Cookie", session_cookie(token))
+            await send(message)
+
+        await self.app(scope, receive, renew_cookie)
+
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
         if kind not in {"http", "websocket"}:
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)
-        scheme, expiry = await self._authorize(scope, headers)
-        modifying = kind == "websocket" or scope.get("method") not in _SAFE_METHODS
-        origins = headers.getlist("origin")
-        host = headers.get("host", "").lower()
-        standard_port = ":443" if scheme == "https" else ":80"
-        if host.endswith(standard_port):
-            host = host[:-len(standard_port)]
-        cross_origin = modifying and (
-            headers.get("sec-fetch-site") in {"cross-site", "same-site"}
-            or (origins and origins != [f"{scheme}://{host}"])
-        )
-        if not scheme or cross_origin:
-            if kind == "websocket":
-                await send({"type": "websocket.close", "code": 1008})
-            else:
-                await JSONResponse(
-                    {"detail": "请从已授权的小家入口访问"}, status_code=403,
-                    headers={"Cache-Control": "no-store"},
-                )(scope, receive, send)
+        lan_host = self.policy.lan_host
+        if lan_host and headers.get("host", "").lower() in {lan_host, f"{lan_host}:443"}:
+            await self._lan_request(scope, headers, receive, send)
             return
+        scheme, expiry = await self._authorize(scope, headers)
+        if not scheme or self._cross_origin(scope, headers, scheme):
+            await self._deny(kind, scope, receive, send)
+            return
+        if self.lan and headers.get("host", "").lower() in _LOCAL_HOSTS:
+            scope.setdefault("state", {}).update(home_access_entry="local", lan_devices=self.lan)
         if kind != "websocket" or expiry is None:
             await self.app(scope, receive, send)
             return

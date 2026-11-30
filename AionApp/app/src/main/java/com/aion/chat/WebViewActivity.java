@@ -100,6 +100,8 @@ public class WebViewActivity extends AppCompatActivity
     private ValueCallback<Uri[]> fileCallback;
     private PermissionRequest pendingPermRequest;
     private String configuredCloudflareUrl;
+    private String pairedLanUrl;
+    private boolean lanSessionReady;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -154,6 +156,8 @@ public class WebViewActivity extends AppCompatActivity
         configuredCloudflareUrl = ConnectionEndpoint.resolveCloudflarePageUrl(
                 launchPrefs.getString(ConnectionEndpoint.PREF_CLOUDFLARE_URL, null),
                 BuildConfig.AION_CLOUDFLARE_HOST);
+        pairedLanUrl = ConnectionEndpoint.parseHttpsPageUrl(
+                launchPrefs.getString(ConnectionEndpoint.PREF_LAN_HTTPS_URL, null));
         String savedUrl = launchPrefs.getString("saved_url", null);
         android.net.ConnectivityManager connectivity = getSystemService(android.net.ConnectivityManager.class);
         boolean reopenCached = savedUrl != null && connectivity != null && connectivity.getActiveNetwork() == null;
@@ -449,6 +453,11 @@ public class WebViewActivity extends AppCompatActivity
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String requestUrl = request.getUrl().toString();
+                // 内网配对的顶层页面要向服务器确认，别让缓存盖住首次配对或撤销提示。
+                if (request.isForMainFrame() && ConnectionEndpoint.isPairedLanUrl(targetUrl, pairedLanUrl)
+                        && ConnectionEndpoint.isPairedLanUrl(requestUrl, pairedLanUrl)) {
+                    return super.shouldInterceptRequest(view, request);
+                }
                 if (cloudflareReauthState.shouldBypass(
                         targetUrl, requestUrl, request.isForMainFrame(), configuredCloudflareUrl)
                         || (ConnectionEndpoint.shouldBypassCloudflareMainDocument(
@@ -493,6 +502,7 @@ public class WebViewActivity extends AppCompatActivity
                         CookieManager.getInstance().flush();
                     }
                     notifyCloudflareAuthReady(url);
+                    updatePairedLanSession(url);
                     runForegroundResumeSync();
                     if (activityResumed) {
                         view.evaluateJavascript(
@@ -1186,6 +1196,23 @@ public class WebViewActivity extends AppCompatActivity
                     CookieManager.getInstance().getCookie(cookieUrl));
         } catch (RuntimeException ignored) {
             return false;
+        }
+    }
+
+    private void updatePairedLanSession(String url) {
+        if (!ConnectionEndpoint.isPairedLanUrl(targetUrl, pairedLanUrl)
+                || !ConnectionEndpoint.isPairedLanUrl(url, pairedLanUrl)) return;
+        String path = Uri.parse(url).getPath();
+        if (path != null && path.startsWith("/device-access")) {
+            lanSessionReady = false;
+            return;
+        }
+        boolean authenticated = ConnectionEndpoint.hasLanSessionCookie(
+                CookieManager.getInstance().getCookie(url));
+        if (authenticated && !lanSessionReady) {
+            lanSessionReady = true;
+            startPushService(targetUrl);
+            maybeRefreshClientAssets(true);
         }
     }
 

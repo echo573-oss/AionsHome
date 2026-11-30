@@ -11,6 +11,7 @@ final class ConnectionEndpoint {
     static final String LEGACY_CLOUDFLARE_WS_HOST = "legacy-ws.example.com";
     static final String CLOUDFLARE_PAGE_URL = "https://" + CLOUDFLARE_HOST + "/chat";
     static final String PREF_CLOUDFLARE_URL = "cloudflare_page_url";
+    static final String PREF_LAN_HTTPS_URL = "lan_https_page_url";
 
     private ConnectionEndpoint() {}
 
@@ -53,6 +54,10 @@ final class ConnectionEndpoint {
     }
 
     static String parseCloudflarePageUrl(String value) {
+        return parseHttpsPageUrl(value);
+    }
+
+    static String parseHttpsPageUrl(String value) {
         if (value == null || value.trim().isEmpty()) return null;
         String input = value.trim();
         try {
@@ -91,6 +96,18 @@ final class ConnectionEndpoint {
 
     static boolean isCloudflareUrl(String rawUrl, String configuredPageUrl) {
         return cloudflareCookieUrl(rawUrl, configuredPageUrl) != null;
+    }
+
+    static boolean isPairedLanUrl(String rawUrl, String configuredLanPageUrl) {
+        return cloudflareCookieUrl(rawUrl, configuredLanPageUrl) != null;
+    }
+
+    static boolean hasLanSessionCookie(String headers) {
+        if (headers == null) return false;
+        for (String cookie : headers.split(";")) {
+            if (cookie.trim().matches("aion_lan_session=[A-Za-z0-9_-]{43}")) return true;
+        }
+        return false;
     }
 
     // 只从明确设置的 HTTPS 源站读取 Access cookie，局域网、Tailscale 和相似域名不共用。
