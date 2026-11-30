@@ -16,7 +16,7 @@ from system_logs import _extract_entry_token_counts
 
 
 class _Wire:
-    def __init__(self, number, *, accepts_images=True, workspace=None, audio_action="read"):
+    def __init__(self, number, *, accepts_images=True, workspace=None, audio_action="read", commands=()):
         self.number = number
         self.session_id = f"session-{number}"
         self.stdout = asyncio.StreamReader()
@@ -29,6 +29,7 @@ class _Wire:
         self.accepts_images = accepts_images
         self.workspace = workspace
         self.audio_action = audio_action
+        self.commands = commands
         self.manifest = workspace / ".agents" / "image-input.json" if workspace else None
         self.staged_audio = ()
         self.staged_audio_bytes = ()
@@ -53,7 +54,9 @@ class _Wire:
         if method == "initialize":
             result = {"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": self.accepts_images}}}
         elif method == "session/new":
-            self._update(sessionUpdate="available_commands_update", availableCommands=[])
+            self._update(sessionUpdate="available_commands_update", availableCommands=[
+                {"name": name} for name in self.commands
+            ])
             result = {"sessionId": self.session_id, "configOptions": self._options()}
         elif method == "session/set_config_option":
             if params["configId"] == "model":
@@ -107,12 +110,13 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         self.box = Path(box)
         self.accepts_images = True
         self.audio_action = "read"
+        self.commands = ()
 
         async def spawn(*args, **kwargs):
             assert "--include-default-customizations=false" in args
             assert "--dangerously-skip-permissions" not in args
             wire = _Wire(len(self.wires), accepts_images=self.accepts_images,
-                         workspace=Path(kwargs["cwd"]), audio_action=self.audio_action)
+                         workspace=Path(kwargs["cwd"]), audio_action=self.audio_action, commands=self.commands)
             wire.agent = args[args.index("--agent") + 1]
             self.wires.append(wire)
             return wire
@@ -350,6 +354,21 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.wires[-1].returncode, 0)
                 self.assertFalse(self.wires[-1].manifest.exists())
                 self.assertFalse(any(path.exists() for path in self.wires[-1].staged_audio))
+
+    async def test_new_slash_menu_does_not_block_audio_or_expand_attachment_permissions(self):
+        # 实际故障时 AGY 1.5.20 通告了 10 个菜单项；名称用合成数据，菜单不等于工具调用。
+        self.commands = tuple(f"menu-{index}" for index in range(10))
+        voice = self.box / "voice.wav"
+        voice.write_bytes(b"synthetic voice fixture")
+        events = [event async for event in acp.stream("听听", "gemini-4-argon", "low", timeout=3,
+                                                     audio_paths=(str(voice),))]
+        self.assertIn(("text", "正文"), events)
+        self.audio_action = "foreign"
+        with self.assertRaisesRegex(acp.agy.AntigravityError, "只允许读取本轮语音"):
+            [event async for event in acp.stream("听听", "gemini-4-argon", "low", timeout=3, audio_paths=(str(voice),))]
+        with self.assertRaisesRegex(acp.agy.AntigravityError, "未确认无工具陪伴模式"):
+            [event async for event in self.turn("普通文字")]
+        self.assertFalse(any(r.get("method") == "session/prompt" for r in self.wires[-1].requests))
 
     async def test_pool_retains_four_windows_for_thirty_minutes(self):
         self.assertEqual((acp._MAX_SESSIONS, acp._IDLE_TTL), (4, 30 * 60))

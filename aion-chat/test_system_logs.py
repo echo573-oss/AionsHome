@@ -196,6 +196,20 @@ class SystemLogTests(unittest.IsolatedAsyncioTestCase):
         await generator.aclose()
         self.assertEqual(system_logs.list_logs()[0]["status"], "cancelled")
 
+    async def test_provider_error_is_preserved_when_consumer_closes_the_stream(self):
+        error_text = "[AntigravityCLI错误] ACP：语音读取失败"
+
+        @system_logs.logged_ai_call("antigravity_acp")
+        async def provider(messages, model):
+            yield error_text
+
+        generator = provider([], "test")
+        self.assertEqual(await anext(generator), error_text)
+        await generator.aclose()
+        entry = system_logs.list_logs()[0]
+        self.assertEqual(entry["status"], "error")
+        self.assertEqual(entry["error_text"], error_text)
+
     async def test_sentinel_calls_are_logged_without_serializing_credentials(self):
         from memory import _call_sentinel_text
 

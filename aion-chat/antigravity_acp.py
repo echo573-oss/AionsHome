@@ -119,7 +119,9 @@ class _Session:
                 self._check_audio_read(update)
             if kind == "available_commands_update":
                 commands = {command["name"] for command in update["availableCommands"]}
-                if commands - _COMPANION_COMMANDS:
+                # 原声专用 agent 在 AGY 1.5.20 会公布更多斜杠菜单，它们不是已授权工具。
+                # 本轮工具权限仍由附件钩子、权限请求取消和上面的逐文件校验共同限制。
+                if not self.audio_paths and commands - _COMPANION_COMMANDS:
                     raise agy.AntigravityError("ACP 未确认无工具陪伴模式，已停止")
                 self.commands[session_id] = commands
             return {}, update if session_id == self.session_id else {}

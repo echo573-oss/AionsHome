@@ -1527,7 +1527,9 @@ def logged_ai_call(provider, *, model=None):
                                 output_parts.append(chunk)
                         yield chunk
                 except (asyncio.CancelledError, GeneratorExit):
-                    status, error = "cancelled", "调用已中断"
+                    # 上层读到明确的线路错误后会关闭流，不要把已记录的根因改成中断。
+                    if status != "error":
+                        status, error = "cancelled", "调用已中断"
                     raise
                 except Exception as exc:
                     status, error = "error", f"{type(exc).__name__}: {exc}"
