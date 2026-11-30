@@ -7325,7 +7325,7 @@ function showImageSaveMenu(url) {
   saveBtn.textContent = '保存图片';
   saveBtn.addEventListener('click', () => {
     closeImageSaveMenu();
-    saveImage(url);
+    saveImage(url).catch(() => toast('保存图片失败，请重试'));
   });
 
   const viewBtn = document.createElement('button');
@@ -7350,41 +7350,8 @@ function showImageSaveMenu(url) {
   requestAnimationFrame(() => overlay.classList.add('active'));
 }
 
-function getImageSaverBridge() {
-  try {
-    if (typeof _getNativeBridge === 'function') return _getNativeBridge('AionImageSaver');
-  } catch (e) {}
-  try { if (window.AionImageSaver) return window.AionImageSaver; } catch (e) {}
-  try { if (window.parent && window.parent.AionImageSaver) return window.parent.AionImageSaver; } catch (e) {}
-  try { if (window.top && window.top.AionImageSaver) return window.top.AionImageSaver; } catch (e) {}
-  return null;
-}
-
 function saveImage(url) {
-  fetch(url)
-    .then(r => r.blob())
-    .then(blob => {
-      const saver = getImageSaverBridge();
-      if (saver) {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const base64 = reader.result.split(',')[1];
-          const filename = url.split('/').pop() || 'image.png';
-          saver.save(base64, filename);
-        };
-        reader.readAsDataURL(blob);
-        return;
-      }
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = url.split('/').pop() || 'image.png';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
-    })
-    .catch(() => window.open(url, '_blank'));
+  return window.AionImageViewer.saveOriginal(url, { fromChatShell: true });
 }
 
 function crSafeHttpUrl(value) {

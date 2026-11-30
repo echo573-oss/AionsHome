@@ -143,6 +143,7 @@
     const save = overlay.querySelector('[data-save]');
     save.onclick = async () => {
       save.disabled = true;
+      save.textContent = '保存图片';
       try { await (options.onSave || saveOriginal)(urls[current]); }
       catch (_) { save.textContent = '保存失败，点此重试'; }
       finally { save.disabled = false; }
@@ -170,7 +171,7 @@
     document.addEventListener('keydown',keydown); show(); closeButton.focus({preventScroll:true});
   }
 
-  async function saveOriginal(url) {
+  async function saveOriginal(url, { fromChatShell = false } = {}) {
     const response = await fetch(url);
     if (!response.ok) throw Error('下载失败');
     const blob = await response.blob(), filename = new URL(url,location.href).pathname.split('/').pop() || 'image.png';
@@ -184,8 +185,15 @@
       });
       saver.save(data,filename);
     } else {
-      const href = URL.createObjectURL(blob), link = document.createElement('a');
-      link.href=href; link.download=filename; document.body.append(link); link.click(); link.remove();
+      // 聊天室的内嵌页禁止直接下载；仅这次保存由同源小家主页面发起，不放宽内嵌页限制。
+      let downloadDocument = document;
+      if (fromChatShell && window.parent !== window) {
+        try {
+          if (window.parent.AionSubPageNavigation) downloadDocument = window.parent.document;
+        } catch (_) {}
+      }
+      const href = URL.createObjectURL(blob), link = downloadDocument.createElement('a');
+      link.href=href; link.download=filename; downloadDocument.body.append(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(href),60000);
     }
   }
@@ -194,5 +202,5 @@
     const images = group ? [...group.querySelectorAll('img')] : [img];
     open(images.map(image => image.dataset.originalSrc || image.src), images.indexOf(img));
   }
-  window.AionImageViewer = { open, close, bind, openFromElement };
+  window.AionImageViewer = { open, close, bind, openFromElement, saveOriginal };
 })();

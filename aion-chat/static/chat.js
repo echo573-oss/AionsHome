@@ -5182,7 +5182,7 @@ function showImageSaveMenu(url) {
   saveBtn.textContent = '保存图片';
   saveBtn.addEventListener('click', () => {
     closeImageSaveMenu();
-    saveImage(url);
+    saveImage(url).catch(() => showToast('保存图片失败，请重试'));
   });
 
   const viewBtn = document.createElement('button');
@@ -5207,13 +5207,6 @@ function showImageSaveMenu(url) {
   requestAnimationFrame(() => overlay.classList.add('active'));
 }
 
-function getImageSaverBridge() {
-  try { if (window.AionImageSaver) return window.AionImageSaver; } catch (e) {}
-  try { if (window.parent && window.parent.AionImageSaver) return window.parent.AionImageSaver; } catch (e) {}
-  try { if (window.top && window.top.AionImageSaver) return window.top.AionImageSaver; } catch (e) {}
-  return null;
-}
-
 function openImageViewer(url, img) {
   const group = img?.closest('.chat-image-group');
   const images = group ? [...group.querySelectorAll('img')] : [];
@@ -5222,32 +5215,7 @@ function openImageViewer(url, img) {
   });
 }
 function saveImage(url) {
-  fetch(url)
-    .then(r => r.blob())
-    .then(blob => {
-      // Android App: 通过原生桥接保存到相册
-      const saver = getImageSaverBridge();
-      if (saver) {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const base64 = reader.result.split(',')[1];
-          const filename = url.split('/').pop() || 'image.png';
-          saver.save(base64, filename);
-        };
-        reader.readAsDataURL(blob);
-        return;
-      }
-      // 浏览器: blob URL 下载
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = url.split('/').pop() || 'image.png';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
-    })
-    .catch(() => window.open(url, '_blank'));
+  return window.AionImageViewer.saveOriginal(url);
 }
 
 // ── [HEART] 心语提示 ──
