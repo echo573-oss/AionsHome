@@ -64,6 +64,7 @@ from session_cache_helpers import (
     RECALLED_MEMORY_DEDUP_WINDOW_TURNS,
     recalled_memory_in_cooldown,
     RECALLED_MEMORIES_HEADER,
+    current_turn_messages,
     dedup_recalled_memory_block,
     extract_carried_memories,
     has_media_in_current_turn,
@@ -1738,11 +1739,17 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
 async def call_antigravity_acp(messages: list, model: str, meta: dict | None = None):
     """正文和思考事件分流；原图按现有时间线保留边界随会话续用。"""
     effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").lower()
-    image_roots = tuple(path.resolve() for path in (
+    media_roots = tuple(path.resolve() for path in (
         UPLOADS_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, SCREENSHOTS_DIR, DATA_DIR / "qq_social" / "media",
     ))
     image_paths = tuple(path for path in _collect_cli_image_paths(messages)
-                        if any(Path(path).is_relative_to(root) for root in image_roots))
+                        if any(Path(path).is_relative_to(root) for root in media_roots))
+    audio_paths = ()
+    if antigravity_model_supports_audio(model):
+        current_user_messages = [m for m in current_turn_messages(messages)
+                                 if m.get("_timeline_sender") in (None, "", "user")]
+        audio_paths = tuple(path for path in _collect_cli_media_paths(current_user_messages, "audio/")
+                            if any(Path(path).is_relative_to(root) for root in media_roots))
     allowed_images = set(image_paths)
     prompt_messages = []
     for message in messages:
@@ -1754,7 +1761,7 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
     prompt = _build_cli_prompt(prompt_messages, include_image_refs=False, include_audio_refs=False)
     resolver = None
     scope = None
-    if _should_use_persistent_cli_session(meta):
+    if not audio_paths and _should_use_persistent_cli_session(meta):
         resolver = _build_agy_session_resolver(
             prompt_messages, full_prompt=prompt, model=model, effort=effort, agent=antigravity_cli.AGENT_NAME,
             allow_delta_images=True,
@@ -1763,7 +1770,7 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
             surface = "private" if meta.get("_conv_id") or meta.get("conv_id") else "room"
             scope = f"{surface}:{_codex_session_scope_key(meta)}"
     record_runtime_info(provider="antigravity_acp", model_id=model, endpoint="stdio://agy",
-                        api_interface="antigravity_acp_jsonrpc")
+                        api_interface="antigravity_acp_jsonrpc", environment={"audio_count": len(audio_paths)})
     started = time.monotonic()
     first_text = True
     yield f"{CLI_STATUS_PREFIX}AGY ACP 正在回复…"
@@ -1771,6 +1778,7 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
         events = antigravity_acp.stream(
             prompt, model, effort, timeout=antigravity_cli._timeout_seconds(_antigravity_print_timeout(meta)),
             scope=scope, resolve_turn=resolver, priority=(meta or {}).get("_agy_priority"), image_paths=image_paths,
+            audio_paths=audio_paths,
         )
         async with aclosing(own_stream(events)) as events:
             async for kind, data in events:

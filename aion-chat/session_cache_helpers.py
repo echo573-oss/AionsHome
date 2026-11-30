@@ -294,13 +294,8 @@ def extract_carried_memories(
     return carried
 
 
-def has_media_in_current_turn(
-    messages: list,
-    *,
-    collect_media_fn,
-    include_audio: bool,
-) -> bool:
-    """判断当前这一轮最新用户发言是否带图片（或音频），忽略历史旧附件。"""
+def current_turn_messages(messages: list) -> list:
+    """取本轮用户发言所在的切片，忽略历史和旁路上下文。"""
     conv_msgs = [
         m
         for m in (messages or ())
@@ -308,7 +303,7 @@ def has_media_in_current_turn(
         and context_kind(m) not in (INSTRUCTION_KINDS | STATE_KINDS | DATA_KINDS | {CTX_TRANSCRIPT})
     ]
     if not conv_msgs:
-        return False
+        return []
 
     latest_start = None
     for idx in range(len(conv_msgs) - 1, -1, -1):
@@ -337,6 +332,12 @@ def has_media_in_current_turn(
                 break
         current_slice = conv_msgs[start_idx:]
 
+    return current_slice
+
+
+def has_media_in_current_turn(messages: list, *, collect_media_fn, include_audio: bool) -> bool:
+    """判断当前一轮是否带图片（或音频），忽略历史旧附件。"""
+    current_slice = current_turn_messages(messages)
     if not current_slice:
         return False
     if collect_media_fn(current_slice, "image/"):

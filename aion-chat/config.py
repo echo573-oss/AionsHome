@@ -675,6 +675,8 @@ DEFAULT_MODEL = "AGY · Gemini 4 Hydrogen"
 AGY_ACP_EXPERIMENT_MODELS = {
     "AGY ACP · 实验（Argon）": "gemini-4-argon",
     "AGY ACP · 实验（Hydrogen）": "gemini-4-hydrogen",
+    "AGY ACP · 实验（Neon）": "gemini-4-neon",
+    "AGY ACP · 实验（Carbon）": "gemini-4-carbon",
 }
 
 
@@ -686,7 +688,7 @@ def _sync_agy_acp_experiment() -> None:
         if slug in available_slugs:
             MODELS[key] = {
                 "provider": "antigravity_acp", "model": slug,
-                "vision": True, "audio": False, "video": False,
+                "vision": True, "audio": antigravity_model_supports_audio(slug), "video": False,
             }
 
 

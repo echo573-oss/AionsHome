@@ -16,7 +16,7 @@ from system_logs import _extract_entry_token_counts
 
 
 class _Wire:
-    def __init__(self, number, *, accepts_images=True):
+    def __init__(self, number, *, accepts_images=True, workspace=None, audio_action="read"):
         self.number = number
         self.session_id = f"session-{number}"
         self.stdout = asyncio.StreamReader()
@@ -27,6 +27,14 @@ class _Wire:
         self.model = "initial"
         self.effort = "high"
         self.accepts_images = accepts_images
+        self.workspace = workspace
+        self.audio_action = audio_action
+        self.manifest = workspace / ".agents" / "image-input.json" if workspace else None
+        self.staged_audio = ()
+        self.staged_audio_bytes = ()
+        if self.manifest and self.manifest.is_file():
+            self.staged_audio = tuple(Path(path) for path in json.loads(self.manifest.read_text(encoding="utf-8")))
+            self.staged_audio_bytes = tuple(path.read_bytes() for path in self.staged_audio)
 
     def _message(self, **message):
         self.stdout.feed_data((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -60,6 +68,13 @@ class _Wire:
                 self._message(id=41, method="session/request_permission", params={})
                 self._update(sessionUpdate="tool_call", toolCallId="unexpected")
                 return
+            if self.staged_audio and self.audio_action != "missing":
+                for i, path in enumerate(self.staged_audio):
+                    candidate = path.relative_to(self.workspace).as_posix() if self.audio_action != "foreign" else "other.wav"
+                    self._update(sessionUpdate="tool_call", toolName="read_file", toolCallId=f"audio-{i}",
+                                 rawInput={"Path": candidate}, status="in_progress")
+                    self._update(sessionUpdate="tool_call_update", toolCallId=f"audio-{i}",
+                                 status="failed" if self.audio_action == "failed" else "completed")
             self._message(method="session/update", params={"sessionId": "another", "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "串窗"},
             }})
@@ -91,11 +106,14 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         self.wires = []
         self.box = Path(box)
         self.accepts_images = True
+        self.audio_action = "read"
 
         async def spawn(*args, **kwargs):
             assert "--include-default-customizations=false" in args
             assert "--dangerously-skip-permissions" not in args
-            wire = _Wire(len(self.wires), accepts_images=self.accepts_images)
+            wire = _Wire(len(self.wires), accepts_images=self.accepts_images,
+                         workspace=Path(kwargs["cwd"]), audio_action=self.audio_action)
+            wire.agent = args[args.index("--agent") + 1]
             self.wires.append(wire)
             return wire
 
@@ -104,7 +122,12 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
 
         stack.enter_context(patch.object(acp.agy, "find_binary", return_value="agy"))
         stack.enter_context(patch.object(acp.agy, "require_chat_permissions"))
-        stack.enter_context(patch.object(acp.agy, "prepare_chat_workspace", return_value=Path(box)))
+        def prepare(workspace, *, vision=False):
+            target = self.box / workspace.name
+            target.mkdir(exist_ok=True)
+            return target
+
+        stack.enter_context(patch.object(acp.agy, "prepare_chat_workspace", side_effect=prepare))
         stack.enter_context(patch.object(acp.agy, "_cli_env", return_value={}))
         stack.enter_context(patch.object(acp.asyncio, "create_subprocess_exec", side_effect=spawn))
         stack.enter_context(patch.object(acp, "terminate_process_tree", side_effect=terminate))
@@ -163,18 +186,25 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
             argon = "AGY ACP · 实验（Argon）"
             normal = {"provider": "antigravity_cli", "model": "gemini-4-hydrogen"}
             official_argon = {"provider": "antigravity_cli", "model": "gemini-4-argon"}
-            config.replace_antigravity_models({config.DEFAULT_MODEL: normal, "AGY · Gemini 4 Argon": official_argon})
+            extra = {f"AGY · Gemini 4 {label}": {"provider": "antigravity_cli", "model": f"gemini-4-{label.lower()}"}
+                     for label in ("Neon", "Carbon")}
+            config.replace_antigravity_models({config.DEFAULT_MODEL: normal, "AGY · Gemini 4 Argon": official_argon, **extra})
             self.assertEqual(config.resolve_model_key(None), config.DEFAULT_MODEL)
             self.assertEqual(config.MODELS[config.DEFAULT_MODEL]["provider"], "antigravity_cli")
             self.assertEqual(config.MODELS[hydrogen]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["model"], "gemini-4-argon")
             self.assertTrue(config.MODELS[argon]["vision"])
-            self.assertFalse(config.MODELS[argon]["audio"])
+            self.assertTrue(config.MODELS[argon]["audio"])
+            for label in ("Neon", "Carbon"):
+                route = config.MODELS[f"AGY ACP · 实验（{label}）"]
+                self.assertEqual((route["provider"], route["model"], route["audio"]),
+                                 ("antigravity_acp", f"gemini-4-{label.lower()}", True))
             config.refresh_custom_models()
             self.assertIn(argon, config.MODELS)
             config.replace_antigravity_models({config.DEFAULT_MODEL: normal})
             self.assertNotIn(argon, config.MODELS)
+            self.assertNotIn("AGY ACP · 实验（Carbon）", config.MODELS)
             self.assertIn(hydrogen, config.MODELS)
             config.replace_antigravity_models({})
             self.assertNotIn(hydrogen, config.MODELS)
@@ -254,3 +284,80 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
                                                  image_paths=(str(self.box / "not-read.png"),))]
         self.assertFalse(any(r.get("method") == "session/prompt" for r in self.wires[0].requests))
         self.assertIsNotNone(self.wires[0].returncode)
+
+    async def test_voice_uses_one_shot_and_text_resumes_previous_process_in_both_chat_surfaces(self):
+        from routes.chat import _process_voice_attachments_in_history
+        from routes.chatroom import _process_voice_attachments
+
+        uploads = self.box / "uploads"
+        uploads.mkdir()
+        voice = uploads / "voice.webm"
+        voice.write_bytes(b"synthetic voice fixture")
+        model = "AGY ACP · 实验（Argon）"
+        route = {"provider": "antigravity_acp", "model": "gemini-4-argon", "vision": True, "audio": True}
+        for surface in ("private", "group"):
+            with self.subTest(surface=surface):
+                timeline = []
+                first_wire = len(self.wires)
+                with patch.dict(config.MODELS, {model: route}), patch.object(ai_providers, "UPLOADS_DIR", uploads), patch.object(
+                    ai_providers, "update_runtime_info",
+                ) as log:
+                    for turn in range(1, 4):
+                        attachments = [{"type": "voice", "url": "/uploads/voice.webm", "transcript": "语音转写"}] if turn == 2 else []
+                        user_text = ("" if surface == "private" else "语音转写") if attachments else f"第 {turn} 轮"
+                        timeline.append({"id": f"u{turn}", "source": surface, "sender": "user", "content": user_text,
+                                         "created_at": turn * 10, "attachments": attachments})
+                        meta = {"_conv_id": "audio-test"} if surface == "private" else {
+                            "_room_log": {"room_id": "audio-test", "actor": "aion"},
+                        }
+                        messages = render_merged_timeline(timeline, "aion")
+                        if surface == "private":
+                            _process_voice_attachments_in_history(messages)
+                        else:
+                            _process_voice_attachments(messages)
+                        chunks = [chunk async for chunk in ai_providers.stream_ai(messages, model, meta, include_device_context=False)]
+                        self.assertIn("正文", chunks)
+                        timeline.append({"id": f"a{turn}", "source": surface, "sender": "aion", "content": "正文",
+                                         "created_at": turn * 10 + 1})
+                    stats = [call.args[0]["environment"] for call in log.call_args_list
+                             if "session_reuse" in call.args[0]["environment"]]
+                    self.assertEqual([entry["session_reuse"] for entry in stats], [False, False, True])
+                    self.assertEqual(stats[1]["cache_miss_reason"], "本轮读取原声")
+                normal, one_shot = self.wires[first_wire:]
+                self.assertEqual(normal.agent, acp.agy.AGENT_NAME)
+                self.assertEqual(one_shot.agent, acp.agy.VISION_AGENT_NAME)
+                self.assertIsNone(normal.returncode)
+                self.assertEqual(one_shot.returncode, 0)
+                self.assertEqual(one_shot.staged_audio_bytes, (voice.read_bytes(),))
+                self.assertFalse(one_shot.manifest.exists())
+                self.assertFalse(any(path.exists() for path in one_shot.staged_audio))
+                self.assertTrue(voice.exists())
+                followup = [r["params"]["prompt"][0]["text"] for r in normal.requests if r.get("method") == "session/prompt"][1]
+                self.assertEqual(followup.count("语音转写"), 1)
+                self.assertNotIn("音频1：", followup)
+
+    async def test_no_claimed_audio_reply_without_completed_allowlisted_read(self):
+        voice = self.box / "voice.wav"
+        voice.write_bytes(b"synthetic voice fixture")
+        for action, error in (("missing", "没有完成原声读取"), ("foreign", "只允许读取本轮语音"), ("failed", "原声读取失败")):
+            with self.subTest(action=action):
+                self.audio_action = action
+                events = []
+                with self.assertRaisesRegex(acp.agy.AntigravityError, error):
+                    async for event in acp.stream("听听", "gemini-4-argon", "low", timeout=3, audio_paths=(str(voice),)):
+                        events.append(event)
+                self.assertFalse(any(kind == "text" for kind, _ in events))
+                self.assertEqual(self.wires[-1].returncode, 0)
+                self.assertFalse(self.wires[-1].manifest.exists())
+                self.assertFalse(any(path.exists() for path in self.wires[-1].staged_audio))
+
+    async def test_pool_retains_four_windows_for_thirty_minutes(self):
+        self.assertEqual((acp._MAX_SESSIONS, acp._IDLE_TTL), (4, 30 * 60))
+        for number in range(5):
+            [event async for event in self.turn("hello", scope=f"window-{number}")]
+        self.assertEqual(len(acp._sessions), 4)
+        self.assertEqual(self.wires[0].returncode, 0)
+        acp._sessions["window-1"].last_used -= 30 * 60 + 1
+        events = [event async for event in self.turn("hello again", scope="window-1")]
+        self.assertFalse(events[0][1][0])
+        self.assertEqual(self.wires[1].returncode, 0)

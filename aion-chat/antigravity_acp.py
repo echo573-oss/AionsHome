@@ -1,12 +1,14 @@
-"""AGY ACP 文字与原图线路；只复用通过小家上下文校验的会话。"""
+"""AGY ACP 聊天线路：文字和原图可续用热会话，原声用一次性会话。"""
 
 import asyncio
 import base64
-from contextlib import aclosing, suppress
+from contextlib import AsyncExitStack, aclosing, suppress
 import hashlib
 import json
 import mimetypes
 from pathlib import Path
+import shutil
+import tempfile
 import time
 
 import antigravity_cli as agy
@@ -14,8 +16,8 @@ from generation_control import terminate_process_tree
 from system_logs import record_cli_prompt
 
 
-_MAX_SESSIONS = 3
-_IDLE_TTL = 15 * 60
+_MAX_SESSIONS = 4
+_IDLE_TTL = 30 * 60
 _HANDSHAKE_TIMEOUT = 30
 # AGY 1.5 的无工具陪伴 agent 仍会公布这三个内置斜杠命令。
 _COMPANION_COMMANDS = {"plan", "grill-me", "learn"}
@@ -26,8 +28,26 @@ def image_label(path: str) -> str:
     return "图片 " + hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
 
 
+def _stage_audio(stack, workspace, paths):
+    """沿用 AGY 附件钩子，只允许读本轮一次性目录里的副本。"""
+    inputs = workspace / "images"
+    inputs.mkdir(parents=True, exist_ok=True)
+    directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="turn-", dir=inputs)))
+    staged = []
+    for index, filename in enumerate(paths, 1):
+        source = Path(filename)
+        target = directory / f"audio-{index}{source.suffix.lower()}"
+        shutil.copyfile(source, target)
+        staged.append(target.resolve())
+    manifest = workspace / ".agents" / "image-input.json"
+    manifest.parent.mkdir(exist_ok=True)
+    stack.callback(manifest.unlink, missing_ok=True)
+    manifest.write_text(json.dumps([str(path) for path in staged], ensure_ascii=False), encoding="utf-8")
+    return tuple(staged)
+
+
 class _Session:
-    def __init__(self, process):
+    def __init__(self, process, workspace, audio_paths=()):
         self.process = process
         self.stderr = asyncio.create_task(agy._read_stderr(process.stderr))
         self.session_id = None
@@ -37,6 +57,31 @@ class _Session:
         self.state = None
         self.accepts_images = False
         self.image_paths: tuple[str, ...] = ()
+        self.workspace = workspace
+        self.audio_paths = {agy._resolve_agent_path(path, workspace) for path in audio_paths}
+        self.audio_calls: dict[str, str] = {}
+        self.audio_read: set[str] = set()
+
+    def _check_audio_read(self, update):
+        call_id = update.get("toolCallId")
+        raw = update.get("rawInput")
+        name = update.get("toolName") or update.get("name")
+        if not isinstance(call_id, str) or not call_id or name not in (None, "read_file", "view_file"):
+            raise agy.AntigravityError("ACP 只允许读取本轮语音附件，已停止")
+        allowed_path = self.audio_calls.get(call_id)
+        if raw is not None:
+            path = (raw.get("Path") or raw.get("AbsolutePath")) if isinstance(raw, dict) else None
+            resolved = agy._resolve_agent_path(path, self.workspace) if isinstance(path, str) and path else None
+            if resolved not in self.audio_paths or (allowed_path is not None and resolved != allowed_path):
+                raise agy.AntigravityError("ACP 只允许读取本轮语音附件，已停止")
+            allowed_path = resolved
+            self.audio_calls[call_id] = resolved
+        if allowed_path is None:
+            raise agy.AntigravityError("ACP 无法确认语音附件读取范围，已停止")
+        if update.get("status") == "failed":
+            raise agy.AntigravityError("ACP 原声读取失败，请重试或切回普通 AGY")
+        if update.get("status") == "completed":
+            self.audio_read.add(allowed_path)
 
     async def close(self):
         self.state = None
@@ -80,7 +125,9 @@ class _Session:
             if self.session_id is not None and session_id != self.session_id:
                 return {}, {}
             if kind in {"tool_call", "tool_call_update"}:
-                raise agy.AntigravityError("ACP 文字实验线路不允许原生工具，已停止")
+                if not self.audio_paths:
+                    raise agy.AntigravityError("ACP 文字与图片轮不允许原生工具，已停止")
+                self._check_audio_read(update)
             if kind == "available_commands_update":
                 commands = {command["name"] for command in update["availableCommands"]}
                 if commands - _COMPANION_COMMANDS:
@@ -149,6 +196,7 @@ class _Session:
                 "sessionId": self.session_id, "prompt": blocks,
             })
         text = []
+        waiting_for_audio = []
         while True:
             async with asyncio.timeout_at(deadline):
                 message, update = await self._read()
@@ -156,6 +204,10 @@ class _Session:
                 result = self._result(message)
                 if result.get("stopReason") != "end_turn" or not "".join(text).strip():
                     raise agy.AntigravityError("ACP 没有返回完整正文")
+                if self.audio_paths != self.audio_read:
+                    raise agy.AntigravityError("ACP 没有完成原声读取，请重试或切回普通 AGY")
+                if waiting_for_audio:
+                    yield "text", "".join(waiting_for_audio)
                 yield "done", ("".join(text), result.get("usage") or {})
                 return
             content = update.get("content") or {}
@@ -163,7 +215,11 @@ class _Session:
             if isinstance(part, str) and part:
                 if update.get("sessionUpdate") == "agent_message_chunk":
                     text.append(part)
-                    yield "text", part
+                    if self.audio_paths == self.audio_read:
+                        yield "text", "".join(waiting_for_audio) + part
+                        waiting_for_audio.clear()
+                    else:
+                        waiting_for_audio.append(part)
                 elif update.get("sessionUpdate") == "agent_thought_chunk":
                     yield "thought", part
 
@@ -177,14 +233,27 @@ async def close_sessions():
     await asyncio.gather(*(session.close() for session in sessions), return_exceptions=True)
 
 
-async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=None, priority=None, image_paths=()):
+async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=None, priority=None, image_paths=(), audio_paths=()):
     """持久会话沿用 AGY 的优先级队列；未完成时销毁，不自动重放。"""
     binary = agy.find_binary()
     if not binary:
         raise agy.AntigravityError("未找到 agy CLI")
     agy.require_chat_permissions()
-    async with agy._requests.hold(priority):
-        workspace = agy.prepare_chat_workspace(agy.DATA_DIR / "antigravity-acp").resolve()
+    async with agy._requests.hold(priority), AsyncExitStack() as stack:
+        agent = agy.AGENT_NAME
+        staged_audio = ()
+        workspace = agy.DATA_DIR / "antigravity-acp"
+        if audio_paths:
+            scope, resolve_turn = None, None
+            agent = agy.VISION_AGENT_NAME
+            workspace = agy.prepare_chat_workspace(agy.DATA_DIR / "antigravity-acp-audio", vision=True).resolve()
+            staged_audio = _stage_audio(stack, workspace, audio_paths)
+            header = ("请先用 read_file 或 view_file 读取下列本轮语音，听原音中的说话和非语音声音；"
+                      "转写仅供参考。只读取列出的文件，回复不要提及文件路径。\n"
+                      + "\n".join(f"音频{i}：{path.as_posix()}" for i, path in enumerate(staged_audio, 1)))
+            prompt = "[System Instruction]\n" + header + "\n\n" + prompt.removeprefix("[System Instruction]\n")
+        else:
+            workspace = agy.prepare_chat_workspace(workspace).resolve()
         now = time.monotonic()
         for key, cached in tuple(_sessions.items()):
             if cached.process.returncode is not None or now - cached.last_used >= _IDLE_TTL:
@@ -194,6 +263,8 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
         completed = False
         try:
             stats = {"full_prompt_chars": len(prompt), "sent_prompt_chars": len(prompt)}
+            if staged_audio:
+                stats["cache_miss_reason"] = "本轮读取原声"
             reuse = False
             # ACP 会话仍保有先前传过的原图；原图离开上下文时不能继续使用旧会话。
             image_expired = bool(session and set(session.image_paths).difference(image_paths))
@@ -206,16 +277,16 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
                 session = None
             already_sent = set(session.image_paths) if reuse else set()
             outgoing_images = tuple(path for path in image_paths if path not in already_sent)
-            await record_cli_prompt(prompt, instructions_file=workspace / ".agents" / "agents" / f"{agy.AGENT_NAME}.md")
+            await record_cli_prompt(prompt, instructions_file=workspace / ".agents" / "agents" / f"{agent}.md")
             yield "session", (reuse, stats)
             if session is None:
                 process = await asyncio.create_subprocess_exec(
-                    binary, "acp", "--stdio", "--agent", agy.AGENT_NAME,
+                    binary, "acp", "--stdio", "--agent", agent,
                     "--include-default-customizations=false", cwd=workspace, env=agy._cli_env(),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024, **agy._process_options(),
                 )
-                session = _Session(process)
+                session = _Session(process, workspace, staged_audio)
                 async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
                     await session.configure(workspace, model, effort)
             async with aclosing(session.reply(prompt, timeout, outgoing_images)) as events:
