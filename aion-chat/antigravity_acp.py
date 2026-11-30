@@ -20,6 +20,7 @@ from system_logs import record_cli_prompt
 _MAX_SESSIONS = 4
 _IDLE_TTL = 30 * 60
 _HANDSHAKE_TIMEOUT = 30
+_MAX_AUDIO_READ_FAILURES = 2
 # AGY 1.5 的无工具陪伴 agent 仍会公布这三个内置斜杠命令。
 _COMPANION_COMMANDS = {"plan", "grill-me", "learn"}
 
@@ -47,6 +48,38 @@ def _stage_audio(stack, workspace, paths):
     return tuple(staged)
 
 
+def _audio_failure_reason(update):
+    """只提取可公开的错误类别，避免把原始路径、附件或工具返回内容写进日志。"""
+    diagnostics = []
+    output = update.get("rawOutput")
+    if isinstance(output, str):
+        diagnostics.append(output[:1000])
+    elif isinstance(output, dict):
+        error = output.get("error")
+        for source in (output, error if isinstance(error, dict) else {}):
+            for key in ("code", "error", "errorCode", "message", "errorMessage", "detail"):
+                value = source.get(key)
+                if isinstance(value, (str, int)):
+                    diagnostics.append(str(value)[:1000])
+    content = update.get("content")
+    if isinstance(content, list):
+        for item in content[:4]:
+            part = item.get("content") if isinstance(item, dict) else None
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                diagnostics.append(part["text"][:1000])
+    text = " ".join(diagnostics).lower()
+    for keywords, label in (
+        (("permission denied", "access denied", "eacces", "unauthorized", "not allowed", "权限"), "读取权限被拒绝"),
+        (("no such file", "file not found", "enoent", "cannot find", "文件不存在"), "录音文件未找到"),
+        (("unsupported", "decode", "mime type", "invalid audio", "格式不支持", "解码"), "音频格式或解码失败"),
+        (("deadline exceeded", "timeout", "timed out", "超时"), "附件读取超时"),
+        (("rate limit", "resource exhausted", "限流"), "读取服务限流"),
+    ):
+        if any(keyword in text for keyword in keywords):
+            return label
+    return "AGY 未提供可识别的失败原因"
+
+
 class _Session:
     def __init__(self, process, workspace, audio_paths=()):
         self.process = process
@@ -62,6 +95,14 @@ class _Session:
         self.audio_paths = {agy._resolve_agent_path(path, workspace) for path in audio_paths}
         self.audio_calls: dict[str, str] = {}
         self.audio_read: set[str] = set()
+        self.audio_failures: dict[str, tuple[str, str]] = {}
+
+    def _audio_error(self, path=None):
+        failed = [reason for file, reason in self.audio_failures.values()
+                  if file not in self.audio_read and (path is None or path == file)]
+        if not failed:
+            return agy.AntigravityError("ACP 没有完成原声读取，请重试或切回普通 AGY")
+        return agy.AntigravityError(f"ACP 原声读取失败（{failed[-1]}），请重试或切回普通 AGY")
 
     def _check_audio_read(self, update):
         call_id = update.get("toolCallId")
@@ -80,7 +121,12 @@ class _Session:
         if allowed_path is None:
             raise agy.AntigravityError("ACP 无法确认语音附件读取范围，已停止")
         if update.get("status") == "failed":
-            raise agy.AntigravityError("ACP 原声读取失败，请重试或切回普通 AGY")
+            # 一次失败不立刻切断，让 AGY 有机会在同一轮补一次；不重发模型请求。
+            self.audio_failures[call_id] = (allowed_path, _audio_failure_reason(update))
+            if allowed_path not in self.audio_read and sum(
+                file == allowed_path for file, _ in self.audio_failures.values()
+            ) >= _MAX_AUDIO_READ_FAILURES:
+                raise self._audio_error(allowed_path)
         if update.get("status") == "completed":
             self.audio_read.add(allowed_path)
 
@@ -192,11 +238,11 @@ class _Session:
             async with asyncio.timeout_at(deadline):
                 message, update = await self._read()
             if message.get("id") == request_id:
+                if self.audio_paths != self.audio_read and (self.audio_failures or "result" in message):
+                    raise self._audio_error()
                 result = self._result(message)
                 if result.get("stopReason") != "end_turn" or not "".join(text).strip():
                     raise agy.AntigravityError("ACP 没有返回完整正文")
-                if self.audio_paths != self.audio_read:
-                    raise agy.AntigravityError("ACP 没有完成原声读取，请重试或切回普通 AGY")
                 if waiting_for_audio:
                     yield "text", "".join(waiting_for_audio)
                 yield "done", ("".join(text), result.get("usage") or {})

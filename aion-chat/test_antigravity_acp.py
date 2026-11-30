@@ -74,11 +74,16 @@ class _Wire:
             if self.staged_audio and self.audio_action != "missing":
                 for i, path in enumerate(self.staged_audio):
                     candidate = path.relative_to(self.workspace).as_posix() if self.audio_action != "foreign" else "other.wav"
-                    self._update(sessionUpdate="tool_call", toolName="read_file", toolCallId=f"audio-{i}",
-                                 rawInput={"Path": candidate}, status="in_progress")
-                    self._update(sessionUpdate="tool_call_update", toolCallId=f"audio-{i}",
-                                 status="failed" if self.audio_action == "failed" else "completed",
-                                 content=[{"type": "content", "content": {"type": "text", "text": "工具回执不应显示"}}])
+                    states = {"failed": ("failed",), "recover": ("failed", "completed"),
+                              "failed_twice": ("failed", "failed")}.get(self.audio_action, ("completed",))
+                    for attempt, status in enumerate(states):
+                        call_id = f"audio-{i}-{attempt}"
+                        self._update(sessionUpdate="tool_call", toolName="read_file", toolCallId=call_id,
+                                     rawInput={"Path": candidate}, status="in_progress")
+                        tool_result = {"error": {"message": "Permission denied for private-fixture-path.wav"}} if status == "failed" else None
+                        self._update(sessionUpdate="tool_call_update", toolCallId=call_id, status=status,
+                                     rawOutput=tool_result,
+                                     content=[{"type": "content", "content": {"type": "text", "text": "工具回执不应显示"}}])
             self._message(method="session/update", params={"sessionId": "another", "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "串窗"},
             }})
@@ -372,6 +377,25 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(acp.agy.AntigravityError, "未确认无工具陪伴模式"):
             [event async for event in self.turn("普通文字")]
         self.assertFalse(any(r.get("method") == "session/prompt" for r in self.wires[-1].requests))
+
+    async def test_audio_can_recover_once_without_replaying_chat_and_error_is_sanitized(self):
+        voice = self.box / "voice.wav"
+        voice.write_bytes(b"synthetic voice fixture")
+        self.audio_action = "recover"
+        events = [event async for event in acp.stream("听听", "gemini-4-argon", "low", timeout=3,
+                                                     audio_paths=(str(voice),))]
+        self.assertIn(("text", "正文"), events)
+        self.assertEqual(sum(r.get("method") == "session/prompt" for r in self.wires[0].requests), 1)
+        for action in ("failed", "failed_twice"):
+            with self.subTest(action=action):
+                self.audio_action = action
+                events = []
+                with self.assertRaisesRegex(acp.agy.AntigravityError, "读取权限被拒绝") as exc:
+                    async for event in acp.stream("听听", "gemini-4-argon", "low", timeout=3, audio_paths=(str(voice),)):
+                        events.append(event)
+                self.assertNotIn("private-fixture-path", str(exc.exception))
+                self.assertFalse(any(kind == "text" for kind, _ in events))
+                self.assertFalse(self.wires[-1].workspace.exists())
 
     async def test_pool_retains_four_windows_for_thirty_minutes(self):
         self.assertEqual((acp._MAX_SESSIONS, acp._IDLE_TTL), (4, 30 * 60))
