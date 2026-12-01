@@ -1500,6 +1500,23 @@ class SystemLogArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("idx_logs_room_started", plan_priv)
         self.assertIn("idx_logs_room_started", plan_room)
 
+    async def test_archive_summary_extracts_valid_kiro_credits(self):
+        import system_logs_archive as arc
+
+        base_row = (
+            "id_1", 100.0, 101.0, 1.0, "private", None, "c1",
+            "kiro_acp", "claude-opus-5.5", "Kiro ACP · Claude Opus 5.5", "chat", "chat", "success", 0,
+            None, None, 0, 0, 101.0, 101.0,
+        )
+        valid_payload = json.dumps({"runtime_info": {"environment": {"kiro_credits": 0.1966}}})
+        valid_summary = arc._summarize_paged_row(base_row + (valid_payload, len(valid_payload)), {}, {})
+        self.assertAlmostEqual(valid_summary["kiro_credits"], 0.1966)
+
+        for bad_val in (True, -0.5, "0.2", None):
+            bad_payload = json.dumps({"runtime_info": {"environment": {"kiro_credits": bad_val}}})
+            bad_summary = arc._summarize_paged_row(base_row + (bad_payload, len(bad_payload)), {}, {})
+            self.assertIsNone(bad_summary["kiro_credits"])
+
 
 if __name__ == "__main__":
     unittest.main()

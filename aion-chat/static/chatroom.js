@@ -2165,8 +2165,21 @@ function crFixed(value, digits = 4) {
   return Number.isFinite(n) ? n.toFixed(digits) : (0).toFixed(digits);
 }
 
-function crBuildTokenHtml(u) {
-  if (!u) return '🔤 token 无数据';
+function _crExtractKiroCredits(entry) {
+  const v = entry?.runtime_info?.environment?.kiro_credits;
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function _crFormatKiroCredits(value) {
+  return String(Number(value.toFixed(3)));
+}
+
+function crBuildTokenHtml(u, entry) {
+  const credits = _crExtractKiroCredits(entry);
+  const creditHtml = credits !== null
+    ? `💳 <span class="tok-label">积分:</span><span class="tok-value">${_crFormatKiroCredits(credits)}</span>`
+    : '';
+  if (!u) return creditHtml || '🔤 token 无数据';
   const raw = u.raw;
   const parts = [];
   if (raw) {
@@ -2216,7 +2229,7 @@ function crBuildTokenHtml(u) {
     parts.push(`<span class="tok-label">输出:</span><span class="tok-value">${u.completion_tokens || 0}</span>`);
     parts.push(`<span class="tok-label">总计:</span><span class="tok-value">${u.total_tokens || 0}</span>`);
   }
-  return '🔤 ' + parts.join(' ');
+  return '🔤 ' + parts.join(' ') + (creditHtml ? ` · ${creditHtml}` : '');
 }
 
 function crBuildTokenDetailHtml(u) {
@@ -2522,6 +2535,8 @@ function crFormatSystemLogForCopy(d) {
     lines.push(`脱敏标记: 已脱敏 ${info.count || 0} 处 | 规则: ${(info.rules || []).join(', ') || 'unknown'} | 字段: ${(info.fields || []).join(', ') || 'unknown'}`);
   }
   if (d.usage) lines.push(`Token 用量: ${JSON.stringify(d.usage)}`);
+  const creditsForCopy = _crExtractKiroCredits(d);
+  if (creditsForCopy !== null) lines.push(`Kiro 积分: ${_crFormatKiroCredits(creditsForCopy)}`);
   if (d.has_error && d.error_text) lines.push(`错误: ${d.error_text}`);
   if (d.log_kind === 'ambient_voice') {
     if (d.ambient_source) lines.push(`音源: ${d.ambient_source}`);
@@ -2853,7 +2868,7 @@ function crRenderSystemLogList() {
     if (d.log_kind === 'ambient_voice') {
       return crBuildAmbientLogEntry(d, detailId);
     }
-    const tokenText = crBuildTokenHtml(d.usage);
+    const tokenText = crBuildTokenHtml(d.usage, d);
     const cacheText = crBuildCacheStatusHtml(d);
     const isError = !!d.has_error && !(api && typeof api.isMutedError === 'function' && api.isMutedError(d));
     const mems = Array.isArray(d.recalled_memories) ? d.recalled_memories : [];

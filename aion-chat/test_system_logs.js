@@ -1216,3 +1216,66 @@ test('private and room logs render and copy the final recall verdict', () => {
     assert.doesNotMatch(ctx[copy]({}), /本轮召回详情/);
   }
 });
+
+test('private, room, and archive logs display kiro_credits when tokens are absent or present', async () => {
+  const roomSource = fs.readFileSync(require('node:path').join(__dirname, 'static/chatroom.js'), 'utf8');
+  const archiveSource = fs.readFileSync(require('node:path').join(__dirname, 'static/syslog-archive.js'), 'utf8');
+  const privatePage = page();
+  const room = vm.createContext({ console, esc: String });
+  vm.runInContext(roomSource.slice(roomSource.indexOf('function crHandleDebug('), roomSource.indexOf('async function fetchChatroomModels()')), room);
+
+  const creditsOnly = { runtime_info: { environment: { kiro_credits: 0.196626885 } } };
+  const withTokens = {
+    usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100, raw: { input_tokens: 80, output_tokens: 20, total_tokens: 100 } },
+    runtime_info: { environment: { kiro_credits: 0.25 } },
+  };
+  for (const [ctx, renderTok, copy] of [
+    [privatePage, '_buildTokenHtml', '_formatSystemLogForCopy'],
+    [room, 'crBuildTokenHtml', 'crFormatSystemLogForCopy'],
+  ]) {
+    const onlyHtml = ctx[renderTok](null, creditsOnly);
+    assert.match(onlyHtml, /💳.*积分.*0\.197/);
+    assert.doesNotMatch(onlyHtml, /token 无数据/);
+    assert.match(ctx[copy](creditsOnly), /Kiro 积分: 0\.197/);
+
+    const bothHtml = ctx[renderTok](withTokens.usage, withTokens);
+    assert.match(bothHtml, /输入.*80.*💳.*积分.*0\.25/);
+    assert.doesNotMatch(ctx[renderTok](null, {}), /积分/);
+  }
+
+  const makeClassList = () => {
+    const set = new Set();
+    return { add: c => set.add(c), remove: c => set.delete(c), toggle: () => false, contains: c => set.has(c) };
+  };
+  const elements = {
+    sysLogModeTabs: { querySelectorAll: () => [] },
+    sysLogCachePane: { classList: makeClassList(), style: {} },
+    sysLogArchivePane: { classList: makeClassList(), style: {}, innerHTML: '', addEventListener() {} },
+    sysLogCacheActions: { classList: makeClassList(), style: {} },
+    sysLogArchiveActions: { classList: makeClassList(), style: {} },
+  };
+  const arcCtx = {
+    console, Date, Math, URLSearchParams, Set, WeakSet,
+    document: { getElementById: id => elements[id] || null },
+    fetch: async (url) => {
+      if (url.startsWith('/api/system-logs/archive/filters')) {
+        return { ok: true, json: async () => ({ meta: {} }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          items: [
+            { log_id: 'kiro_only', started_at: 1794310406.5, scope: 'private', model: 'claude-opus-5.5', status: 'success', kiro_credits: 0.1966 },
+            { log_id: 'kiro_both', started_at: 1794310407.5, scope: 'private', model: 'claude-opus-5.5', status: 'success', usage: { total_tokens: 100 }, kiro_credits: 0.25 },
+          ],
+          total: 2, page: 1, page_size: 20,
+        }),
+      };
+    },
+  };
+  vm.createContext(arcCtx);
+  vm.runInContext(archiveSource, arcCtx);
+  await arcCtx.SysLogArchive.loadArchivePage('private', 1);
+  assert.match(elements.sysLogArchivePane.innerHTML, /💳 0\.197 积分/);
+  assert.match(elements.sysLogArchivePane.innerHTML, /🔤 100 tok · 💳 0\.25 积分/);
+});

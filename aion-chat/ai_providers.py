@@ -1875,6 +1875,16 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
                         meta["reasoning_content"] = meta.get("reasoning_content", "") + data
                     elif kind == "usage":
                         update_runtime_info({"environment": data})
+                        tokens = data.get("kiro_usage_tokens") if isinstance(data, dict) else None
+                        if isinstance(tokens, dict) and tokens:
+                            _apply_codex_usage_meta(meta, {
+                                **tokens,
+                                "input_tokens": tokens.get("inputTokens"),
+                                "output_tokens": tokens.get("outputTokens"),
+                                "total_tokens": tokens.get("totalTokens"),
+                                "cached_input_tokens": tokens.get("cachedReadTokens"),
+                                "reasoning_output_tokens": tokens.get("thoughtTokens"),
+                            })
                     yield StreamActivity()
     except (AcpProtocolError, OSError) as error:
         yield f"[Kiro错误] {error}"

@@ -6,6 +6,7 @@ import copy
 import datetime as _dt
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -1186,6 +1187,14 @@ def _summarize_paged_row(row: tuple, conv_titles: dict[str, str], room_titles: d
     err_preview = str(err_raw)[:240] if err_raw else None
     out_raw = parsed.get("output_text") or parsed.get("final_output")
     out_preview = str(out_raw)[:200] if isinstance(out_raw, str) and out_raw else None
+    runtime_info = parsed.get("runtime_info")
+    env = runtime_info.get("environment") if isinstance(runtime_info, dict) else None
+    raw_credits = env.get("kiro_credits") if isinstance(env, dict) else None
+    kiro_credits = (
+        raw_credits
+        if type(raw_credits) in (int, float) and math.isfinite(raw_credits) and raw_credits >= 0
+        else None
+    )
 
     return {
         "log_id": log_id,
@@ -1213,6 +1222,7 @@ def _summarize_paged_row(row: tuple, conv_titles: dict[str, str], room_titles: d
         "archived_at": archived_at,
         "updated_at": updated_at,
         "usage": parsed.get("usage"),
+        "kiro_credits": kiro_credits,
         "prompt_count": parsed.get("prompt_count") or (len(parsed.get("prompt_messages") or []) if isinstance(parsed.get("prompt_messages"), list) else 0),
         "recalled_count": recalled_count,
         "tool_count": tool_count,

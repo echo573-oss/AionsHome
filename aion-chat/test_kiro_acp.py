@@ -308,3 +308,20 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["key"] for row in rows if row["provider"] == "kiro_acp"}, {
             "Kiro ACP · Claude Opus 5.5", "Kiro ACP · Kimi K3",
         })
+
+    async def test_call_kiro_acp_maps_tokens_only_when_reported(self):
+        self.fake("with-tokens")
+        meta_with_tokens = {}
+        with patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock):
+            async for _ in ai_providers.call_kiro_acp([{"role": "user", "content": "测试"}], OPUS, meta_with_tokens):
+                pass
+        self.assertEqual(meta_with_tokens["prompt_tokens"], 80)
+        self.assertEqual(meta_with_tokens["total_tokens"], 80)
+        self.assertEqual(meta_with_tokens["raw"]["cachedReadTokens"], 0)
+
+        self.fake("ok")
+        meta_credits_only = {}
+        with patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock):
+            async for _ in ai_providers.call_kiro_acp([{"role": "user", "content": "测试"}], OPUS, meta_credits_only):
+                pass
+        self.assertNotIn("prompt_tokens", meta_credits_only)

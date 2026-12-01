@@ -449,9 +449,13 @@
         const toolsLabel = item.tool_count > 0
           ? `🛠️ ${item.tool_count}次 (${(item.tool_names || []).slice(0, 3).join(', ')})`
           : '';
-        const tok = item.usage && (item.usage.total_tokens || item.usage.prompt_tokens || item.usage.completion_tokens)
+        let tok = item.usage && (item.usage.total_tokens || item.usage.prompt_tokens || item.usage.completion_tokens)
           ? `🔤 ${item.usage.total_tokens || ((item.usage.prompt_tokens || 0) + (item.usage.completion_tokens || 0))} tok`
           : '';
+        if (typeof item.kiro_credits === 'number' && Number.isFinite(item.kiro_credits) && item.kiro_credits >= 0) {
+          const creditTag = `💳 ${Number(item.kiro_credits.toFixed(3))} 积分`;
+          tok = tok ? `${tok} · ${creditTag}` : creditTag;
+        }
         const preview = item.error_text
           ? `错误: ${item.error_text}`
           : (item.output_preview ? `输出: ${item.output_preview}` : '');

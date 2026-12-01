@@ -2941,8 +2941,21 @@ function handleRealtimeStreamError(msgId, errorText, modelKey, savedMessage) {
   addErrorToSystemLog(message, modelKey || $("modelSelect")?.value);
 }
 
-function _buildTokenHtml(u) {
-  if (!u) return '🔤 token 无数据';
+function _extractKiroCredits(entry) {
+  const v = entry?.runtime_info?.environment?.kiro_credits;
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function _formatKiroCredits(value) {
+  return String(Number(value.toFixed(3)));
+}
+
+function _buildTokenHtml(u, entry) {
+  const credits = _extractKiroCredits(entry);
+  const creditHtml = credits !== null
+    ? `💳 <span class="tok-label">积分:</span><span class="tok-value">${_formatKiroCredits(credits)}</span>`
+    : '';
+  if (!u) return creditHtml || '🔤 token 无数据';
   const raw = u.raw;
   let parts = [];
   // 基础 token 信息（使用服务器返回的原始数据）
@@ -2999,7 +3012,7 @@ function _buildTokenHtml(u) {
     parts.push(`<span class="tok-label">输出:</span><span class="tok-value">${u.completion_tokens || 0}</span>`);
     parts.push(`<span class="tok-label">总计:</span><span class="tok-value">${u.total_tokens || 0}</span>`);
   }
-  return '🔤 ' + parts.join(' ');
+  return '🔤 ' + parts.join(' ') + (creditHtml ? ` · ${creditHtml}` : '');
 }
 
 function _buildTokenDetailHtml(u) {
@@ -3299,6 +3312,8 @@ function _formatSystemLogForCopy(d) {
     lines.push(`脱敏标记: 已脱敏 ${info.count || 0} 处 | 规则: ${(info.rules || []).join(', ') || 'unknown'} | 字段: ${(info.fields || []).join(', ') || 'unknown'}`);
   }
   if (d.usage) lines.push(`Token 用量: ${JSON.stringify(d.usage)}`);
+  const creditsForCopy = _extractKiroCredits(d);
+  if (creditsForCopy !== null) lines.push(`Kiro 积分: ${_formatKiroCredits(creditsForCopy)}`);
   if (d.has_error && d.error_text) lines.push(`错误: ${d.error_text}`);
   if (d.recall_topic) lines.push(`话题: ${d.recall_topic}`);
   if (d.recall_keywords) lines.push(`关键词: ${d.recall_keywords}`);
@@ -3538,7 +3553,7 @@ function renderSystemLogList() {
   const summaryHtml = _buildCacheSummaryBannerHtml(visibleLogs);
   el.innerHTML = summaryHtml + visibleLogs.map(d => {
     const u = d.usage;
-    const tokenText = _buildTokenHtml(u);
+    const tokenText = _buildTokenHtml(u, d);
     const cacheText = _buildCacheStatusHtml(d);
     const isError = d.has_error && !(api && typeof api.isMutedError === 'function' && api.isMutedError(d));
     const memCount = d.recalled_memories ? d.recalled_memories.length : 0;
