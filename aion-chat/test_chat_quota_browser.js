@@ -10,7 +10,7 @@ const snapshot = (name, remaining, error = null) => ({
   error,
 });
 
-test('真实聊天页共用仪表图标和弹层，打开不发起 CLI 查询', async () => {
+test('聊天页点仪表图标自动并行查询三项，一项慢或失败不挡住其他项', async () => {
   const browser = await chromium.launch({ headless: true, channel: 'chrome' });
   try {
     for (const [routePath, width] of [['/chat', 1280], ['/chat', 360], ['/chatroom', 360],
@@ -20,6 +20,12 @@ test('真实聊天页共用仪表图标和弹层，打开不发起 CLI 查询', 
         hasTouch: mobile, isMobile: mobile });
       const requests = [];
       let forbidden = false;
+      let releaseAgy;
+      const agyWait = new Promise(resolve => { releaseAgy = resolve; });
+      const kiro = snapshot('KIRO FREE', 93);
+      Object.assign(kiro.groups[0].buckets[0], {
+        window: '订阅额度', credits_remaining: 46.5, credits_limit: 50, reset_at: '2027-01-01',
+      });
       await page.route('http://quota.test/**', async route => {
         const url = new URL(route.request().url());
         if (url.pathname.startsWith('/api/chat-quota')) {
@@ -28,6 +34,9 @@ test('真实聊天页共用仪表图标和弹层，打开不发起 CLI 查询', 
           if (url.pathname === '/api/chat-quota') {
             return route.fulfill({ json: { codex: snapshot('Codex', 84), agy: snapshot('Gemini', 52) } });
           }
+          if (url.pathname.includes('/codex/')) return route.fulfill({ json: snapshot('Codex', 91) });
+          if (url.pathname.includes('/kiro/')) return route.fulfill({ json: kiro });
+          await agyWait;
           return route.fulfill({ json: snapshot('Gemini', 52, '查询失败') });
         }
         if (url.pathname === '/chat' || url.pathname === '/chatroom') {
@@ -55,16 +64,29 @@ test('真实聊天页共用仪表图标和弹层，打开不发起 CLI 查询', 
       assert.ok(gearBox && Math.abs(iconBox.x - gearBox.x) < 70, '图标紧邻齿轮');
       await button.click();
       const panel = page.getByRole('dialog', { name: '账号额度' });
-      await panel.getByText('84%').waitFor();
-      assert.deepEqual(requests, [['GET', '/api/chat-quota']]);
+      const codexCard = panel.getByRole('region', { name: 'Codex' });
+      const agyCard = panel.getByRole('region', { name: 'AGY' });
+      const kiroCard = panel.getByRole('region', { name: 'Kiro' });
+      await codexCard.getByText('91%').waitFor();
+      await kiroCard.getByText('剩 46.5 / 50 积分').waitFor();
+      await kiroCard.getByText('2027-01-01 恢复').waitFor();
+      await agyCard.getByText('52%').waitFor();
+      await agyCard.getByRole('status').getByText('正在查询…').waitFor();
+      assert.deepEqual(requests[0], ['GET', '/api/chat-quota']);
+      assert.deepEqual(requests.slice(1).map(item => item.join(' ')).sort(), [
+        'POST /api/chat-quota/agy/refresh', 'POST /api/chat-quota/codex/refresh', 'POST /api/chat-quota/kiro/refresh',
+      ]);
+      assert.equal(await panel.getByRole('button', { name: '刷新' }).count(), 0);
       const panelBox = await panel.boundingBox();
       assert.ok(panelBox.x >= 0 && panelBox.x + panelBox.width <= width, '窄屏弹层不溢出');
-      await panel.getByRole('button', { name: 'AGY' }).click();
-      await panel.getByText('52%').waitFor();
-      await panel.getByRole('button', { name: '刷新' }).click();
-      await panel.getByRole('status').getByText('查询失败，仍显示上次结果。').waitFor();
-      assert.equal(await panel.getByText('52%').count(), 1);
-      assert.deepEqual(requests.at(-1), ['POST', '/api/chat-quota/agy/refresh']);
+      await panel.getByRole('button', { name: '关闭额度面板' }).click();
+      await panel.waitFor({ state: 'hidden' });
+      await button.click();
+      await agyCard.getByRole('status').getByText('正在查询…').waitFor();
+      assert.equal(requests.length, 4, '额度查询还在进行时重开，不重复请求');
+      releaseAgy();
+      await agyCard.getByRole('status').getByText('查询失败，仍显示上次结果。').waitFor();
+      assert.equal(await agyCard.getByText('52%').count(), 1);
       await panel.getByRole('button', { name: '关闭额度面板' }).click();
       await panel.waitFor({ state: 'hidden' });
       assert.equal(await button.evaluate(el => el === document.activeElement), true);
@@ -72,8 +94,8 @@ test('真实聊天页共用仪表图标和弹层，打开不发起 CLI 查询', 
         forbidden = true;
         await button.click();
         await panel.getByText('仅可在运行小家的电脑上通过 localhost:8080 查看。').waitFor();
-        assert.equal(await panel.getByRole('button', { name: '刷新' }).isDisabled(), true);
-        assert.equal(await panel.locator('meter').count(), 0);
+        assert.equal(await agyCard.isVisible(), false);
+        assert.equal(requests.length, 5, '远程被拒时只发出缓存请求，不启动查询');
       }
       await page.close();
     }

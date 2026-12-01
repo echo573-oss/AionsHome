@@ -4,11 +4,14 @@ from typing import Literal
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
-from chat_quota import QuotaMonitor, query_agy_quota, query_codex_quota
+from chat_quota import QuotaMonitor, query_agy_quota, query_codex_quota, query_kiro_quota
 from local_http import require_local_request
 
 router = APIRouter(prefix="/api/chat-quota", dependencies=[Depends(require_local_request)])
-monitors = {"codex": QuotaMonitor(query_codex_quota), "agy": QuotaMonitor(query_agy_quota)}
+monitors = {
+    "codex": QuotaMonitor(query_codex_quota), "agy": QuotaMonitor(query_agy_quota),
+    "kiro": QuotaMonitor(query_kiro_quota),
+}
 
 
 @router.get("")
@@ -18,5 +21,5 @@ async def read_quota():
 
 
 @router.post("/{source}/refresh")
-async def refresh_quota(source: Literal["codex", "agy"]):
+async def refresh_quota(source: Literal["codex", "agy", "kiro"]):
     return JSONResponse(await monitors[source].refresh(), headers={"Cache-Control": "no-store"})

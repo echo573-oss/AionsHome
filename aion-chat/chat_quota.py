@@ -5,12 +5,15 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from pathlib import Path
 import shutil
 import tempfile
 
 import antigravity_cli
 import codex_app_server
+import kiro_acp
+from acp_stdio import AcpProtocolError, StdioRpc
 from generation_control import terminate_process_tree
 
 log = logging.getLogger(__name__)
@@ -74,6 +77,90 @@ def parse_codex_quota(report):
     except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError):
         pass
     raise QuotaError("Codex 没有返回可识别的账号额度")
+
+
+def parse_kiro_quota(report):
+    def add_bucket(buckets, window, used, limit, reset_at=None):
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in (used, limit)):
+            return
+        if used < 0 or limit <= 0:
+            return
+        remaining = max(0, limit - used)
+        buckets.append({
+            **_quota_bucket(window, remaining / limit * 100, reset_at),
+            "credits_remaining": round(remaining, 2), "credits_limit": round(limit, 2),
+        })
+
+    if isinstance(report, dict) and report.get("success") is False:
+        raise QuotaError("Kiro 暂时无法查询额度，请检查登录和网络")
+    try:
+        data = report["data"]
+        plan = data.get("planName")
+        reset = data.get("billingCycleReset")
+        buckets = []
+        for pool in data.get("usageBreakdowns") or ():
+            if pool.get("resourceType") == "CREDIT":
+                add_bucket(buckets, "订阅额度", pool.get("used"), pool.get("limit"),
+                           reset if isinstance(reset, str) else None)
+        for key, label in (("bonusCredits", "赠送额度"), ("addOnCredits", "加购额度")):
+            for pool in data.get(key) or ():
+                add_bucket(buckets, label, pool.get("used"), pool.get("total"))
+        if buckets:
+            return [{"name": plan if isinstance(plan, str) and plan.strip() else "Kiro 积分", "buckets": buckets}]
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+        pass
+    raise QuotaError("Kiro 没有返回可识别的积分额度")
+
+
+async def _kiro_usage_request(rpc, method, params):
+    ident = await rpc.request(method, params)
+    while True:
+        reply = await rpc.read()
+        if reply.get("method"):
+            if "id" in reply:
+                # 只读账号查询不需要工具、浏览器登录或其他客户端操作。
+                raise QuotaError("Kiro 额度查询需要额外操作，请检查小家的 Kiro 登录")
+            continue
+        if reply.get("id") != ident:
+            continue
+        if "error" in reply:
+            code = (reply.get("error") or {}).get("code")
+            if code == -32601:
+                raise QuotaError("当前 Kiro CLI 不支持账号额度查询，请更新后再试")
+            if code == -32000:
+                raise QuotaError("Kiro 需要登录，请先登录小家的 Kiro CLI")
+            raise QuotaError("Kiro 查询失败，请检查登录和网络")
+        return reply["result"]
+
+
+async def query_kiro_quota():
+    binary = kiro_acp.find_binary()
+    if not binary:
+        raise QuotaError("小家电脑上没有找到 Kiro CLI")
+    with tempfile.TemporaryDirectory(prefix="aion-kiro-quota-") as cwd:
+        process = await asyncio.create_subprocess_exec(
+            binary, "acp", "--agent-engine=v3", "--auth-method=cli",
+            cwd=cwd, env=kiro_acp._environment(),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, **antigravity_cli._process_options(),
+        )
+        try:
+            async with asyncio.timeout(25):
+                rpc = StdioRpc(process)
+                hello = await _kiro_usage_request(rpc, "initialize", {
+                    "protocolVersion": 1, "clientCapabilities": {},
+                    "clientInfo": {"name": "AionsHome", "version": "1"},
+                })
+                if hello.get("protocolVersion") != 1:
+                    raise QuotaError("当前 Kiro CLI 的协议版本不兼容")
+                # 有些 V3 版本支持这个只读方法却没有列在能力清单里；只试固定方法，不开会话。
+                return parse_kiro_quota(await _kiro_usage_request(rpc, "_kiro/account/getUsage", {}))
+        except TimeoutError:
+            raise QuotaError("Kiro 查询超时，请检查登录和网络") from None
+        except (AcpProtocolError, OSError, AttributeError, KeyError, TypeError, ValueError):
+            raise QuotaError("Kiro 查询未完成，请检查 CLI、登录和网络") from None
+        finally:
+            await terminate_process_tree(process)
 
 
 async def query_agy_quota():
