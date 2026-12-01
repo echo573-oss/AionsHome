@@ -7507,4 +7507,4 @@ window.ExpressiveVoice?.configure((url, text) => {
   const now = Date.now() / 1000;
   enqueueTTSChunk(id, 0, url, now, _clientId, text, true);
   finishTTSForMsg(id, now, _clientId);
-}, { audio: ttsAudio, isPlaying: () => ttsPlaying, stop: stopLiveTTSQueue });
+}, { audio: ttsAudio, isPlaying: () => ttsPlaying, stop: stopLiveTTSQueue, scope: 'private' });

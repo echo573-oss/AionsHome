@@ -558,6 +558,118 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clip2['status'], 'failed')
         self.assertEqual(clip2['error'], '语音未完成，请检查配置、网络和官方用量；未自动重试。')
 
+    async def test_retry_expressive_voice_regenerates_failed_private_and_chatroom_clips(self):
+        from routes import settings
+        async with self.connect() as db:
+            await db.execute('ALTER TABLE messages ADD COLUMN conv_id TEXT')
+            await db.execute('ALTER TABLE messages ADD COLUMN role TEXT')
+            await db.execute(
+                'INSERT INTO messages (id, conv_id, role, content, attachments) VALUES (?,?,?,?,?)',
+                ('retry-priv', 'conv-1', 'assistant', '晚安。', json.dumps([{
+                    'type': 'expressive_voice', 'msg_id': 'retry-priv', 'status': 'failed',
+                    'error': '之前失败了', 'text': '先睡吧。', 'synthesis_text': '[softly] 先睡吧。',
+                }], ensure_ascii=False)),
+            )
+            await db.execute(
+                'CREATE TABLE chatroom_messages (id TEXT PRIMARY KEY, room_id TEXT, sender TEXT, content TEXT, attachments TEXT)'
+            )
+            await db.execute(
+                'INSERT INTO chatroom_messages (id, room_id, sender, content, attachments) VALUES (?,?,?,?,?)',
+                ('retry-room', 'room-1', 'connor', '过来。', json.dumps([{
+                    'type': 'expressive_voice', 'msg_id': 'retry-room', 'status': 'cancelled',
+                    'error': '本次语音已取消', 'text': '慢点。', 'synthesis_text': '[whispers] 慢点。',
+                }], ensure_ascii=False)),
+            )
+            await db.commit()
+
+        manager = AsyncMock()
+        with patch.object(settings, 'manager', manager), \
+             patch.object(voice, 'enabled', return_value=True), \
+             patch.object(voice, 'get_key', return_value='fixture'), \
+             patch.object(provider, 'voice_for', side_effect=lambda actor: actor + '-voice'), \
+             patch.object(provider, 'request_audio', new_callable=AsyncMock, return_value=b'retried-mp3') as synth:
+            resp = await settings.retry_expressive_voice(
+                settings.ExpressiveVoiceRetryRequest(msg_id='retry-priv', scope='private')
+            )
+            task = voice._tasks.get('retry-priv')
+            if task is not None:
+                await task
+            self.assertTrue(resp['ok'])
+            self.assertEqual(resp['message']['conv_id'], 'conv-1')
+            self.assertEqual(resp['message']['role'], 'assistant')
+            self.assertEqual(
+                [call.args[0]['type'] for call in manager.broadcast.await_args_list],
+                ['msg_updated', 'msg_updated'],
+            )
+            self.assertEqual(manager.broadcast.await_args_list[0].args[0]['data']['attachments'][0]['status'], 'pending')
+            final_priv = manager.broadcast.await_args_list[1].args[0]['data']
+            self.assertEqual(final_priv['conv_id'], 'conv-1')
+            self.assertEqual(final_priv['attachments'][0]['status'], 'ready')
+            self.assertEqual(final_priv['attachments'][0]['url'], '/api/tts/audio/retry-priv_expressive')
+            self.assertEqual((self.keepsakes / 'retry-priv_expressive.mp3').read_bytes(), b'retried-mp3')
+            synth.assert_awaited_once_with('[softly] 先睡吧。', 'aion-voice', model='eleven_v4_turbo')
+
+            manager.broadcast.reset_mock()
+            synth.reset_mock()
+            resp_room = await settings.retry_expressive_voice(
+                settings.ExpressiveVoiceRetryRequest(msg_id='retry-room', scope='chatroom')
+            )
+            task_room = voice._tasks.get('retry-room')
+            if task_room is not None:
+                await task_room
+            self.assertTrue(resp_room['ok'])
+            self.assertEqual(resp_room['message']['room_id'], 'room-1')
+            self.assertEqual(
+                [call.args[0]['type'] for call in manager.broadcast.await_args_list],
+                ['chatroom_msg_updated', 'chatroom_msg_updated'],
+            )
+            self.assertEqual(
+                manager.broadcast.await_args_list[1].args[0]['data']['attachments'][0]['status'],
+                'ready',
+            )
+            synth.assert_awaited_once_with('[whispers] 慢点。', 'connor-voice', model='eleven_v4_turbo')
+
+    async def test_retry_expressive_voice_rejects_ready_working_invalid_and_missing_clips(self):
+        from routes import settings
+        async with self.connect() as db:
+            await db.execute('ALTER TABLE messages ADD COLUMN conv_id TEXT')
+            await db.execute('ALTER TABLE messages ADD COLUMN role TEXT')
+            rows = [
+                ('m-ready', 'conv-1', 'assistant', '好', [{'type': 'expressive_voice', 'status': 'ready', 'text': '好', 'url': '/api/tts/audio/m-ready_expressive'}]),
+                ('m-working', 'conv-1', 'assistant', '好', [{'type': 'expressive_voice', 'status': 'working', 'text': '好'}]),
+                ('m-bad-text', 'conv-1', 'assistant', '好', [{'type': 'expressive_voice', 'status': 'failed', 'text': '[unclosed', 'synthesis_text': '[unclosed'}]),
+                ('m-unavail', 'conv-1', 'assistant', '好', [{'type': 'expressive_voice', 'status': 'unavailable', 'text': '我在。', 'synthesis_text': '我在。'}]),
+            ]
+            for mid, cid, role, content, atts in rows:
+                await db.execute(
+                    'INSERT INTO messages (id, conv_id, role, content, attachments) VALUES (?,?,?,?,?)',
+                    (mid, cid, role, content, json.dumps(atts, ensure_ascii=False)),
+                )
+            await db.commit()
+
+        manager = AsyncMock()
+        with patch.object(settings, 'manager', manager), \
+             patch.object(voice, 'enabled', return_value=True), \
+             patch.object(voice, 'get_key', return_value='fixture'), \
+             patch.object(provider, 'voice_for', return_value='fixture'), \
+             patch.object(provider, 'request_audio', new_callable=AsyncMock, return_value=b'mp3') as synth:
+            for mid, expected_code in (('m-ready', 409), ('m-working', 409), ('m-bad-text', 400), ('missing-id', 404)):
+                with self.subTest(mid=mid):
+                    with self.assertRaises(settings.HTTPException) as ctx:
+                        await settings.retry_expressive_voice(
+                            settings.ExpressiveVoiceRetryRequest(msg_id=mid, scope='private')
+                        )
+                    self.assertEqual(ctx.exception.status_code, expected_code)
+            synth.assert_not_awaited()
+
+        with patch.object(settings, 'manager', manager), \
+             patch.object(voice, 'enabled', return_value=False):
+            with self.assertRaises(settings.HTTPException) as ctx:
+                await settings.retry_expressive_voice(
+                    settings.ExpressiveVoiceRetryRequest(msg_id='m-unavail', scope='private')
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+
 
 if __name__ == '__main__':
     unittest.main()

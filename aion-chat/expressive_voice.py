@@ -6,6 +6,8 @@ import re
 import shutil
 import time
 
+import aiosqlite
+
 from config import EXPRESSIVE_VOICE_DIR, SETTINGS, TTS_CACHE_DIR, get_key
 from expressive_voice_markup import BRACKETS, VOICE_SPAN, strip_voice_blocks
 from database import get_db
@@ -18,6 +20,15 @@ _tasks = {}
 PROVIDER_ELEVENLABS = "elevenlabs"
 PROVIDER_MINIMAX = "minimax"
 PROVIDERS = (PROVIDER_ELEVENLABS, PROVIDER_MINIMAX)
+RETRYABLE_STATUSES = ('failed', 'cancelled', 'unavailable')
+
+
+class ExpressiveVoiceNotFoundError(LookupError):
+    """未找到目标消息或其主动语音附件。"""
+
+
+class ExpressiveVoiceConflictError(RuntimeError):
+    """主动语音当前状态不允许重复触发合成。"""
 
 # ElevenLabs 的行内表演指导（方括号）→ MiniMax 官方语气词标签（圆括号）。
 # MiniMax 只认圆括号，方括号内容会被当正文念出来，所以必须翻译或丢弃。
@@ -415,3 +426,84 @@ async def _update_clip(table, data, clip, manager, *, notify=True):
     if notify:
         await manager.broadcast({'type': 'msg_updated' if table == 'messages' else 'chatroom_msg_updated', 'data': data})
     return True
+
+
+async def retry_message(msg_id: str, manager, *, scope: str | None = None) -> dict:
+    """仅在用户主动点击后，对失败/取消/未就绪的主动语音执行单次重新合成。"""
+    msg_id = str(msg_id or '').strip()
+    if not msg_id:
+        raise ValueError('缺少消息 ID')
+    if scope is None:
+        tables = ('messages', 'chatroom_messages')
+    elif scope == 'private':
+        tables = ('messages',)
+    elif scope == 'chatroom':
+        tables = ('chatroom_messages',)
+    else:
+        raise ValueError('无效的消息范围')
+
+    table = None
+    sender = None
+    data = None
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute('BEGIN IMMEDIATE')
+        try:
+            row = None
+            for candidate in tables:
+                cur = await db.execute(f'SELECT * FROM {candidate} WHERE id=?', (msg_id,))
+                row = await cur.fetchone()
+                if row is not None:
+                    table = candidate
+                    break
+            if row is None or table is None:
+                raise ExpressiveVoiceNotFoundError('找不到对应的消息')
+            keys = set(row.keys())
+            if table == 'messages':
+                if 'role' in keys and row['role'] != 'assistant':
+                    raise ExpressiveVoiceNotFoundError('这条消息没有主动语音')
+                sender = 'aion'
+            else:
+                sender = row['sender'] if 'sender' in keys else ''
+                if sender not in ('aion', 'connor'):
+                    raise ExpressiveVoiceNotFoundError('这条消息没有主动语音')
+            attachments = _attachments(row['attachments'])
+            clip = next((a for a in attachments if isinstance(a, dict) and a.get('type') == 'expressive_voice'), None)
+            if not clip:
+                raise ExpressiveVoiceNotFoundError('这条消息没有主动语音')
+            status = clip.get('status')
+            if status == 'ready':
+                raise ExpressiveVoiceConflictError('这条语音已经生成好了')
+            if status in ('pending', 'working') or msg_id in _tasks:
+                raise ExpressiveVoiceConflictError('这条语音正在生成中，请稍等')
+            if status not in RETRYABLE_STATUSES:
+                raise ExpressiveVoiceConflictError('当前状态不支持重新生成')
+            directed = str(clip.get('synthesis_text') or clip.get('text') or '').strip()
+            spoken = re.sub(r'\[[^\[\]]*\]', '', directed).strip()
+            if not spoken or '[' in spoken or ']' in spoken:
+                raise ValueError('这条语音缺少台词或表演指导括号未配对，无法重新生成')
+            if not (enabled() and ready(sender)):
+                raise ValueError(missing_hint())
+            clip['status'] = 'pending'
+            clip['error'] = ''
+            clip.pop('url', None)
+            clip['msg_id'] = msg_id
+            await db.execute(
+                f'UPDATE {table} SET attachments=? WHERE id=?',
+                (json.dumps(attachments, ensure_ascii=False), msg_id),
+            )
+            await db.commit()
+            data = dict(row)
+            data['attachments'] = attachments
+        except BaseException:
+            await db.rollback()
+            raise
+
+    await manager.broadcast({
+        'type': 'msg_updated' if table == 'messages' else 'chatroom_msg_updated',
+        'data': data,
+    })
+    task = asyncio.create_task(_produce((table, sender), dict(data), manager, False))
+    _tasks[msg_id] = task
+    task.add_done_callback(lambda _task: _tasks.pop(msg_id, None))
+    return data

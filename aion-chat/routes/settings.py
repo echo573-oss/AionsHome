@@ -888,6 +888,24 @@ async def tts_segments(msg_id: str):
                      for _, path in list_message_audio_segments(msg_id, TTS_CACHE_DIR)]}
 
 
+class ExpressiveVoiceRetryRequest(BaseModel):
+    msg_id: str
+    scope: Optional[Literal["private", "chatroom"]] = None
+
+
+@router.post("/api/tts/expressive-retry")
+async def retry_expressive_voice(body: ExpressiveVoiceRetryRequest):
+    try:
+        message = await expressive_voice.retry_message(body.msg_id, manager, scope=body.scope)
+    except expressive_voice.ExpressiveVoiceNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except expressive_voice.ExpressiveVoiceConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"ok": True, "message": message}
+
+
 @router.head("/api/tts/audio/{msg_id}")
 @router.get("/api/tts/audio/{msg_id}")
 async def tts_audio(msg_id: str, request: Request):

@@ -8577,7 +8577,7 @@ window.ExpressiveVoice?.configure((url, text) => {
   const now = Date.now() / 1000;
   crEnqueueTTSChunk(id, 0, url, now, crAmbientClientId, text, true);
   crFinishTTSForMsg(id, now, crAmbientClientId);
-}, { audio: _ttsEngine.audio, isPlaying: () => _ttsEngine.playing, stop: crStopTTS });
+}, { audio: _ttsEngine.audio, isPlaying: () => _ttsEngine.playing, stop: crStopTTS, scope: 'chatroom' });
 
 window.AionMessageNotifications?.watchConversation('chatroom', messagesEl, () => {
   if (crPeerDmSelected) return null;

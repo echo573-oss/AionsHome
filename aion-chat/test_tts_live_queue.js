@@ -258,3 +258,90 @@ test('expressive buttons toggle off and switch immediately on both chat surfaces
     assert.equal(queued.length, 4, 'completed audio can be replayed');
   }
 });
+
+test('expressive retry button renders only for retryable clips and calls retry API', async () => {
+  for (const room of [false, true]) {
+    const fetchCalls = [];
+    let fetchImpl = async () => ({ok: true, json: async () => ({ok: true})});
+    const audio = {src: ''};
+    const context = vm.createContext({
+      window: {},
+      ttsAudio: audio, ttsPlaying: false,
+      _ttsEngine: {audio, playing: false},
+      _clientId: 'private', crAmbientClientId: 'room',
+      stopLiveTTSQueue() {}, crStopTTS() {},
+      enqueueTTSChunk() {}, crEnqueueTTSChunk() {},
+      finishTTSForMsg() {}, crFinishTTSForMsg() {},
+      fetch: (url, opts) => {
+        fetchCalls.push({url, opts});
+        return fetchImpl(url, opts);
+      },
+      document: {
+        createElement(tag) {
+          return {tagName: tag.toUpperCase(), className: '', textContent: ''};
+        },
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, 'static/expressive-voice.js'), 'utf8'), context);
+    const source = fs.readFileSync(path.join(__dirname, 'static', room ? 'chatroom.js' : 'chat.js'), 'utf8');
+    vm.runInContext(source.slice(source.lastIndexOf('let expressiveReplaySequence = 0;')), context);
+    const voice = context.window.ExpressiveVoice;
+
+    for (const status of ['failed', 'cancelled', 'unavailable']) {
+      const html = voice.render({type: 'expressive_voice', msg_id: 'm1', status, text: '晚安。', synthesis_text: '[softly] 晚安。'});
+      assert.match(html, /class="expressive-voice-retry"/);
+      assert.match(html, /data-msg-id="m1"/);
+      assert.match(html, />重新生成</);
+    }
+    for (const item of [
+      {type: 'expressive_voice', msg_id: 'm2', status: 'ready', url: '/api/tts/audio/m2_expressive', text: '好'},
+      {type: 'expressive_voice', msg_id: 'm3', status: 'pending', text: '好'},
+      {type: 'expressive_voice', msg_id: 'm4', status: 'working', text: '好'},
+      {type: 'expressive_voice', msg_id: 'm5', status: 'failed', text: '[broken'},
+    ]) {
+      assert.doesNotMatch(voice.render(item), /class="expressive-voice-retry"/);
+    }
+
+    const appended = [];
+    const durationEl = {textContent: '未生成'};
+    const errorEl = {textContent: '旧错误'};
+    const container = {
+      querySelector(sel) {
+        if (sel === '.expressive-voice-duration') return durationEl;
+        if (sel === '.expressive-voice-error') return errorEl;
+        return null;
+      },
+      appendChild(node) { appended.push(node); },
+    };
+    const btn = {
+      disabled: false,
+      textContent: '重新生成',
+      dataset: {msgId: 'm-ok'},
+      closest(sel) { return sel === '.expressive-voice' ? container : null; },
+    };
+    await voice.retry(btn);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/tts/expressive-retry');
+    assert.deepEqual(JSON.parse(fetchCalls[0].opts.body), {
+      msg_id: 'm-ok',
+      scope: room ? 'chatroom' : 'private',
+    });
+    assert.equal(btn.disabled, true);
+    assert.equal(durationEl.textContent, '生成中…');
+
+    fetchImpl = async () => ({ok: false, status: 409, json: async () => ({detail: '这条语音已经生成好了'})});
+    const errBtn = {
+      disabled: false,
+      textContent: '重新生成',
+      dataset: {msgId: 'm-err'},
+      closest(sel) { return sel === '.expressive-voice' ? container : null; },
+    };
+    durationEl.textContent = '未生成';
+    errorEl.textContent = '';
+    await voice.retry(errBtn);
+    assert.equal(errBtn.disabled, false);
+    assert.equal(errBtn.textContent, '重新生成');
+    assert.equal(durationEl.textContent, '未生成');
+    assert.equal(errorEl.textContent, '这条语音已经生成好了');
+  }
+});
