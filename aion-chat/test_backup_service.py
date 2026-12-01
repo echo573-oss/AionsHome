@@ -1102,6 +1102,77 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"live-db-bytes")
 
 
+class ConnorAttachmentBackupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="backup-connor-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.live = self.root / "aion-chat" / "data"
+        self.live.mkdir(parents=True)
+        self.db = self.live / "chat.db"
+        _make_db(self.db)
+        self.media = self.root / "Connor-Codex" / "uploads"
+        self.media.mkdir(parents=True)
+        (self.media / "sample.jpg").write_bytes(b"photo")
+        (self.media / "sample.wav").write_bytes(b"voice")
+        con = sqlite3.connect(self.db)
+        try:
+            con.execute("ALTER TABLE chatroom_messages ADD COLUMN attachments TEXT")
+            con.execute(
+                "INSERT INTO chatroom_messages VALUES (?, ?, ?, ?)",
+                ("r", "test-room", "", json.dumps([
+                    "/cr-uploads/sample.jpg", "/cr-uploads/sample.jpg",
+                    {"type": "voice", "url": "/cr-uploads/sample.wav"},
+                    "/cr-uploads/missing.jpg",
+                ])),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def snapshot(self, budget=1024):
+        with patch.object(backup_service, "LIVE_DATA_DIR", self.live), \
+             patch.object(backup_service, "DATA_DIR", self.live), \
+             patch.object(backup_service, "MAX_BUNDLE_BYTES", budget):
+            result = backup_service.create_snapshot(
+                source_db=self.db, backup_dir=self.root / "backups",
+            )
+        self.assertTrue(result.ok, result.error)
+        return result.path
+
+    def test_backup_counts_missing_and_isolated_restore_keeps_originals(self):
+        bundle = self.snapshot()
+        target = self.root / "isolated"
+        with patch.object(restore_backup, "LIVE_DATA_DIR", self.live):
+            self.assertEqual(restore_backup.restore(bundle, target), 0)
+        manifest = restore_backup.verify_bundle(bundle)
+        self.assertEqual(manifest["attachment_coverage"]["routes"]["/cr-uploads/"],
+                         {"present": 2, "missing": 1})
+        self.assertEqual((target / "connor_uploads/sample.jpg").read_bytes(), b"photo")
+        self.assertEqual((target / "connor_uploads/sample.wav").read_bytes(), b"voice")
+        self.assertEqual((self.media / "sample.jpg").read_bytes(), b"photo")
+        self.assertFalse((self.live / "connor_uploads").exists())
+
+    def test_live_layout_restores_outside_data_and_preserves_replaced_file(self):
+        bundle = self.snapshot()
+        (self.media / "sample.jpg").write_bytes(b"replacement")
+        rollback = self.live / "pre-restore-test"
+        with patch.object(restore_backup, "LIVE_DATA_DIR", self.live):
+            restore_backup.extract_bundle(bundle, self.live, rollback)
+        self.assertEqual((self.media / "sample.jpg").read_bytes(), b"photo")
+        self.assertEqual((rollback / "connor_uploads/sample.jpg").read_bytes(), b"replacement")
+        self.assertFalse((self.live / "connor_uploads").exists())
+
+    def test_budget_reports_unpacked_attachments(self):
+        bundle = self.snapshot(budget=5)
+        manifest = restore_backup.verify_bundle(bundle)
+        self.assertEqual(manifest["attachment_coverage"]["routes"]["/cr-uploads/"],
+                         {"present": 1, "missing": 2})
+        with zipfile.ZipFile(bundle) as archive:
+            self.assertIn("connor_uploads/sample.jpg", archive.namelist())
+            self.assertNotIn("connor_uploads/sample.wav", archive.namelist())
+
+
 class ExtendedBackupCoverageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="backup-ext-")

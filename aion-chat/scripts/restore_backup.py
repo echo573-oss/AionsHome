@@ -37,7 +37,8 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH  # noqa: E402
+from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH, LIVE_DATA_DIR  # noqa: E402
+from backup_attachments import CONNOR_DIR, attachment_coverage, connor_uploads_dir, coverage_totals  # noqa: E402
 
 BACKUP_DIR = DATA_DIR / "backups"
 STATE_FILES = (
@@ -88,7 +89,7 @@ def _safe_members(archive: zipfile.ZipFile, target: Path) -> list[zipfile.ZipInf
             print(f"  跳过可疑路径：{info.filename}")
             continue
         resolved = (base / name).resolve()
-        if not str(resolved).startswith(str(base)):
+        if not resolved.is_relative_to(base):
             print(f"  跳过越界路径：{info.filename}")
             continue
         safe.append(info)
@@ -151,6 +152,19 @@ def _target_name_for(member: str) -> str:
     if member.startswith("files/"):
         return member[len("files/"):]
     return member
+
+
+def _restored_path(target: Path, member: str) -> Path:
+    base = target.resolve()
+    if member.startswith(CONNOR_DIR + "/"):
+        root = connor_uploads_dir(base, LIVE_DATA_DIR)
+        path = root / member.removeprefix(CONNOR_DIR + "/")
+    else:
+        root = base
+        path = base / member
+    if root.resolve() != root or not path.resolve().is_relative_to(root):
+        raise ValueError("恢复成员的目的地超出允许的目录")
+    return path
 
 
 _DB_FILENAMES = (
@@ -241,7 +255,7 @@ def _find_locked_db_files(target_data_dir: Path, db_names: tuple[str, ...] = _DB
     return locked
 
 
-def extract_bundle(bundle: Path, target: Path) -> dict:
+def extract_bundle(bundle: Path, target: Path, preserve_dir: Path | None = None) -> dict:
     """解包到目标目录，返回 manifest。
 
     先解到临时目录再搬过去 —— manifest.json 只是元数据，不该留在数据目录里。
@@ -259,7 +273,8 @@ def extract_bundle(bundle: Path, target: Path) -> dict:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
         extracted_rels: set[str] = set()
-        # 搬所有安全成员（manifest.json 除外）
+        # 先检查所有目的地，再覆盖目标文件。
+        copies = []
         for info in safe:
             member = info.filename.replace("\\", "/")
             if member == "manifest.json":
@@ -268,7 +283,13 @@ def extract_bundle(bundle: Path, target: Path) -> dict:
             if not src.is_file():
                 continue
             rel = _target_name_for(member)
-            dst = target / rel
+            dst = _restored_path(target, rel)
+            copies.append((src, dst, rel))
+        for src, dst, rel in copies:
+            if preserve_dir is not None and rel.startswith(CONNOR_DIR + "/") and dst.is_file():
+                old = _restored_path(preserve_dir, rel)
+                old.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, old)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             extracted_rels.add(rel)
@@ -330,7 +351,12 @@ def restore(
             print(f"已备份当前状态到：{saved}")
 
     print(f"解包到：{target_data_dir}")
-    extracted = extract_bundle(bundle, target_data_dir)
+    preserve_dir = target_data_dir / f"pre-restore-{stamp}" if do_backup_current else None
+    try:
+        extracted = extract_bundle(bundle, target_data_dir, preserve_dir)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        print(f"解包或恢复文件失败：{type(exc).__name__}")
+        return 1
     db_file = target_data_dir / "chat.db"
     if not db_file.exists():
         print("解包后未找到 chat.db，恢复中止")
@@ -421,6 +447,19 @@ def restore(
             return 1
 
     print(f"恢复完成：messages 表 {count} 条，chat.db {db_file.stat().st_size / 1024 / 1024:.1f} MB")
+    def file_available(member: str) -> bool:
+        try:
+            return _restored_path(target_data_dir, member).is_file()
+        except (ValueError, OSError):
+            return False
+
+    coverage = attachment_coverage(db_file, file_available)
+    present, missing = coverage_totals(coverage)
+    print(f"  聊天附件（去重）：可找到 {present} 个，缺失 {missing} 个，"
+          f"无法解析的记录 {coverage['unreadable_rows']} 条")
+    for route, counts in coverage["routes"].items():
+        if counts["missing"]:
+            print(f"  警告：{route} 有 {counts['missing']} 个附件引用找不到文件")
     if archive_count is not None:
         print(
             f"  长期日志归档：{archive_count} 条"

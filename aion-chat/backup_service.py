@@ -35,7 +35,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH
+from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH, LIVE_DATA_DIR
+from backup_attachments import CONNOR_DIR, attachment_coverage, connor_uploads_dir, coverage_totals
 from automatic_task_status import record as record_task_status
 
 # ── 常量 ──────────────────────────────────────────
@@ -72,6 +73,7 @@ EXTRA_FILES = (
 # 目录按重要度从高到低排列，受 MAX_BUNDLE_BYTES 总预算约束（不纳入可再生缓存目录）。
 EXTRA_DIRS = (
     "uploads",
+    CONNOR_DIR,
     "chats",
     "album",
     "voice_keepsakes",
@@ -300,17 +302,21 @@ def _add_dir(archive: zipfile.ZipFile, src: Path, arc_prefix: str, budget: int) 
     written = 0
     if not src.exists() or not src.is_dir():
         return 0
+    root = src.resolve()
     for path in sorted(src.rglob("*")):
-        if not path.is_file():
+        if not path.is_file() or not path.resolve().is_relative_to(root):
             continue
         if written >= budget:
             break
         rel = path.relative_to(src).as_posix()
         try:
+            size = path.stat().st_size
+            if size > budget - written:
+                continue
             archive.write(path, f"{arc_prefix}/{rel}")
         except Exception:
             continue
-        written += path.stat().st_size
+        written += size
     return written
 
 
@@ -423,12 +429,19 @@ def create_snapshot(
 
                 budget = MAX_BUNDLE_BYTES
                 for dname in include_dirs:
-                    src = DATA_DIR / dname
+                    src = (connor_uploads_dir(db_path.parent, LIVE_DATA_DIR)
+                           if dname == CONNOR_DIR else DATA_DIR / dname)
                     used = _add_dir(archive, src, dname, budget)
                     budget -= used
                     if budget <= 0:
                         break
 
+                members = set(archive.namelist())
+                coverage = attachment_coverage(db_copy, members.__contains__)
+                present, missing = coverage_totals(coverage)
+                if missing or coverage["unreadable_rows"]:
+                    print(f"[backup] 聊天附件：入包 {present}，未入包 {missing}，"
+                          f"无法解析的记录 {coverage['unreadable_rows']} 条", flush=True)
                 manifest = {
                     "format": 1,
                     "created_at": created,
@@ -437,6 +450,7 @@ def create_snapshot(
                     "message_counts": counts,
                     "system_log_counts": log_counts,
                     "files": files_meta,
+                    "attachment_coverage": coverage,
                 }
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         finally:
