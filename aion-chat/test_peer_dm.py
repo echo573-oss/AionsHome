@@ -42,7 +42,10 @@ class PeerDmTests(unittest.IsolatedAsyncioTestCase):
             {"mode": "closed", "sign": "准备惊喜", "message": secret},
             {"message": "我同意", "end": True},
         ]
-        decisions = [{"save": True, "title": "自己记一笔", "summary": "我想记住这次商量。"}, {"save": False}]
+        decisions = [
+            {"save": True, "title": "自己记一笔", "summary": "我想记住这次商量。"},
+            {"save": False, "confirm": "我知道出去就忘，仍然不带回。"},
+        ]
         with patch.object(self.peer, "_turn", new=AsyncMock(side_effect=turns)), patch.object(
             self.peer, "_ask", new=AsyncMock(side_effect=decisions)
         ) as ask:
@@ -51,6 +54,9 @@ class PeerDmTests(unittest.IsolatedAsyncioTestCase):
             await self.peer._running
         self.assertEqual([arg.args[0] for arg in ask.await_args_list], ["aion", "connor"])
         self.assertTrue(all(secret in str(arg.args[1]) for arg in ask.await_args_list))
+        for call in ask.await_args_list:
+            self.assertIn("**不带回＝离开后失去这段记忆**", call.args[1][-1]["content"])
+            self.assertIn("我知道出去就忘，仍然不带回。", call.args[1][-1]["content"])
         items = (await self.peer.list_exchanges())["items"]
         self.assertEqual([(item["mode"], item["sign"], item["state"], item["messages"]) for item in items],
                          [("closed", "准备惊喜", "done", [])])
@@ -99,6 +105,8 @@ class PeerDmTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("旧消息", str(messages))
             self.assertIn("相关卡片", str(messages))
             self.assertIn("本次接话", str(messages))
+            self.assertIn("**不带回＝离开后失去这段记忆**", str(messages))
+            self.assertNotIn("只有发起方拿到的行动情况", str(messages))
             return {"message": "回答", "end": True}
 
         with patch("chatroom.recall_chatroom_memories", new=AsyncMock(return_value=[{"content": "相关卡片"}])) as recall:
@@ -106,9 +114,64 @@ class PeerDmTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.peer._turn(
                     "connor", {}, {"aion": "岚", "connor": "Lumi"},
                     [{"sender": "aion", "content": "本次接话"}], id_="peer_new", mode="closed",
+                    opener_context="只有发起方拿到的行动情况",
                 )
         recall.assert_awaited_once_with("本次接话", "", "connor", top_k=3)
         self.assertEqual(result["message"], "回答")
+
+    async def test_opening_prompt_warns_before_door_choice_and_uses_own_activity_only(self):
+        with patch("chatroom.recall_chatroom_memories", new=AsyncMock(return_value=[])), patch.object(
+            self.peer, "_ask", new=AsyncMock(return_value={"mode": "closed"})
+        ) as ask:
+            await self.peer._turn(
+                "connor", {}, {"aion": "岚", "connor": "Lumi"}, [],
+                id_="peer_new", mode="pending", opener_context="刚才自己的行动",
+            )
+        messages = ask.await_args.args[1]
+        self.assertIn("刚才自己的行动", str(messages))
+        self.assertIn("请你决定开门", messages[-1]["content"])
+        self.assertIn("**不带回＝离开后失去这段记忆**", messages[-1]["content"])
+
+    async def test_declining_without_exact_confirmation_requires_another_choice(self):
+        decisions = [{"save": False}, {"save": False, "confirm": "我知道出去就忘，仍然不带回。"}]
+        with patch.object(self.peer, "_ask", new=AsyncMock(side_effect=decisions)) as ask, patch(
+            "rooms.create_room_note", new=AsyncMock()
+        ) as write:
+            await self.peer._takeaway(
+                "aion", {}, {"aion": "岚", "connor": "Lumi"},
+                [{"sender": "connor", "content": "闭门原文"}], "peer_test",
+            )
+        self.assertEqual(2, ask.await_count)
+        self.assertIn("请按上面的两个选项重新确认", ask.await_args.args[1][-1]["content"])
+        write.assert_not_awaited()
+
+    async def test_self_initiated_exchange_respects_switch_and_starts_with_selected_actor(self):
+        from antigravity_cli import PRIORITY_BACKGROUND, current_agy_priority
+        from autonomy_state import WakeDeliverySkipped, update_actor_config, wake_chat_action, wake_delivery_scope
+
+        await update_actor_config("connor", enabled=True, actions={"role_chat": False})
+        with wake_delivery_scope("connor", 100), wake_chat_action("role_chat"):
+            with self.assertRaisesRegex(WakeDeliverySkipped, "action_disabled"):
+                await self.peer.start_exchange(opener="connor")
+        self.assertEqual([], (await self.peer.list_exchanges())["items"])
+
+        await update_actor_config("connor", enabled=True, actions={"role_chat": True})
+        seen = []
+
+        async def turn(actor, _room, _names, _transcript, *, id_, mode, opener_context):
+            self.assertEqual(PRIORITY_BACKGROUND, current_agy_priority())
+            seen.append((actor, opener_context))
+            return {"mode": "open", "message": "只存到他们俩", "end": True}
+
+        with patch.object(self.peer, "_turn", new=turn):
+            with wake_delivery_scope("connor", 100), wake_chat_action("role_chat"):
+                exchange = await self.peer.start_exchange(opener="connor", opener_context="上一项行动，仅我可见")
+            await self.peer._running
+        self.assertEqual([("connor", "上一项行动，仅我可见"), ("aion", "")], seen)
+        item, = (await self.peer.list_exchanges())["items"]
+        self.assertEqual((exchange, "connor", "open"), (item["id"], item["opener"], item["mode"]))
+        async with self.database.get_db() as db:
+            self.assertEqual(await db.execute_fetchall("SELECT id FROM chatroom_messages"), [("old",)])
 
     async def test_lumi_live_notification_uses_room_type_not_speaker(self):
         from ws import _with_notification_room_type

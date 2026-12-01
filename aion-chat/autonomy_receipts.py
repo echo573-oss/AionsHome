@@ -14,7 +14,7 @@ _BEIJING = ZoneInfo("Asia/Shanghai")
 ACTION_NAMES = {
     "rest": "休息",
     "private_chat": "给用户发私聊",
-    "role_chat": "在群聊里找另一位家人",
+    "role_chat": "和另一位家人单独聊聊",
     "billiards_play": "约台球",
     "home_dynamics": "看家庭动态",
     "memory_browse": "翻记忆库",
@@ -104,7 +104,7 @@ def action_deliveries(action: str, result: object) -> set[str]:
     if isinstance(message, dict) and message.get("id"):
         sent.add(
             "private" if action in {"private_chat", "memory_browse", "home_dynamics"} or message.get("conv_id")
-            else "group" if action == "role_chat" else "active_chat"
+            else "active_chat"
         )
     if (fields.get("group_tease") or {}).get("message"):
         sent.add("group")
@@ -146,13 +146,15 @@ async def today_wake_context(actor: str, *, now: float) -> str:
         if not isinstance(meta, dict):
             continue
         action = meta.get("selected_action")
+        modes = meta.get("deliveries")
         label = ACTION_NAMES.get(action, "唤醒") if isinstance(action, str) else "唤醒"
+        if action == "role_chat" and isinstance(modes, list) and "group" in modes:
+            label = "在群聊里找另一位家人"
         outcome = meta.get("outcome")
         status = _OUTCOME_LABELS.get(outcome, "结果未记录") if isinstance(outcome, str) else "结果未记录"
         current_receipt = meta.get("receipt_version") == 1
         if outcome == "finished" and not current_receipt:
             status = "旧记录标为完成，未核验实际结果"
-        modes = meta.get("deliveries")
         sent = [
             label for mode, label in _DELIVERY_LABELS.items() if mode in modes
         ] if current_receipt and isinstance(modes, list) else []

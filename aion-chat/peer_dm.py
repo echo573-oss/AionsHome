@@ -14,6 +14,8 @@ from database import get_db
 MAX_TURNS = 20 * 2
 RECENT_LIMIT = 30
 SHARING_HINT = "背景里带入了你和知的私聊原文，供你理解。请自行把握这次要和对方分享的内容和尺度。"
+CLOSED_MEMORY_WARNING = "**不带回＝离开后失去这段记忆**"
+DECLINE_TAKEAWAY = "我知道出去就忘，仍然不带回。"
 _running = None
 _start_lock = asyncio.Lock()
 log = logging.getLogger(__name__)
@@ -133,7 +135,7 @@ def _transcript(transcript, names):
     return "\n".join(f"{names[m['sender']]}：{m['content']}" for m in transcript)
 
 
-async def _turn(actor, room, names, transcript, *, id_, mode):
+async def _turn(actor, room, names, transcript, *, id_, mode, opener_context=""):
     from autonomy import _actor_context
     from chatroom import recall_chatroom_memories, recall_main_chat_memories
     from context_blocks import CTX_EXTERNAL, CTX_MEMORY, context_message
@@ -160,6 +162,10 @@ async def _turn(actor, room, names, transcript, *, id_, mode):
                 messages.append(context_message(CTX_MEMORY, "[相关记忆]\n" + "\n".join(m["content"] for m in memories)))
         if transcript:
             messages.append(context_message(CTX_EXTERNAL, "[本次双人对话]\n" + _transcript(transcript, names)))
+        elif opener_context:
+            messages.append(context_message(
+                CTX_EXTERNAL, "[你刚刚完成的行动，仅供你决定要聊什么]\n" + opener_context,
+            ))
         instruction = (
             f"你是{names[actor]}，正在单独和{names[_other(actor)]}说话，知没有参与。"
             + SHARING_HINT
@@ -168,6 +174,7 @@ async def _turn(actor, room, names, transcript, *, id_, mode):
         if not transcript:
             instruction += (
                 '请你决定开门（知能看到正文）或闭门（知只能看到你写的简短门牌）；不能中途改门。'
+                f'\n闭门离场前可另存私人页摘要。{CLOSED_MEMORY_WARNING}。\n'
                 '返回 {"mode":"open 或 closed","sign":"闭门时自己填，不要暴露正文","message":"开场的话"}。'
             )
         else:
@@ -175,6 +182,8 @@ async def _turn(actor, room, names, transcript, *, id_, mode):
                 f"本次是{'闭门' if mode == 'closed' else '开门'}。"
                 '返回 {"message":"要说的话","end":false}；想结束就把 end 设为 true，可以留一句或不说。'
             )
+            if mode == "closed":
+                instruction += f"\n{CLOSED_MEMORY_WARNING}。结束后你可以选择是否把自己写的摘要存进私人页。"
             if len(transcript) == MAX_TURNS - 1:
                 instruction += "这是最后一条发言，请收尾。"
         messages.append({"role": "user", "content": instruction})
@@ -185,27 +194,39 @@ async def _takeaway(actor, room, names, transcript, id_):
     from context_blocks import CTX_EXTERNAL, context_message
     from rooms import create_room_note
 
+    decline_json = json.dumps({"save": False, "confirm": DECLINE_TAKEAWAY}, ensure_ascii=False)
     messages = [
         {"role": "system", "content": f"你是{names[actor]}。这次闭门对话已经结束，这不是下一轮对话。"},
         context_message(CTX_EXTERNAL, _transcript(transcript, names)),
         {"role": "user", "content": (
-            '你可以选择在自己的私人页另存一小段自己写的摘要，也可以什么都不留。'
-            '不要保存原文。只输出 {"save":true,"title":"标题","summary":"摘要"} 或 {"save":false}。'
+            f"{CLOSED_MEMORY_WARNING}\n\n"
+            "离开后，这段闭门原文不会再给你看，也不会进入后续聊天。"
+            "你可以现在把自己写的一小段摘要存进自己的私人页；只写摘要，不存原文。"
+            "也可以明确选择不带回，不需要照顾另一位的决定。\n\n"
+            '「带回自己的私人页」：只输出 {"save":true,"title":"标题","summary":"摘要"}。\n'
+            f"「{DECLINE_TAKEAWAY}」：只输出 {decline_json}。"
         )},
     ]
     try:
-        result = await _ask(actor, messages, room)
-        summary = result.get("summary")
-        if result.get("save") is True and isinstance(summary, str) and summary.strip():
-            await create_room_note(
-                actor, status="private", title=_line(result.get("title"), 80),
-                content=summary.strip()[:1600], source_type="peer_dm", source_ref=id_,
-            )
+        for _ in range(2):
+            result = await _ask(actor, messages, room)
+            summary = result.get("summary")
+            if result.get("save") is True and isinstance(summary, str) and summary.strip():
+                await create_room_note(
+                    actor, status="private", title=_line(result.get("title"), 80),
+                    content=summary.strip()[:1600], source_type="peer_dm", source_ref=id_,
+                )
+                return
+            if result.get("save") is False and result.get("confirm") == DECLINE_TAKEAWAY:
+                return
+            # 没有摘要、也没有明确确认时，不把格式错误当作角色决定。
+            messages = [*messages, {"role": "user", "content": "未收到完整选择，请按上面的两个选项重新确认。"}]
+        log.warning("双人对话私人页收尾未收到有效选择")
     except Exception as exc:
         log.warning("双人对话私人页收尾失败：%s", type(exc).__name__)
 
 
-async def _run(id_, opener, room):
+async def _run(id_, opener, room, opener_context):
     from chatroom import get_chatroom_names
 
     mode, sign, state = "pending", "", "done"
@@ -215,7 +236,10 @@ async def _run(id_, opener, room):
         _, aion, connor = get_chatroom_names()
         names = {"aion": aion, "connor": connor}
         for pos in range(MAX_TURNS):
-            result = await _turn(actor, room, names, transcript, id_=id_, mode=mode)
+            result = await _turn(
+                actor, room, names, transcript, id_=id_, mode=mode,
+                opener_context=opener_context if pos == 0 else "",
+            )
             if pos == 0:
                 mode = result.get("mode")
                 if mode not in ("open", "closed"):
@@ -249,16 +273,25 @@ async def _run(id_, opener, room):
         await _save(id_, mode, sign, state, transcript)
 
 
-async def start_exchange():
+async def start_exchange(*, opener=None, opener_context=""):
+    """邀请入口轮换开场；自主行动由选中该行动的角色自己开场。"""
     global _running
+    if opener is not None and opener not in ("aion", "connor"):
+        raise ValueError("无效的双人私聊发起者")
     async with _start_lock:
         if _running is not None and not _running.done():
             return None
         now, id_ = time.time(), "peer_" + uuid.uuid4().hex
+        autonomous = opener is not None
         async with get_db() as db:
             db.row_factory = sqlite3.Row
-            previous = await db.execute_fetchall("SELECT opener FROM peer_dm_exchanges ORDER BY created_at DESC LIMIT 1")
-            opener = _other(previous[0]["opener"]) if previous else "aion"
+            if autonomous:
+                from autonomy_state import check_wake_delivery
+
+                await check_wake_delivery(db, lock_for_write=True)
+            else:
+                previous = await db.execute_fetchall("SELECT opener FROM peer_dm_exchanges ORDER BY created_at DESC LIMIT 1")
+                opener = _other(previous[0]["opener"]) if previous else "aion"
             rooms = await db.execute_fetchall(
                 "SELECT aion_model,connor_model FROM chatroom_rooms WHERE type='group' ORDER BY updated_at DESC LIMIT 1"
             )
@@ -267,7 +300,19 @@ async def start_exchange():
                 (id_, opener, now, now),
             )
             await db.commit()
-        _running = asyncio.create_task(_run(id_, opener, dict(rooms[0]) if rooms else {}), context=contextvars.Context())
+        room = dict(rooms[0]) if rooms else {}
+        clean = contextvars.Context()
+        if autonomous:
+            from antigravity_cli import PRIORITY_BACKGROUND, agy_priority_context
+
+            # 后台模型调用沿用低优先级，不继承唤醒的设备、日志或聊天上下文。
+            def start_background():
+                with agy_priority_context(PRIORITY_BACKGROUND):
+                    return asyncio.create_task(_run(id_, opener, room, opener_context))
+
+            _running = clean.run(start_background)
+        else:
+            _running = asyncio.create_task(_run(id_, opener, room, ""), context=clean)
         return id_
 
 
