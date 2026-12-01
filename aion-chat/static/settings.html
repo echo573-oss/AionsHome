@@ -574,6 +574,22 @@ body[data-theme="light"] .transport-mode-btn.is-active {
       </div>
     </section>
 
+    <section class="settings-card" id="lumiDefaultModelSettings">
+      <div class="card-body">
+        <div class="field">
+          <label class="form-label" for="lumiDefaultModel">Lumi 全局默认模型</label>
+          <select class="form-input" id="lumiDefaultModel" disabled aria-describedby="lumiDefaultModelHint lumiDefaultModelStatus">
+            <option>正在读取…</option>
+          </select>
+        </div>
+        <p class="hint" id="lumiDefaultModelHint">已单独选模型的聊天窗口不受影响。记忆星云默认跟随这里，目前只支持 AGY 线路。</p>
+        <p class="hint" id="lumiDefaultModelStatus" role="status"></p>
+        <div class="section-actions">
+          <button class="action-btn secondary" id="saveLumiDefaultModel" type="button" disabled>保存模型</button>
+        </div>
+      </div>
+    </section>
+
     <section class="settings-card" id="messageSoundSettings" style="padding:20px;margin-bottom:16px" hidden>
       <strong>🔔 新消息铃声</strong>
       <div id="browserMessageSoundControls" hidden>
@@ -1094,11 +1110,13 @@ body[data-theme="light"] .transport-mode-btn.is-active {
 <script src="/static/image-anchors.js?v=20261127-4488a7"></script>
 <script src="/static/tts-loudness-settings.js?v=20260920-4094e9"></script>
 <script src="/static/message-notifications.js?v=20261129-758673"></script>
+<script src="/static/lumi-default-model-settings.js?v=20261201-5e3543"></script>
 <script>
 window.AionMessageNotifications?.mountSoundSettings(document.getElementById('messageSoundSettings'));
 </script>
 <script>
 connectCommonWS();
+const lumiDefaultModelSettings = window.AionLumiDefaultModelSettings?.mount($("lumiDefaultModelSettings"), api);
 
 const localAsrSelect = document.getElementById('localAsrModeInput');
 localAsrSelect.value = window.AionLocalVoice.mode();
@@ -1718,7 +1736,8 @@ async function saveSettings() {
   });
   customModelRoutes = normalizeRoutesForUi(customRoutes, collapsedState);
   renderCustomRoutes();
-  showToast("✅ 已保存，模型列表刷新后可选择新模型");
+  const lumiSaved = await lumiDefaultModelSettings?.save();
+  showToast(lumiSaved === false ? "其他设置已保存；Lumi 全局默认模型未保存" : "✅ 已保存，模型列表刷新后可选择新模型");
 }
 
 function enablePhoneScreenSupervision() {

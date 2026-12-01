@@ -70,7 +70,7 @@ Start-ScheduledTask -TaskName AionsHome-LumiSky                                 
 
 ## 限制
 
-- 只支持 Lumi 当前用 AGY 线路的模型（`connor_model` 形如 `AGY · …`）；换成别的线路会报清楚的错并且不推进游标。
+- 默认跟随小家「设置 → Lumi 全局默认模型」，只支持 AGY 线路（`connor_model` 形如 `AGY · …`）；换成别的线路会报错并保留游标。私聊窗口单独选的模型不影响星云。
 - 调模型需要本机 `agy` 已登录、网络可用；**不需要** AionsHome 在运行。电脑关机或未登录时任务不会执行。
 - 许可：memory-sky 原版是 PolyForm Noncommercial，只限个人自用，保留 `LICENSE`。
 
