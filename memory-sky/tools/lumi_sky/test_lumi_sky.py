@@ -9,7 +9,9 @@ import unittest
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 import llm
 import validate as V
 
@@ -193,9 +195,90 @@ class EndToEnd(unittest.TestCase):
         return [json.loads(x) for x in self.m.RUNS_LOG.read_text(encoding="utf-8").splitlines()]
 
     def test_messages_selected_correctly(self):
-        msgs, rooms = self.m.fetch_messages(self.db, self.m.load_state(), self.m.load_source_room())
+        msgs, rooms, model = self.m.fetch_messages(self.db, self.m.load_state(), self.m.load_source_room())
         self.assertEqual([m["id"] for m in msgs], ["m1", "m2"])
         self.assertEqual(rooms, ["r_lumi"])
+        self.assertEqual(model, "AGY ACP · 实验（Argon）")
+
+    def set_room_model(self, model, extra_id=None):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE chatroom_rooms SET connor_model=? WHERE id='r_lumi'", (model,))
+            if extra_id:
+                stamp = datetime(2026, 11, 16, 9).timestamp()
+                db.execute("INSERT INTO chatroom_messages VALUES (?, 'r_lumi','user','新的一条私聊',?)", (extra_id, stamp))
+            db.commit()
+
+    def configure_api_models(self):
+        self.m.write_json_atomic(self.db.parent / "settings.json", {"custom_model_routes": [
+            {"base_url": "https://first.invalid", "api_key": "fixture-one",
+             "models": [{"key": "API 一号", "model": "provider-model-a"}]},
+            {"base_url": "https://second.invalid/v1", "api_key": "fixture-two",
+             "models": [{"key": "API 二号", "model": "provider-model-b"}]},
+        ]})
+
+    def mock_api_client(self, respond):
+        original = httpx.Client
+        return patch.object(llm.httpx, "Client", side_effect=lambda **kwargs: original(
+            transport=httpx.MockTransport(respond), **kwargs,
+        ))
+
+    def test_switching_room_model_changes_next_run_destination_and_keeps_cursor(self):
+        self.configure_api_models()
+        self.set_room_model("API 一号")
+        requests = []
+
+        def respond(request):
+            requests.append((str(request.url), request.headers.get("authorization"), json.loads(request.content)))
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": '{"skip":true}'}}]})
+
+        with self.mock_api_client(respond), patch.object(llm, "find_agy", side_effect=AssertionError("不得调用 CLI")):
+            self.assertEqual(self.m.main([]), 0)
+            self.set_room_model("API 二号", extra_id="m8")
+            self.assertEqual(self.m.main([]), 0)
+        self.assertEqual([(url, auth, body["model"]) for url, auth, body in requests], [
+            ("https://first.invalid/v1/chat/completions", "Bearer fixture-one", "provider-model-a"),
+            ("https://second.invalid/v1/chat/completions", "Bearer fixture-two", "provider-model-b"),
+        ])
+        self.assertNotIn("别的私聊不读", requests[0][2]["messages"][0]["content"])
+        self.assertNotIn("晚上好", requests[1][2]["messages"][0]["content"])
+        self.assertEqual([row["messages"] for row in self.runs()], [2, 1])
+        self.assertEqual(self.m.load_state()["last_ids_at_ts"], ["m8"])
+
+    def test_empty_room_model_follows_default_cli_without_environment_override(self):
+        self.set_room_model("")
+        self.m.write_json_atomic(self.db.parent / "antigravity_models.json", {
+            "AGY · Gemini 4 Argon": {"provider": "antigravity_cli", "model": "gemini-fixture"},
+        })
+        answer = {"text": '{"skip":true}', "model": "AGY · Gemini 4 Argon", "provider": "antigravity_cli",
+                  "slug": "gemini-fixture", "effort": "medium", "seconds": 0, "usage": {}}
+        with patch.dict(os.environ, {"LUMI_SKY_MODEL": "must-not-override-room"}), patch.object(llm, "call_agy", return_value=answer) as agy:
+            self.assertEqual(self.m.main([]), 0)
+        self.assertEqual(agy.call_args.kwargs["slug"], "gemini-fixture")
+
+    def test_api_errors_and_redirect_do_not_advance_or_fall_back(self):
+        self.configure_api_models()
+        self.set_room_model("API 一号")
+        requests = []
+
+        def respond(request):
+            requests.append(str(request.url))
+            return httpx.Response(307, headers={"location": "https://elsewhere.invalid/v1/chat/completions"}, text="敏感诊断不入日志")
+
+        with self.mock_api_client(respond), patch.object(llm, "find_agy", side_effect=AssertionError("不得改用 CLI")):
+            self.assertEqual(self.m.main([]), 1)
+        self.assertEqual(requests, ["https://first.invalid/v1/chat/completions"])
+        self.assertIn("HTTP 307", self.runs()[-1]["reason"])
+        self.assertNotIn("敏感诊断", self.runs()[-1]["reason"])
+        self.assertFalse(self.m.STATE_FILE.exists())
+
+    def test_unsupported_room_model_does_not_use_supported_default(self):
+        self.m.write_json_atomic(self.db.parent / "antigravity_models.json", {
+            "AGY · Gemini 4 Argon": {"provider": "antigravity_cli", "model": "gemini-fixture"},
+        })
+        with patch.object(llm, "call_agy", side_effect=AssertionError("不得自动切到全局模型")):
+            self.assertEqual(self.m.main([]), 1)
+        self.assertIn("当前模型不可用", self.runs()[-1]["reason"])
+        self.assertFalse(self.m.STATE_FILE.exists())
 
     def test_uses_existing_cursor_when_room_model_no_longer_matches(self):
         with closing(sqlite3.connect(self.db)) as db:

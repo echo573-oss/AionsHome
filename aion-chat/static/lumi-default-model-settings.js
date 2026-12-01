@@ -9,6 +9,7 @@
     let models = new Map();
     let saved = '';
     let saving = null;
+    const canUseForNebula = key => ['antigravity_cli', 'custom_openai'].includes(models.get(key)?.provider);
 
     function updateButton() {
       button.disabled = !!saving || !models.has(select.value) || select.value === saved;
@@ -25,8 +26,8 @@
     function showSelection() {
       if (!models.has(select.value)) {
         status.textContent = saved ? '当前模型不在可用列表里，请重新选择。' : '请选择一个模型。';
-      } else if (models.get(select.value).provider !== 'antigravity_cli') {
-        status.textContent = '此模型可作为聊天默认，但记忆星云不支持这条线路。';
+      } else if (!canUseForNebula(select.value)) {
+        status.textContent = '如果 Lumi 私聊沿用这个默认模型，星云无法用这条线路整理。';
       } else {
         status.textContent = '';
       }
@@ -44,9 +45,9 @@
         const result = await request('PUT', configUrl, { connor_model: key });
         if (!result?.ok || result.config?.connor_model !== key) throw new Error('未确认保存');
         saved = key;
-        status.textContent = models.get(key).provider === 'antigravity_cli'
-          ? '已保存。记忆星云下次运行时生效。'
-          : '已保存为聊天默认。记忆星云不支持这条线路。';
+        status.textContent = canUseForNebula(key)
+          ? '已保存为 Lumi 的全局默认模型。'
+          : '已保存为聊天默认；星云不能用这条线路整理。';
         return true;
       }).catch(() => {
         status.textContent = '未能确认保存结果，请刷新设置后核对。';

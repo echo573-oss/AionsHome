@@ -29,6 +29,7 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
           }
           if (url.pathname === '/api/models') return route.fulfill({ json: [
             { key: 'AGY · 新模型', provider: 'antigravity_cli' }, { key: 'Codex', provider: 'codex_cli' },
+            { key: '已接好的 API', provider: 'custom_openai' },
           ] });
           if (url.pathname.startsWith('/api/')) return route.fulfill({ json: {} });
           if (url.pathname.startsWith('/static/')) return route.fulfill({ path: path.join(__dirname, url.pathname) }).catch(() => route.abort());
@@ -42,7 +43,9 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
         assert.equal(await save.isDisabled(), true);
         assert.match(await panel.innerText(), /当前模型不在可用列表/);
         await select.selectOption('Codex');
-        assert.match(await panel.innerText(), /记忆星云不支持/);
+        assert.match(await panel.innerText(), /星云无法用这条线路整理/);
+        await select.selectOption('已接好的 API');
+        assert.doesNotMatch(await panel.innerText(), /星云无法用这条线路整理/);
         await select.selectOption('AGY · 新模型');
         assert.deepEqual(writes, []);
         await save.click();
@@ -50,7 +53,7 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
         assert.equal(current, 'AGY · 已下架');
         failSave = false;
         await save.click();
-        await panel.getByText('已保存。记忆星云下次运行时生效。').waitFor();
+        await panel.getByText('已保存为 Lumi 的全局默认模型。').waitFor();
         assert.deepEqual(writes, Array(2).fill(['/api/chatroom/config', { connor_model: 'AGY · 新模型' }]));
         await page.reload();
         await page.waitForFunction(() => document.querySelector('#lumiDefaultModel').value === 'AGY · 新模型');

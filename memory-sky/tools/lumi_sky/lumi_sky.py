@@ -124,8 +124,8 @@ def load_source_room() -> str:
     return room_id.strip()
 
 
-def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict], list[str]]:
-    """只读指定的 Lumi 私聊；换模型不影响来源，错误配置也不扩大读取范围。"""
+def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict], list[str], str]:
+    """从同一只读快照取指定私聊的消息与房间模型；换模型不改变读取范围。"""
     tmp = Path(tempfile.gettempdir()) / f"lumi_sky_{os.getpid()}.db"
     src = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=30)
     try:
@@ -138,7 +138,8 @@ def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict]
         src.close()
     conn = sqlite3.connect(f"file:{tmp.as_posix()}?mode=ro", uri=True)
     try:
-        if not conn.execute("SELECT 1 FROM chatroom_rooms WHERE id=? AND type='connor_1v1'", (room_id,)).fetchone():
+        room = conn.execute("SELECT connor_model FROM chatroom_rooms WHERE id=? AND type='connor_1v1'", (room_id,)).fetchone()
+        if not room:
             raise SourceRoomError("已指定的窗口不存在或不是 Lumi 私聊；未读取其他窗口。")
         last_ts, seen = float(state["last_ts"]), set(state.get("last_ids_at_ts") or [])
         rows = conn.execute(
@@ -151,7 +152,7 @@ def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict]
             Path(str(tmp) + suffix).unlink(missing_ok=True)
     msgs = [{"id": r[0], "room_id": r[1], "sender": r[2], "content": (r[3] or "").strip(), "created_at": float(r[4])}
             for r in rows if not (float(r[4]) == last_ts and r[0] in seen)]
-    return [m for m in msgs if m["content"]], [room_id]
+    return [m for m in msgs if m["content"]], [room_id], str(room[0] or "").strip()
 
 
 def make_batches(msgs: list[dict], lumi: str, user: str) -> list[dict]:
@@ -198,7 +199,7 @@ def summarize(rep: dict) -> str:
 
 
 # ── 一批 ──────────────────────────────────────────────────────────────────
-def process_batch(sky: dict, batch: dict, cfg: dict, user: str, args, index: int, total: int):
+def process_batch(sky: dict, batch: dict, cfg: dict, user: str, args, index: int, total: int, generate):
     """返回 (status, new_sky|None, entry)。status: written / skipped / error。"""
     p = prompt_mod.build_prompt(lumi_name=cfg["name"], user_name=user, persona=cfg["persona"], sky=sky,
                                 transcript=batch["transcript"], date_min=batch["date_min"], date_max=batch["date_max"])
@@ -208,8 +209,8 @@ def process_batch(sky: dict, batch: dict, cfg: dict, user: str, args, index: int
         if args.fake_response:
             text, meta = Path(args.fake_response).read_text(encoding="utf-8"), {"model": "fake"}
         else:
-            res = llm.call_lumi(p, AION, DATA / "agy-workspace")
-            text, meta = res["text"], {k: res[k] for k in ("model", "slug", "effort", "seconds", "usage")}
+            res = generate(p)
+            text, meta = res["text"], {k: res[k] for k in ("model", "provider", "slug", "effort", "seconds", "usage")}
     except llm.LlmError as exc:
         return "error", None, {**base, "decision": "error", "reason": f"模型调用失败：{exc}"}
     RAW.mkdir(parents=True, exist_ok=True)
@@ -234,7 +235,7 @@ def run(args) -> int:
     source_room = load_source_room()
     state = load_state()
     db = Path(args.db) if args.db else AION / "data" / "chat.db"
-    msgs, rooms = fetch_messages(db, state, source_room)
+    msgs, rooms, room_model = fetch_messages(db, state, source_room)
     if not msgs:
         if not args.dry_run:
             state.update(last_run_at=now_iso(), last_decision="skipped")
@@ -243,13 +244,24 @@ def run(args) -> int:
         print("没有新的私聊消息，跳过。")
         return 0
     cfg = llm.lumi_config(AION)
+    # 一次运行沿用同一个模型；下一次运行重新读取这个房间的设置。
+    try:
+        generate = None if args.fake_response else llm.prepare_lumi_call(
+            AION, DATA / "agy-workspace", room_model or cfg["model_key"],
+        )
+    except llm.LlmError as exc:
+        reason = f"模型调用失败：{exc}"
+        if not args.dry_run:
+            log_run({"decision": "error", "reason": reason, "rooms": rooms, "messages": len(msgs)})
+        print(f"出错，游标未推进：{reason}", file=sys.stderr)
+        return 1
     user = llm.user_name(AION)
     sky = load_sky()
     batches = make_batches(msgs, cfg["name"], user)
     todo = batches[:MAX_BATCHES]
     print(f"读到 {len(msgs)} 条新消息，分 {len(batches)} 批，本次处理 {len(todo)} 批。")
     for i, batch in enumerate(todo, 1):
-        status, result, entry = process_batch(sky, batch, cfg, user, args, i, len(todo))
+        status, result, entry = process_batch(sky, batch, cfg, user, args, i, len(todo), generate)
         entry["rooms"] = rooms
         print(f"[{i}/{len(todo)}] {entry['decision']}：{entry.get('changed') or entry['reason']}")
         if status == "error":

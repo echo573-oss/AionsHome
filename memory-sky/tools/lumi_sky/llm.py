@@ -1,9 +1,6 @@
-"""调用 Lumi 当前使用的模型（AGY / Antigravity CLI）。
+"""用 AGY CLI 或小家已配置的 OpenAI 兼容 API 调用星云整理模型。
 
-不 import aion-chat 的任何模块：aion-chat 的调用层会往它自己的 data\\ 里写调用记录、
-并清理旧记录，而本工具承诺不改动 aion-chat 目录。所以这里只复刻最小调用路径：
-直接启动官方 `agy` 命令，工作区放在 memory-sky\\data\\agy-workspace\\。
-只"读" aion-chat 的几个配置文件（模型名、推理档位、人设）。
+星云独立运行，只读取小家的模型线路和配置，不写入小家的数据目录。
 """
 from __future__ import annotations
 
@@ -14,8 +11,11 @@ import shutil
 import socket
 import subprocess
 import time
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
+
+import httpx
 
 AGENT_NAME = "home-companion"
 CLI_SETTINGS = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
@@ -84,8 +84,8 @@ def user_name(aion_dir: Path) -> str:
         return "知"
 
 
-def resolve_model(aion_dir: Path, model_key: str) -> str:
-    override = os.environ.get("LUMI_SKY_MODEL", "").strip()
+def resolve_model(aion_dir: Path, model_key: str, *, allow_override: bool = True) -> str:
+    override = os.environ.get("LUMI_SKY_MODEL", "").strip() if allow_override else ""
     if override:
         return override
     try:
@@ -94,9 +94,84 @@ def resolve_model(aion_dir: Path, model_key: str) -> str:
         raise LlmError(f"读不到 antigravity_models.json：{type(exc).__name__}") from exc
     entry = table.get(model_key)
     if not isinstance(entry, dict) or entry.get("provider") != "antigravity_cli" or not entry.get("model"):
-        raise LlmError(f"Lumi 当前模型 {model_key!r} 不是 AGY 线路，本工具暂只支持 AGY 模型，请先在设置里切回")
+        raise LlmError("星云只支持 AGY CLI 和小家自定义的 OpenAI 兼容 API；当前模型不可用或不在这两类中。")
     return str(entry["model"])
 
+
+def _find_api_model(aion_dir: Path, model_key: str) -> tuple[dict, dict] | None:
+    try:
+        routes = _read_json(aion_dir / "data" / "settings.json").get("custom_model_routes")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError):
+        raise LlmError("无法读取小家已有的 API 线路。") from None
+    if not isinstance(routes, list) or not model_key:
+        return None
+    matches = []
+    for route in routes:
+        if not isinstance(route, dict) or not isinstance(route.get("models"), list):
+            continue
+        for item in route["models"]:
+            if isinstance(item, str):
+                item = {"model": item}
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get("model") or item.get("model_id") or "").strip()
+            key = str(item.get("key") or item.get("name") or slug).strip()
+            if key == model_key and slug:
+                matches.append((route, {**item, "model": slug}))
+    if len(matches) > 1:
+        raise LlmError("有多条同名 API 线路，未发送内容；请在小家设置里区分模型名称。")
+    return matches[0] if matches else None
+
+
+def _api_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    try:
+        parsed = urlparse(base)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment):
+            raise ValueError
+    except ValueError:
+        raise LlmError("选定 API 线路的地址无效。") from None
+    if base.endswith("/chat/completions"):
+        return base
+    return base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
+
+
+def call_api(prompt: str, key: str, route: dict, model: dict, timeout_s: float) -> dict:
+    url = _api_url(str(route.get("base_url") or ""))
+    token = str(route.get("api_key") or "").strip()
+    slug = model["model"]
+    payload = {"model": slug, "messages": [{"role": "user", "content": prompt}], "stream": False}
+    if model.get("use_default_reasoning_effort") is False:
+        payload["reasoning_effort"] = model.get("reasoning_effort") or "high"
+    start = time.monotonic()
+    try:
+        # 不跟随跳转；不把私聊正文或凭据发到另一地址，也不把响应正文写进错误日志。
+        with httpx.Client(timeout=min(timeout_s, 120), follow_redirects=False) as client:
+            response = client.post(url, json=payload, headers={"Authorization": f"Bearer {token}"} if token else {})
+    except httpx.TimeoutException:
+        raise LlmError("整理模型 API 请求超时。") from None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        raise LlmError("未能连接选定的整理模型 API。") from None
+    if not response.is_success:
+        raise LlmError(f"整理模型 API 返回 HTTP {response.status_code}。")
+    try:
+        data = response.json()
+        first = data["choices"][0]
+        message = first["message"]
+        text = message.get("content")
+        if (first.get("finish_reason") not in (None, "stop") or message.get("tool_calls")
+                or message.get("function_call") or not isinstance(text, str) or not text.strip()):
+            raise ValueError
+        counters = data.get("usage")
+        usage = {k: counters[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                 if type(counters.get(k)) is int} if isinstance(counters, dict) else {}
+    except (ValueError, AttributeError, IndexError, KeyError, TypeError):
+        raise LlmError("整理模型 API 未返回完整的文本回复。") from None
+    return {"text": text, "model": key, "provider": "custom_openai", "slug": slug, "effort": None,
+            "seconds": round(time.monotonic() - start, 1), "usage": usage}
 
 def reasoning_effort(aion_dir: Path) -> str:
     try:
@@ -238,13 +313,21 @@ def parse_stream(stdout: str) -> tuple[str, dict]:
     raise LlmError("agy 没有给出最终结果（可能未登录、额度不足或网络不通）")
 
 
-def call_lumi(prompt: str, aion_dir: Path, workspace: Path, timeout_s: int = 660) -> dict:
+def prepare_lumi_call(aion_dir: Path, workspace: Path, model_key: str, timeout_s: int = 660):
+    """固定本次运行的线路；不给后一批重新选择服务商。"""
+    api_model = _find_api_model(aion_dir, model_key)
+    if api_model is not None:
+        route, model = api_model
+        return partial(call_api, key=model_key, route=route, model=model, timeout_s=timeout_s)
+    slug = resolve_model(aion_dir, model_key, allow_override=False)
+    return partial(call_agy, aion_dir=aion_dir, workspace=workspace, key=model_key, slug=slug, timeout_s=timeout_s)
+
+
+def call_agy(prompt: str, aion_dir: Path, workspace: Path, key: str, slug: str, timeout_s: int) -> dict:
     agy = find_agy()
     if not agy:
         raise LlmError("未找到 agy 命令（官方 Antigravity CLI）")
     check_permissions()
-    cfg = lumi_config(aion_dir)
-    slug = resolve_model(aion_dir, cfg["model_key"])
     slug, effort = pick_slug_and_effort(agy, slug, reasoning_effort(aion_dir))
     workspace.mkdir(parents=True, exist_ok=True)
     prepare_workspace(workspace, aion_dir)
@@ -273,5 +356,5 @@ def call_lumi(prompt: str, aion_dir: Path, workspace: Path, timeout_s: int = 660
     except LlmError as exc:
         tail = _ANSI.sub("", err.decode("utf-8", errors="replace")).strip().splitlines()[-1:] or [""]
         raise LlmError(f"{exc}（stderr: {tail[0][:200]}）") from exc
-    return {"text": text, "usage": usage, "model": cfg["model_key"], "slug": slug,
+    return {"text": text, "usage": usage, "model": key, "provider": "antigravity_cli", "slug": slug,
             "effort": effort, "seconds": round(time.time() - t0, 1)}

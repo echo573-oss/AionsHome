@@ -9,13 +9,13 @@
 |---|---|
 | `lumi_sky.py` | 主流程：读私聊增量 → 组提示词 → 调 Lumi 的模型 → 校验 → 写 `sky.json` |
 | `prompt.py` | Lumi 看到的提示词（星云定位、选材标准、打分尺子、星座命名、core 规则） |
-| `llm.py` | 调 Lumi 当前模型（读 aion-chat 的 `connor_model`，走官方 `agy` 命令） |
+| `llm.py` | 调用 Lumi 私聊当前选的模型：AGY CLI 或小家已有的 OpenAI 兼容 API |
 | `validate.py` | 校验模型输出：坏条目只丢那一条，其余照写 |
 | `test_lumi_sky.py` | 不调模型的测试 |
 | `run_daily.cmd` / `register_task.ps1` | 计划任务入口 / 注册脚本 |
 
 不改 aion-chat 的任何文件：聊天库先用 sqlite 备份接口拷到临时文件再读；调用模型不经过 aion-chat 的代码
-（它的调用层会往自己的 data 目录写记录），而是直接启动 `agy`，工作区在 `data\agy-workspace\`。
+（它的调用层会写运行记录）。星云直接启动 `agy`，或读取小家已经保存的自定义线路并直接请求其 API。
 
 ## 数据在哪（都在 `memory-sky\data\`，已被 `memory-sky\.gitignore` 忽略，含私人内容，别提交）
 
@@ -70,8 +70,9 @@ Start-ScheduledTask -TaskName AionsHome-LumiSky                                 
 
 ## 限制
 
-- 默认跟随小家「设置 → Lumi 全局默认模型」，只支持 AGY 线路（`connor_model` 形如 `AGY · …`）；换成别的线路会报错并保留游标。私聊窗口单独选的模型不影响星云。
-- 调模型需要本机 `agy` 已登录、网络可用；**不需要** AionsHome 在运行。电脑关机或未登录时任务不会执行。
+- 每次运行都读取 `source_room.json` 指定的 Lumi 私聊窗口所保存的模型。改那个窗口的模型并保存后，下次运行会自动跟随；只在该窗口未单独选模型时读取「Lumi 全局默认模型」。一次运行不在中途换线路。
+- 支持 AGY CLI 与小家「自定义主模型线路」中已保存的 OpenAI 兼容 API。用 API 时，待整理的私聊文本会发给选定线路的服务商。不支持 AGY ACP 等其他线路；不支持或请求失败时不换线路，保留游标。
+- AGY CLI 需要本机 `agy` 已登录；API 需要对应线路能返回完整的文本回复。两者都不需要 AionsHome 在运行。电脑关机或未登录时任务不会执行。
 - 许可：memory-sky 原版是 PolyForm Noncommercial，只限个人自用，保留 `LICENSE`。
 
 ## 装进小家（记忆星云）
