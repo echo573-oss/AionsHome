@@ -21,7 +21,8 @@ class ElevenLabsError(RuntimeError):
 
 VOICE_PREFIX = "elevenlabs:"
 DEFAULT_MODEL = "eleven_v4"
-DIALOGUE_MODELS = {DEFAULT_MODEL, "eleven_v4_turbo"}
+WEBSOCKET_ONLY_MODELS = {"eleven_v4_turbo"}
+DIALOGUE_MODELS = {DEFAULT_MODEL} | WEBSOCKET_ONLY_MODELS
 MODELS = DIALOGUE_MODELS | {"eleven_v3"}
 READ_MODEL_FIELD = "elevenlabs_tts_model"
 EXPRESSIVE_MODEL_FIELD = "elevenlabs_expressive_model"
@@ -155,6 +156,9 @@ async def request_audio(text: str, voice_id: str, *, model: str | None = None) -
     model = model or model_for()
     if model not in MODELS:
         raise ValueError("ElevenLabs 模型无效")
+    if model in WEBSOCKET_ONLY_MODELS:
+        # Eleven v4 Turbo 官方仅通过 Text-to-Dialogue WebSocket 提供，走加固后的流式连接。
+        return b"".join([chunk async for chunk in dialogue_audio(text, voice_id, model)])
     key = _audio_key(voice_id)
     try:
         async with client() as conn:

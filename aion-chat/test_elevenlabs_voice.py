@@ -70,24 +70,34 @@ class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
                 await provider.request_audio('你好', 'fixture')
             self.assertEqual(conn.post.await_count, 1)
 
-    async def test_request_audio_uses_http_for_all_models_including_v4_and_v4_turbo(self):
-        for model in ('eleven_v4', 'eleven_v4_turbo'):
-            with self.subTest(model=model):
-                conn = AsyncMock()
-                conn.post.return_value = httpx.Response(200, content=b'mp3', headers={'content-type': 'audio/mpeg'})
-                with patch.object(provider, 'client') as factory, patch.object(provider, 'connect') as ws_connect, patch.object(provider, 'get_key', return_value='fixture'):
-                    factory.return_value.__aenter__.return_value = conn
-                    self.assertEqual(await provider.request_audio('[softly] 好。', 'voice_A', model=model), b'mp3')
-                ws_connect.assert_not_called()
-                self.assertEqual(conn.post.call_args.args[0], f'{provider.API}/v1/text-to-speech/voice_A')
-                self.assertEqual(conn.post.call_args.kwargs['json'], {'text': '[softly] 好。', 'model_id': model})
-                conn.post.reset_mock()
-                conn.post.side_effect = httpx.ReadTimeout('fixture')
-                with patch.object(provider, 'client') as factory, patch.object(provider, 'get_key', return_value='fixture'):
-                    factory.return_value.__aenter__.return_value = conn
-                    with self.assertRaises(provider.ElevenLabsError):
-                        await provider.request_audio('你好', 'voice_A', model=model)
-                self.assertEqual(conn.post.await_count, 1)
+    async def test_request_audio_uses_http_for_v4_and_websocket_for_v4_turbo(self):
+        conn = AsyncMock()
+        conn.post.return_value = httpx.Response(200, content=b'mp3', headers={'content-type': 'audio/mpeg'})
+        with patch.object(provider, 'client') as factory, patch.object(provider, 'connect') as ws_connect, patch.object(provider, 'get_key', return_value='fixture'):
+            factory.return_value.__aenter__.return_value = conn
+            self.assertEqual(await provider.request_audio('[softly] 好。', 'voice_A', model='eleven_v4'), b'mp3')
+        ws_connect.assert_not_called()
+        self.assertEqual(conn.post.call_args.args[0], f'{provider.API}/v1/text-to-speech/voice_A')
+        self.assertEqual(conn.post.call_args.kwargs['json'], {'text': '[softly] 好。', 'model_id': 'eleven_v4'})
+        conn.post.reset_mock()
+        conn.post.side_effect = httpx.ReadTimeout('fixture')
+        with patch.object(provider, 'client') as factory, patch.object(provider, 'get_key', return_value='fixture'):
+            factory.return_value.__aenter__.return_value = conn
+            with self.assertRaises(provider.ElevenLabsError):
+                await provider.request_audio('你好', 'voice_A', model='eleven_v4')
+        self.assertEqual(conn.post.await_count, 1)
+
+        socket = AsyncMock()
+        socket.recv.side_effect = [json.dumps({'audio': base64.b64encode(b'first').decode()}),
+                                   json.dumps({'audio': base64.b64encode(b'last').decode(), 'is_final': True})]
+        with patch.object(provider, 'client') as factory, patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
+            connect.return_value.__aenter__.return_value = socket
+            self.assertEqual(await provider.request_audio('[softly] 好。', 'voice_A', model='eleven_v4_turbo'), b'firstlast')
+        factory.assert_not_called()
+        self.assertIn('/v1/text-to-dialogue/stream-input?model_id=eleven_v4_turbo', connect.call_args.args[0])
+        self.assertEqual(connect.call_args.kwargs['open_timeout'], 30)
+        self.assertIsNone(connect.call_args.kwargs['compression'])
+        self.assertIsNone(connect.call_args.kwargs['ping_interval'])
 
     async def test_dialogue_audio_streams_v4_models_with_hardened_socket_options(self):
         for model in ('eleven_v4', 'eleven_v4_turbo'):
