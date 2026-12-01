@@ -90,8 +90,12 @@ def test_browser_pairing_is_https_only_and_protects_all_data_paths(lan):
 
 def test_single_use_code_can_expire_and_cannot_be_submitted_cross_origin(lan):
     phone, pc, store, now = lan
+    assert pc.get("/device-access/admin").headers["referrer-policy"] == "same-origin"
+    assert phone.get("/device-access", headers=RELAY).headers["referrer-policy"] == "same-origin"
+    assert pc.post("/device-access/admin/code", headers={"Origin": "null"}).status_code == 403
     code = _code(pc)
     body = {"code": code}
+    assert phone.post("/device-access/pair", headers={**RELAY, "Origin": "null"}, data=body).status_code == 403
     assert phone.post("/device-access/pair", headers=RELAY, data=body).status_code == 403
     assert phone.post("/device-access/pair", headers={**RELAY, "Origin": "https://different.example.test"},
                       data=body).status_code == 403

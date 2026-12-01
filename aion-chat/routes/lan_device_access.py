@@ -15,7 +15,9 @@ _TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 _HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    "Referrer-Policy": "no-referrer",
+    # no-referrer 会让浏览器原生表单的 POST 发送 Origin: null，触发我们的跨站防护。
+    # same-origin 保留正确的同源 Origin，仍然不向其它站点发送 Referer。
+    "Referrer-Policy": "same-origin",
 }
 
 
