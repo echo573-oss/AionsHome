@@ -3915,7 +3915,6 @@ function crMsgFeedbackHtml(msg) {
   return `<span class="msg-feedback-actions">
     <button class="msg-feedback-btn ${likeActive}" onclick="openCrMsgFeedback(event,'${msg.id}','like')" title="喜欢这条回复">👍</button>
     <button class="msg-feedback-btn ${dislikeActive}" onclick="openCrMsgFeedback(event,'${msg.id}','dislike')" title="不喜欢这条回复">👎</button>
-    ${msg.reasoning_content ? `<button class="msg-feedback-btn msg-reasoning-btn" onclick="openCrMsgReasoning(event,'${msg.id}')" title="查看思考过程">💭</button>` : ''}
   </span>`;
 }
 
@@ -4024,6 +4023,9 @@ function crMsgSenderLineHtml(sender, name, msgId, msg = null, opts = {}) {
   const starred = msg && 'starred' in msg ? !!msg.starred : undefined;
   const menuHtml = crMsgMenuHtml(sender, msgId, { deleteOnly: opts.deleteOnly, starred });
   const feedbackHtml = crMsgFeedbackHtml(msg || { id: msgId, sender });
+  const reasoningHtml = msgId && msg?.reasoning_content?.trim()
+    ? `<button type="button" class="msg-feedback-btn msg-reasoning-btn" onclick="openCrMsgReasoning(event,'${msgId}')" title="查看思考过程" aria-label="查看思考过程">💭</button>`
+    : '';
   const timeHtml = msg?.created_at
     ? `<span class="message-time">${esc(timeStr(msg.created_at))}</span>`
     : '';
@@ -4036,7 +4038,7 @@ function crMsgSenderLineHtml(sender, name, msgId, msg = null, opts = {}) {
     : '';
   const starBadge = starred ? '<span class="msg-star-badge">✨</span>' : '';
   if (sender !== 'user') {
-    return `<div class="sender-line"><span class="sender-label ${sender}">${esc(name)}</span>${timeHtml}${menuHtml}${feedbackHtml}${ttsHtml}${memoryHtml}${starBadge}</div>`;
+    return `<div class="sender-line"><span class="sender-label ${sender}">${esc(name)}</span>${reasoningHtml}${timeHtml}${menuHtml}${feedbackHtml}${ttsHtml}${memoryHtml}${starBadge}</div>`;
   }
   return `<div class="sender-line user-line">${menuHtml}${timeHtml}<span class="sender-label user">${esc(name)}</span>${starBadge}</div>`;
 }
