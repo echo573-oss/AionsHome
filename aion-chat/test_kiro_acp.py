@@ -38,9 +38,15 @@ class _Wire:
                 return
             mode = {"id": "mode", "currentValue": "vibe" if self.scenario == "wrong-mode" else "custom:home",
                     "options": [{"value": "custom:home", "name": "aionshome-chat"}]}
-            self.answer(id=ident, result={"sessionId": "aion", "configOptions": [
-                mode, {"id": "model", "currentValue": "custom-test-model"},
-            ]})
+            model = {"id": "model", "currentValue": "custom-test-model",
+                     "options": [{"value": "auto"}, {"value": "claude-sonnet-5.5"}]}
+            self.answer(id=ident, result={"sessionId": "aion", "configOptions": [mode]})
+            self.answer(method="session/update", params={"sessionId": "aion", "update": {
+                "sessionUpdate": "config_option_update", "configOptions": [mode, model],
+            }})
+        elif method == "session/set_config_option":
+            selected = "auto" if self.scenario == "wrong-model" else message["params"]["value"]
+            self.answer(id=ident, result={"configOptions": [{"id": "model", "currentValue": selected}]})
         elif method == "session/prompt":
             if self.scenario == "permission":
                 self.answer(id=155, method="session/request_permission", params={"sessionId": "aion"})
@@ -117,6 +123,27 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
             [item async for item in kiro_acp.stream("不能发送", timeout=2)]
         self.assertFalse(any(item.get("method") == "session/prompt" for item in wire.requests))
 
+    async def test_explicit_model_is_confirmed_before_prompt(self):
+        wire = self.fake("ok")
+        model = "claude-sonnet-5.5"
+        events = [item async for item in kiro_acp.stream("测试", model=model, timeout=2)]
+        self.assertEqual(events[0], ("model", model))
+        self.assertEqual(wire.requests[2]["method"], "session/set_config_option")
+        self.assertEqual(wire.requests[2]["params"], {"sessionId": "aion", "configId": "model", "value": model})
+        self.assertEqual(wire.requests[3]["method"], "session/prompt")
+
+    async def test_unavailable_model_does_not_send_prompt(self):
+        wire = self.fake("ok")
+        with self.assertRaisesRegex(AcpProtocolError, "当前 Kiro 账号不能选择"):
+            [item async for item in kiro_acp.stream("测试", model="unlisted", timeout=2)]
+        self.assertEqual([item["method"] for item in wire.requests], ["initialize", "session/new"])
+
+    async def test_unconfirmed_model_does_not_fall_back(self):
+        wire = self.fake("wrong-model")
+        with self.assertRaisesRegex(AcpProtocolError, "未确认选中"):
+            [item async for item in kiro_acp.stream("测试", model="claude-sonnet-5.5", timeout=2)]
+        self.assertFalse(any(item.get("method") == "session/prompt" for item in wire.requests))
+
     async def test_permission_is_cancelled_without_approval(self):
         wire = self.fake("permission")
         with self.assertRaisesRegex(AcpProtocolError, "不允许工具操作"):
@@ -140,9 +167,9 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(wire.workspace.exists())
 
     async def test_chat_dispatch_keeps_model_and_thoughts_separate(self):
-        self.fake("ok")
+        wire = self.fake("ok")
         meta = {}
-        model_key = "Kiro ACP · 默认模型"
+        model_key = "Kiro ACP · Claude Sonnet 5.5"
         self.assertEqual(config.MODELS[model_key]["provider"], "kiro_acp")
         self.assertNotEqual(config.resolve_model_key(None), model_key)
         with patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock):
@@ -152,3 +179,15 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("正文", chunks)
         self.assertNotIn("公开思考", chunks)
         self.assertEqual(meta["reasoning_content"], "公开思考")
+        self.assertEqual(wire.requests[2]["params"]["value"], "claude-sonnet-5.5")
+
+    async def test_picker_catalog_keeps_legacy_default_and_exposes_explicit_models(self):
+        from routes import settings
+
+        with patch.object(settings, "ANTIGRAVITY_MODELS", {}), \
+                patch.object(settings, "_refresh_antigravity_models", new_callable=AsyncMock):
+            rows = await settings.list_models()
+        self.assertEqual({row["key"] for row in rows if row["provider"] == "kiro_acp"}, {
+            "Kiro ACP · 默认模型", "Kiro ACP · Auto（自动选模型）", "Kiro ACP · Claude Haiku 5.5",
+            "Kiro ACP · Claude Sonnet 5.5", "Kiro ACP · Claude Opus 5.5",
+        })

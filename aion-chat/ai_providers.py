@@ -1821,7 +1821,7 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
     await record_cli_prompt(prompt)
     yield f"{CLI_STATUS_PREFIX}Kiro ACP 正在回复…"
     try:
-        async with aclosing(kiro_acp.stream(prompt, timeout=timeout)) as source:
+        async with aclosing(kiro_acp.stream(prompt, model=model, timeout=timeout)) as source:
             async for kind, data in source:
                 if kind == "text":
                     yield data

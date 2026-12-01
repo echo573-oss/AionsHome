@@ -574,7 +574,14 @@ BUILTIN_MODELS = {
     
 }
 
-BUILTIN_MODELS["Kiro ACP · 默认模型"] = {"provider": "kiro_acp", "model": "kiro-default", "vision": False, "audio": False}
+for label, model_id in (
+    ("默认模型", "kiro-default"),
+    ("Auto（自动选模型）", "auto"),
+    ("Claude Haiku 5.5", "claude-haiku-5.5"),
+    ("Claude Sonnet 5.5", "claude-sonnet-5.5"),
+    ("Claude Opus 5.5", "claude-opus-5.5"),
+):
+    BUILTIN_MODELS[f"Kiro ACP · {label}"] = {"provider": "kiro_acp", "model": model_id, "vision": False, "audio": False}
 
 if VERTEX_CREDENTIALS_PATH.is_file():
     for label, model_id in (("Vertex · 3.8 Flash", "gemini-3.8-flash"), ("Vertex · 4 Argon", "gemini-4-argon")):

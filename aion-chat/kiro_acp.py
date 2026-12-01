@@ -39,6 +39,21 @@ def find_binary():
             candidate = Path(root).joinpath(*suffix, "kiro-cli.exe")
             if candidate.is_file():
                 return str(candidate)
+    if os.name == "nt":
+        # 安装器会登记自定义路径；启动小家的进程可能还没继承新的 PATH。
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Kiro\CLI") as key:
+                    folder, kind = winreg.QueryValueEx(key, "InstallPath")
+                if kind == winreg.REG_EXPAND_SZ:
+                    folder = winreg.ExpandEnvironmentStrings(folder)
+                candidate = Path(folder) / "kiro-cli.exe"
+                if candidate.is_absolute() and candidate.is_file():
+                    return str(candidate)
+            except (OSError, TypeError, ValueError):
+                continue
     return None
 
 
@@ -87,6 +102,7 @@ class _Session:
         self.rpc = rpc
         self.id = None
         self.confirmed_mode = None
+        self.model_option = {}
 
     async def _read(self):
         message = await self.rpc.read()
@@ -110,6 +126,11 @@ class _Session:
             if kind == "current_mode_update" and self.confirmed_mode is not None:
                 if update.get("currentModeId") != self.confirmed_mode:
                     raise AcpProtocolError("Kiro 已离开小家纯聊天模式，已停止")
+            if kind == "config_option_update":
+                mode = _configuration(update, "mode").get("currentValue")
+                if mode and mode != self.confirmed_mode:
+                    raise AcpProtocolError("Kiro 已离开小家纯聊天模式，已停止")
+                self.model_option = _configuration(update, "model")
             return {}, update
         return ({} if method else message), {}
 
@@ -130,7 +151,7 @@ class _Session:
             if message.get("id") == ident:
                 return self._result(message)
 
-    async def configure(self, workspace):
+    async def configure(self, workspace, model):
         hello = await self._call("initialize", {
             "protocolVersion": 1, "clientCapabilities": {},
             "clientInfo": {"name": "AionsHome", "version": "1"},
@@ -144,7 +165,22 @@ class _Session:
         if current not in approved:
             raise AcpProtocolError("Kiro 未确认小家纯聊天模式，未发送聊天内容")
         self.confirmed_mode = current
-        return _configuration(session, "model").get("currentValue") or (session.get("models") or {}).get("currentModelId")
+        self.model_option = _configuration(session, "model")
+        # V3 可能先返回会话，再用通知告知账号实际可选的模型。
+        while not self.model_option.get("currentValue"):
+            await self._read()
+        if model == "kiro-default":
+            return self.model_option["currentValue"]
+        if not any(isinstance(option, dict) and option.get("value") == model
+                   for option in self.model_option.get("options", [])):
+            raise AcpProtocolError(f"当前 Kiro 账号不能选择 {model}，未发送聊天内容")
+        if self.model_option["currentValue"] != model:
+            result = await self._call("session/set_config_option", {
+                "sessionId": self.id, "configId": "model", "value": model,
+            })
+            if _configuration(result, "model").get("currentValue") != model:
+                raise AcpProtocolError(f"Kiro 未确认选中 {model}，未发送聊天内容")
+        return model
 
     async def reply(self, prompt):
         ident = await self.rpc.request("session/prompt", {"sessionId": self.id,
@@ -172,7 +208,7 @@ async def _drain_stderr(reader):
         pass
 
 
-async def stream(prompt, *, timeout=120):
+async def stream(prompt, *, model="kiro-default", timeout=120):
     """从独立空工作区发起单次会话，不接小家或 AGY 的旧进程。"""
     binary = find_binary()
     if not binary:
@@ -190,9 +226,8 @@ async def stream(prompt, *, timeout=120):
         session = _Session(StdioRpc(process))
         try:
             async with asyncio.timeout(30):
-                model = await session.configure(workspace)
-            if isinstance(model, str) and model:
-                yield "model", model
+                selected_model = await session.configure(workspace, model)
+            yield "model", selected_model
             deadline = asyncio.get_running_loop().time() + timeout
             reply = session.reply(prompt)
             try:
