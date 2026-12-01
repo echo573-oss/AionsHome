@@ -95,7 +95,7 @@ test('private whisper receipt is shown below the reply, including an empty publi
 test('private whisper links use the original destination and preserve old receipts', () => {
   for (const [sender, target_type, target_id, url] of [
     ['aion', 'conversation', 'conv-old', '/chat?conv=conv-old'],
-    ['connor', 'room', 'room-old', '/chatroom?room=room-old'],
+    ['connor', 'room', 'room-old', '/chatroom?view=lumi&amp;room=room-old'],
   ]) {
     const html = loadMessageRenderer()({ id: 'source', sender, content: '正文',
       attachments: [{ type: 'private_whisper_sent', count: 1, target_type, target_id }] });
@@ -108,7 +108,7 @@ test('private whisper links use the original destination and preserve old receip
   assert.doesNotMatch(old, /<a class="private-whisper-note"/);
 });
 
-test('private whisper navigation switches rooms repeatedly without reloading the chatroom page', async () => {
+test('private whisper opens the Lumi surface from group and switches rooms in place within Lumi', async () => {
   const source = fs.readFileSync(path.join(ROOT, 'static', 'chatroom.js'), 'utf8');
   const calls = [];
   const context = {
@@ -119,6 +119,8 @@ test('private whisper navigation switches rooms repeatedly without reloading the
     } },
     rooms: [{ id: 'room-old', type: 'connor_1v1' }],
     currentRoom: { id: 'group', type: 'group' },
+    activeTab: 'group',
+    location: { href: '/chatroom' },
     async selectRoom(id) {
       context.currentRoom = context.rooms.find(room => room.id === id);
       calls.push(['room', id]);
@@ -135,9 +137,14 @@ test('private whisper navigation switches rooms repeatedly without reloading the
   await context.crOpenPrivateWhisper(event, { dataset: { targetType: 'conversation', targetId: 'conv-old' } });
   assert.deepEqual(calls, [['prevent'], ['close', true], ['conversation', 'conv-old']]);
   calls.length = 0;
-  const roomLink = { dataset: { targetType: 'room', targetId: 'room-old' }, getAttribute: () => '/chatroom?room=room-old' };
+  const url = '/chatroom?view=lumi&room=room-old';
+  const roomLink = { dataset: { targetType: 'room', targetId: 'room-old' }, href: url, getAttribute: () => url };
+  await context.crOpenPrivateWhisper(event, roomLink);
+  assert.deepEqual(calls, [['prevent'], ['page', url]]);
+  calls.length = 0;
+  context.activeTab = 'connor_1v1';
   for (let click = 0; click < 2; click++) {
-    context.currentRoom = { id: 'group', type: 'group' };
+    context.currentRoom = { id: 'another-private-room', type: 'connor_1v1' };
     await context.crOpenPrivateWhisper(event, roomLink);
     assert.equal(context.currentRoom.id, 'room-old');
     assert.deepEqual(calls, [['prevent'], ['room', 'room-old']]);
@@ -148,6 +155,11 @@ test('private whisper navigation switches rooms repeatedly without reloading the
   await context.crOpenPrivateWhisper(event, roomLink);
   assert.equal(context.currentRoom.id, 'room-old');
   assert.deepEqual(calls, [['prevent'], ['room', 'room-old']]);
+  calls.length = 0;
+  context.activeTab = 'group';
+  await context.crOpenPrivateWhisper(event, roomLink);
+  assert.equal(context.location.href, url);
+  assert.deepEqual(calls, [['prevent']]);
   calls.length = 0;
   await context.crOpenPrivateWhisper(event, { dataset: { targetType: 'conversation', targetId: 'conv-old' } });
   assert.deepEqual(calls, []);

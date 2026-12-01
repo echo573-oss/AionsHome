@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from visitor_lounge.quota import (
+    QUOTA_LIMIT,
     QuotaExhausted,
     QuotaService,
     RefundNotAllowed,
@@ -174,19 +175,20 @@ def test_refund_before_confirm_prevents_later_charge(quota, visitor_a):
     assert (state.reserved, state.used) == (0, 0)
 
 
-def test_starting_after_expiry_creates_a_fresh_24_hour_window(
+def test_starting_at_expiry_creates_a_fresh_12_hour_window(
     database, quota, visitor_a
 ):
     first = quota.reserve(visitor_a, "request-1", NOW)
     quota.confirm("request-1")
     _complete_job(database, first.job_id)
 
-    second = quota.reserve(visitor_a, "request-2", NOW + timedelta(hours=24))
+    expiry = NOW + timedelta(hours=12)
+    second = quota.reserve(visitor_a, "request-2", expiry)
     state = quota.state(visitor_a)
 
     assert second.window_id != first.window_id
-    assert state.started_at == NOW + timedelta(hours=24)
-    assert state.ends_at == NOW + timedelta(hours=48)
+    assert state.started_at == expiry
+    assert state.ends_at == expiry + timedelta(hours=12)
     assert (state.used, state.reserved) == (0, 1)
 
 
@@ -205,6 +207,7 @@ def test_quota_follows_visitor_id_across_caller_context_changes(
 def test_exhausted_quota_does_not_persist_an_unaccepted_message(
     database, quota, messages, visitor_a
 ):
+    expiry = NOW + timedelta(hours=12)
     with database.transaction(immediate=True) as conn:
         conn.execute(
             """
@@ -215,18 +218,18 @@ def test_exhausted_quota_does_not_persist_an_unaccepted_message(
             (
                 "full-window",
                 visitor_a,
-                10,
-                10,
+                QUOTA_LIMIT,
+                QUOTA_LIMIT,
                 0,
                 NOW.isoformat(),
-                (NOW + timedelta(hours=24)).isoformat(),
+                expiry.isoformat(),
             ),
         )
 
     with pytest.raises(QuotaExhausted) as error:
         quota.reserve_message(visitor_a, "request-1", "not accepted", NOW)
 
-    assert error.value.ends_at == NOW + timedelta(hours=24)
+    assert error.value.ends_at == expiry
     assert messages.recent(visitor_a) == []
 
 

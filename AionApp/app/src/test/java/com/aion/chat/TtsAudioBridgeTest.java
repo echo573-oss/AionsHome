@@ -78,6 +78,8 @@ public class TtsAudioBridgeTest {
     private static final class PreparedPlayer extends MediaPlayer {
         boolean playing, released;
         @Override public boolean isPlaying() { return playing; }
+        @Override public int getDuration() { return 1000; }
+        @Override public int getCurrentPosition() { return 0; }
         @Override public void start() { playing = true; }
         @Override public void pause() {
             if (!playing) throw new IllegalStateException("Cannot pause a prepared player");
@@ -88,11 +90,14 @@ public class TtsAudioBridgeTest {
 
     @Test @SuppressWarnings("unchecked")
     public void pausingReadingQueuedBehindChatKeepsItsUnplayedSegment() throws Exception {
+        Set<Runnable> progress = new java.util.HashSet<>();
         Context context = new ContextWrapper(null) {
             @Override public Context getApplicationContext() { return this; }
         };
         WebView webView = new WebView(context) {
             @Override public boolean post(Runnable action) { action.run(); return true; }
+            @Override public boolean postDelayed(Runnable action, long delayMillis) { return progress.add(action); }
+            @Override public boolean removeCallbacks(Runnable action) { return progress.remove(action); }
             @Override public void evaluateJavascript(String script, ValueCallback<String> callback) {}
         };
         TtsAudioBridge bridge = new TtsAudioBridge(context, webView);
@@ -113,8 +118,10 @@ public class TtsAudioBridgeTest {
             assertFalse("Paused reading must no longer be queued", player.playing);
             bridge.resumeAudio("tts-reading");
             assertTrue(player.playing);
+            assertEquals(1, progress.size());
             bridge.pauseAudio("tts-reading");
             assertFalse(player.playing);
+            assertTrue(progress.isEmpty());
         } finally {
             bridge.shutdown();
             TtsPlaybackCoordinator.shared.release(chat);

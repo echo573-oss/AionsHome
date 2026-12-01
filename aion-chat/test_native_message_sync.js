@@ -34,17 +34,19 @@ test('a delayed private stream reset cannot erase a reply already delivered by n
   const payload = ['start', 'stream_reset', 'chunk'].map(type => `data: ${JSON.stringify({ type, id: 'm', content: 'old partial' })}\n`).join('');
   let read = false;
   const ctx = { window: {}, console, TextDecoder,
-    currentMessages: [{ id: 'm', content: 'complete reply' }], serverMessageIds: new Set(['m']),
+    currentMessages: [{ id: 'm', content: 'complete reply' }], serverMessageIds: new Set(['m']), streamingAiId: 'm',
     _chatControl: { accepts: () => true }, renderMessages() {}, _startTypingAnim() {}, _stopTypingAnim() {},
     voiceInCall: false, finishTTSForMsg() {}, playRecv() {},
+    cancelledFrames: [], cancelAnimationFrame(id) { ctx.cancelledFrames.push(id); },
   };
   vm.createContext(ctx);
-  const helper = source.indexOf('function privateStreamAlreadyFinal(');
-  if (helper >= 0) vm.runInContext(source.slice(helper, source.indexOf('\n}', helper) + 2), ctx);
-  vm.runInContext(source.slice(source.indexOf('async function _processSSEStream('), source.indexOf('// ── 消息操作')), ctx);
+  vm.runInContext(source.slice(source.indexOf('let _privateStreamRenderRaf '), source.indexOf('function renderMessages()')), ctx);
+  vm.runInContext('_privateStreamRenderRaf = 42; _privateStreamRenderPending = {msgId: "m"};', ctx);
+  vm.runInContext(source.slice(source.indexOf('function privateStreamAlreadyFinal('), source.indexOf('// ── 消息操作')), ctx);
   await ctx._processSSEStream({ body: { getReader: () => ({ read: async () => {
     if (read) return { done: true }; read = true;
     return { done: false, value: Buffer.from(payload) };
   } }) } });
   assert.equal(ctx.currentMessages[0].content, 'complete reply');
+  assert.deepEqual(ctx.cancelledFrames, [42]);
 });
