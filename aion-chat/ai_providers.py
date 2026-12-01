@@ -1817,18 +1817,54 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
 async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *, timeout: float = 120):
     prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
     effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").strip().lower()
+    scope = None
+    resolver = None
+    if _should_use_persistent_cli_session(meta):
+        sources = meta or {}
+        private_id = str(sources.get("_conv_id") or sources.get("conv_id") or "").strip()
+        room_log = sources.get("_room_log")
+        room_log = room_log if isinstance(room_log, dict) else {}
+        room_id = str(room_log.get("room_id") or sources.get("_room_id") or sources.get("room_id") or "").strip()
+        actor = str(room_log.get("actor") or sources.get("_actor") or "").strip()
+        if private_id:
+            scope = ("private", private_id)
+        elif room_id and actor:
+            scope = ("chatroom", room_id, actor)
+        if scope:
+            resolver = _build_cli_session_resolver(
+                messages, capability_name="kiro_session_cache",
+                max_incremental_turns=kiro_acp.MAX_INCREMENTAL_TURNS,
+                full_prompt=prompt, full_image_paths=(), allow_delta_images=False,
+                sig_extra={"provider": "kiro_acp", "model": model, "effort": effort},
+            )
     unsupported = ("temperature", "top_p", "max_tokens", "seed")
-    record_runtime_info(provider="kiro_acp", endpoint="stdio://kiro-cli", api_interface="kiro_acp_v3")
+    record_runtime_info(provider="kiro_acp", endpoint="stdio://kiro-cli", api_interface="kiro_acp_v3",
+                        environment={"kiro_cache_tokens_reported": False})
     record_generation_params(unsupported=unsupported, unavailable=("reasoning_effort",))
-    await record_cli_prompt(prompt)
+    started = time.monotonic()
+    first_text = True
     yield f"{CLI_STATUS_PREFIX}Kiro ACP 正在回复…"
     try:
-        async with aclosing(kiro_acp.stream(prompt, model=model, effort=effort, timeout=timeout)) as source:
+        async with aclosing(kiro_acp.stream(
+            prompt, model=model, effort=effort, timeout=timeout, scope=scope, resolve_turn=resolver,
+        )) as source:
             async for kind, data in source:
                 if kind == "text":
+                    if first_text:
+                        first_text = False
+                        update_runtime_info({"environment": {"acp_first_text_ms": round((time.monotonic() - started) * 1000)}})
                     yield data
                 else:
-                    if kind == "model":
+                    if kind == "session":
+                        reused, state, sent_prompt = data
+                        await record_cli_prompt(sent_prompt)
+                        note_session_recall(meta, state)
+                        environment = _build_session_runtime_environment(reused, state)
+                        # 单次调用并不是一次热会话未命中，不纳入复用率分母。
+                        if resolver is None:
+                            environment.pop("session_reuse", None)
+                        update_runtime_info({"environment": environment})
+                    elif kind == "model":
                         update_runtime_info({"model_id": data})
                     elif kind == "effort":
                         record_generation_params(
@@ -1837,6 +1873,8 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
                         )
                     elif kind == "thought" and meta is not None:
                         meta["reasoning_content"] = meta.get("reasoning_content", "") + data
+                    elif kind == "usage":
+                        update_runtime_info({"environment": data})
                     yield StreamActivity()
     except (AcpProtocolError, OSError) as error:
         yield f"[Kiro错误] {error}"

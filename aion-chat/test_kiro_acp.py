@@ -79,7 +79,13 @@ class _Wire:
                     "sessionUpdate": kind, "content": {"type": "text", "text": text},
                 }})
             if self.scenario != "pause":
-                self.answer(id=ident, result={"stopReason": "end_turn"})
+                self.answer(method="session/update", params={"sessionId": "aion", "update": {
+                    "sessionUpdate": "session_info_update", "_meta": {"kiro": {
+                        "kind": "turn_completion", "promptTurnSummaries": [{"unit": "credit", "usage": 0.25}],
+                    }},
+                }})
+                usage = {"inputTokens": 80, "cachedReadTokens": 0} if self.scenario == "with-tokens" else None
+                self.answer(id=ident, result={"stopReason": "end_turn", "usage": usage})
 
     async def drain(self):
         pass
@@ -94,20 +100,26 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(kiro_acp, "find_binary", return_value="test-kiro"))
         self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": local, "OPENAI_API_KEY": "mock-secret"}))
 
-    def fake(self, scenario):
+    async def asyncTearDown(self):
+        await kiro_acp.close_sessions()
+
+    def fake(self, scenario, spawned=None):
         wire = _Wire(scenario)
 
         async def launch(*args, **kwargs):
             self.assertEqual(args, ("test-kiro", "acp", "--agent-engine=v3", "--auth-method=cli"))
             self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
             self.assertEqual(kwargs["env"]["KIRO_HOME"], str(kiro_acp.profile_home()))
-            wire.workspace = Path(kwargs["cwd"])
-            profile = json.loads((wire.workspace / ".kiro/agents/aionshome-chat.json").read_text(encoding="utf-8"))
+            process = wire if spawned is None else _Wire(scenario)
+            if spawned is not None:
+                spawned.append(process)
+            process.workspace = Path(kwargs["cwd"])
+            profile = json.loads((process.workspace / ".kiro/agents/aionshome-chat.json").read_text(encoding="utf-8"))
             self.assertEqual(profile["tools"], [])
             self.assertEqual(profile["excludedTools"], ["*"])
             self.assertFalse(profile["includeMcpJson"])
             self.assertEqual(profile["mcpServers"], {})
-            return wire
+            return process
 
         async def stop(process):
             process.returncode = 0
@@ -121,7 +133,9 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
     async def test_verified_mode_streams_only_the_requested_session(self):
         wire = self.fake("ok")
         events = [item async for item in _stream("只用于测试", timeout=2)]
-        self.assertEqual(events, [("model", OPUS), ("thought", "公开思考"), ("text", "正文")])
+        self.assertEqual(events[0][0], "session")
+        self.assertEqual(events[1:], [("model", OPUS), ("thought", "公开思考"), ("text", "正文"),
+                                     ("usage", {"kiro_cache_tokens_reported": False, "kiro_credits": 0.25})])
         create = wire.requests[1]["params"]
         self.assertEqual(create["mcpServers"], [])
         self.assertEqual(create["_meta"]["kiro"]["modeId"], "aionshome-chat")
@@ -144,7 +158,7 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_model_is_confirmed_before_prompt(self):
         wire = self.fake("ok")
         events = [item async for item in _stream("测试", effort="xhigh", timeout=2)]
-        self.assertEqual(events[:2], [("model", OPUS), ("effort", "xhigh")])
+        self.assertEqual(events[1:3], [("model", OPUS), ("effort", "xhigh")])
         self.assertEqual(wire.requests[2]["method"], "session/set_config_option")
         self.assertEqual(wire.requests[2]["params"], {"sessionId": "aion", "configId": "model", "value": OPUS})
         self.assertEqual(wire.requests[3]["params"], {"sessionId": "aion", "configId": "effortLevel", "value": "xhigh"})
@@ -155,7 +169,7 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(requested=requested):
                 wire = self.fake("ok")
                 events = [item async for item in _stream("测试", model=KIMI, effort=requested, timeout=2)]
-                self.assertEqual(events[:2], [("model", KIMI), ("effort", applied)])
+                self.assertEqual(events[1:3], [("model", KIMI), ("effort", applied)])
                 self.assertEqual(wire.requests[3]["params"]["value"], applied)
 
     async def test_unsupported_effort_does_not_send_prompt(self):
@@ -197,12 +211,74 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_cleans_up_process(self):
         wire = self.fake("pause")
         stream = _stream("测试", timeout=2)
+        self.assertEqual((await anext(stream))[0], "session")
         self.assertEqual((await anext(stream))[0], "model")
         self.assertEqual((await anext(stream))[0], "thought")
         self.assertEqual((await anext(stream))[0], "text")
         await stream.aclose()
         self.assertEqual(wire.returncode, 0)
         self.assertFalse(wire.workspace.exists())
+
+    async def test_actual_zero_is_distinct_from_missing_cache_tokens(self):
+        self.fake("with-tokens")
+        events = [item async for item in _stream("测试", timeout=2)]
+        self.assertEqual(events[-1], ("usage", {
+            "kiro_cache_tokens_reported": True,
+            "kiro_usage_tokens": {"inputTokens": 80, "cachedReadTokens": 0}, "kiro_credits": 0.25,
+        }))
+
+    async def test_main_chat_uses_shared_delta_and_isolates_windows_and_followups(self):
+        spawned = []
+        self.fake("ok", spawned)
+        timeline = [{"role": "user", "_timeline_sender": "user", "content": "首轮 " * 100}]
+        continued = timeline + [
+            {"role": "assistant", "_timeline_sender": "aion", "content": "正文"},
+            {"role": "user", "_timeline_sender": "user", "content": "下一条"},
+        ]
+
+        async def turn(messages, **meta):
+            async for _ in ai_providers.call_kiro_acp(messages, OPUS, {"reasoning_effort": "low", **meta}):
+                pass
+
+        with (patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock),
+              patch("capabilities.is_capability_enabled", return_value=True),
+              patch.object(ai_providers, "update_runtime_info") as log):
+            await turn(timeline, _conv_id="first")
+            await turn(continued, _conv_id="first", _parent_log_id="background")
+            await turn(continued, _conv_id="another")
+            await turn(continued, _conv_id="first")
+        self.assertEqual(len(spawned), 3)
+        self.assertEqual(spawned[1].returncode, 0)
+        sent = [r["params"]["prompt"][0]["text"] for r in spawned[0].requests if r["method"] == "session/prompt"]
+        self.assertEqual(len(sent), 2)
+        self.assertIn("首轮", sent[0])
+        self.assertNotIn("首轮", sent[1])
+        self.assertIn("下一条", sent[1])
+        records = [call.args[0]["environment"] for call in log.call_args_list if "environment" in call.args[0]]
+        self.assertTrue(any(item.get("session_reuse") and item["prompt_saved_chars"] > 0 for item in records))
+        self.assertTrue(any("acp_first_text_ms" in item for item in records))
+
+    async def test_selection_change_retires_previous_worker_and_expiry_closes_idle(self):
+        spawned = []
+        self.fake("ok", spawned)
+
+        def resolve(active):
+            return "测试", (), bool(active), {"turn_count": 1}
+
+        async def run(effort):
+            return [item async for item in _stream("测试", scope="window", resolve_turn=resolve, effort=effort, timeout=2)]
+
+        await run("low")
+        events = await run("high")
+        self.assertFalse(events[0][1][0])
+        self.assertEqual(events[0][1][1]["cache_miss_reason"], "model_or_effort_changed")
+        self.assertEqual(len(spawned), 2)
+        self.assertEqual(spawned[0].returncode, 0)
+        worker = kiro_acp._idle["window"]
+        kiro_acp._expire("window", worker)
+        await kiro_acp.close_sessions()
+        self.assertEqual(spawned[1].returncode, 0)
+        self.assertNotIn("window", kiro_acp._idle)
 
     async def test_chat_dispatch_keeps_model_and_thoughts_separate(self):
         wire = self.fake("ok")

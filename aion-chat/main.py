@@ -447,6 +447,10 @@ async def lifespan(app: FastAPI):
             from antigravity_acp import close_sessions
             await close_sessions()
 
+        async def _close_kiro_acp():
+            from kiro_acp import close_sessions
+            await close_sessions()
+
         async def _close_http():
             from http_pool import close_all_http_clients
             await close_all_http_clients(for_shutdown=True)
@@ -454,6 +458,7 @@ async def lifespan(app: FastAPI):
         shutdown.register_dependency("codex_sessions", _close_codex)
         shutdown.register_dependency("antigravity_sessions", _close_agy)
         shutdown.register_dependency("antigravity_acp_sessions", _close_agy_acp)
+        shutdown.register_dependency("kiro_acp_sessions", _close_kiro_acp)
         shutdown.register_dependency("embedding_client", close_embedding_client)
         shutdown.register_dependency("http_clients", _close_http)
 

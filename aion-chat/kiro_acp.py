@@ -1,8 +1,9 @@
 """小家的 Kiro CLI V3 纯文字 ACP 适配器，不开放编码工具。"""
 
 import asyncio
-from contextlib import suppress
+from contextlib import aclosing, suppress
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -10,10 +11,13 @@ import subprocess
 import tempfile
 
 from acp_stdio import AcpProtocolError, StdioRpc
-from generation_control import own_process, terminate_process_tree
+from generation_control import terminate_process_tree
 
 
 _MODE = "aionshome-chat"
+_MAX_IDLE = 4
+_IDLE_SECONDS = 30 * 60
+MAX_INCREMENTAL_TURNS = 16
 _PROFILE = {
     "name": _MODE,
     "description": "小家纯文字聊天",
@@ -200,22 +204,56 @@ class _Session:
     async def reply(self, prompt):
         ident = await self.rpc.request("session/prompt", {"sessionId": self.id,
                                     "prompt": [{"type": "text", "text": prompt}]})
-        has_text = False
+        text_parts = []
+        credits = None
         while True:
             response, update = await self._read()
             if response.get("id") == ident:
-                if self._result(response).get("stopReason") != "end_turn" or not has_text:
+                result = self._result(response)
+                reply = "".join(text_parts)
+                if result.get("stopReason") != "end_turn" or not reply.strip():
                     raise AcpProtocolError("Kiro 没有返回完整正文")
+                yield "done", (reply, _turn_metrics(result, credits))
                 return
+            if update.get("sessionUpdate") == "session_info_update":
+                kiro = (update.get("_meta") or {}).get("kiro") or {}
+                if kiro.get("kind") == "turn_completion":
+                    credits = _turn_credits(kiro.get("promptTurnSummaries"))
+                continue
             part = update.get("content") or {}
             if part.get("type") != "text" or not isinstance(part.get("text"), str):
                 continue
             text = part["text"]
             if update.get("sessionUpdate") == "agent_message_chunk" and text:
-                has_text = has_text or bool(text.strip())
+                text_parts.append(text)
                 yield "text", text
             elif update.get("sessionUpdate") == "agent_thought_chunk" and text:
                 yield "thought", text
+
+
+def _turn_credits(summaries):
+    if not isinstance(summaries, list):
+        return None
+    credits = [entry.get("usage") for entry in summaries
+               if isinstance(entry, dict) and entry.get("unit") == "credit"]
+    if not credits or not all(type(value) in (int, float) and 0 <= value < math.inf for value in credits):
+        return None
+    total = sum(credits)
+    return total if total < math.inf else None
+
+
+def _turn_metrics(result, credits):
+    # ACP 的实验性 usage 字段口径由供应商决定；只保留原始计数，不猜缓存分母。
+    usage = result.get("usage")
+    counts = {key: usage[key] for key in (
+        "inputTokens", "outputTokens", "totalTokens", "thoughtTokens", "cachedReadTokens", "cachedWriteTokens",
+    ) if isinstance(usage, dict) and type(usage.get(key)) is int and usage[key] >= 0}
+    metrics = {"kiro_cache_tokens_reported": "cachedReadTokens" in counts}
+    if counts:
+        metrics["kiro_usage_tokens"] = counts
+    if credits is not None:
+        metrics["kiro_credits"] = credits
+    return metrics
 
 
 async def _drain_stderr(reader):
@@ -223,48 +261,148 @@ async def _drain_stderr(reader):
         pass
 
 
-async def stream(prompt, *, model, effort=None, timeout=120):
-    """从独立空工作区发起单次会话，不接小家或 AGY 的旧进程。"""
-    binary = find_binary()
-    if not binary:
-        raise AcpProtocolError("未找到 Kiro CLI，请先安装 Windows 原生版")
-    with tempfile.TemporaryDirectory(prefix="aionshome-kiro-") as directory:
-        workspace = Path(directory).resolve()
+class _Worker:
+    def __init__(self, model, effort):
+        self.directory = tempfile.TemporaryDirectory(prefix="aionshome-kiro-")
+        self.selection = (model, effort)
+        self.process = self.stderr = self.session = self.expiry = None
+        self.effective_effort = None
+        self.state = None
+
+    async def start(self, binary):
+        workspace = Path(self.directory.name).resolve()
         _prepare(workspace)
         options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        process = own_process(await asyncio.create_subprocess_exec(
+        self.process = await asyncio.create_subprocess_exec(
             binary, "acp", "--agent-engine=v3", "--auth-method=cli", cwd=workspace, env=_environment(),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             limit=8 * 1024 * 1024, **options,
-        ))
-        stderr = asyncio.create_task(_drain_stderr(process.stderr))
-        session = _Session(StdioRpc(process))
+        )
+        self.stderr = asyncio.create_task(_drain_stderr(self.process.stderr))
+        self.session = _Session(StdioRpc(self.process))
+        async with asyncio.timeout(30):
+            self.effective_effort = await self.session.configure(workspace, *self.selection)
+
+    def cancel_expiry(self):
+        if self.expiry is not None:
+            self.expiry.cancel()
+            self.expiry = None
+
+    async def close(self):
+        self.cancel_expiry()
         try:
-            async with asyncio.timeout(30):
-                effective_effort = await session.configure(workspace, model, effort)
-            yield "model", model
-            if effective_effort is not None:
-                yield "effort", effective_effort
-            deadline = asyncio.get_running_loop().time() + timeout
-            reply = session.reply(prompt)
-            try:
-                while True:
-                    async with asyncio.timeout_at(deadline):
-                        event = await anext(reply, None)
-                    if event is None:
-                        break
-                    yield event
-            finally:
-                await reply.aclose()
-        except TimeoutError as error:
-            raise AcpProtocolError("Kiro ACP 握手或回复超时") from error
-        except (AttributeError, KeyError, TypeError, ValueError) as error:
-            raise AcpProtocolError("Kiro ACP 响应格式不兼容") from error
+            if self.process is not None:
+                with suppress(OSError):
+                    self.process.stdin.close()
+                await terminate_process_tree(self.process)
         finally:
-            with suppress(OSError):
-                process.stdin.close()
-            try:
-                await terminate_process_tree(process)
-            finally:
-                stderr.cancel()
-                await asyncio.gather(stderr, return_exceptions=True)
+            if self.stderr is not None:
+                self.stderr.cancel()
+                await asyncio.gather(self.stderr, return_exceptions=True)
+            self.directory.cleanup()
+
+
+_idle = {}
+_busy = set()
+_closing = set()
+
+
+def _close_soon(worker):
+    worker.cancel_expiry()
+    task = asyncio.create_task(worker.close())
+    _closing.add(task)
+
+    def finished(task):
+        _closing.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            task.get_loop().call_exception_handler({"message": "Kiro 会话清理失败", "exception": error})
+
+    task.add_done_callback(finished)
+
+
+def _expire(scope, worker):
+    if _idle.get(scope) is worker:
+        del _idle[scope]
+        _close_soon(worker)
+
+
+def _keep(scope, worker):
+    if len(_idle) >= _MAX_IDLE:
+        _close_soon(_idle.pop(next(iter(_idle))))
+    _idle[scope] = worker
+    worker.expiry = asyncio.get_running_loop().call_later(_IDLE_SECONDS, _expire, scope, worker)
+
+
+async def close_sessions():
+    for worker in _idle.values():
+        _close_soon(worker)
+    _idle.clear()
+    await asyncio.gather(*_closing, return_exceptions=True)
+
+
+async def stream(prompt, *, model, effort=None, timeout=120, scope=None, resolve_turn=None):
+    """仅复用已完整结束且历史对齐的会话；失败或中止后不重放请求。"""
+    if not resolve_turn:
+        scope = None
+    worker = None
+    kept = False
+    leased = bool(scope and scope not in _busy)
+    reason = "concurrent_turn" if scope and not leased else "single_turn"
+    if leased:
+        _busy.add(scope)
+        worker = _idle.pop(scope, None)
+        if worker is not None:
+            worker.cancel_expiry()
+    try:
+        if worker is not None and (worker.selection != (model, effort) or worker.process.returncode is not None):
+            reason = "model_or_effort_changed" if worker.selection != (model, effort) else "process_exited"
+            await worker.close()
+            worker = None
+        stats = {"full_prompt_chars": len(prompt), "sent_prompt_chars": len(prompt), "cache_miss_reason": reason}
+        reused = False
+        if leased:
+            prompt, _, reused, stats = resolve_turn(worker.state if worker else None)
+            if reason != "single_turn" and worker is None:
+                stats = {**stats, "cache_miss_reason": reason}
+            if worker is not None and not reused:
+                await worker.close()
+                worker = None
+        yield "session", (reused, stats, prompt)
+        if worker is None:
+            binary = find_binary()
+            if not binary:
+                raise AcpProtocolError("未找到 Kiro CLI，请先安装 Windows 原生版")
+            worker = _Worker(model, effort)
+            await worker.start(binary)
+        yield "model", model
+        if worker.effective_effort is not None:
+            yield "effort", worker.effective_effort
+        deadline = asyncio.get_running_loop().time() + timeout
+        async with aclosing(worker.session.reply(prompt)) as reply:
+            while True:
+                async with asyncio.timeout_at(deadline):
+                    event = await anext(reply, None)
+                if event is None:
+                    return
+                kind, data = event
+                if kind != "done":
+                    yield event
+                    continue
+                reply_text, metrics = data
+                if leased:
+                    worker.state = {**stats, "last_reply_text": reply_text}
+                    _keep(scope, worker)
+                    kept = True
+                yield "usage", metrics
+                return
+    except TimeoutError as error:
+        raise AcpProtocolError("Kiro ACP 握手或回复超时") from error
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise AcpProtocolError("Kiro ACP 响应格式不兼容") from error
+    finally:
+        try:
+            if worker is not None and not kept:
+                await worker.close()
+        finally:
+            if leased:
+                _busy.discard(scope)

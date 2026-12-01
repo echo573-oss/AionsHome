@@ -70,8 +70,13 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         default_enabled=True,
     ),
     CapabilityDef(
+        "kiro_session_cache", "Kiro 会话缓存复用", "context",
+        "同一个聊天窗口连续使用同一 Kiro 模型和推理强度时，复用会话并发送增量；后台任务和工具二次回复仍逐次新建。",
+        default_enabled=True,
+    ),
+    CapabilityDef(
         "session_context_dedup", "同会话慢变背景去重", "context",
-        "在同一 Codex / AGY 缓存会话内续写时，跳过与此前相同的慢变背景块（当前日程、近期想法、位置信息、健康数据、设备状态语义、背景记忆、近期生活与待办、外部回忆）以及同会话重复召回的相关记忆（并从达标候选中自动补位），同时精简增量通道外壳；实时时间与状态变化仍立即下发。关闭后立即恢复每轮全量附带。",
+        "在同一 Codex / AGY / Kiro 缓存会话内续写时，跳过与此前相同的慢变背景块（当前日程、近期想法、位置信息、健康数据、设备状态语义、背景记忆、近期生活与待办、外部回忆）以及同会话重复召回的相关记忆（并从达标候选中自动补位），同时精简增量通道外壳；实时时间与状态变化仍立即下发。关闭后立即恢复每轮全量附带。",
         default_enabled=True,
     ),
     CapabilityDef(
