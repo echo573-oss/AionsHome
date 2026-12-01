@@ -103,7 +103,7 @@
     });
     if (response.status === 403) {
       snapshots = {};
-      panelError = '仅可在运行小家的电脑上通过 localhost:8080 查看。';
+      panelError = '请从已授权的小家入口打开聊天页后再试。';
       throw new Error(panelError);
     }
     if (!response.ok) throw new Error('暂时无法读取额度，请稍后再试。');
@@ -118,7 +118,7 @@
     for (const source of keys) pending.add(source);
     render();
     try {
-      // 先取缓存并确认本机访问，随后三路并行；慢的一路不阻塞已完成的卡片。
+      // 先取缓存并确认可访问，随后三路并行；慢的一路不阻塞已完成的卡片。
       snapshots = await request('');
       render();
       await Promise.all(keys.map(async source => {

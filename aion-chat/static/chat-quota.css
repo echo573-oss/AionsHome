@@ -22,8 +22,9 @@
 }
 .chat-quota-dialog {
   box-sizing: border-box;
-  width: min(390px, calc(100% - 28px));
-  max-height: min(640px, calc(100dvh - 40px));
+  width: min(680px, calc(100% - 16px));
+  max-width: none;
+  max-height: calc(100dvh - 16px);
   margin: auto;
   padding: 0;
   overflow: auto;
@@ -60,8 +61,22 @@ body[data-theme="dark"] .chat-quota-dialog,
 .chat-quota-sources { margin-top: 12px; }
 .chat-quota-source + .chat-quota-source { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border, #ddd5cc); }
 .chat-quota-group { margin-top: 8px; }
-.chat-quota-row { display: grid; gap: 3px; margin-top: 8px; }
+.chat-quota-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 10px;
+  margin-top: 8px;
+}
+.chat-quota-row-label, .chat-quota-row meter:last-child { grid-column: 1 / -1; }
 .chat-quota-row meter { width: 100%; }
 .chat-quota-row small, .chat-quota-updated, .chat-quota-status { font-size: 13px; }
+.chat-quota-row small { white-space: nowrap; }
 .chat-quota-status { margin: 8px 0 0; }
 .chat-quota-status:empty { display: none; }
+
+@media (max-width: 480px) {
+  .chat-quota-content { padding: 12px; }
+  .chat-quota-source + .chat-quota-source { margin-top: 10px; padding-top: 10px; }
+  .chat-quota-row { row-gap: 2px; margin-top: 5px; }
+}

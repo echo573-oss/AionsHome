@@ -254,16 +254,20 @@ class HomeAuthorizationMiddleware:
         return None, None
 
     @staticmethod
-    def _cross_origin(scope, headers, scheme):
-        if scope["type"] != "websocket" and scope.get("method") in _SAFE_METHODS:
-            return False
-        origins = headers.getlist("origin")
+    def _expected_origin(headers, scheme):
         host = headers.get("host", "").lower()
         standard_port = ":443" if scheme == "https" else ":80"
         if host.endswith(standard_port):
             host = host[:-len(standard_port)]
+        return f"{scheme}://{host}"
+
+    @classmethod
+    def _cross_origin(cls, scope, headers, scheme):
+        if scope["type"] != "websocket" and scope.get("method") in _SAFE_METHODS:
+            return False
+        origins = headers.getlist("origin")
         return (headers.get("sec-fetch-site") in {"cross-site", "same-site"}
-                or bool(origins and origins != [f"{scheme}://{host}"]))
+                or bool(origins and origins != [cls._expected_origin(headers, scheme)]))
 
     @staticmethod
     async def _deny(kind, scope, receive, send):
@@ -349,6 +353,8 @@ class HomeAuthorizationMiddleware:
         if kind == "websocket":
             await self._lan_socket(scope, receive, send, token)
             return
+        # 只有完成设备验证后才允许业务接口使用入口身份，配对页不带此标记。
+        state["home_verified_origin"] = self._expected_origin(headers, "https")
 
         async def renew_cookie(message):
             if message["type"] == "http.response.start" and access.renewed:
@@ -373,6 +379,8 @@ class HomeAuthorizationMiddleware:
             return
         if self.lan and headers.get("host", "").lower() in _LOCAL_HOSTS:
             scope.setdefault("state", {}).update(home_access_entry="local", lan_devices=self.lan)
+        if kind == "http":
+            scope.setdefault("state", {})["home_verified_origin"] = self._expected_origin(headers, scheme)
         if kind != "websocket" or expiry is None:
             await self.app(scope, receive, send)
             return

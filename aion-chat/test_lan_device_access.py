@@ -1,6 +1,7 @@
 import json
 import re
 import time
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI, WebSocket
@@ -8,8 +9,10 @@ from fastapi.testclient import TestClient
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect
 
+from chat_quota import QuotaMonitor
 from home_authorization import AccessPolicy, HomeAuthorizationMiddleware
 from lan_devices import COOKIE, IDLE_SECONDS, LanDevices
+from routes import chat_quota
 from routes.lan_device_access import router
 
 LAN = "https://lan.example.test"
@@ -26,6 +29,7 @@ def lan(tmp_path):
     store = LanDevices(tmp_path / "devices.json", clock=lambda: now[0])
     app = FastAPI()
     app.include_router(router)
+    app.include_router(chat_quota.router)
     for path in ("/chat", "/api/conversations", "/api/sync/events", "/api/phone-screen/upload"):
         app.add_api_route(path, lambda: {"private": True}, methods=["GET", "POST"])
     (tmp_path / "test.png").write_bytes(b"fixture")
@@ -106,6 +110,28 @@ def test_single_use_code_can_expire_and_cannot_be_submitted_cross_origin(lan):
     assert phone.post("/device-access/pair", headers=PAIR, data=body, follow_redirects=False).status_code == 303
     assert phone.post("/device-access/pair", headers=PAIR, data=body).status_code == 400
     assert len(store.list_devices()) == 1
+
+
+def test_paired_phone_can_show_and_refresh_quota_without_another_login(lan):
+    phone, pc, store, _ = lan
+    path = "/api/chat-quota"
+    refresh = f"{path}/kiro/refresh"
+    query = AsyncMock(return_value=[{"name": "合成额度", "buckets": []}])
+    with patch.dict(chat_quota.monitors, {"kiro": QuotaMonitor(query)}):
+        assert phone.get(path, headers=RELAY).status_code == 403
+        assert phone.post(refresh, headers=PAIR).status_code == 403
+        _pair(phone, pc)
+        assert phone.get(path, headers=RELAY).status_code == 200
+        assert phone.post(refresh, headers=RELAY).status_code == 403
+        query.assert_not_awaited()
+        updated = phone.post(refresh, headers=PAIR)
+        assert updated.status_code == 200
+        assert phone.get(path, headers=RELAY).json()["kiro"] == updated.json()
+        assert pc.post("/device-access/admin/revoke", headers=LOCAL,
+                       data={"device_id": store.list_devices()[0]["id"]}, follow_redirects=False).status_code == 303
+        assert phone.get(path, headers=RELAY).status_code == 403
+        assert phone.post(refresh, headers=PAIR).status_code == 403
+        query.assert_awaited_once()
 
 
 def test_active_device_slides_and_survives_restart_then_expires(lan):

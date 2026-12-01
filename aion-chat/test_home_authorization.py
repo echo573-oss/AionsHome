@@ -3,7 +3,7 @@
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import jwt
 import pytest
@@ -15,7 +15,9 @@ from starlette.websockets import WebSocketDisconnect
 from starlette.datastructures import Headers
 
 import home_authorization
+from chat_quota import QuotaMonitor
 from home_authorization import AccessPolicy, CloudflareIdentity, HomeAuthorizationMiddleware, TailnetIdentity
+from routes import chat_quota
 
 HOST = "home.example.test"
 ISSUER = "https://test-team.cloudflareaccess.com"
@@ -128,6 +130,33 @@ def test_tailnet_accepts_only_configured_node_and_canonical_host(tmp_path, signi
     assert phone.get("/api/conversations", headers={"X-Forwarded-For": "100.64.0.3"}).status_code == 403
     other = TestClient(app, base_url="http://100.64.0.1:8080", client=("100.64.0.4", 12000))
     assert other.get("/api/conversations").status_code == 403
+
+
+def test_quota_reuses_verified_cloudflare_and_tailnet_access(tmp_path, signing):
+    identity, sign, _ = signing
+    tailnet = TailnetIdentity(POLICY.tailscale_nodes, whois=AsyncMock(return_value={
+        "Node": {"StableID": "phone-node", "Addresses": ["100.64.0.3/32"]},
+    }))
+    app, _ = build_app(tmp_path, identity, tailnet)
+    app.include_router(chat_quota.router)
+    query = AsyncMock(return_value=[{"name": "合成额度", "buckets": []}])
+    path = "/api/chat-quota"
+    refresh = f"{path}/codex/refresh"
+    with patch.dict(chat_quota.monitors, {"codex": QuotaMonitor(query)}):
+        public = TestClient(app, base_url=f"https://{HOST}")
+        assert public.get(path).status_code == 403
+        authorized = {"Cf-Access-Jwt-Assertion": sign()}
+        assert public.get(path, headers=authorized).status_code == 200
+        assert public.post(refresh, headers=authorized).status_code == 403
+        assert public.post(refresh, headers={**authorized, "Origin": "https://other.example.test"}).status_code == 403
+        query.assert_not_awaited()
+        assert public.post(refresh, headers={**authorized, "Origin": f"https://{HOST}"}).status_code == 200
+
+        tail_url = "http://100.64.0.1:8080"
+        phone = TestClient(app, base_url=tail_url, client=("100.64.0.3", 12000))
+        assert phone.get(path).status_code == 200
+        assert phone.post(refresh, headers={"Origin": tail_url}).status_code == 200
+        assert query.await_count == 2
 
 
 def test_direct_localhost_keeps_launch_health_but_proxy_is_not_local(tmp_path, signing):

@@ -26,18 +26,25 @@ test('聊天页点仪表图标自动并行查询三项，一项慢或失败不�
       Object.assign(kiro.groups[0].buckets[0], {
         window: '订阅额度', credits_remaining: 46.5, credits_limit: 50, reset_at: '2027-01-01',
       });
+      kiro.groups[0].buckets.push({ window: '赠送额度', remaining: 80, credits_remaining: 80, credits_limit: 100 });
+      const codex = snapshot('Codex', 91);
+      codex.groups[0].buckets.push({ ...codex.groups[0].buckets[0], window: '每周', remaining: 81 });
+      const agy = snapshot('Gemini', 52);
+      for (const name of ['Claude', 'GPT', 'Gemini 其他模型']) {
+        agy.groups.push(snapshot(name, 68).groups[0]);
+      }
       await page.route('http://quota.test/**', async route => {
         const url = new URL(route.request().url());
         if (url.pathname.startsWith('/api/chat-quota')) {
           requests.push([route.request().method(), url.pathname]);
           if (forbidden) return route.fulfill({ status: 403, json: {} });
           if (url.pathname === '/api/chat-quota') {
-            return route.fulfill({ json: { codex: snapshot('Codex', 84), agy: snapshot('Gemini', 52) } });
+            return route.fulfill({ json: { codex: snapshot('Codex', 84), agy } });
           }
-          if (url.pathname.includes('/codex/')) return route.fulfill({ json: snapshot('Codex', 91) });
+          if (url.pathname.includes('/codex/')) return route.fulfill({ json: codex });
           if (url.pathname.includes('/kiro/')) return route.fulfill({ json: kiro });
           await agyWait;
-          return route.fulfill({ json: snapshot('Gemini', 52, '查询失败') });
+          return route.fulfill({ json: { ...agy, error: '查询失败' } });
         }
         if (url.pathname === '/chat' || url.pathname === '/chatroom') {
           const raw = fs.readFileSync(path.join(__dirname, 'static', url.pathname.slice(1) + '.html'), 'utf8');
@@ -79,6 +86,7 @@ test('聊天页点仪表图标自动并行查询三项，一项慢或失败不�
       assert.equal(await panel.getByRole('button', { name: '刷新' }).count(), 0);
       const panelBox = await panel.boundingBox();
       assert.ok(panelBox.x >= 0 && panelBox.x + panelBox.width <= width, '窄屏弹层不溢出');
+      assert.ok(panelBox.width >= (mobile ? width - 20 : 650), `${routePath} @ ${width}px：面板实际宽 ${panelBox.width}px`);
       await panel.getByRole('button', { name: '关闭额度面板' }).click();
       await panel.waitFor({ state: 'hidden' });
       await button.click();
@@ -87,13 +95,21 @@ test('聊天页点仪表图标自动并行查询三项，一项慢或失败不�
       releaseAgy();
       await agyCard.getByRole('status').getByText('查询失败，仍显示上次结果。').waitFor();
       assert.equal(await agyCard.getByText('52%').count(), 1);
+      assert.equal(await panel.locator('meter').count(), 8);
+      const sizes = await panel.evaluate(el => ({ content: el.scrollHeight, visible: el.clientHeight }));
+      assert.ok(sizes.content <= sizes.visible, `${routePath} @ ${width}px：三路八条额度不需要滚动 ${JSON.stringify(sizes)}`);
+      if (!mobile) {
+        await page.setViewportSize({ width, height: 360 });
+        assert.ok(await panel.evaluate(el => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto'),
+          '极矮窗口仍可滚动查看，不裁掉额度');
+      }
       await panel.getByRole('button', { name: '关闭额度面板' }).click();
       await panel.waitFor({ state: 'hidden' });
       assert.equal(await button.evaluate(el => el === document.activeElement), true);
       if (mobile) {
         forbidden = true;
         await button.click();
-        await panel.getByText('仅可在运行小家的电脑上通过 localhost:8080 查看。').waitFor();
+        await panel.getByText('请从已授权的小家入口打开聊天页后再试。').waitFor();
         assert.equal(await agyCard.isVisible(), false);
         assert.equal(requests.length, 5, '远程被拒时只发出缓存请求，不启动查询');
       }
