@@ -1816,18 +1816,25 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
 @logged_ai_call("kiro_acp")
 async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *, timeout: float = 120):
     prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
+    effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").strip().lower()
+    unsupported = ("temperature", "top_p", "max_tokens", "seed")
     record_runtime_info(provider="kiro_acp", endpoint="stdio://kiro-cli", api_interface="kiro_acp_v3")
-    record_generation_params(unsupported=("temperature", "top_p", "max_tokens", "seed", "reasoning_effort"))
+    record_generation_params(unsupported=unsupported, unavailable=("reasoning_effort",))
     await record_cli_prompt(prompt)
     yield f"{CLI_STATUS_PREFIX}Kiro ACP 正在回复…"
     try:
-        async with aclosing(kiro_acp.stream(prompt, model=model, timeout=timeout)) as source:
+        async with aclosing(kiro_acp.stream(prompt, model=model, effort=effort, timeout=timeout)) as source:
             async for kind, data in source:
                 if kind == "text":
                     yield data
                 else:
                     if kind == "model":
                         update_runtime_info({"model_id": data})
+                    elif kind == "effort":
+                        record_generation_params(
+                            actual_sent={"reasoning_effort": data}, unsupported=unsupported,
+                            notes={"reasoning_effort": f"Kiro 已确认；小家选择 {effort}，此模型实际使用 {data}"},
+                        )
                     elif kind == "thought" and meta is not None:
                         meta["reasoning_content"] = meta.get("reasoning_content", "") + data
                     yield StreamActivity()

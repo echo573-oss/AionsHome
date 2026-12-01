@@ -575,11 +575,8 @@ BUILTIN_MODELS = {
 }
 
 for label, model_id in (
-    ("默认模型", "kiro-default"),
-    ("Auto（自动选模型）", "auto"),
-    ("Claude Haiku 5.5", "claude-haiku-5.5"),
-    ("Claude Sonnet 5.5", "claude-sonnet-5.5"),
     ("Claude Opus 5.5", "claude-opus-5.5"),
+    ("Kimi K3", "kimi-k3"),
 ):
     BUILTIN_MODELS[f"Kiro ACP · {label}"] = {"provider": "kiro_acp", "model": model_id, "vision": False, "audio": False}
 

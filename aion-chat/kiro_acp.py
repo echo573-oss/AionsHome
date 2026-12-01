@@ -83,6 +83,10 @@ def _configuration(result, key):
     return {}
 
 
+def _choice_available(option, value):
+    return any(isinstance(item, dict) and item.get("value") == value for item in option.get("options", []))
+
+
 def _mode_state(result):
     modes = result.get("modes") or {}
     option = _configuration(result, "mode")
@@ -102,7 +106,7 @@ class _Session:
         self.rpc = rpc
         self.id = None
         self.confirmed_mode = None
-        self.model_option = {}
+        self.configuration = {}
 
     async def _read(self):
         message = await self.rpc.read()
@@ -130,7 +134,7 @@ class _Session:
                 mode = _configuration(update, "mode").get("currentValue")
                 if mode and mode != self.confirmed_mode:
                     raise AcpProtocolError("Kiro 已离开小家纯聊天模式，已停止")
-                self.model_option = _configuration(update, "model")
+                self.configuration = update
             return {}, update
         return ({} if method else message), {}
 
@@ -151,7 +155,15 @@ class _Session:
             if message.get("id") == ident:
                 return self._result(message)
 
-    async def configure(self, workspace, model):
+    async def _set_choice(self, key, value, label):
+        result = await self._call("session/set_config_option", {
+            "sessionId": self.id, "configId": key, "value": value,
+        })
+        if _configuration(result, key).get("currentValue") != value:
+            raise AcpProtocolError(f"Kiro 未确认{label} {value}，未发送聊天内容")
+        self.configuration = result
+
+    async def configure(self, workspace, model, effort):
         hello = await self._call("initialize", {
             "protocolVersion": 1, "clientCapabilities": {},
             "clientInfo": {"name": "AionsHome", "version": "1"},
@@ -165,22 +177,25 @@ class _Session:
         if current not in approved:
             raise AcpProtocolError("Kiro 未确认小家纯聊天模式，未发送聊天内容")
         self.confirmed_mode = current
-        self.model_option = _configuration(session, "model")
+        self.configuration = session
         # V3 可能先返回会话，再用通知告知账号实际可选的模型。
-        while not self.model_option.get("currentValue"):
+        while not (model_option := _configuration(self.configuration, "model")).get("currentValue"):
             await self._read()
-        if model == "kiro-default":
-            return self.model_option["currentValue"]
-        if not any(isinstance(option, dict) and option.get("value") == model
-                   for option in self.model_option.get("options", [])):
+        if not _choice_available(model_option, model):
             raise AcpProtocolError(f"当前 Kiro 账号不能选择 {model}，未发送聊天内容")
-        if self.model_option["currentValue"] != model:
-            result = await self._call("session/set_config_option", {
-                "sessionId": self.id, "configId": "model", "value": model,
-            })
-            if _configuration(result, "model").get("currentValue") != model:
-                raise AcpProtocolError(f"Kiro 未确认选中 {model}，未发送聊天内容")
-        return model
+        if model_option["currentValue"] != model:
+            await self._set_choice("model", model, "选中")
+        if effort is None:
+            return None
+        option = _configuration(self.configuration, "effortLevel")
+        effective_effort = effort
+        if model == "kimi-k3" and not _choice_available(option, effort):
+            # 共用选择器有四档；Kimi 只有低、高、最大三档。
+            effective_effort = {"medium": "high", "xhigh": "max"}.get(effort, effort)
+        if not _choice_available(option, effective_effort):
+            raise AcpProtocolError(f"Kiro 的 {model} 不支持推理强度 {effort}，未发送聊天内容")
+        await self._set_choice("effortLevel", effective_effort, "推理强度")
+        return effective_effort
 
     async def reply(self, prompt):
         ident = await self.rpc.request("session/prompt", {"sessionId": self.id,
@@ -208,7 +223,7 @@ async def _drain_stderr(reader):
         pass
 
 
-async def stream(prompt, *, model="kiro-default", timeout=120):
+async def stream(prompt, *, model, effort=None, timeout=120):
     """从独立空工作区发起单次会话，不接小家或 AGY 的旧进程。"""
     binary = find_binary()
     if not binary:
@@ -226,8 +241,10 @@ async def stream(prompt, *, model="kiro-default", timeout=120):
         session = _Session(StdioRpc(process))
         try:
             async with asyncio.timeout(30):
-                selected_model = await session.configure(workspace, model)
-            yield "model", selected_model
+                effective_effort = await session.configure(workspace, model, effort)
+            yield "model", model
+            if effective_effort is not None:
+                yield "effort", effective_effort
             deadline = asyncio.get_running_loop().time() + timeout
             reply = session.reply(prompt)
             try:
