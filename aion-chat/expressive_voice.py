@@ -384,9 +384,14 @@ async def _produce(identity, data, manager, autoplay):
             await _update_clip(table, data, clip, manager, notify=False)
         raise
     except Exception as exc:
-        log.warning('Expressive voice skipped: %s', type(exc).__name__)
+        log.warning('Expressive voice skipped (%s): %s', type(exc).__name__, exc)
         if 'clip' in locals() and clip and clip.get('status') != 'ready':
-            clip.update(status='failed', error=str(exc) if isinstance(exc, ValueError) else '语音未完成，请检查配置、网络和官方用量；未自动重试。')
+            user_error = (
+                str(exc)
+                if isinstance(exc, (ValueError, elevenlabs_tts.ElevenLabsError))
+                else '语音未完成，请检查配置、网络和官方用量；未自动重试。'
+            )
+            clip.update(status='failed', error=user_error)
             await _update_clip(table, data, clip, manager)
     finally:
         if playback_task is not None and not playback_task.done():

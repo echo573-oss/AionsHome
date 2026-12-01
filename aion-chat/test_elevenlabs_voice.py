@@ -11,6 +11,10 @@ from unittest.mock import AsyncMock, patch
 import aiosqlite
 import httpx
 from fastapi import Request
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedOK, InvalidStatus
+from websockets.frames import Close
+from websockets.http11 import Response
 import elevenlabs_tts as provider
 import expressive_voice as voice
 import tts
@@ -66,7 +70,26 @@ class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
                 await provider.request_audio('你好', 'fixture')
             self.assertEqual(conn.post.await_count, 1)
 
-    async def test_both_v4_models_use_dialogue_socket_and_flush_short_chinese(self):
+    async def test_request_audio_uses_http_for_all_models_including_v4_and_v4_turbo(self):
+        for model in ('eleven_v4', 'eleven_v4_turbo'):
+            with self.subTest(model=model):
+                conn = AsyncMock()
+                conn.post.return_value = httpx.Response(200, content=b'mp3', headers={'content-type': 'audio/mpeg'})
+                with patch.object(provider, 'client') as factory, patch.object(provider, 'connect') as ws_connect, patch.object(provider, 'get_key', return_value='fixture'):
+                    factory.return_value.__aenter__.return_value = conn
+                    self.assertEqual(await provider.request_audio('[softly] 好。', 'voice_A', model=model), b'mp3')
+                ws_connect.assert_not_called()
+                self.assertEqual(conn.post.call_args.args[0], f'{provider.API}/v1/text-to-speech/voice_A')
+                self.assertEqual(conn.post.call_args.kwargs['json'], {'text': '[softly] 好。', 'model_id': model})
+                conn.post.reset_mock()
+                conn.post.side_effect = httpx.ReadTimeout('fixture')
+                with patch.object(provider, 'client') as factory, patch.object(provider, 'get_key', return_value='fixture'):
+                    factory.return_value.__aenter__.return_value = conn
+                    with self.assertRaises(provider.ElevenLabsError):
+                        await provider.request_audio('你好', 'voice_A', model=model)
+                self.assertEqual(conn.post.await_count, 1)
+
+    async def test_dialogue_audio_streams_v4_models_with_hardened_socket_options(self):
         for model in ('eleven_v4', 'eleven_v4_turbo'):
             with self.subTest(model=model):
                 socket = AsyncMock()
@@ -74,9 +97,13 @@ class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
                                            json.dumps({'audio': base64.b64encode(b'last').decode(), 'is_final': True})]
                 with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
                     connect.return_value.__aenter__.return_value = socket
-                    self.assertEqual(await provider.request_audio('[softly] 好。', 'voice_A', model=model), b'firstlast')
+                    chunks = [chunk async for chunk in provider.dialogue_audio('[softly] 好。', 'voice_A', model)]
+                self.assertEqual(b''.join(chunks), b'firstlast')
                 self.assertIn(f'/v1/text-to-dialogue/stream-input?model_id={model}', connect.call_args.args[0])
                 self.assertEqual(connect.call_args.kwargs['additional_headers'], {'xi-api-key': 'fixture'})
+                self.assertEqual(connect.call_args.kwargs['open_timeout'], 30)
+                self.assertIsNone(connect.call_args.kwargs['compression'])
+                self.assertIsNone(connect.call_args.kwargs['ping_interval'])
                 self.assertEqual([json.loads(call.args[0]) for call in socket.send.await_args_list], [
                     {'voices': ['voice_A']}, {'inputs': [{'text': '[softly] 好。', 'voice_id': 'voice_A'}]},
                     {'close_socket': True},
@@ -87,9 +114,64 @@ class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
         socket.recv.side_effect = ['{"audio":"YWJj"}', '{"error":"rejected"}']
         with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
             connect.return_value.__aenter__.return_value = socket
-            with self.assertRaises(RuntimeError):
-                await provider.request_audio('好。', 'voice_A', model='eleven_v4_turbo')
+            with self.assertRaises(provider.ElevenLabsError):
+                [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4_turbo')]
             connect.assert_called_once()
+
+    async def test_dialogue_audio_accepts_clean_close_after_audio_and_camel_is_final(self):
+        socket = AsyncMock()
+        socket.recv.side_effect = [
+            json.dumps({'audio': base64.b64encode(b'chunk').decode()}),
+            ConnectionClosedOK(rcvd=Close(1000, ''), sent=None),
+        ]
+        with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
+            connect.return_value.__aenter__.return_value = socket
+            chunks = [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4')]
+        self.assertEqual(b''.join(chunks), b'chunk')
+
+        empty_socket = AsyncMock()
+        empty_socket.recv.side_effect = [ConnectionClosedOK(rcvd=Close(1000, ''), sent=None)]
+        with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
+            connect.return_value.__aenter__.return_value = empty_socket
+            with self.assertRaises(provider.ElevenLabsError):
+                [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4')]
+
+        camel_socket = AsyncMock()
+        camel_socket.recv.side_effect = [
+            json.dumps({'audio': base64.b64encode(b'camel').decode(), 'isFinal': True}),
+        ]
+        with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
+            connect.return_value.__aenter__.return_value = camel_socket
+            chunks = [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4_turbo')]
+        self.assertEqual(b''.join(chunks), b'camel')
+
+    async def test_dialogue_audio_retries_transient_handshake_once_but_never_4xx_or_post_send(self):
+        socket = AsyncMock()
+        socket.recv.side_effect = [json.dumps({'audio': base64.b64encode(b'ok').decode(), 'is_final': True})]
+        with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'), patch.object(provider.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            connect.return_value.__aenter__.side_effect = [TimeoutError('handshake timeout'), socket]
+            chunks = [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4')]
+        self.assertEqual(b''.join(chunks), b'ok')
+        self.assertEqual(connect.call_count, 2)
+        sleep.assert_awaited_once_with(0.5)
+
+        for status_code in (401, 403):
+            with self.subTest(status_code=status_code):
+                with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'), patch.object(provider.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+                    connect.return_value.__aenter__.side_effect = InvalidStatus(Response(status_code, 'Denied', Headers()))
+                    with self.assertRaises(provider.ElevenLabsError):
+                        [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4')]
+                connect.assert_called_once()
+                sleep.assert_not_awaited()
+
+        broken_socket = AsyncMock()
+        broken_socket.recv.side_effect = [OSError('connection reset')]
+        with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'), patch.object(provider.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            connect.return_value.__aenter__.return_value = broken_socket
+            with self.assertRaises(provider.ElevenLabsError):
+                [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4')]
+        connect.assert_called_once()
+        sleep.assert_not_awaited()
 
     async def test_ordinary_reading_announces_first_bytes_and_replays_complete_file(self):
         from routes import settings
@@ -444,6 +526,27 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(legacy.exists())
             self.assertEqual((await settings.tts_audio('saved_expressive', request)).path, saved)
             self.assertEqual(saved.read_bytes(), b'saved recording')
+
+    async def test_elevenlabs_error_is_surfaced_on_failed_expressive_clip(self):
+        event = await self.message()
+        manager = AsyncMock()
+        with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, side_effect=provider.ElevenLabsError('ElevenLabs HTTP 429，请检查 Key、额度和音色权限')):
+            await voice.prepare_message(event)
+            await voice._produce(('messages', 'aion'), event['data'], manager, False)
+        clip = event['data']['attachments'][0]
+        self.assertEqual(clip['status'], 'failed')
+        self.assertEqual(clip['error'], 'ElevenLabs HTTP 429，请检查 Key、额度和音色权限')
+
+        async with self.connect() as db:
+            await db.execute('INSERT INTO messages VALUES (?,?,?)', ('fixture2', '正文。【语音】再试一次。[/语音]', '[]'))
+            await db.commit()
+        event2 = {'type': 'msg_created', 'data': {'id': 'fixture2', 'role': 'assistant', 'content': '正文。【语音】再试一次。[/语音]', 'attachments': []}}
+        with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, side_effect=RuntimeError('internal boom')):
+            await voice.prepare_message(event2)
+            await voice._produce(('messages', 'aion'), event2['data'], manager, False)
+        clip2 = event2['data']['attachments'][0]
+        self.assertEqual(clip2['status'], 'failed')
+        self.assertEqual(clip2['error'], '语音未完成，请检查配置、网络和官方用量；未自动重试。')
 
 
 if __name__ == '__main__':

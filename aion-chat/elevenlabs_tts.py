@@ -3,14 +3,21 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import re
 import urllib.request
 
 import httpx
 from websockets.asyncio.client import connect
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, InvalidStatus, WebSocketException
 
 from config import SETTINGS, get_key
+
+log = logging.getLogger(__name__)
+
+
+class ElevenLabsError(RuntimeError):
+    """面向用户的 ElevenLabs 合成或接口错误，不自动重试。"""
 
 VOICE_PREFIX = "elevenlabs:"
 DEFAULT_MODEL = "eleven_v4"
@@ -19,6 +26,27 @@ MODELS = DIALOGUE_MODELS | {"eleven_v3"}
 READ_MODEL_FIELD = "elevenlabs_tts_model"
 EXPRESSIVE_MODEL_FIELD = "elevenlabs_expressive_model"
 API = "https://api.elevenlabs.io"
+
+
+def _is_non_retryable_ws_status(exc: BaseException) -> bool:
+    if not isinstance(exc, InvalidStatus):
+        return False
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500
+
+
+def _ws_error_detail(exc: BaseException) -> str:
+    name = type(exc).__name__
+    if isinstance(exc, InvalidStatus):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return f"{name}(status={status})"
+    if isinstance(exc, ConnectionClosed):
+        frame = exc.rcvd or exc.sent
+        code = getattr(frame, "code", None)
+        reason = str(getattr(frame, "reason", "") or "")[:120]
+        return f"{name}(code={code}, reason={reason})"
+    detail = str(exc).strip()[:160]
+    return f"{name}: {detail}" if detail else name
 
 
 def client():
@@ -47,47 +75,86 @@ def _audio_key(voice_id):
 
 
 async def dialogue_audio(text: str, voice_id: str, model: str):
-    """单段台词使用一条连接，收到上游音频就交付，不重试付费请求。"""
+    """单段台词使用一条连接，收到上游音频就交付，仅握手失败可重试一次。"""
     if model not in DIALOGUE_MODELS:
         raise ValueError("ElevenLabs 流式模型无效")
     key = _audio_key(voice_id)
     url = (f"wss://api.elevenlabs.io/v1/text-to-dialogue/stream-input"
            f"?model_id={model}&output_format=mp3_44100_128")
+    received_audio = False
+    audio_bytes = 0
+    phase = "connect"
+    sent_payload = False
     try:
-        async with asyncio.timeout(180), connect(
-            url, additional_headers={"xi-api-key": key},
-            proxy=urllib.request.getproxies().get("https") or True,
-            close_timeout=3, max_size=4 * 1024 * 1024,
-        ) as socket:
-            await socket.send(json.dumps({"voices": [voice_id]}))
-            await socket.send(json.dumps({"inputs": [{"text": text, "voice_id": voice_id}]}))
-            # 官方协议会先输出剩余音频，再发送 is_final；短句也不必等够缓冲字数。
-            await socket.send(json.dumps({"close_socket": True}))
-            received_audio = False
-            while True:
-                frame = json.loads(await socket.recv())
-                if not isinstance(frame, dict) or frame.get("error"):
-                    raise RuntimeError("ElevenLabs 未能合成语音，请检查 Key、额度和音色权限")
-                if frame.get("audio"):
-                    chunk = base64.b64decode(frame["audio"], validate=True)
-                    if chunk:
-                        received_audio = True
-                        yield chunk
-                if frame.get("is_final") is True:
-                    if not received_audio:
-                        raise RuntimeError("ElevenLabs 未返回有效音频")
-                    return
-    except (WebSocketException, TimeoutError, OSError, json.JSONDecodeError, binascii.Error, TypeError):
-        raise RuntimeError("ElevenLabs 连接或音频流中断，请先检查官方用量再重试") from None
+        async with asyncio.timeout(180):
+            for attempt in range(2):
+                phase = "connect"
+                try:
+                    async with connect(
+                        url, additional_headers={"xi-api-key": key},
+                        proxy=urllib.request.getproxies().get("https") or True,
+                        open_timeout=30, ping_interval=None, compression=None,
+                        close_timeout=3, max_size=4 * 1024 * 1024,
+                    ) as socket:
+                        phase = "send"
+                        sent_payload = True
+                        await socket.send(json.dumps({"voices": [voice_id]}))
+                        await socket.send(json.dumps({"inputs": [{"text": text, "voice_id": voice_id}]}))
+                        # 官方协议会先输出剩余音频，再发送 is_final；短句也不必等够缓冲字数。
+                        await socket.send(json.dumps({"close_socket": True}))
+                        phase = "recv"
+                        while True:
+                            try:
+                                raw = await socket.recv()
+                            except ConnectionClosedOK:
+                                if received_audio:
+                                    return
+                                log.warning(
+                                    "ElevenLabs WebSocket closed cleanly without audio: model=%s phase=%s",
+                                    model, phase,
+                                )
+                                raise ElevenLabsError("ElevenLabs 未返回有效音频") from None
+                            frame = json.loads(raw)
+                            if not isinstance(frame, dict) or frame.get("error"):
+                                err_info = {
+                                    k: str(frame.get(k))[:200]
+                                    for k in ("error", "message", "code")
+                                    if frame.get(k) is not None
+                                } if isinstance(frame, dict) else type(frame).__name__
+                                log.warning("ElevenLabs WebSocket error frame: model=%s detail=%s", model, err_info)
+                                raise ElevenLabsError("ElevenLabs 未能合成语音，请检查 Key、额度和音色权限")
+                            if frame.get("audio"):
+                                chunk = base64.b64decode(frame["audio"], validate=True)
+                                if chunk:
+                                    received_audio = True
+                                    audio_bytes += len(chunk)
+                                    yield chunk
+                            if frame.get("is_final") is True or frame.get("isFinal") is True:
+                                if not received_audio:
+                                    log.warning("ElevenLabs WebSocket final frame without audio: model=%s", model)
+                                    raise ElevenLabsError("ElevenLabs 未返回有效音频")
+                                return
+                except (WebSocketException, TimeoutError, OSError) as exc:
+                    if not sent_payload and attempt == 0 and not _is_non_retryable_ws_status(exc):
+                        log.warning(
+                            "ElevenLabs WebSocket handshake failed, retrying once: model=%s detail=%s",
+                            model, _ws_error_detail(exc),
+                        )
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
+    except (WebSocketException, TimeoutError, OSError, json.JSONDecodeError, binascii.Error, TypeError) as exc:
+        log.warning(
+            "ElevenLabs WebSocket failed: model=%s phase=%s received_audio=%s bytes=%d detail=%s",
+            model, phase, received_audio, audio_bytes, _ws_error_detail(exc),
+        )
+        raise ElevenLabsError("ElevenLabs 连接或音频流中断，请先检查官方用量再重试") from None
 
 
 async def request_audio(text: str, voice_id: str, *, model: str | None = None) -> bytes:
     model = model or model_for()
     if model not in MODELS:
         raise ValueError("ElevenLabs 模型无效")
-    if model in DIALOGUE_MODELS:
-        # 手动合成等只接受完整文件的调用方，复用同一套 WebSocket 请求。
-        return b"".join([chunk async for chunk in dialogue_audio(text, voice_id, model)])
     key = _audio_key(voice_id)
     try:
         async with client() as conn:
@@ -98,13 +165,26 @@ async def request_audio(text: str, voice_id: str, *, model: str | None = None) -
                 json={"text": text, "model_id": model},
             )
         if response.status_code != 200:
-            raise RuntimeError(f"ElevenLabs HTTP {response.status_code}，请检查 Key、额度和音色权限")
+            detail = ""
+            try:
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("detail") is not None:
+                    detail = str(payload.get("detail"))[:200]
+            except ValueError:
+                pass
+            log.warning("ElevenLabs HTTP failed: model=%s status=%s detail=%s", model, response.status_code, detail)
+            raise ElevenLabsError(f"ElevenLabs HTTP {response.status_code}，请检查 Key、额度和音色权限")
         if not response.content or not response.headers.get("content-type", "").startswith(("audio/", "application/octet-stream")):
-            raise RuntimeError("ElevenLabs 未返回有效音频")
+            log.warning(
+                "ElevenLabs HTTP invalid audio: model=%s content_type=%s bytes=%d",
+                model, response.headers.get("content-type", ""), len(response.content or b""),
+            )
+            raise ElevenLabsError("ElevenLabs 未返回有效音频")
         return response.content
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         # A lost response can still be billed. Never automatically retry.
-        raise RuntimeError("ElevenLabs 连接失败或超时，请先检查官方用量再重试") from None
+        log.warning("ElevenLabs HTTP transport failed: model=%s exc=%s detail=%s", model, type(exc).__name__, str(exc)[:160])
+        raise ElevenLabsError("ElevenLabs 连接失败或超时，请先检查官方用量再重试") from None
 
 
 async def list_voices() -> list[dict]:
@@ -119,7 +199,7 @@ async def list_voices() -> list[dict]:
                 while True:
                     response = await conn.get(f"{API}/v2/voices", headers={"xi-api-key": key}, params=params)
                     if response.status_code != 200:
-                        raise RuntimeError(f"ElevenLabs 音色列表 HTTP {response.status_code}")
+                        raise ElevenLabsError(f"ElevenLabs 音色列表 HTTP {response.status_code}")
                     data = response.json()
                     for voice in data.get("voices", []):
                         voice_id = voice.get("voice_id")
@@ -130,8 +210,8 @@ async def list_voices() -> list[dict]:
                         return list(voices.values())
                     token = data.get("next_page_token")
                     if not token or token in tokens:
-                        raise RuntimeError("ElevenLabs 音色分页不完整，请重新加载")
+                        raise ElevenLabsError("ElevenLabs 音色分页不完整，请重新加载")
                     tokens.add(token)
                     params["next_page_token"] = token
     except (httpx.HTTPError, TimeoutError, ValueError):
-        raise RuntimeError("ElevenLabs 音色列表暂时不可用，请检查网络和 Key 权限") from None
+        raise ElevenLabsError("ElevenLabs 音色列表暂时不可用，请检查网络和 Key 权限") from None
