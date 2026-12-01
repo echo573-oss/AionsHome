@@ -75,11 +75,25 @@ def _audio_key(voice_id):
     return key
 
 
+def _prepare_dialogue_text(text: str) -> str:
+    """避免 ElevenLabs WebSocket 按空格切块时把开头表演标签单独切成空台词。"""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    # 表演标签后紧跟中日韩文字时去掉中间空格，防止服务端恰好在 `]` 后切块。
+    cleaned = re.sub(r"\]\s+(?=[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af])", "]", cleaned)
+    # 按官方实时对话示例在末尾补一个空格，让最后一段完整台词随本次一起刷出，不被误判为未完单词。
+    return cleaned + " "
+
+
 async def dialogue_audio(text: str, voice_id: str, model: str):
     """单段台词使用一条连接，收到上游音频就交付，仅握手失败可重试一次。"""
     if model not in DIALOGUE_MODELS:
         raise ValueError("ElevenLabs 流式模型无效")
     key = _audio_key(voice_id)
+    payload_text = _prepare_dialogue_text(text)
+    if not payload_text:
+        raise ValueError("缺少可合成的台词")
     url = (f"wss://api.elevenlabs.io/v1/text-to-dialogue/stream-input"
            f"?model_id={model}&output_format=mp3_44100_128")
     received_audio = False
@@ -100,7 +114,7 @@ async def dialogue_audio(text: str, voice_id: str, model: str):
                         phase = "send"
                         sent_payload = True
                         await socket.send(json.dumps({"voices": [voice_id]}))
-                        await socket.send(json.dumps({"inputs": [{"text": text, "voice_id": voice_id}]}))
+                        await socket.send(json.dumps({"inputs": [{"text": payload_text, "voice_id": voice_id}]}))
                         # 官方协议会先输出剩余音频，再发送 is_final；短句也不必等够缓冲字数。
                         await socket.send(json.dumps({"close_socket": True}))
                         phase = "recv"
@@ -123,6 +137,11 @@ async def dialogue_audio(text: str, voice_id: str, model: str):
                                     if frame.get(k) is not None
                                 } if isinstance(frame, dict) else type(frame).__name__
                                 log.warning("ElevenLabs WebSocket error frame: model=%s detail=%s", model, err_info)
+                                err_code = str(frame.get("error") or "").strip() if isinstance(frame, dict) else ""
+                                if err_code == "input_text_empty":
+                                    raise ElevenLabsError("ElevenLabs 判定台词为空，请检查台词和表演标签")
+                                if err_code:
+                                    raise ElevenLabsError(f"ElevenLabs 未能合成语音（{err_code[:40]}），请检查 Key、额度和音色权限")
                                 raise ElevenLabsError("ElevenLabs 未能合成语音，请检查 Key、额度和音色权限")
                             if frame.get("audio"):
                                 chunk = base64.b64decode(frame["audio"], validate=True)

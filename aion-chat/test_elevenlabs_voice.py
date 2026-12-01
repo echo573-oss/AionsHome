@@ -115,17 +115,39 @@ class ElevenLabsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(connect.call_args.kwargs['compression'])
                 self.assertIsNone(connect.call_args.kwargs['ping_interval'])
                 self.assertEqual([json.loads(call.args[0]) for call in socket.send.await_args_list], [
-                    {'voices': ['voice_A']}, {'inputs': [{'text': '[softly] 好。', 'voice_id': 'voice_A'}]},
+                    {'voices': ['voice_A']}, {'inputs': [{'text': '[softly]好。 ', 'voice_id': 'voice_A'}]},
                     {'close_socket': True},
                 ])
+
+    def test_prepare_dialogue_text_prevents_tag_only_chunk_split(self):
+        self.assertEqual(
+            provider._prepare_dialogue_text('[low, a little shy, close to her ear] 你好，早点睡。'),
+            '[low, a little shy, close to her ear]你好，早点睡。 ',
+        )
+        self.assertEqual(
+            provider._prepare_dialogue_text('[softly] 你好，[chuckles] 晚安。'),
+            '[softly]你好，[chuckles]晚安。 ',
+        )
+        self.assertEqual(
+            provider._prepare_dialogue_text('[low, a little shy, close to her ear] Goodnight.'),
+            '[low, a little shy, close to her ear] Goodnight. ',
+        )
 
     async def test_dialogue_socket_never_retries_or_returns_partial_audio_on_failure(self):
         socket = AsyncMock()
         socket.recv.side_effect = ['{"audio":"YWJj"}', '{"error":"rejected"}']
         with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
             connect.return_value.__aenter__.return_value = socket
-            with self.assertRaises(provider.ElevenLabsError):
+            with self.assertRaisesRegex(provider.ElevenLabsError, 'rejected'):
                 [chunk async for chunk in provider.dialogue_audio('好。', 'voice_A', 'eleven_v4_turbo')]
+            connect.assert_called_once()
+
+        empty_err_socket = AsyncMock()
+        empty_err_socket.recv.side_effect = [json.dumps({'error': 'input_text_empty', 'code': '1008'})]
+        with patch.object(provider, 'connect') as connect, patch.object(provider, 'get_key', return_value='fixture'):
+            connect.return_value.__aenter__.return_value = empty_err_socket
+            with self.assertRaisesRegex(provider.ElevenLabsError, '台词为空'):
+                [chunk async for chunk in provider.dialogue_audio('[low, a little shy, close to her ear] 好。', 'voice_A', 'eleven_v4_turbo')]
             connect.assert_called_once()
 
     async def test_dialogue_audio_accepts_clean_close_after_audio_and_camel_is_final(self):
