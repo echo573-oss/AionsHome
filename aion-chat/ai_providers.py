@@ -1842,6 +1842,7 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
                         environment={"kiro_cache_tokens_reported": False})
     record_generation_params(unsupported=unsupported, unavailable=("reasoning_effort",))
     started = time.monotonic()
+    ready_at = None
     first_text = True
     yield f"{CLI_STATUS_PREFIX}Kiro ACP 正在回复…"
     try:
@@ -1852,7 +1853,11 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
                 if kind == "text":
                     if first_text:
                         first_text = False
-                        update_runtime_info({"environment": {"acp_first_text_ms": round((time.monotonic() - started) * 1000)}})
+                        now = time.monotonic()
+                        timings = {"acp_first_text_ms": round((now - started) * 1000)}
+                        if ready_at is not None:
+                            timings["kiro_ready_to_first_text_ms"] = round((now - ready_at) * 1000)
+                        update_runtime_info({"environment": timings})
                     yield data
                 else:
                     if kind == "session":
@@ -1865,7 +1870,11 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
                             environment.pop("session_reuse", None)
                         update_runtime_info({"environment": environment})
                     elif kind == "model":
-                        update_runtime_info({"model_id": data})
+                        # 适配器在新会话配置完成或复用到已有会话后才发出 model。
+                        ready_at = time.monotonic()
+                        update_runtime_info({"model_id": data, "environment": {
+                            "kiro_ready_ms": round((ready_at - started) * 1000),
+                        }})
                     elif kind == "effort":
                         record_generation_params(
                             actual_sent={"reasoning_effort": data}, unsupported=unsupported,

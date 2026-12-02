@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import ai_providers
 import config
@@ -257,6 +257,24 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         records = [call.args[0]["environment"] for call in log.call_args_list if "environment" in call.args[0]]
         self.assertTrue(any(item.get("session_reuse") and item["prompt_saved_chars"] > 0 for item in records))
         self.assertTrue(any("acp_first_text_ms" in item for item in records))
+
+    async def test_logs_kiro_ready_and_first_body_as_separate_timings(self):
+        self.fake("ok")
+        clock = Mock(wraps=ai_providers.time)
+        clock.monotonic.side_effect = [100.0, 100.25, 101.5]
+        with (patch.object(ai_providers, "time", clock),
+              patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock),
+              patch.object(ai_providers, "update_runtime_info") as log):
+            chunks = [chunk async for chunk in ai_providers.call_kiro_acp(
+                [{"role": "user", "content": "合成测试"}], OPUS, {"reasoning_effort": "low"},
+            )]
+        self.assertIn("正文", chunks)
+        timings = [c.args[0]["environment"] for c in log.call_args_list
+                   if {"kiro_ready_ms", "acp_first_text_ms"} & c.args[0].get("environment", {}).keys()]
+        self.assertEqual(timings, [
+            {"kiro_ready_ms": 250},
+            {"acp_first_text_ms": 1500, "kiro_ready_to_first_text_ms": 1250},
+        ])
 
     async def test_selection_change_retires_previous_worker_and_expiry_closes_idle(self):
         spawned = []
