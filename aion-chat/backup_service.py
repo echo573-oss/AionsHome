@@ -33,6 +33,7 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from config import DATA_DIR, DB_PATH, DIGEST_ANCHOR_PATH, LIVE_DATA_DIR
@@ -89,11 +90,8 @@ CRED_TARGET = "AionsHome:chat-backup:webdav"
 REMOTE_DIR = "L-Backups/AionsHome-Backups"
 LOG_ARCHIVE_REMOTE_DIR = "L-Backups/AionsHome-LogArchive"
 LOG_ARCHIVE_BACKUP_DIR = BACKUP_DIR / "log-archive"
-# NAS 内网直连地址。公网 DDNSTO 隧道对同一 WebDAV 服务的鉴权不稳定
-# （曾出现"同一凭据、内网 207 / 公网 401"的差异），所以内网优先、隧道兜底。
-LAN_WEBDAV_BASE = "http://192.168.3.162:5005/docker/hemesdoc"
-# 隧道地址里的路径部分，内网地址复用同一路径
-REMOTE_PATH_PREFIX = "/docker/hemesdoc"
+_HTTPS_ENDPOINT_ERROR = "NAS WebDAV 地址必须是有效的 HTTPS 地址。"
+_TLS_CERT_ERROR = "NAS HTTPS 证书校验失败：请检查证书信任链、有效期及主机名。"
 # 默认保留策略：日备 14 天 + 周备 8 周 + 月备 6 个月
 KEEP_DAILY = 14
 KEEP_WEEKLY = 8
@@ -588,17 +586,38 @@ def prune_backups(backup_dir: Path | None = None, now: float | None = None) -> l
 # ── NAS 同步 ──────────────────────────────────────
 
 
+def _https_webdav_base(base_url: str | None) -> str | None:
+    if not base_url or any(ch.isspace() or ord(ch) < 32 or ch in "\\?#" for ch in base_url):
+        return None
+    try:
+        parsed = urlsplit(base_url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+            return None
+        if parsed.port == 0:
+            return None
+    except ValueError:
+        return None
+    return base_url.rstrip("/")
+
+
+class _NoWebDavRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # 不把认证头或备份内容交给重定向目标（包括同主机和降级到 HTTP）。
+        return None
+
+
 class WebDavClient:
-    """极简 WebDAV 客户端，只实现备份需要的 PUT / MKCOL / PROPFIND。"""
+    """备份上传与远端留存共用的 HTTPS WebDAV 客户端。"""
 
     def __init__(self, base_url: str, username: str, password: str, use_proxy: bool | None = None):
-        self.base_url = base_url.rstrip("/")
+        endpoint = _https_webdav_base(base_url)
+        if endpoint is None:
+            raise ValueError(_HTTPS_ENDPOINT_ERROR)
+        self.base_url = endpoint
         self.username = username
         self.password = password
+        self.last_error = ""
         self._context = ssl.create_default_context()
-        # NAS 走 DDNSTO 自签证书，证书链无法校验；凭据是账号密码，不依赖 TLS 证书身份。
-        self._context.check_hostname = False
-        self._context.verify_mode = ssl.CERT_NONE
         if use_proxy is None:
             # 内网地址不走代理：本机代理（Clash）对内网 WebDAV 的转发不可靠，
             # 而且备份是本机 -> NAS，走代理没有任何意义。
@@ -606,10 +625,11 @@ class WebDavClient:
         self._opener = self._build_opener(use_proxy)
 
     def _is_lan(self) -> bool:
-        return any(host in self.base_url for host in ("192.168.", "127.0.0.1", "localhost"))
+        host = urlsplit(self.base_url).hostname or ""
+        return host in ("localhost", "127.0.0.1", "::1") or host.startswith("192.168.")
 
     def _build_opener(self, use_proxy: bool):
-        handlers = [urllib.request.HTTPSHandler(context=self._context)]
+        handlers = [urllib.request.HTTPSHandler(context=self._context), _NoWebDavRedirect()]
         if use_proxy:
             handlers.append(urllib.request.ProxyHandler())
         else:
@@ -642,6 +662,10 @@ class WebDavClient:
         content_length: int | None = None,
         timeout: int = 120,
     ):
+        self.last_error = ""
+        if not url.startswith(self.base_url + "/"):
+            self.last_error = _HTTPS_ENDPOINT_ERROR
+            return None, b""
         req = urllib.request.Request(url, data=body, method=method)
         req.add_header("Authorization", self._auth_header())
         if depth:
@@ -652,9 +676,16 @@ class WebDavClient:
             with self._opener.open(req, timeout=timeout) as resp:
                 return resp.status, resp.read(max_bytes)
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read(500)
-        except Exception as exc:  # noqa: BLE001
-            return None, repr(exc).encode()
+            with exc:
+                if 300 <= exc.code < 400:
+                    self.last_error = f"NAS WebDAV 返回重定向（HTTP {exc.code}）；请配置最终 HTTPS 地址。"
+                return exc.code, b""
+        except (urllib.error.URLError, OSError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            self.last_error = (
+                _TLS_CERT_ERROR if isinstance(reason, ssl.SSLCertVerificationError) else "无法连接 NAS WebDAV。"
+            )
+            return None, b""
 
     def ensure_dir(self, path: str) -> bool:
         """逐级创建目录。
@@ -667,16 +698,12 @@ class WebDavClient:
         for part in parts:
             current = f"{current}/{part}"
             status, _ = self._request("MKCOL", current)
-            if status in (None, 201, 405, 301, 302, 409):
+            if status in (201, 405, 409):
                 continue
             return False
         # 复核：目录必须真的能列出来
         status, _ = self._request("PROPFIND", current, depth="0")
         return status in (200, 207)
-
-    def put(self, path: str, content: bytes) -> bool:
-        status, _ = self._request("PUT", path, body=content)
-        return status in (None, 201, 204)
 
     def put_file(self, path: str, file_path: Path, timeout: int = 300) -> bool:
         """流式上传本地文件到 WebDAV，避免大归档整包读入内存。"""
@@ -689,11 +716,11 @@ class WebDavClient:
                 content_length=size,
                 timeout=timeout,
             )
-        return status in (None, 201, 204)
+        return status in (200, 201, 204)
 
     def delete(self, path: str) -> bool:
         status, _ = self._request("DELETE", path)
-        return status in (None, 204, 404)
+        return status in (204, 404)
 
     def list_dir(self, path: str) -> list[str]:
         status, body = self._request("PROPFIND", path, depth="1", max_bytes=200000)
@@ -738,24 +765,13 @@ class WebDavClient:
         return results
 
 
-def _nas_endpoints(base_url: str | None) -> list[str]:
-    """列出可用的 NAS 端点，内网优先。
-
-    公网 DDNSTO 隧道对同一 WebDAV 服务的鉴权不稳定（实测同一凭据
-    内网 207 / 公网 401），所以内网直连优先，隧道只作兜底。
-    """
-    endpoints: list[str] = []
-    lan = LAN_WEBDAV_BASE
-    if lan and lan not in endpoints:
-        endpoints.append(lan)
-    if base_url:
-        tunnel = base_url.rstrip("/")
-        # 隧道地址自带路径前缀，内网地址的路径前缀一致时不再重复拼接
-        if tunnel.endswith(REMOTE_PATH_PREFIX):
-            tunnel = tunnel[: -len(REMOTE_PATH_PREFIX)]
-        if tunnel not in endpoints:
-            endpoints.append(tunnel)
-    return endpoints
+def _webdav_probe_error(client: WebDavClient) -> str:
+    status = client.probe()
+    if status in (200, 207):
+        return ""
+    if status in (401, 403):
+        return f"认证被拒（HTTP {status}）。"
+    return client.last_error or f"NAS WebDAV 探测失败（HTTP {status}）。"
 
 
 def upload_to_nas(
@@ -765,57 +781,29 @@ def upload_to_nas(
     username: str | None = None,
     password: str | None = None,
 ) -> tuple[bool, str]:
-    """把备份包上传到 NAS。
-
-    凭据优先取显式参数，其次取 Windows 凭据管理器。拿不到就返回失败原因，
-    调用方不应因此中断本地备份。
-
-    端点策略（重要）
-    ----------------
-    各端点用的是**同一份凭据**，所以：
-
-    * 内网返回 **401/403**（认证被拒）→ 立刻停止，**不再尝试公网**。
-      换端点解决不了密码问题，而且继续打公网只会在对方那边留下失败记录
-      （DDNSTO 按来源 IP 统计认证失败次数，攒够就封 IP）。
-    * 内网连不上（None）→ 说明人在外面 / NAS 不在本地网段，
-      这时**才**走公网隧道 —— 这是公网兜底唯一合理的用途。
-    * 其他状态码（5xx 等）→ 端点本身有问题，可以换一个端点试试。
-    """
+    """把备份包上传到唯一配置的 HTTPS 端点，不影响本地备份结果。"""
     if base_url is None or username is None or password is None:
         cred = load_webdav_credential()
         if cred:
             username, password, base_url = cred
     if not (username and password):
         return False, "缺少 NAS 凭据（Windows 凭据管理器无条目）"
+    endpoint = _https_webdav_base(base_url)
+    if endpoint is None:
+        return False, _HTTPS_ENDPOINT_ERROR
 
+    client = WebDavClient(endpoint, username, password)
+    if error := _webdav_probe_error(client):
+        return False, error
+    if not client.ensure_dir(remote_dir):
+        return False, client.last_error or "无法访问 NAS 备份目录。"
+    remote_path = f"{client.base_url}/{remote_dir.strip('/')}/{bundle.name}"
     try:
-        content = bundle.read_bytes()
-    except Exception as exc:  # noqa: BLE001
-        return False, f"读取本地备份失败：{exc!r}"
-
-    last_error = ""
-    for endpoint in _nas_endpoints(base_url):
-        client = WebDavClient(endpoint, username, password)
-
-        # 先花 1 个请求确认"这个端点 + 这份凭据"可用
-        status = client.probe()
-        if status in (401, 403):
-            return False, (
-                f"认证被拒（HTTP {status}）：{endpoint} —— "
-                "密码问题不会因换端点而好转，已停止以免在公网留下失败记录"
-            )
-        if status is None:
-            last_error = f"无法连接：{endpoint}"
-            continue
-
-        if not client.ensure_dir(remote_dir):
-            last_error = f"无法创建远端目录 {remote_dir}（{endpoint}）"
-            continue
-        remote_path = f"{client.base_url}/{remote_dir.strip('/')}/{bundle.name}"
-        if client.put(remote_path, content):
+        if client.put_file(remote_path, bundle):
             return True, remote_path
-        last_error = f"上传失败：{remote_path}"
-    return False, last_error or "没有可用的 NAS 端点"
+    except OSError:
+        return False, "无法读取本地备份包。"
+    return False, client.last_error or "NAS 未确认收到备份包。"
 
 
 def prune_nas(
@@ -836,38 +824,34 @@ def prune_nas(
     if not (username and password):
         return 0, "缺少 NAS 凭据"
 
+    endpoint = _https_webdav_base(base_url)
+    if endpoint is None:
+        return 0, _HTTPS_ENDPOINT_ERROR
+    client = WebDavClient(endpoint, username, password)
+    if error := _webdav_probe_error(client):
+        return 0, error
+    remote_path = f"{client.base_url}/{remote_dir.strip('/')}"
+    if not client.ensure_dir(remote_dir):
+        return 0, client.last_error or "无法访问 NAS 备份目录。"
+
     ref = time.time() if now is None else now
-    last_error = ""
-    for endpoint in _nas_endpoints(base_url):
-        client = WebDavClient(endpoint, username, password)
-        # 与 upload_to_nas 同样的保护：认证被拒就不再打下一个端点，
-        # 免得凭据坏了还在公网上留下失败记录。
-        status = client.probe()
-        if status in (401, 403):
-            return 0, f"认证被拒（HTTP {status}）：{endpoint}，已跳过远端清理"
-        if status is None:
-            last_error = f"无法连接：{endpoint}"
+    entries = [
+        (name, mtime)
+        for name, mtime in client.list_files_with_mtime(remote_path)
+        if name.startswith("aionshome-backup-") and name.endswith(".zip")
+    ]
+    if not entries:
+        return 0, client.last_error or "远端暂无备份"
+    keep = select_keep_set(entries, now=ref)
+    removed = 0
+    for name, _ in entries:
+        if name in keep:
             continue
-        remote_path = f"{client.base_url}/{remote_dir.strip('/')}"
-        if not client.ensure_dir(remote_dir):
-            last_error = f"无法访问远端目录 {remote_dir}（{endpoint}）"
-            continue
-        entries = [
-            (name, mtime)
-            for name, mtime in client.list_files_with_mtime(remote_path)
-            if name.startswith("aionshome-backup-") and name.endswith(".zip")
-        ]
-        if not entries:
-            return 0, "远端暂无备份"
-        keep = select_keep_set(entries, now=ref)
-        removed = 0
-        for name, _ in entries:
-            if name in keep:
-                continue
-            if client.delete(f"{remote_path}/{name}"):
-                removed += 1
-        return removed, f"已清理 {removed} 份（共 {len(entries)} 份）"
-    return 0, last_error or "没有可用的 NAS 端点"
+        if client.delete(f"{remote_path}/{name}"):
+            removed += 1
+        elif client.last_error:
+            return removed, client.last_error
+    return removed, f"已清理 {removed} 份（共 {len(entries)} 份）"
 
 
 def _archive_bundle_name(month: str) -> str:
@@ -1034,110 +1018,91 @@ def sync_log_archive_to_nas(
         cred = load_webdav_credential()
         if cred:
             username, password, base_url = cred
-    if not (username and password):
+    def failed(note: str) -> dict:
         return {
             "ok": False,
             "synced": [],
             "skipped": [],
             "local_exported": local_exported,
-            "note": "缺少 NAS 凭据",
+            "note": note,
         }
 
+    if not (username and password):
+        return failed("缺少 NAS 凭据")
+    endpoint = _https_webdav_base(base_url)
+    if endpoint is None:
+        return failed(_HTTPS_ENDPOINT_ERROR)
+    client = WebDavClient(endpoint, username, password)
+    if error := _webdav_probe_error(client):
+        return failed(error)
+
+    remote_path = f"{client.base_url}/{remote_dir.strip('/')}"
+    if not client.ensure_dir(remote_dir):
+        return failed(client.last_error or "无法访问 NAS 归档目录。")
+
+    remote_files = {name for name, _ in client.list_files_with_mtime(remote_path)}
+    if client.last_error:
+        return failed(client.last_error)
     state_path = stage_dir / "sync_state.json"
     state = _load_log_archive_sync_state(state_path)
+    synced: list[str] = []
+    skipped: list[str] = []
 
-    last_error = ""
-    for endpoint in _nas_endpoints(base_url):
-        client = WebDavClient(endpoint, username, password)
-        status = client.probe()
-        if status in (401, 403):
-            return {
-                "ok": False,
-                "synced": [],
-                "skipped": [],
-                "local_exported": local_exported,
-                "note": f"认证被拒（HTTP {status}）：{endpoint}，已跳过归档同步",
-            }
-        if status is None:
-            last_error = f"无法连接：{endpoint}"
+    for entry in months:
+        month, count, min_ts, max_ts, max_updated_at, sealed = _month_entry_metrics(
+            entry, current_month=current_month
+        )
+        bundle_name = _archive_bundle_name(month)
+        prev = state.get(month)
+        if (
+            _month_state_matches(prev, count=count, max_ts=max_ts, max_updated_at=max_updated_at, sealed=sealed)
+            and bundle_name in remote_files
+        ):
+            skipped.append(month)
             continue
 
-        remote_path = f"{client.base_url}/{remote_dir.strip('/')}"
-        if not client.ensure_dir(remote_dir):
-            last_error = f"无法创建或访问远端目录 {remote_dir}（{endpoint}）"
-            continue
-
-        remote_files = {name for name, _ in client.list_files_with_mtime(remote_path)}
-        synced: list[str] = []
-        skipped: list[str] = []
-        upload_failed = False
-
-        for entry in months:
-            month, count, min_ts, max_ts, max_updated_at, sealed = _month_entry_metrics(
-                entry, current_month=current_month
+        local_bundle = stage_dir / bundle_name
+        meta = local_metas.get(month)
+        if meta is None or not local_bundle.exists():
+            exported_meta = export_month_archive_bundle(
+                month,
+                local_bundle,
+                sealed=sealed,
+                log_db_path=log_path,
+                archive_db_path=archive_path,
             )
-            bundle_name = _archive_bundle_name(month)
-            prev = state.get(month)
-            if (
-                _month_state_matches(prev, count=count, max_ts=max_ts, max_updated_at=max_updated_at, sealed=sealed)
-                and bundle_name in remote_files
-            ):
+            if int(exported_meta.get("count", 0)) <= 0:
                 skipped.append(month)
                 continue
-
-            local_bundle = stage_dir / bundle_name
-            meta = local_metas.get(month)
-            if meta is None or not local_bundle.exists():
-                exported_meta = export_month_archive_bundle(
-                    month,
-                    local_bundle,
-                    sealed=sealed,
-                    log_db_path=log_path,
-                    archive_db_path=archive_path,
-                )
-                if int(exported_meta.get("count", 0)) <= 0:
-                    skipped.append(month)
-                    continue
-                meta = {
-                    "count": int(exported_meta["count"]),
-                    "min_ts": float(exported_meta["min_ts"]) if exported_meta.get("min_ts") is not None else min_ts,
-                    "max_ts": float(exported_meta["max_ts"]) if exported_meta.get("max_ts") is not None else max_ts,
-                    "max_updated_at": max_updated_at,
-                }
-
-            if not client.put_file(f"{remote_path}/{bundle_name}", local_bundle):
-                last_error = f"上传失败：{remote_path}/{bundle_name}"
-                upload_failed = True
-                break
-
-            state[month] = {
-                "count": int(meta["count"]),
-                "min_ts": float(meta["min_ts"]),
-                "max_ts": float(meta["max_ts"]),
+            meta = {
+                "count": int(exported_meta["count"]),
+                "min_ts": float(exported_meta["min_ts"]) if exported_meta.get("min_ts") is not None else min_ts,
+                "max_ts": float(exported_meta["max_ts"]) if exported_meta.get("max_ts") is not None else max_ts,
                 "max_updated_at": max_updated_at,
-                "sealed": sealed,
-                "bundle": bundle_name,
-                "synced_at": time.time(),
             }
-            _save_log_archive_sync_state(state_path, state)
-            synced.append(month)
 
-        if not upload_failed:
-            return {
-                "ok": True,
-                "synced": synced,
-                "skipped": skipped,
-                "local_exported": local_exported,
-                "remote_dir": remote_path,
-                "note": f"已同步 {len(synced)} 个月度分片，跳过 {len(skipped)} 个未变化分片",
-            }
+        if not client.put_file(f"{remote_path}/{bundle_name}", local_bundle):
+            return failed(client.last_error or f"月份 {month} 的归档上传失败。")
+
+        state[month] = {
+            "count": int(meta["count"]),
+            "min_ts": float(meta["min_ts"]),
+            "max_ts": float(meta["max_ts"]),
+            "max_updated_at": max_updated_at,
+            "sealed": sealed,
+            "bundle": bundle_name,
+            "synced_at": time.time(),
+        }
+        _save_log_archive_sync_state(state_path, state)
+        synced.append(month)
 
     return {
-        "ok": False,
-        "synced": [],
-        "skipped": [],
+        "ok": True,
+        "synced": synced,
+        "skipped": skipped,
         "local_exported": local_exported,
-        "note": last_error or "没有可用的 NAS 端点",
+        "remote_dir": remote_path,
+        "note": f"已同步 {len(synced)} 个月度分片，跳过 {len(skipped)} 个未变化分片",
     }
 
 
@@ -1211,6 +1176,7 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "", *, auto
     """执行一次备份：本地快照 -> 清理旧档 -> 同步 NAS -> 清理 NAS 旧档。"""
     label = f"[backup]{(' ' + reason) if reason else ''}"
     stage = 'backup'
+    result = None
     try:
         result = await asyncio.to_thread(create_snapshot)
         print(f"{label} {result.summary()}", flush=True)
@@ -1218,6 +1184,7 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "", *, auto
             if automatic:
                 await record_task_status('backup', 'success', '本地备份已保存。')
             stage = 'backup_nas'
+            result.message_counts["nas_sync"] = 0
             removed = await asyncio.to_thread(prune_backups)
             for path in removed:
                 print(f"[backup] 已清理本地旧备份 {path.name}", flush=True)
@@ -1229,7 +1196,8 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "", *, auto
                 elif detail.startswith('缺少 NAS 凭据'):
                     await record_task_status('backup_nas', 'skipped', '未配置 NAS 同步凭据；本地备份已保存。')
                 else:
-                    await record_task_status('backup_nas', 'failed', 'NAS 未收到这份备份；本地备份已保存。')
+                    status_reason = detail if detail in (_HTTPS_ENDPOINT_ERROR, _TLS_CERT_ERROR) else 'NAS 未收到这份备份。'
+                    await record_task_status('backup_nas', 'failed', status_reason + '本地备份已保存。')
             stage = ''  # 后续归档或清理异常不覆盖已记录的同步结果。
             result.message_counts["nas_sync"] = 1 if ok else 0
             # NAS 端同样按保留策略清理，否则远端会无限堆积
@@ -1250,6 +1218,8 @@ async def _do_one_backup(remote_dir: str = REMOTE_DIR, reason: str = "", *, auto
             await record_task_status('backup_nas', 'skipped', '本地备份未完成，未同步。')
         elif automatic and stage == 'backup_nas':
             await record_task_status('backup_nas', 'failed', '备份未完成 NAS 同步；本地备份已保存。')
+        if result is not None and result.ok and result.path:
+            return result
         return SnapshotResult(ok=False, error=repr(exc))
 
 

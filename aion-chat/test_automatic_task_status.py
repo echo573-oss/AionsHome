@@ -1,6 +1,10 @@
 import asyncio
+import ssl
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,20 +50,42 @@ class AutomaticTaskStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.item('wake_aion')['status'], 'skipped')
 
     async def test_local_backup_success_is_independent_of_nas_failure_and_manual_does_not_report(self):
-        def snapshot():
-            return backup_service.SnapshotResult(ok=True, path=self.status_path.parent / 'fake.zip')
+        bundle = self.status_path.parent / 'sample.zip'
+        with zipfile.ZipFile(bundle, 'w') as archive:
+            archive.writestr('sample.txt', 'non-sensitive sample')
+        snapshot = backup_service.SnapshotResult(ok=True, path=bundle)
+        cert_error = urllib.error.URLError(ssl.SSLCertVerificationError('private-server-diagnostic'))
 
-        with patch.object(backup_service, 'create_snapshot', side_effect=snapshot), patch.object(
+        with patch.object(backup_service, 'create_snapshot', return_value=snapshot), patch.object(
             backup_service, 'prune_backups', return_value=[]
-        ), patch.object(backup_service, 'upload_to_nas', return_value=(False, 'private-server-diagnostic')), patch.object(
+        ), patch.object(backup_service, 'load_webdav_credential', return_value=('u', 'p', 'https://localhost/dav')), patch.object(
+            urllib.request.OpenerDirector, 'open', side_effect=cert_error
+        ), patch.object(
             backup_service, 'prune_nas', return_value=(0, '')
         ), patch.object(backup_service, 'sync_log_archive_to_nas', return_value={}):
             self.assertTrue((await backup_service.run_backup_now()).ok)
             self.assertEqual(self.item('backup')['status'], 'unrecorded')
-            self.assertTrue((await backup_service._do_one_backup(automatic=True)).ok)
+            result = await backup_service._do_one_backup(automatic=True)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.path, bundle)
+            self.assertEqual(result.message_counts['nas_sync'], 0)
             self.assertEqual(self.item('backup')['status'], 'success')
             self.assertEqual(self.item('backup_nas')['status'], 'failed')
+            self.assertIn('证书校验失败', self.item('backup_nas')['reason'])
             self.assertNotIn('private-server-diagnostic', self.status_path.read_text(encoding='utf-8'))
+        with zipfile.ZipFile(bundle) as archive:
+            self.assertEqual(archive.read('sample.txt'), b'non-sensitive sample')
+
+    async def test_unexpected_upload_error_does_not_replace_successful_snapshot(self):
+        snapshot = backup_service.SnapshotResult(ok=True, path=self.status_path.parent / 'sample.zip')
+        with patch.object(backup_service, 'create_snapshot', return_value=snapshot), patch.object(
+            backup_service, 'prune_backups', return_value=[]
+        ), patch.object(backup_service, 'upload_to_nas', side_effect=RuntimeError('mock failure')):
+            result = await backup_service._do_one_backup(automatic=True)
+        self.assertIs(result, snapshot)
+        self.assertEqual(result.message_counts['nas_sync'], 0)
+        self.assertEqual(self.item('backup')['status'], 'success')
+        self.assertEqual(self.item('backup_nas')['status'], 'failed')
 
     def test_api_is_read_only_and_local_only(self):
         app = FastAPI()

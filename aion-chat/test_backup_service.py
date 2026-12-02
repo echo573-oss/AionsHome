@@ -11,13 +11,18 @@
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import sqlite3
+import ssl
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
+from email.message import Message
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -331,113 +336,99 @@ class NasSyncTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("凭据", detail)
 
-    def test_upload_failure_is_reported_not_raised(self):
-        with patch.object(backup_service, "load_webdav_credential", return_value=None):
-            ok, detail = backup_service.upload_to_nas(self.bundle, "x")
-        self.assertFalse(ok)
-        self.assertIsInstance(detail, str)
+    def test_http_and_malformed_endpoints_are_rejected_before_request(self):
+        for endpoint in ("http://nas.invalid/dav", "https:///dav", "https://nas.invalid:abc/dav",
+                         "https://u:p@nas.invalid/dav", "https://nas.invalid/dav?query"):
+            with self.subTest(endpoint=endpoint), patch.object(backup_service, "WebDavClient") as client:
+                with patch.object(backup_service, "load_webdav_credential", return_value=("u", "p", endpoint)):
+                    ok, detail = backup_service.upload_to_nas(self.bundle, "dir")
+                self.assertFalse(ok)
+                self.assertIn("HTTPS", detail)
+                client.assert_not_called()
 
-    def test_endpoints_prefer_lan_over_tunnel(self):
-        """内网直连必须排在公网隧道前面 —— 隧道鉴权不稳。"""
-        endpoints = backup_service._nas_endpoints("https://example.ddnsto.com/docker/hemesdoc")
-        self.assertTrue(endpoints)
-        self.assertIn("192.168.3.162", endpoints[0])
-        self.assertNotIn("192.168.3.162", endpoints[1])
+    def test_certificate_and_hostname_verification_remain_enabled(self):
+        client = backup_service.WebDavClient("https://localhost/dav", "u", "p")
+        self.assertTrue(client._context.check_hostname)
+        self.assertEqual(client._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(client._is_lan())
 
-    def test_lan_client_bypasses_system_proxy(self):
-        """内网端点不应走本机代理（Clash 对内网 WebDAV 转发不可靠）。"""
-        lan = backup_service.WebDavClient("http://192.168.3.162:5005/dav", "u", "p")
-        self.assertTrue(lan._is_lan())
-        tunnel = backup_service.WebDavClient("https://example.ddnsto.com/dav", "u", "p")
-        self.assertFalse(tunnel._is_lan())
+    def test_probe_failure_stops_without_retry_or_put(self):
+        errors = [
+            (urllib.error.HTTPError("https://localhost/dav/", 401, "", {}, io.BytesIO()), "认证被拒"),
+            (urllib.error.URLError(ConnectionRefusedError()), "无法连接"),
+            (urllib.error.URLError(ssl.SSLCertVerificationError("untrusted certificate")), "证书校验失败"),
+        ]
+        for error, expected in errors:
+            with self.subTest(expected=expected), patch.object(
+                urllib.request.OpenerDirector, "open", side_effect=error
+            ) as request:
+                ok, detail = backup_service.upload_to_nas(self.bundle, "dir", "https://localhost/dav", "u", "p")
+                self.assertFalse(ok)
+                self.assertIn(expected, detail)
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[0].get_method(), "PROPFIND")
+
+    def test_redirect_does_not_contact_target(self):
+        for target in ("http://localhost/other", "https://other.invalid/dav"):
+            with self.subTest(target=target):
+                headers = Message()
+                headers["Location"] = target
+                response = urllib.response.addinfourl(io.BytesIO(), headers, "https://localhost/dav/", 302)
+                response.msg = "Found"
+                with patch.object(urllib.request.HTTPSHandler, "https_open", return_value=response) as https, patch.object(
+                    urllib.request.HTTPHandler, "http_open", side_effect=AssertionError("HTTP 请求不应发出")
+                ) as http:
+                    ok, detail = backup_service.upload_to_nas(self.bundle, "dir", "https://localhost/dav", "u", "p")
+                self.assertFalse(ok)
+                self.assertIn("重定向", detail)
+                https.assert_called_once()
+                http.assert_not_called()
+
+    def test_only_confirmed_put_counts_as_success(self):
+        endpoint = "https://localhost/mounted/dav"
+        for failure in (None, urllib.error.URLError(ConnectionResetError()),
+                        urllib.error.URLError(ssl.SSLCertVerificationError("hostname mismatch"))):
+            calls = []
+
+            def request(req, *, timeout):
+                calls.append((req.get_method(), req.full_url))
+                status = {"PROPFIND": 207, "MKCOL": 201, "PUT": 201}[req.get_method()]
+                if req.get_method() == "PUT":
+                    self.assertEqual(req.data.read(), self.bundle.read_bytes())
+                    self.assertEqual(req.get_header("Content-length"), str(self.bundle.stat().st_size))
+                    if failure:
+                        raise failure
+                response = io.BytesIO()
+                response.status = status
+                return response
+
+            with self.subTest(failure=failure), patch.object(urllib.request.OpenerDirector, "open", side_effect=request):
+                ok, detail = backup_service.upload_to_nas(self.bundle, "dir", endpoint + "/", "u", "p")
+                self.assertEqual(ok, failure is None)
+                if failure:
+                    expected = "证书校验失败" if isinstance(failure.reason, ssl.SSLCertVerificationError) else "无法连接"
+                    self.assertIn(expected, detail)
+                else:
+                    self.assertEqual(detail, endpoint + "/dir/" + self.bundle.name)
+                self.assertEqual(calls, [
+                    ("PROPFIND", endpoint + "/"), ("MKCOL", endpoint + "/dir"),
+                    ("PROPFIND", endpoint + "/dir"), ("PUT", endpoint + "/dir/" + self.bundle.name),
+                ])
 
     def test_prune_nas_without_credential_is_safe(self):
-        """没有凭据时不能抛异常 —— 远端清理失败不该影响本地备份。"""
         with patch.object(backup_service, "load_webdav_credential", return_value=None):
-            count, note = backup_service.prune_nas("AionsHome/chat-backups")
+            count, note = backup_service.prune_nas("dir")
         self.assertEqual(count, 0)
         self.assertIn("凭据", note)
 
-    def test_auth_failure_stops_before_public_endpoint(self):
-        """密码错时不能接着打公网。
-
-        各端点用的是同一份凭据 —— 内网 401 就说明密码不对，
-        再打公网只会在服务端（DDNSTO）那边留下失败记录，攒够就封 IP。
-        """
-        calls = []
-
-        class FakeClient:
-            def __init__(self, base_url, *args, **kwargs):
-                self.base_url = base_url
-                calls.append(base_url)
-
-            def probe(self):
-                return 401
-
-            def ensure_dir(self, path):
-                calls.append("ensure_dir")
-                return True
-
-            def put(self, path, content):
-                calls.append("put")
-                return True
-
-        with patch.object(backup_service, "WebDavClient", FakeClient):
-            ok, detail = backup_service.upload_to_nas(self.bundle, "dir")
-
-        self.assertFalse(ok)
-        self.assertIn("认证被拒", detail)
-        # 只碰了第一个端点（内网），没有走到公网
-        self.assertEqual(len(calls), 1)
-        self.assertIn("192.168.3.162", calls[0])
-
-    def test_network_failure_falls_back_to_public(self):
-        """内网连不上（人在外面）时，才走公网隧道 —— 这是公网兜底唯一合理用途。"""
-        calls = []
-
-        class FakeClient:
-            def __init__(self, base_url, *args, **kwargs):
-                self.base_url = base_url
-                calls.append(base_url)
-
-            def probe(self):
-                return None if "192.168" in self.base_url else 207
-
-            def ensure_dir(self, path):
-                return True
-
-            def put(self, path, content):
-                return True
-
-        with patch.object(backup_service, "WebDavClient", FakeClient):
-            ok, detail = backup_service.upload_to_nas(self.bundle, "dir")
-
-        self.assertTrue(ok, detail)
-        self.assertEqual(len(calls), 2)
-        self.assertIn("192.168.3.162", calls[0])
-        self.assertNotIn("192.168.3.162", calls[1])
-
-    def test_auth_failure_skips_public_prune(self):
-        """远端清理同理：认证被拒就不打公网。"""
-        calls = []
-
-        class FakeClient:
-            def __init__(self, base_url, *args, **kwargs):
-                self.base_url = base_url
-                calls.append(base_url)
-
-            def probe(self):
-                return 401
-
-            def list_files_with_mtime(self, path):
-                return []
-
-        with patch.object(backup_service, "WebDavClient", FakeClient):
-            count, note = backup_service.prune_nas("dir")
-
+    def test_prune_stops_on_auth_failure(self):
+        with patch.object(backup_service, "WebDavClient") as client:
+            client.return_value.probe.return_value = 401
+            count, note = backup_service.prune_nas("dir", "https://nas.invalid/dav", "u", "p")
         self.assertEqual(count, 0)
         self.assertIn("认证被拒", note)
-        self.assertEqual(len(calls), 1)
+        client.assert_called_once()
+        client.return_value.ensure_dir.assert_not_called()
 
     def test_prune_nas_deletes_excess_files(self):
         """远端超过保留份数的要被删掉 —— 否则 NAS 会无限堆积。"""
@@ -448,7 +439,7 @@ class NasSyncTests(unittest.TestCase):
 
         class FakeClient:
             def __init__(self, *args, **kwargs):
-                self.base_url = "http://fake/dav"
+                self.base_url = "https://nas.invalid/dav"
 
             def probe(self):
                 return 207
@@ -465,7 +456,7 @@ class NasSyncTests(unittest.TestCase):
                 return True
 
         with patch.object(backup_service, "WebDavClient", FakeClient), patch.object(
-            backup_service, "load_webdav_credential", return_value=("u", "p", "http://x")
+            backup_service, "load_webdav_credential", return_value=("u", "p", "https://nas.invalid/dav")
         ):
             count, note = backup_service.prune_nas("dir", now=now)
 
@@ -756,6 +747,8 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
         put_calls: list[str] = []
 
         class _FakeWebDavClient:
+            last_error = ""
+
             def __init__(self, base_url, username, password):
                 self.base_url = base_url.rstrip("/")
 
@@ -792,7 +785,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=stage_dir,
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="p",
                 now=now_ts,
@@ -806,7 +799,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=stage_dir,
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="p",
                 now=now_ts,
@@ -822,7 +815,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=stage_dir,
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="p",
                 now=now_ts,
@@ -839,7 +832,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=stage_dir,
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="p",
                 now=now_ts,
@@ -872,7 +865,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=self.backup_dir / "log-archive",
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="bad",
             )
@@ -882,6 +875,8 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
             self.assertEqual(len(probed), 1)
 
         class _OfflineClient:
+            last_error = "无法连接 NAS WebDAV。"
+
             def __init__(self, base_url, username, password):
                 self.base_url = base_url
 
@@ -898,7 +893,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=self.backup_dir / "log-archive",
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="p",
             )
@@ -933,6 +928,8 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
         put_calls: list[str] = []
 
         class _FakeWebDavClient:
+            last_error = ""
+
             def __init__(self, base_url, username, password):
                 self.base_url = base_url.rstrip("/")
 
@@ -967,7 +964,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=stage_dir,
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="p",
                 now=now_ts,
@@ -985,7 +982,7 @@ class LogArchiveBackupConsistencyTests(unittest.TestCase):
                 local_dir=stage_dir,
                 log_db_path=self.log_db,
                 archive_db_path=self.archive_db,
-                base_url="http://192.168.3.100:5005",
+                base_url="https://nas.invalid/dav",
                 username="u",
                 password="p",
                 now=now_ts,
