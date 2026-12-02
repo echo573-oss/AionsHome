@@ -9,7 +9,7 @@
     let models = new Map();
     let saved = '';
     let saving = null;
-    const canUseForNebula = key => ['antigravity_cli', 'custom_openai'].includes(models.get(key)?.provider);
+    const canUseForNebula = key => ['antigravity_cli', 'antigravity_acp', 'custom_openai'].includes(models.get(key)?.provider);
 
     function updateButton() {
       button.disabled = !!saving || !models.has(select.value) || select.value === saved;

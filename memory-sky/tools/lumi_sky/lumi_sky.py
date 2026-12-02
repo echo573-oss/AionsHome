@@ -4,7 +4,7 @@
     python lumi_sky.py                 # 正式运行一次
     python lumi_sky.py --dry-run       # 只看 Lumi 会写什么，不写 sky.json、不推进游标
     python lumi_sky.py --fake-response 某文件.json   # 测试：不调模型，用文件里的回复
-全程只读 aion-chat：聊天库先用 sqlite 备份接口拷到临时文件再读；不 import aion-chat 的代码。
+全程只读 aion-chat 的真实数据：聊天库先拷到临时文件再读，ACP 在星云自己的目录初始化。
 """
 from __future__ import annotations
 

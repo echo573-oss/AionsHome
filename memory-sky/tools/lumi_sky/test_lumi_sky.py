@@ -280,6 +280,33 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("当前模型不可用", self.runs()[-1]["reason"])
         self.assertFalse(self.m.STATE_FILE.exists())
 
+    def test_acp_carbon_uses_one_shot_text_and_retries_unfinished_batch_next_run(self):
+        key = "AGY ACP · 实验（Carbon）"
+        self.set_room_model(key)
+        self.m.write_json_atomic(self.db.parent / "antigravity_models.json", {
+            "AGY · Gemini 4 Carbon": {"provider": "antigravity_cli", "model": "gemini-4-carbon"},
+        })
+        acp, _ = llm._load_acp(self.m.DATA / "agy-workspace")
+        calls = []
+
+        async def stream(prompt, slug, effort, **kwargs):
+            calls.append((slug, effort, kwargs))
+            self.assertNotIn("别的私聊不读", prompt)
+            yield "thought", "不应混进正文"
+            yield "text", '{"skip":'
+            yield "text", 'true}'
+            if len(calls) > 1:
+                yield "usage", {"inputTokens": 5, "cachedReadTokens": 2}
+
+        with patch.object(acp, "stream", stream), patch.object(llm, "call_agy", side_effect=AssertionError("不得换线路")):
+            self.assertEqual(self.m.main([]), 1)
+            self.assertFalse(self.m.STATE_FILE.exists())
+            self.assertEqual(self.m.main([]), 0)
+        self.assertEqual(calls, [("gemini-4-carbon", "medium", {"timeout": 660})] * 2)
+        self.assertEqual(self.m.load_state()["last_ids_at_ts"], ["m2"])
+        self.assertEqual(self.runs()[-1]["provider"], "antigravity_acp")
+        self.assertEqual(self.runs()[-1]["usage"]["input_tokens"], 7)
+
     def test_uses_existing_cursor_when_room_model_no_longer_matches(self):
         with closing(sqlite3.connect(self.db)) as db:
             stamp = db.execute("select created_at from chatroom_messages where id='m1'").fetchone()[0]

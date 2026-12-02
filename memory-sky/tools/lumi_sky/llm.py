@@ -1,15 +1,18 @@
-"""用 AGY CLI 或小家已配置的 OpenAI 兼容 API 调用星云整理模型。
+"""用 AGY CLI、AGY ACP 或小家已配置的 OpenAI 兼容 API 调用星云整理模型。
 
 星云独立运行，只读取小家的模型线路和配置，不写入小家的数据目录。
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import aclosing
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from functools import partial
 from pathlib import Path
@@ -88,14 +91,70 @@ def resolve_model(aion_dir: Path, model_key: str, *, allow_override: bool = True
     override = os.environ.get("LUMI_SKY_MODEL", "").strip() if allow_override else ""
     if override:
         return override
+    entry = _agy_catalog(aion_dir).get(model_key)
+    if not isinstance(entry, dict) or entry.get("provider") != "antigravity_cli" or not entry.get("model"):
+        raise LlmError("当前模型不可用；星云支持 AGY CLI、AGY ACP 和小家自定义的 OpenAI 兼容 API。")
+    return str(entry["model"])
+
+
+def _agy_catalog(aion_dir: Path) -> dict:
     try:
         table = _read_json(aion_dir / "data" / "antigravity_models.json")
-    except Exception as exc:
-        raise LlmError(f"读不到 antigravity_models.json：{type(exc).__name__}") from exc
-    entry = table.get(model_key)
-    if not isinstance(entry, dict) or entry.get("provider") != "antigravity_cli" or not entry.get("model"):
-        raise LlmError("星云只支持 AGY CLI 和小家自定义的 OpenAI 兼容 API；当前模型不可用或不在这两类中。")
-    return str(entry["model"])
+        if isinstance(table, dict):
+            return table
+    except (OSError, ValueError):
+        pass
+    raise LlmError("读不到有效的 antigravity_models.json。")
+
+
+def _load_acp(workspace: Path):
+    # 小家的传输模块会初始化数据目录；星云进程把它隔离在自己的工作区。
+    source = str(Path(__file__).resolve().parents[3] / "aion-chat")
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    previous = os.environ.get("AIONSHOME_DATA_DIR")
+    os.environ["AIONSHOME_DATA_DIR"] = str((workspace / "acp-runtime").resolve())
+    try:
+        import antigravity_acp
+        from config import AGY_ACP_EXPERIMENT_MODELS
+    finally:
+        if previous is None:
+            os.environ.pop("AIONSHOME_DATA_DIR", None)
+        else:
+            os.environ["AIONSHOME_DATA_DIR"] = previous
+    return antigravity_acp, AGY_ACP_EXPERIMENT_MODELS
+
+
+def call_acp(prompt: str, acp, key: str, slug: str, effort: str, timeout_s: int) -> dict:
+    async def collect():
+        parts, usage = [], None
+        # 不传 scope 或附件：单次干净会话，沿用小家的无工具校验。
+        async with aclosing(acp.stream(prompt, slug, effort, timeout=timeout_s)) as events:
+            async for kind, data in events:
+                if kind == "text":
+                    parts.append(data)
+                elif kind == "usage":
+                    usage = data
+        text = "".join(parts)
+        if not text.strip() or not isinstance(usage, dict):
+            raise LlmError("AGY ACP 未返回完整正文。")
+        cached = usage.get("cachedReadTokens")
+        counters = {k: usage[v] for k, v in (
+            ("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+            ("total_tokens", "totalTokens"), ("cache_read_tokens", "cachedReadTokens"),
+            ("thinking_tokens", "thoughtTokens"),
+        ) if type(usage.get(v)) is int}
+        if "input_tokens" in counters and type(cached) is int:
+            counters["input_tokens"] += cached
+        return text, counters
+
+    start = time.monotonic()
+    try:
+        text, usage = asyncio.run(collect())
+    except (acp.agy.AntigravityError, OSError) as exc:
+        raise LlmError(f"AGY ACP 整理失败：{exc}") from exc
+    return {"text": text, "model": key, "provider": "antigravity_acp", "slug": slug, "effort": effort,
+            "seconds": round(time.monotonic() - start, 1), "usage": usage}
 
 
 def _find_api_model(aion_dir: Path, model_key: str) -> tuple[dict, dict] | None:
@@ -315,6 +374,14 @@ def parse_stream(stdout: str) -> tuple[str, dict]:
 
 def prepare_lumi_call(aion_dir: Path, workspace: Path, model_key: str, timeout_s: int = 660):
     """固定本次运行的线路；不给后一批重新选择服务商。"""
+    if model_key.startswith("AGY ACP · 实验（"):
+        catalog = _agy_catalog(aion_dir)
+        acp, models = _load_acp(workspace)
+        slug = models.get(model_key)
+        if not slug or not any(isinstance(entry, dict) and entry.get("provider") == "antigravity_cli"
+                               and entry.get("model") == slug for entry in catalog.values()):
+            raise LlmError("当前模型不可用：没有在 AGY 目录中找到这个 ACP 模型。")
+        return partial(call_acp, acp=acp, key=model_key, slug=slug, effort=reasoning_effort(aion_dir), timeout_s=timeout_s)
     api_model = _find_api_model(aion_dir, model_key)
     if api_model is not None:
         route, model = api_model
