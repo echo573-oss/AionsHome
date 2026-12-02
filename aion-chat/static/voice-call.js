@@ -31,6 +31,9 @@
     inMidPause: false,
     bargeSpeechFrames: 0,
     lastProsody: null,
+    vadSession: null,
+    vadReady: false,
+    vadGate: null,
     calibration: [],
     noiseFloor: 0.006,
     micLevel: 0,
@@ -421,6 +424,8 @@
     state.pauseCount = 0;
     state.inMidPause = false;
     state.bargeSpeechFrames = 0;
+    state.vadGate?.reset?.();
+    state.vadSession?.reset?.();
   }
 
   async function open(options) {
@@ -437,6 +442,14 @@
     state.calibration = [];
     state.noiseFloor = 0.006;
     state.startedAt = Date.now();
+    state.vadReady = false;
+    state.vadGate = window.VoiceCallVad?.createHysteresisGate?.() || null;
+    state.vadSession = window.VoiceCallVad?.createSileroVadSession?.() || null;
+    state.vadSession?.init?.().then(ok => {
+      if (state.active && state.vadSession) state.vadReady = !!ok;
+    }).catch(() => {
+      state.vadReady = false;
+    });
     resetRecordingState();
     setSpeaker('assistant', state.adapter.getDefaultSpeakerName?.() || state.adapter.getSpeakerName?.('assistant') || 'AI');
     els.overlay.classList.add('show');
@@ -460,7 +473,11 @@
     state.processing = false;
     state.speaking = false;
     state.ttsMsgId = '';
+    state.vadReady = false;
     resetRecordingState();
+    state.vadSession?.dispose?.();
+    state.vadSession = null;
+    state.vadGate = null;
     clearCaptionSegments();
     stopInput();
     stopTimer();
@@ -540,6 +557,82 @@
     onAudioFrame(frame);
   }
 
+  function handleVadFrame(prob, frame16k) {
+    if (!state.active || state.muted || state.processing || state.mode !== 'handsfree' || !state.vadGate) return;
+    const frameEnergy = frame16k.reduce((sum, value) => sum + Math.abs(value), 0) / Math.max(1, frame16k.length);
+
+    if (state.speaking) {
+      const bargeThreshold = Math.max(state.noiseFloor * 2.2, 0.028);
+      state.bargeSpeechFrames = (prob >= 0.65 && frameEnergy > bargeThreshold) ? state.bargeSpeechFrames + 1 : 0;
+      if (state.bargeSpeechFrames < 5) return;
+      const interrupted = window.VoiceCallPolicy?.requestInterruption({
+        active: state.active,
+        speaking: state.speaking,
+        adapter: state.adapter,
+        msgId: state.ttsMsgId,
+      });
+      if (!interrupted) return;
+      state.speaking = false;
+      state.ttsMsgId = '';
+      clearCaptionSegments();
+      if (els.muteLabel) els.muteLabel.textContent = '静音';
+      state.bargeSpeechFrames = 0;
+      state.autoRecording = true;
+      state.manualRecording = false;
+      state.segmentStartedAt = Date.now();
+      state.silenceStartedAt = 0;
+      state.pauseCount = 0;
+      state.inMidPause = false;
+      state.vadGate.forceActive(5);
+      state.frames = [frame16k];
+      setStatus('recording', '已打断，我在听你说话...', '正在说话');
+      return;
+    }
+
+    const now = Date.now();
+    if (!state.autoRecording) {
+      const res = state.vadGate.process(prob, frame16k);
+      if (res.event === 'start') {
+        state.autoRecording = true;
+        state.segmentStartedAt = now;
+        state.pauseCount = 0;
+        state.inMidPause = false;
+        state.silenceStartedAt = 0;
+        state.frames = res.preFrames.slice();
+        setStatus('recording', '正在听你说话...', '正在说话');
+      } else if (prob < 0.25) {
+        state.noiseFloor = Math.max(0.004, state.noiseFloor * 0.985 + frameEnergy * 2.6 * 0.015);
+      }
+      return;
+    }
+
+    state.frames.push(frame16k);
+    const res = state.vadGate.process(prob, frame16k);
+    if (res.event === 'speech') {
+      if (state.inMidPause && state.silenceStartedAt && (now - state.silenceStartedAt >= 300)) {
+        state.pauseCount++;
+      }
+      state.inMidPause = false;
+      state.silenceStartedAt = 0;
+    } else {
+      if (!state.silenceStartedAt) state.silenceStartedAt = now;
+      if (now - state.silenceStartedAt >= 300) state.inMidPause = true;
+      const silenceMs = window.VoiceCallPolicy?.dynamicSilenceTimeoutMs?.({
+        segmentDurationMs: now - state.segmentStartedAt,
+        pauseCount: state.pauseCount,
+      }) || window.VoiceCallPolicy?.silenceTimeoutMs(now - state.segmentStartedAt) || 1200;
+      if (now - state.silenceStartedAt >= silenceMs || now - state.segmentStartedAt > MAX_RECORD_MS) {
+        const summary = state.vadGate.finish();
+        if (!summary.hasEnoughSpeech) {
+          resetRecordingState();
+          setStatus('listening', '我在听，你可以直接说话。', '通话中');
+          return;
+        }
+        processFrames(16000);
+      }
+    }
+  }
+
   function onAudioFrame(input) {
     if (!state.active) return;
     const energy = input.reduce((sum, value) => sum + Math.abs(value), 0) / Math.max(1, input.length);
@@ -547,6 +640,20 @@
 
     if (state.muted || state.processing) {
       return;
+    }
+
+    if (state.mode === 'handsfree' && state.vadReady && state.vadSession?.isReady?.() && state.vadGate) {
+      if (state.calibration.length < CALIBRATION_FRAMES) {
+        state.calibration.push(energy);
+        if (state.calibration.length === CALIBRATION_FRAMES) {
+          const avg = state.calibration.reduce((sum, value) => sum + value, 0) / state.calibration.length;
+          state.noiseFloor = Math.max(0.004, avg * 2.6);
+        }
+      }
+      if (state.vadSession.pushAudio(input, state.sampleRate, handleVadFrame)) {
+        return;
+      }
+      state.vadReady = false;
     }
 
     if (state.speaking) {
@@ -619,6 +726,7 @@
         }
       } else {
         state.speechFrames = 0;
+        state.noiseFloor = Math.max(0.004, state.noiseFloor * 0.985 + energy * 2.6 * 0.015);
       }
       return;
     }
@@ -671,16 +779,17 @@
     setStatus('listening', '录音已取消。', '通话中');
   }
 
-  async function processFrames() {
+  async function processFrames(overrideSampleRate = 0) {
     if (state.processing) return;
     if (!state.frames.length) {
       setStatus('listening', state.mode === 'handsfree' ? '我在听，你可以直接说话。' : '按住按钮后开始说话。', '通话中');
       return;
     }
+    const sampleRate = overrideSampleRate > 0 ? overrideSampleRate : state.sampleRate;
     const frames = state.frames.slice();
     resetRecordingState();
     const total = frames.reduce((sum, frame) => sum + frame.length, 0);
-    const duration = total / Math.max(1, state.sampleRate);
+    const duration = total / Math.max(1, sampleRate);
     if (duration < 0.35) {
       setStatus('listening', state.mode === 'handsfree' ? '我在听，你可以直接说话。' : '按住按钮后开始说话。', '通话中');
       return;
@@ -689,7 +798,7 @@
     state.processing = true;
     setStatus('transcribing', '正在转写...', '实时转写');
     try {
-      const wav = encodeWav(frames, state.sampleRate, total);
+      const wav = encodeWav(frames, sampleRate, total);
       const form = new FormData();
       form.append('file', new Blob([wav], { type: 'audio/wav' }), 'voice-call.wav');
       let resp = await fetch('/api/voice/remote-asr', { method: 'POST', body: form });
