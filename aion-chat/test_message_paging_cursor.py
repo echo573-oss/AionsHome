@@ -21,7 +21,8 @@ from main import app
 from database import init_db, get_db
 
 
-client = TestClient(app)
+# 从真实允许的本机入口进入，验证分页逻辑而不是匿名访问拦截。
+client = TestClient(app, base_url="http://127.0.0.1:8080", client=("127.0.0.1", 50000))
 
 CONV_ID = 'conv-paging-cursor'
 ARCHIVE_CONV_ID = 'conv_lan_ordered_raw_paging'

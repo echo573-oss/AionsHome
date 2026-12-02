@@ -104,6 +104,7 @@ from routes import hearttree as hearttree_routes
 from routes import wallet as wallet_routes
 from routes import connor_wallet as connor_wallet_routes
 from routes import health as health_routes
+from routes import runtime_version
 from routes import band_commands as band_commands_routes
 from routes import phone_screen as phone_screen_routes
 from routes import floating_chat as floating_chat_routes
@@ -418,6 +419,7 @@ async def lifespan(app: FastAPI):
 
     reopen_http_pool()
     shutdown = LifespanShutdownManager()
+    app.state.running_code = await asyncio.to_thread(runtime_version.capture_running_code)
     await init_db()
     from peer_dm import stop as stop_peer_dm
     shutdown.register_producer("peer_dm", stop_peer_dm)
@@ -776,6 +778,7 @@ app.include_router(seeky_routes.router)
 app.include_router(wallet_routes.router)
 app.include_router(connor_wallet_routes.router)
 app.include_router(health_routes.router)
+app.include_router(runtime_version.router)
 app.include_router(band_commands_routes.router)
 app.include_router(phone_screen_routes.router)
 app.include_router(floating_chat_routes.router)

@@ -541,6 +541,7 @@ def run_checks(
     *,
     all_mode: bool,
     baseline_path: Path | None = None,
+    include_static: bool = True,
 ) -> tuple[list[Violation], int]:
     all_violations: list[Violation] = []
     all_violations.extend(check_forbidden_paths(targets))
@@ -548,7 +549,8 @@ def run_checks(
     all_violations.extend(check_bare_sqlite(repo_root, targets))
     all_violations.extend(check_system_logs_markers(repo_root, targets))
     all_violations.extend(check_private_info(repo_root, targets))
-    all_violations.extend(check_static_versions(repo_root, targets, all_mode=all_mode))
+    if include_static:
+        all_violations.extend(check_static_versions(repo_root, targets, all_mode=all_mode))
 
     baseline = load_baseline(baseline_path) if baseline_path else set()
     active: list[Violation] = []

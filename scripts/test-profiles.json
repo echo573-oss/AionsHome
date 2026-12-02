@@ -7,12 +7,16 @@
     "test_security_access_wiring.py",
     "test_security_access_middleware.py",
     "test_autonomy_monitor_opt_out.py",
-    "test_offline_install_verifier.py"
+    "test_offline_install_verifier.py",
+    "test_db_connection.py",
+    "test_guard_check.py"
   ],
   "mainPytest": [
     "test_asset_manifest.py",
     "test_home_authorization.py",
-    "test_lan_device_access.py"
+    "test_lan_device_access.py",
+    "test_runtime_version.py",
+    "test_release_check.py"
   ],
   "mainJs": [
     "test_chatroom_markdown_messages.js",

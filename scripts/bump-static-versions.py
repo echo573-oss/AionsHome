@@ -116,10 +116,7 @@ def asset_date(rel_path: str, dates: dict[str, str], dirty: set[str]) -> str:
 def asset_version(rel_path: str, dates: dict[str, str], dirty: set[str]) -> str:
     """版本号 = 日期 + 内容哈希前缀，例如 20261121-a1b2c3。"""
     target = REPO_ROOT / rel_path
-    try:
-        digest = hashlib.sha256(target.read_bytes()).hexdigest()[:HASH_LENGTH]
-    except OSError:
-        digest = "000000"
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()[:HASH_LENGTH]
     return f"{asset_date(rel_path, dates, dirty)}-{digest}"
 
 
@@ -156,7 +153,7 @@ def rel_for(path: str) -> str:
     return "aion-chat" + STATIC_PREFIX + path[len(STATIC_PREFIX):]
 
 
-def scan() -> tuple[dict[str, str], dict[str, dict[str, set[str]]], list[str]]:
+def scan(*, tracked: set[str] | None = None) -> tuple[dict[str, str], dict[str, dict[str, set[str]]], list[str]]:
     """返回 (资源->版本号, 资源->{来源文件: 版本号集合}, 引用了但文件不存在的资源)。"""
     versions: dict[str, str] = {}
     usage: dict[str, dict[str, set[str]]] = {}
@@ -164,23 +161,24 @@ def scan() -> tuple[dict[str, str], dict[str, dict[str, set[str]]], list[str]]:
     dates = _last_commit_dates()
     dirty = _dirty_files()
     for source in collect_scannable_files():
+        if tracked is not None and source.relative_to(REPO_ROOT).as_posix() not in tracked:
+            continue
         content = source.read_text(encoding="utf-8")
         for match in URL_RE.finditer(content):
             path = match.group("path")
             if not path.endswith(ASSET_SUFFIXES):
                 continue
             rel = rel_for(path)
-            if not (REPO_ROOT / rel).is_file():
+            if (tracked is not None and rel not in tracked) or not (REPO_ROOT / rel).is_file():
                 missing.append(f"{source.name} -> {path}")
                 continue
             if rel not in versions:
                 versions[rel] = asset_version(rel, dates, dirty)
-            current = ""
-            for part in (match.group("query") or "").lstrip("?").split("&"):
-                if part.startswith("v="):
-                    current = part[2:]
-                    break
-            usage.setdefault(rel, {}).setdefault(source.name, set()).add(current)
+            current = {
+                part[2:] for part in (match.group("query") or "").lstrip("?").split("&")
+                if part.startswith("v=")
+            }
+            usage.setdefault(rel, {}).setdefault(source.name, set()).update(current or {""})
     return versions, usage, missing
 
 
@@ -213,7 +211,7 @@ def report(versions: dict[str, str], usage: dict[str, dict[str, set[str]]], miss
     for rel, per_page in sorted(usage.items()):
         expected = versions.get(rel, "")
         stale = sorted(
-            name for name, values in per_page.items() if expected not in values
+            name for name, values in per_page.items() if values != {expected}
         )
         if stale:
             detail = ", ".join(

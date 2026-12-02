@@ -13,9 +13,11 @@ from message_dedup import ensure_message_ingress_dedupe_table
 SCHEMA_VERSION = 3
 
 
-async def _read_schema_version(db) -> int:
+async def read_schema_version(db) -> int:
     row = await (await db.execute("PRAGMA user_version")).fetchone()
-    return int(row[0]) if row else 0
+    if row is None:
+        raise RuntimeError("未能读取 SQLite 结构版本")
+    return int(row[0])
 
 
 async def _stamp_schema_version(db) -> None:
@@ -25,7 +27,7 @@ async def _stamp_schema_version(db) -> None:
     宁可让旧代码多跑一次幂等迁移，也不要让服务起不来。
     """
     try:
-        current = await _read_schema_version(db)
+        current = await read_schema_version(db)
         if current > SCHEMA_VERSION:
             print(
                 f"[db] 数据库结构版本 {current} 高于当前代码的 {SCHEMA_VERSION}，"

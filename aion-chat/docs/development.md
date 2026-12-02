@@ -10,6 +10,8 @@
 
 ## 服务与数据
 
+发布前后的版本核对、门禁及恢复步骤见[发布、回退与恢复](../../docs/release-and-rollback.md)。
+
 | 要查什么 | 入口 |
 | --- | --- |
 | HTTP 页面、静态文件与启动 | [main.py](../main.py) 注册 FastAPI 页面、静态目录和路由，默认端口为 8080；[static/](../static/) 放浏览器和 WebView 共用的页面。 |
