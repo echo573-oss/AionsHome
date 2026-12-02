@@ -172,7 +172,7 @@ async def _read_generated_image(events, workspace, started):
     raise RuntimeError('Codex 未返回生成图片' + ('：' + explanation if explanation else ''))
 
 
-async def generate_codex_image(prompt, is_selfie=False, source_identity='', *, references=None):
+async def generate_codex_image(prompt, is_selfie=False, source_identity='', *, references=None, kind=None):
     if not _CODEX_SCRIPT:
         raise RuntimeError('未安装 Codex CLI')
     refs = list(references or [])
@@ -223,5 +223,5 @@ async def generate_codex_image(prompt, is_selfie=False, source_identity='', *, r
     print(f'[image_gen] Codex 已收到图片（{time.monotonic()-started:.1f}s）')
     return await save_generated_image(
         image_bytes, prompt=prompt, model=CODEX_IMAGE_MODEL, actor=source_identity,
-        kind='selfie' if is_selfie else 'draw', reference_bytes=reference_bytes,
+        kind=kind or ('selfie' if is_selfie else 'draw'), reference_bytes=reference_bytes,
     )

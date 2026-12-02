@@ -1,18 +1,17 @@
 """
-礼物系统：AI 判断送礼 + 硅基流动 Kolors 生图 + 礼物数据 CRUD
+礼物系统：AI 判断送礼 + Codex 生图 + 礼物数据 CRUD
 """
 
-import json, time
+import asyncio, json, time
 from datetime import datetime
 
-import httpx, aiosqlite
+import aiosqlite
 
-from config import get_key, load_worldbook
+from config import load_worldbook
 from database import get_db
-from album import save_generated_image
 from model_json import extract_json_object
 from ws import manager
-from system_logs import logged_ai_call, record_generation_params, record_runtime_info
+from system_logs import logged_ai_call, record_runtime_info
 
 
 # ── AI 判断是否送礼 + 生图 + 入库 ─────────────────
@@ -114,8 +113,11 @@ async def send_gift_from_decision(
 
     print(f"[gift] AI 决定送礼！生图中... prompt: {image_prompt[:80]}")
 
-    # 调用硅基流动 Kolors 生图
-    image_path = await _generate_image(image_prompt, source_identity=sender)
+    try:
+        image_path = await _generate_image(image_prompt, source_identity=sender)
+    except RuntimeError as exc:
+        print(f"[gift] {exc}，跳过送礼")
+        return
     if not image_path:
         print("[gift] 生图失败，跳过送礼")
         return
@@ -145,71 +147,29 @@ async def send_gift_from_decision(
     print(f"[gift] 礼物已创建: {gift_id}")
 
 
-# ── 硅基流动 Kolors 生图 ──────────────────────────
-@logged_ai_call("gift_image", model="Kwai-Kolors/Kolors")
+# ── Codex 生图 ──────────────────────────────────
+@logged_ai_call("gift_image", model="codex/image-generation")
 async def _generate_image(prompt: str, source_identity: str = "") -> str | None:
-    """调用硅基流动 Kwai-Kolors/Kolors 生成图片，下载保存到本地，返回相对路径"""
-    api_key = get_key("siliconflow")
-    if not api_key:
-        print("[gift] 没有硅基流动 API Key，无法生图")
-        return None
+    from codex_image_gen import CODEX_IMAGE_MODEL, generate_codex_image
 
-    url = "https://api.siliconflow.cn/v1/images/generations"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": "Kwai-Kolors/Kolors",
-        "prompt": prompt,
-        "negative_prompt": "realistic human, real person, photo, ugly, blurry, low quality, deformed",
-        "image_size": "1024x1024",
-        "batch_size": 1,
-        "num_inference_steps": 20,
-        "guidance_scale": 7.5,
-    }
     record_runtime_info(
-        provider="siliconflow",
-        model_id="Kwai-Kolors/Kolors",
-        endpoint=url,
-        api_interface="siliconflow_images_generations",
+        provider="codex_image",
+        model_id=CODEX_IMAGE_MODEL,
+        api_interface="codex_cli_image",
     )
-    record_generation_params(
-        actual_sent={
-            "image_size": payload["image_size"],
-            "batch_size": payload["batch_size"],
-            "num_inference_steps": payload["num_inference_steps"],
-            "guidance_scale": payload["guidance_scale"],
-        },
-        unsupported=("temperature", "top_p", "max_tokens", "reasoning_effort", "seed"),
-    )
-
     try:
-        async with httpx.AsyncClient(timeout=120) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-
-            images = data.get("images", [])
-            if not images:
-                print("[gift] 生图 API 返回空 images")
-                return None
-
-            image_url = images[0].get("url", "")
-            if not image_url:
-                print("[gift] 生图 API 返回空 URL")
-                return None
-
-            # 下载图片（URL 1 小时过期，必须立即下载）
-            img_resp = await client.get(image_url)
-            img_resp.raise_for_status()
-
-            return await save_generated_image(img_resp.content, prompt=prompt, model="Kwai-Kolors/Kolors",
-                                              actor=source_identity, kind="gift")
-
-    except Exception as e:
-        print(f"[gift] 生图异常: {e}")
-        return None
+        # 保留送礼原有的等待上限，避免占住记忆整理流程。
+        async with asyncio.timeout(120):
+            return await generate_codex_image(
+                f"画一张可爱的卡通礼物插画，不画真实人物。\n{prompt}",
+                source_identity=source_identity,
+                kind="gift",
+            )
+    except TimeoutError:
+        raise RuntimeError("Codex 礼物生图等待超时") from None
+    except Exception as exc:
+        # 不把外部响应、私人提示词或本机路径写进系统日志。
+        raise RuntimeError(f"Codex 礼物生图失败（{type(exc).__name__}）") from None
 
 
 # ── 数据查询 ──────────────────────────────────────

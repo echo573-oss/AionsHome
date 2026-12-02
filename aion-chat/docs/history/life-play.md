@@ -205,6 +205,9 @@
 ```
 
 ### 爱的印记（AI 礼物系统）
+
+> 以下保留原始实现记录。现已改用 Codex 生图，不再调用 Kolors。
+
 317. **AI 自主送礼** — 每次记忆总结完成后，AI 在生成私密日记的同一次模型调用中，综合判断是否需要给用户送一份礼物，同时也可低概率决定发布朋友圈，不再为送礼判断额外调用一次模型。Prompt 注入当前精确时间（年月日星期时分秒）+ 本次总结的所有记忆摘要 + 最近聊天上下文 + 世界书人设，结构化 JSON 同时返回 `diary`、`post_moment`、`moment`、`givegift` 和 `gift`；仅在 `givegift=true` 时继续生图并入库
 318. **硅基流动 Kolors 生图** — AI 决定送礼后，使用 `image_prompt` 调用硅基流动 `Kwai-Kolors/Kolors` 模型（免费）生成 1024×1024 图片。Prompt 约束为 cute cartoon style、不生成真实人物。图片 URL 1 小时过期，后端立即下载保存到 `data/uploads/gift_{timestamp}.png`
 319. **礼物弹窗动画（全页面）** — 礼物生成后通过 WebSocket 广播 `gift_pending` 事件。前端任何页面（聊天页 chat.html + 所有子页面 common.js）收到后弹出全屏礼物动画。打开聊天页/子页面时也会自动检查 `GET /api/gift/pending` 并弹窗

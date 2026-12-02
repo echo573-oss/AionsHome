@@ -4,7 +4,7 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from PIL import Image
 import image_gen
@@ -267,6 +267,64 @@ class CodexImageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(f'参考图 {i} 对应人物：{ref["name"]}', captured['prompt'])
             save.assert_awaited_once()
             self.assertEqual(save.call_args.args[0], sample_image())
+
+
+class CodexGiftTests(unittest.IsolatedAsyncioTestCase):
+    decision = {"givegift": True, "image_prompt": "a paper star", "message": "给你一颗星"}
+
+    async def test_completed_image_keeps_gift_category_and_notifies(self):
+        import codex_image_gen as provider
+        import gift
+
+        async def stream(*args, **kwargs):
+            self.assertIn('a paper star', kwargs['prompt'])
+            self.assertIn('不画真实人物', kwargs['prompt'])
+            self.assertEqual(kwargs['image_paths'], [])
+            yield CodexAppServerEvent('image', image={
+                'status': 'completed', 'result': base64.b64encode(sample_image()).decode()})
+
+        db = AsyncMock()
+        context = MagicMock()
+        context.__aenter__.return_value = db
+        with (
+            patch.object(provider, '_CODEX_SCRIPT', 'codex'),
+            patch.object(provider, 'image_command', return_value=['codex']),
+            patch.object(provider, '_build_codex_chat_environment', return_value={'CODEX_HOME': '.'}),
+            patch.object(provider, 'stream_codex_app_server', stream),
+            patch.object(provider, 'save_generated_image', AsyncMock(return_value='album/star.png')) as save,
+            patch.object(gift, 'get_db', return_value=context),
+            patch.object(gift.manager, 'broadcast', AsyncMock()) as broadcast,
+            patch('system_logs._publish', AsyncMock()) as publish,
+        ):
+            await gift.send_gift_from_decision(self.decision, sender='connor')
+
+        self.assertEqual(save.call_args.kwargs['kind'], 'gift')
+        self.assertEqual(save.call_args.kwargs['actor'], 'connor')
+        _, image_path, message, _, status, sender = db.execute.await_args.args[1]
+        self.assertEqual((image_path, message, status, sender),
+                         ('album/star.png', self.decision['message'], 'pending', 'connor'))
+        db.commit.assert_awaited_once()
+        self.assertEqual(broadcast.call_args.args[0]['type'], 'gift_pending')
+        self.assertEqual(broadcast.call_args.args[0]['data']['image_path'], 'album/star.png')
+        self.assertEqual(publish.await_args.args[0]['model'], provider.CODEX_IMAGE_MODEL)
+
+    async def test_timeout_is_logged_without_creating_a_gift_or_exposing_details(self):
+        import gift
+
+        with (
+            patch('codex_image_gen.generate_codex_image', AsyncMock(side_effect=TimeoutError('私人原始响应'))),
+            patch.object(gift, 'get_db') as get_db,
+            patch.object(gift.manager, 'broadcast', AsyncMock()) as broadcast,
+            patch('system_logs._publish', AsyncMock()) as publish,
+        ):
+            await gift.send_gift_from_decision(self.decision)
+
+        get_db.assert_not_called()
+        broadcast.assert_not_awaited()
+        entry = publish.await_args.args[0]
+        self.assertEqual(entry['status'], 'error')
+        self.assertIn('Codex 礼物生图等待超时', entry['error_text'])
+        self.assertNotIn('私人原始响应', entry['error_text'])
 
 
 if __name__ == '__main__':
