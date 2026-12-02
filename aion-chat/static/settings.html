@@ -920,6 +920,7 @@ body[data-theme="light"] .transport-mode-btn.is-active {
             <select class="form-input" id="asrProviderInput" onchange="updateAsrProviderUi(true)">
               <option value="openai">OpenAI 兼容</option>
               <option value="dashscope">阿里云 Paraformer</option>
+              <option value="elevenlabs">ElevenLabs Scribe（复用 ElevenLabs Key）</option>
             </select>
           </div>
           <div class="field">
@@ -1398,15 +1399,31 @@ function updateSentinelRouteUi() {
 }
 
 function updateAsrProviderUi(usePreset) {
-  var aliyun = $("asrProviderInput").value === "dashscope";
-  $("asrBaseUrlInput").placeholder = aliyun ? "wss://dashscope.aliyuncs.com/api-ws/v1/inference" : "https://example.com/v1";
-  $("asrModelInput").placeholder = aliyun ? "paraformer-realtime-v2" : "例：whisper-1";
+  var provider = $("asrProviderInput").value;
+  var aliyun = provider === "dashscope";
+  var eleven = provider === "elevenlabs";
+  $("asrBaseUrlInput").placeholder = aliyun
+    ? "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+    : (eleven ? "https://api.elevenlabs.io/v1/speech-to-text" : "https://example.com/v1");
+  $("asrApiKeyInput").placeholder = eleven
+    ? "留空则自动复用下方 ElevenLabs API Key"
+    : "语音识别服务的独立 API Key";
+  $("asrModelInput").placeholder = aliyun
+    ? "paraformer-realtime-v2"
+    : (eleven ? "scribe_v2" : "例：whisper-1");
   $("asrProviderHint").textContent = aliyun
     ? "已预填 Paraformer 地址和模型名，填入阿里云百炼北京地域的 API Key 即可。也可使用业务空间专属 WSS 地址。浏览器录音由服务器自动转换，需安装 FFmpeg。"
-    : "支持 OpenAI 格式的语音转写接口。地址、Key、模型名三项全空时，继续使用上方硅基流动 Key 和 SenseVoiceSmall。";
+    : (eleven
+      ? "使用 ElevenLabs Scribe 语音识别，中文与中英混杂准确度较高。API Key 留空会自动复用下方已配置的 ElevenLabs Key。"
+      : "支持 OpenAI 格式的语音转写接口。地址、Key、模型名三项全空时，继续使用上方硅基流动 Key 和 SenseVoiceSmall。");
   if (usePreset) {
-    $("asrBaseUrlInput").value = aliyun ? "wss://dashscope.aliyuncs.com/api-ws/v1/inference" : "https://api.siliconflow.cn/v1";
-    $("asrModelInput").value = aliyun ? "paraformer-realtime-v2" : "FunAudioLLM/SenseVoiceSmall";
+    $("asrBaseUrlInput").value = aliyun
+      ? "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+      : (eleven ? "https://api.elevenlabs.io/v1/speech-to-text" : "https://api.siliconflow.cn/v1");
+    $("asrModelInput").value = aliyun
+      ? "paraformer-realtime-v2"
+      : (eleven ? "scribe_v2" : "FunAudioLLM/SenseVoiceSmall");
+    if (eleven) $("asrApiKeyInput").value = "";
   }
 }
 
@@ -1466,7 +1483,7 @@ async function siwcContinueWithChatGPT() {
   $("imageGenBaseUrlInput").value = s.image_gen_base_url || "";
   $("imageGenApiKeyInput").value = s.image_gen_api_key || "";
   $("imageGenModelInput").value = s.image_gen_model || "";
-  $("asrProviderInput").value = s.asr_provider === "dashscope" ? "dashscope" : "openai";
+  $("asrProviderInput").value = ["openai", "dashscope", "elevenlabs"].includes(s.asr_provider) ? s.asr_provider : "openai";
   $("asrBaseUrlInput").value = s.asr_base_url || "";
   $("asrApiKeyInput").value = s.asr_api_key || "";
   $("asrModelInput").value = s.asr_model || "";
@@ -1658,7 +1675,12 @@ async function saveSettings() {
     asr_model: $("asrModelInput").value.trim()
   };
   var asrValues = [asrConfig.asr_base_url, asrConfig.asr_api_key, asrConfig.asr_model];
-  if ((asrConfig.asr_provider === "dashscope" || asrValues.some(Boolean)) && !asrValues.every(Boolean)) {
+  if (asrConfig.asr_provider === "elevenlabs") {
+    if (!asrConfig.asr_api_key && !$("elevenKey").value.trim()) {
+      showToast("请先填写 ElevenLabs API Key");
+      return;
+    }
+  } else if ((asrConfig.asr_provider === "dashscope" || asrValues.some(Boolean)) && !asrValues.every(Boolean)) {
     showToast("请完整填写语音转文字的地址、Key 和模型名");
     return;
   }

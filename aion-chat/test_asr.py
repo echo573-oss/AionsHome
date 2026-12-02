@@ -42,6 +42,24 @@ class AsrTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.post.call_args.kwargs['data']['model'], 'whisper-1')
         self.assertEqual(client.post.call_args.kwargs['headers']['Authorization'], 'Bearer new-key')
 
+    async def test_elevenlabs_scribe_reuses_key_and_transcribes(self):
+        client = AsyncMock()
+        client.post.return_value = httpx.Response(200, json={'text': ' 晚上好😀 '}, request=httpx.Request('POST', 'https://api.elevenlabs.io/v1/speech-to-text'))
+        with patch.object(self.asr.httpx, 'AsyncClient') as factory, patch.object(self.asr, 'SETTINGS', {'asr_provider': 'elevenlabs', 'elevenlabs_tts_key': 'el-key'}):
+            factory.return_value.__aenter__.return_value = client
+            self.assertEqual(await self.asr.transcribe_audio(wav_audio()), '晚上好')
+            self.assertEqual(client.post.call_args.args[0], 'https://api.elevenlabs.io/v1/speech-to-text')
+            self.assertEqual(client.post.call_args.kwargs['headers']['xi-api-key'], 'el-key')
+            self.assertEqual(client.post.call_args.kwargs['data'], {'model_id': 'scribe_v2', 'tag_audio_events': 'false'})
+        client.post.return_value = httpx.Response(402, json={'detail': 'quota'}, request=httpx.Request('POST', 'https://api.elevenlabs.io/v1/speech-to-text'))
+        with patch.object(self.asr.httpx, 'AsyncClient') as factory, patch.object(self.asr, 'SETTINGS', {'asr_provider': 'elevenlabs', 'elevenlabs_tts_key': 'el-key'}):
+            factory.return_value.__aenter__.return_value = client
+            with self.assertRaisesRegex(RuntimeError, '402'):
+                await self.asr.transcribe_audio(wav_audio())
+        with patch.object(self.asr, 'SETTINGS', {'asr_provider': 'elevenlabs'}):
+            with self.assertRaisesRegex(ValueError, 'ElevenLabs'):
+                await self.asr.transcribe_audio(wav_audio())
+
     async def test_paraformer_waits_for_start_and_joins_only_final_sentences(self):
         def event(name, sentence=None):
             return json.dumps({'header': {'event': name}, 'payload': {'output': {'sentence': sentence or {}}}})
@@ -118,6 +136,11 @@ class AsrTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(settings.HTTPException):
                 await settings.update_settings(settings.SettingsUpdate(asr_api_key='changed-key', minimax_tts_model='unsupported'))
             self.assertEqual(config, previous)
+            await settings.update_settings(settings.SettingsUpdate(asr_provider='elevenlabs', asr_base_url='', asr_api_key='', asr_model=''))
+            result = await settings.get_settings()
+            self.assertEqual(result.get('asr_provider'), 'elevenlabs')
+            self.assertEqual(result.get('asr_base_url'), 'https://api.elevenlabs.io/v1/speech-to-text')
+            self.assertEqual(result.get('asr_model'), 'scribe_v2')
 
 
 if __name__ == '__main__':

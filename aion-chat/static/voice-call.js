@@ -704,7 +704,8 @@
       state.lastProsody = prosody;
       if (!text) {
         state.processing = false;
-        setStatus('listening', '没有听清，再说一次。', '通话中');
+        const errMsg = String(data.error || '').split('\n')[0].trim();
+        setStatus('listening', errMsg ? `语音转写失败：${errMsg}` : '没有听清，再说一次。', errMsg ? '转写失败' : '通话中');
         return;
       }
       setStatus('thinking', text, '等待回复');

@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+import urllib.request
 import uuid
 import wave
 
@@ -17,6 +18,8 @@ OPENAI_URL = 'https://api.siliconflow.cn/v1'
 OPENAI_MODEL = 'FunAudioLLM/SenseVoiceSmall'
 DASHSCOPE_URL = 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
 DASHSCOPE_MODEL = 'paraformer-realtime-v2'
+ELEVENLABS_URL = 'https://api.elevenlabs.io/v1/speech-to-text'
+ELEVENLABS_MODEL = 'scribe_v2'
 ASR_FIELDS = ('asr_provider', 'asr_base_url', 'asr_api_key', 'asr_model')
 _EMOJI_RE = re.compile(
     '[\U0001F300-\U0001FAFF\U0001F1E0-\U0001F1FF\U00002600-\U000027BF'
@@ -27,31 +30,49 @@ _EMOJI_RE = re.compile(
 def normalize_asr_settings(settings: dict) -> dict:
     config = {field: str(settings.get(field) or '').strip() for field in ASR_FIELDS}
     config['asr_provider'] = config['asr_provider'] or 'openai'
-    if config['asr_provider'] not in ('openai', 'dashscope'):
+    if config['asr_provider'] not in ('openai', 'dashscope', 'elevenlabs'):
         raise ValueError('语音转文字接口类型无效')
     if config['asr_provider'] == 'dashscope':
         config['asr_base_url'] = config['asr_base_url'] or DASHSCOPE_URL
         config['asr_model'] = config['asr_model'] or DASHSCOPE_MODEL
+    elif config['asr_provider'] == 'elevenlabs':
+        config['asr_base_url'] = config['asr_base_url'] or ELEVENLABS_URL
+        config['asr_model'] = config['asr_model'] or ELEVENLABS_MODEL
     values = [config[field] for field in ASR_FIELDS[1:]]
-    if any(values) and not all(values):
+    if config['asr_provider'] != 'elevenlabs' and any(values) and not all(values):
         raise ValueError('请完整填写语音转文字的地址、Key 和模型名；OpenAI 兼容接口三项全空时使用硅基流动')
     if config['asr_base_url']:
         url = httpx.URL(config['asr_base_url'])
         schemes = ('wss',) if config['asr_provider'] == 'dashscope' else ('http', 'https')
         if url.scheme not in schemes or not url.host or url.query or url.fragment or url.userinfo:
-            raise ValueError('阿里云地址须为 WSS；OpenAI 兼容地址须为 HTTP(S)，不能包含账号、查询参数或片段')
+            raise ValueError('阿里云地址须为 WSS；HTTP 接口地址须为 HTTP(S)，不能包含账号、查询参数或片段')
         config['asr_base_url'] = config['asr_base_url'].rstrip('/')
     return config
 
 
 def get_asr_config() -> dict:
     config = normalize_asr_settings(SETTINGS)
+    if config['asr_provider'] == 'elevenlabs':
+        config['asr_api_key'] = config['asr_api_key'] or str(SETTINGS.get('elevenlabs_tts_key') or '').strip()
+        if not config['asr_api_key']:
+            raise ValueError('请先在设置中填写 ElevenLabs API Key')
+        return config
     if not config['asr_base_url']:
         config.update(asr_base_url=OPENAI_URL, asr_model=OPENAI_MODEL,
                       asr_api_key=str(SETTINGS.get('siliconflow_key') or '').strip())
     if not config['asr_api_key']:
         raise ValueError('请先在设置中填写语音转文字 API Key')
     return config
+
+
+def _format_http_error(status_code: int, provider_label: str) -> str:
+    if status_code == 402:
+        return f'{provider_label}余额不足（HTTP 402），请充值或切换语音识别服务'
+    if status_code in (401, 403):
+        return f'{provider_label} API Key 无效或无权限（HTTP {status_code}）'
+    if status_code == 429:
+        return f'{provider_label}请求过于频繁或额度已用尽（HTTP 429）'
+    return f'{provider_label}识别失败（HTTP {status_code}）'
 
 
 def _to_pcm(content: bytes) -> tuple[bytes, int]:
@@ -130,6 +151,26 @@ async def _dashscope_transcribe(content: bytes, config: dict) -> str:
             await asyncio.gather(sender, return_exceptions=True)
 
 
+async def _elevenlabs_transcribe(content: bytes, filename: str, mime: str, config: dict, timeout: float) -> str:
+    url = config['asr_base_url']
+    if not url.endswith('/speech-to-text'):
+        if httpx.URL(url).path in ('', '/'):
+            url += '/v1'
+        url += '/speech-to-text'
+    proxy = urllib.request.getproxies().get('https') or None
+    async with httpx.AsyncClient(proxy=proxy) as client:
+        response = await client.post(
+            url,
+            headers={'xi-api-key': config['asr_api_key']},
+            files={'file': (filename, content, mime)},
+            data={'model_id': config['asr_model'], 'tag_audio_events': 'false'},
+            timeout=timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(_format_http_error(response.status_code, 'ElevenLabs 语音识别'))
+        return response.json().get('text') or ''
+
+
 async def transcribe_audio(content: bytes, filename='audio.wav', mime='audio/wav', timeout=30) -> str:
     config = get_asr_config()
     if not content:
@@ -138,6 +179,8 @@ async def transcribe_audio(content: bytes, filename='audio.wav', mime='audio/wav
         async with asyncio.timeout(timeout):
             if config['asr_provider'] == 'dashscope':
                 text = await _dashscope_transcribe(content, config)
+            elif config['asr_provider'] == 'elevenlabs':
+                text = await _elevenlabs_transcribe(content, filename, mime, config, timeout)
             else:
                 url = config['asr_base_url']
                 if not url.endswith('/audio/transcriptions'):
@@ -150,7 +193,10 @@ async def transcribe_audio(content: bytes, filename='audio.wav', mime='audio/wav
                         files={'file': (filename, content, mime)},
                         data={'model': config['asr_model'], 'language': 'zh'}, timeout=timeout,
                     )
-                    response.raise_for_status()
+                    try:
+                        response.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        raise RuntimeError(_format_http_error(exc.response.status_code, '语音识别接口')) from None
                     text = response.json().get('text') or ''
             return _EMOJI_RE.sub('', text).strip()
     except TimeoutError:
