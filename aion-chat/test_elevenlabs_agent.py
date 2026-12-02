@@ -231,6 +231,59 @@ class ElevenLabsAgentRouteAndMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before_rows, after_rows)
         broadcast_mock.assert_not_called()
 
+    async def test_streaming_custom_llm_emits_keepalive_chunks_while_model_thinks(self):
+        app = FastAPI()
+        app.include_router(agent_routes.router)
+        secret = "valid-secret-keepalive-1234567890"
+
+        async def slow_voice_turn(_conv_id, _user_text):
+            await asyncio.sleep(0.07)
+            yield "久等啦，我在呢。"
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with patch.object(elevenlabs_agent, "SETTINGS", {
+                "elevenlabs_agent_enabled": True,
+                "elevenlabs_agent_llm_secret": secret,
+            }), \
+                 patch.object(agent_routes, "SSE_KEEPALIVE_INTERVAL", 0.02), \
+                 patch.object(agent_routes, "stream_private_voice_turn", side_effect=slow_voice_turn):
+                resp = await client.post(
+                    "/api/voice/elevenlabs-llm/chat/completions",
+                    headers={"Authorization": f"Bearer {secret}"},
+                    json={
+                        "model": "aionshome-voice",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "喂"}],
+                    },
+                )
+        self.assertEqual(resp.status_code, 200)
+        frames = []
+        for line in resp.text.splitlines():
+            if not line.startswith("data: "):
+                continue
+            payload = line[6:]
+            if payload == "[DONE]":
+                frames.append("[DONE]")
+            else:
+                frames.append(json.loads(payload))
+        keepalive_idxs = [
+            i for i, f in enumerate(frames)
+            if isinstance(f, dict) and f["choices"][0]["delta"] == {"content": ""}
+        ]
+        text_idxs = [
+            i for i, f in enumerate(frames)
+            if isinstance(f, dict) and f["choices"][0]["delta"] == {"content": "久等啦，我在呢。"}
+        ]
+        stop_idxs = [
+            i for i, f in enumerate(frames)
+            if isinstance(f, dict) and f["choices"][0]["finish_reason"] == "stop"
+        ]
+        self.assertGreaterEqual(len(keepalive_idxs), 1)
+        self.assertEqual(1, len(text_idxs))
+        self.assertLess(keepalive_idxs[0], text_idxs[0])
+        self.assertEqual(1, len(stop_idxs))
+        self.assertEqual("[DONE]", frames[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

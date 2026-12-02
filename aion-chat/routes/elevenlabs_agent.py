@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any, Optional
@@ -25,6 +26,7 @@ from elevenlabs_agent import (
 )
 
 router = APIRouter()
+SSE_KEEPALIVE_INTERVAL = 1.0
 
 
 class AgentSessionRequest(BaseModel):
@@ -130,34 +132,43 @@ async def elevenlabs_custom_llm_completions(body: ChatCompletionRequest, request
             }],
         })
 
+    def make_chunk(delta: dict[str, Any], finish_reason: str | None = None) -> str:
+        payload = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
     async def sse_stream():
-        first_chunk = {
-            "id": completion_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_name,
-            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-        }
-        yield f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n"
+        yield make_chunk({"role": "assistant"})
 
-        async for chunk in stream_private_voice_turn(conv_id, user_text):
-            payload = {
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_name,
-                "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": None}],
-            }
-            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        turn_iter = stream_private_voice_turn(conv_id, user_text).__aiter__()
+        next_task = asyncio.create_task(turn_iter.__anext__())
+        try:
+            while True:
+                done, _ = await asyncio.wait({next_task}, timeout=SSE_KEEPALIVE_INTERVAL)
+                if not done:
+                    yield make_chunk({"content": ""})
+                    continue
+                try:
+                    chunk = next_task.result()
+                except StopAsyncIteration:
+                    break
+                next_task = asyncio.create_task(turn_iter.__anext__())
+                yield make_chunk({"content": chunk})
+        finally:
+            if not next_task.done():
+                next_task.cancel()
+                try:
+                    await next_task
+                except (asyncio.CancelledError, StopAsyncIteration):
+                    pass
+            await turn_iter.aclose()
 
-        end_chunk = {
-            "id": completion_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_name,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        }
-        yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n"
+        yield make_chunk({}, finish_reason="stop")
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
