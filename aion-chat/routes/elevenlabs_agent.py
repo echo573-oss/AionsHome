@@ -76,7 +76,7 @@ async def get_elevenlabs_agents():
 async def rotate_elevenlabs_agent_secret():
     secret = generate_llm_secret()
     SETTINGS["elevenlabs_agent_llm_secret"] = secret
-    save_settings()
+    save_settings(SETTINGS)
     return {"ok": True, "secret": secret}
 
 

@@ -141,7 +141,7 @@ class ElevenLabsAgentRouteAndMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with patch.object(elevenlabs_agent, "SETTINGS", cfg), \
                  patch.object(agent_routes, "SETTINGS", cfg), \
-                 patch.object(agent_routes, "save_settings"), \
+                 patch.object(agent_routes, "save_settings") as save_mock, \
                  patch.object(elevenlabs_agent, "get_key", return_value="el-key"), \
                  patch.object(agent_routes, "list_agents", new=AsyncMock(return_value=[{"agent_id": "agent_test_01", "name": "岚"}])), \
                  patch.object(agent_routes, "request_conversation_token", new=AsyncMock(return_value="tok_123")), \
@@ -149,6 +149,13 @@ class ElevenLabsAgentRouteAndMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(elevenlabs_agent, "build_surfacing_memories", new=AsyncMock(return_value=([], set()))), \
                  patch.object(elevenlabs_agent, "stream_ai", side_effect=fake_stream), \
                  patch.object(elevenlabs_agent.manager, "broadcast", side_effect=fake_broadcast):
+
+                rotate_resp = await client.post("/api/voice/elevenlabs-agent/rotate-secret")
+                self.assertEqual(rotate_resp.status_code, 200)
+                rotated = rotate_resp.json()["secret"]
+                self.assertGreaterEqual(len(rotated), 24)
+                save_mock.assert_called_once_with(cfg)
+                secret = rotated
 
                 agents_resp = await client.get("/api/voice/elevenlabs-agent/agents")
                 self.assertEqual(agents_resp.status_code, 200)
