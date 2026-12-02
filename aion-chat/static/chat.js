@@ -1387,8 +1387,12 @@ function enqueueTTSChunk(msgId, seq, url, createdAt, targetClientId, text = "", 
     ttsChunkQueues[msgId] = { nextPlay: 0, chunks: {} };
     ttsPlayOrder.push(msgId);
   }
-  ttsChunkQueues[msgId].chunks[seq] = { url, text: text || "" };
-  ttsChunkQueues[msgId].expressive = expressive;
+  const q = ttsChunkQueues[msgId];
+  q.chunks[seq] = { url, text: text || "" };
+  q.expressive = expressive;
+  if (ttsAudio.isNativeAudio && !expressive && msgId.startsWith('msg_')) {
+    q.firstAudioReceivedAt ??= performance.now();
+  }
   ttsAudio.prefetchQueued?.(ttsChunkQueues, ttsPlayOrder);
   // 通话中时通知语音模块 AI 开始说话
   if ((voiceInCall || (typeof videoCall !== 'undefined' && videoCall.active)) && !ttsPlaying) {
@@ -1469,7 +1473,17 @@ async function playNextTTSChunk() {
 	        }
 	        playNextTTSChunk();
 	      };
-      ttsAudio.onplaying = clearTTSResumeTimer;
+      ttsAudio.onplaying = () => {
+        clearTTSResumeTimer();
+        if (q.firstAudioReceivedAt == null || q.nativeStartLogged || ttsChunkQueues[msgId] !== q) return;
+        q.nativeStartLogged = true;
+        // 原生 MediaPlayer.start() 回执，不代表扬声器已经发出第一声。
+        console.info('[reply-timing] private-audio ' + JSON.stringify({
+          message_id: msgId,
+          received_at_ms: Math.round(q.firstAudioReceivedAt),
+          native_started_at_ms: Math.round(performance.now()),
+        }));
+      };
       ttsAudio.onpause = () => {
         if (ttsAudio.ended) return;
         scheduleTTSResume();
@@ -1977,6 +1991,7 @@ function handleSync(msg) {
           }
         }
       }
+      if (data.role === 'assistant') markPrivateRenderedText(data.id);
       if (typeof privateHistoryPager === 'undefined' || !privateHistoryPager.hasNewer) {
         scrollBottom();
       }
@@ -2441,6 +2456,22 @@ let _privateStreamRenderRaf = 0;
 let _privateStreamRenderPending = null;
 let _privateStreamRenderUseTimeout = false;
 
+function markPrivateRenderedText(msgId) {
+  const generation = _chatControl.active;
+  if (generation?.target !== currentConvId || !Number.isFinite(generation?.sentAt)
+      || !generation.messageIds.has(msgId) || generation.timing.renderedTextIds?.has(msgId)) return;
+  const text = document.getElementById(`m_${msgId}`)
+    ?.querySelector('.private-ai-message-content')?.textContent?.trim();
+  if (!text || text === '...') return;
+  (generation.timing.renderedTextIds ??= new Set()).add(msgId);
+  const renderedAt = performance.now();
+  console.info('[reply-timing] private-text ' + JSON.stringify({
+    message_id: msgId,
+    rendered_at_ms: Math.round(renderedAt),
+    send_to_render_ms: Math.round(renderedAt - generation.sentAt),
+  }));
+}
+
 function _stripPrivateStreamingTags(aiContent) {
   return String(aiContent || '').replace(/\[(?:SVAKOM|ANKNI):[^\]]*(?:\]|$)/gi, '').replace(/\[CAM_CHECK\]/g, '').replace(/\[POI_SEARCH:[^\]]*\]/g, '').replace(/\[MUSIC:[^\]]*\]/g, '').replace(/\[ALARM:[^\]]*\]/g, '').replace(/\[REMINDER:[^\]]*\]/g, '').replace(/\[Monitor:[^\]]*\]/g, '').replace(/\[SCHEDULE_DEL:[^\]]*\]/g, '').replace(/\[SCHEDULE_LIST\]/g, '').replace(/\[NEXT_CHAT:[^\]]*\]/gi, '').replace(/\[TOY:[^\]]*\]/g, '').replace(/\[HEART:[^\]]*\]/g, '').replace(/\[MEMORY:[^\]]*\]/g, '').replace(/\[查看动态:\d+\]/g, '').replace(/\[视频电话\]/g, '').replace(/\[SELFIE:\s*[^\]]*\]/g, '').replace(/\[DRAW:\s*[^\]]*\]/g, '').replace(/\[SONG\][\s\S]*?\[\/SONG\]/gi, '').replace(/<meta>[\s\S]*?<\/meta>/g, '').replace(/\s*<autonomy_state>[\s\S]*$/gi, '').trim();
 }
@@ -2465,6 +2496,7 @@ function _applyPrivateStreamingRender(msgId, rawContent) {
   if (mi >= 0) currentMessages[mi].content = display;
   if (document.getElementById(`m_${msgId}`)) {
     updatePrivateStreamingMessage(msgId, display);
+    if (display) markPrivateRenderedText(msgId);
   }
   scrollBottom();
 }

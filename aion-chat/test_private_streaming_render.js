@@ -32,6 +32,8 @@ function createStreamingHarness() {
   let rafSeq = 0;
   const rafQueue = new Map();
   const domUpdates = [];
+  const timings = [];
+  const generation = { target: 'private', sentAt: 100, messageIds: new Set(['ai_1']), timing: {} };
   const messagesBox = {
     scrollHeight: 1200,
     scrollTop: 0,
@@ -42,9 +44,15 @@ function createStreamingHarness() {
     streamingAiId: 'ai_1',
     serverMessageIds: new Set(),
     currentMessages: [{ id: 'ai_1', role: 'assistant', content: '...' }],
+    currentConvId: 'private',
+    _chatControl: { active: generation },
+    performance: { now: () => 345 },
+    console: { info: line => timings.push(line) },
     _suppressScrollBottom: false,
     document: {
-      getElementById: id => (id === 'm_ai_1' ? { id } : null),
+      getElementById: id => (id === 'm_ai_1' ? {
+        id, querySelector: () => ({ textContent: domUpdates.at(-1)?.display }),
+      } : null),
     },
     $: id => (id === 'messages' ? messagesBox : null),
     updatePrivateStreamingMessage: (msgId, display) => {
@@ -74,6 +82,7 @@ function createStreamingHarness() {
   return {
     context,
     domUpdates,
+    timings,
     messagesBox,
     rafQueue,
     flushNextFrame,
@@ -107,6 +116,20 @@ test('rapid streaming chunks coalesce into one DOM render and one scrollBottom r
   assert.equal(rafQueue.size, 1);
   assert.equal(flushNextFrame(), 1);
   assert.equal(messagesBox.scrollTop, 1200);
+});
+
+test('private timing records the first rendered body once without logging its contents', () => {
+  const { context, timings, flushNextFrame } = createStreamingHarness();
+  context._schedulePrivateStreamingRender('ai_1', '[MEMORY:hidden]');
+  flushNextFrame();
+  assert.equal(timings.length, 0);
+  context._schedulePrivateStreamingRender('ai_1', '可读正文');
+  assert.equal(timings.length, 0);
+  flushNextFrame();
+  context._flushPrivateStreamingRender('ai_1', '后续正文');
+  assert.deepEqual(timings, [
+    '[reply-timing] private-text {"message_id":"ai_1","rendered_at_ms":345,"send_to_render_ms":245}',
+  ]);
 });
 
 test('_flushPrivateStreamingRender renders buffered chunks once and cancels pending rAF', () => {

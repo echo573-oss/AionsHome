@@ -179,6 +179,38 @@ test('private TTS finishes a missing first segment and unblocks the next message
   assert.deepEqual(played, ['/segment1', '/next']);
 });
 
+test('private Android timing waits for the native start callback and logs once per message', async () => {
+  const source = fs.readFileSync(path.join(__dirname, 'static/chat.js'), 'utf8');
+  const start = source.indexOf('function enqueueTTSChunk(');
+  const end = source.indexOf('// 重听 TTS 音频', start);
+  const timings = [];
+  let now = 400;
+  const audio = { isNativeAudio: true, play: () => Promise.resolve() };
+  const context = vm.createContext({
+    ttsEnabled: true, ttsPlaying: false, ttsChunkQueues: {}, ttsPlayOrder: [],
+    ttsAudio: audio, ttsManualStop: false, ttsSuppressedMsgIds: new Set(),
+    ttsAcceptAfter: 0, _clientId: 'phone', voiceInCall: false, window: {},
+    performance: { now: () => now }, console: { info: line => timings.push(line) },
+    shouldAcceptTTSMsg: (_id, _time, target) => target === 'phone',
+    clearTTSResumeTimer() {}, _notifyVoiceCallPrivateTTSStart() {}, _notifyVoiceCallPrivateTTSEnd() {},
+  });
+  vm.runInContext(source.slice(start, end), context);
+  context.enqueueTTSChunk('msg_123', 0, '/not-this-device', 1, 'desktop');
+  now = 500;
+  context.enqueueTTSChunk('msg_123', 0, '/audio-0', 2, 'phone', '私密正文');
+  context.enqueueTTSChunk('msg_123', 1, '/audio-1', 3, 'phone');
+  await Promise.resolve();
+  assert.equal(timings.length, 0);
+  now = 820;
+  audio.onplaying();
+  audio.onplaying();
+  audio.onended();
+  audio.onplaying();
+  assert.deepEqual(timings, [
+    '[reply-timing] private-audio {"message_id":"msg_123","received_at_ms":500,"native_started_at_ms":820}',
+  ]);
+});
+
 test('chatroom ignores another device copy without marking its segment as played', () => {
   const source = fs.readFileSync(path.join(__dirname, 'static/chatroom.js'), 'utf8');
   const start = source.indexOf('function crEnqueueTTSChunk(');
