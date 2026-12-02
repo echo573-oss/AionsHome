@@ -38,6 +38,7 @@ from active_window_state import record_chatroom_active
 from ai_providers import stream_ai, CLI_STATUS_PREFIX, model_chat_idle_timeout
 from kitchen_chat import chat_stream as kitchen_stream, finish_reply as finish_kitchen_reply
 from tts import TTSStreamer, synthesize_message_tts_later
+from voice_call_context import append_voice_call_runtime_state, consume_voice_call_runtime_block
 from message_dedup import build_message_dedupe_key, reserve_message_ingress
 from sync_events import append_sync_event, attach_sync_seq, broadcast_synced
 from chatroom import (
@@ -1766,6 +1767,7 @@ async def _build_chatroom_followup_messages(
     excluded_capabilities: set[str] | None = None,
     recent_limit: int = 10,
     profile_query: str = "",
+    voice_runtime_text: str = "",
 ) -> list[dict]:
     """构建聊天室工具二次回复的完整 3 通道上下文（按发言者切换人设 + 能力/状态/资料 + 场景说明 + 聊天室记录 + 本次触发指令）。"""
     actor = _memory_actor_for_speaker(sender)
@@ -1817,6 +1819,7 @@ async def _build_chatroom_followup_messages(
             target.append(msg_obj)
 
     await append_now_playing_state(state)
+    append_voice_call_runtime_state(state, voice_runtime_text)
     append_intimacy_prompt(
         instructions,
         room_id,
@@ -3314,6 +3317,8 @@ class MsgSend(BaseModel):
     tts_aion_voice: str = ""
     tts_connor_voice: str = ""
     whisper_mode: bool = False
+    voice_call: bool = False
+    voice_prosody: Optional[dict] = None
 
 
 class AiChatTrigger(BaseModel):
@@ -4365,6 +4370,8 @@ async def _dispatch_group_reply(
     tts_aion_voice: str = "",
     tts_connor_voice: str = "",
     whisper_mode: bool = False,
+    voice_call: bool = False,
+    voice_runtime_text: str = "",
 ):
     """群聊分支分发：猜拳定向 > 显式 @ 点名 > 手动模式跳过 > 默认双人回复。"""
     if rps_actor == "aion":
@@ -4372,6 +4379,7 @@ async def _dispatch_group_reply(
             room_id, msgs, context_limit, query_text, model_key, _q,
             tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
             whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
         )
         return
     if rps_actor:
@@ -4379,6 +4387,7 @@ async def _dispatch_group_reply(
             room_id, msgs, context_limit, query_text, _q,
             connor_model_key=connor_model_key, tts_enabled=tts_enabled,
             tts_voice=tts_connor_voice, whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
         )
         return
 
@@ -4388,6 +4397,7 @@ async def _dispatch_group_reply(
             room_id, msgs, context_limit, query_text, model_key, _q,
             tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
             whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
         )
         return
     if mentioned == ["connor"]:
@@ -4395,6 +4405,7 @@ async def _dispatch_group_reply(
             room_id, msgs, context_limit, query_text, _q,
             connor_model_key=connor_model_key, tts_enabled=tts_enabled,
             tts_voice=tts_connor_voice, whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
         )
         return
     if len(mentioned) == 2:
@@ -4403,6 +4414,7 @@ async def _dispatch_group_reply(
             tts_enabled=tts_enabled, tts_aion_voice=tts_aion_voice,
             tts_connor_voice=tts_connor_voice, whisper_mode=whisper_mode,
             first_responder=mentioned[0],
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
         )
         return
 
@@ -4414,6 +4426,7 @@ async def _dispatch_group_reply(
         room_id, room, msgs, model_key, connor_model_key, _q, context_limit,
         tts_enabled=tts_enabled, tts_aion_voice=tts_aion_voice,
         tts_connor_voice=tts_connor_voice, whisper_mode=whisper_mode,
+        voice_call=voice_call, voice_runtime_text=voice_runtime_text,
     )
 
 
@@ -4514,6 +4527,7 @@ async def send_message(room_id: str, body: MsgSend):
     tts_aion_voice = body.tts_aion_voice
     tts_connor_voice = body.tts_connor_voice
     whisper_mode = body.whisper_mode
+    voice_runtime_text = consume_voice_call_runtime_block("chatroom", room_id, prosody=body.voice_prosody)
 
     _q: asyncio.Queue = GenerationQueue()
 
@@ -4524,7 +4538,8 @@ async def send_message(room_id: str, body: MsgSend):
                 await _generate_connor_reply(room_id, room, msgs, _q, context_limit,
                                              connor_model_key=connor_model_key,
                                              tts_enabled=tts_enabled, tts_connor_voice=tts_connor_voice,
-                                             whisper_mode=whisper_mode)
+                                             whisper_mode=whisper_mode, voice_call=bool(body.voice_call),
+                                             voice_runtime_text=voice_runtime_text)
             else:
                 await _dispatch_group_reply(
                     room_id, room, msgs, body.content, model_key, connor_model_key, _q, context_limit,
@@ -4533,6 +4548,8 @@ async def send_message(room_id: str, body: MsgSend):
                     tts_aion_voice=tts_aion_voice,
                     tts_connor_voice=tts_connor_voice,
                     whisper_mode=whisper_mode,
+                    voice_call=bool(body.voice_call),
+                    voice_runtime_text=voice_runtime_text,
                 )
         except Exception as e:
             import traceback
@@ -4937,7 +4954,9 @@ async def regenerate_chatroom_message(msg_id: str, body: MsgRegenerate):
 
 
 @_chatroom_reply_guard("connor")
-async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, connor_model_key="Codex", tts_enabled=False, tts_connor_voice="", whisper_mode=False):
+async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, connor_model_key="Codex",
+                                 tts_enabled=False, tts_connor_voice="", whisper_mode=False,
+                                 voice_call: bool = False, voice_runtime_text: str = ""):
     """Connor 单聊回复（Codex CLI 流式调用）"""
     connor_label = _name_for_identity("connor")
     query_text = msgs[-1]["content"] if msgs else ""
@@ -4952,6 +4971,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         query_text=query_text,
         include_kitchen=True,
         whisper_mode=whisper_mode,
+        voice_runtime_text=voice_runtime_text,
         toc_meta=toc_meta,
         recall_trace=recall_trace,
     )
@@ -4980,6 +5000,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
             manager,
             sse_queue=_q,
             low_latency_first_chunk=True,
+            paced_by_playback=voice_call,
         )
 
     with collect_turn_tools(turn_tools):
@@ -5091,6 +5112,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
                 tts_connor_voice,
                 manager,
                 sse_queue=_q,
+                paced_by_playback=voice_call,
             )
         if transport_outcome.used_fallback or transport_mode != "safe_live":
             live_tts.feed(clean_text)
@@ -5127,7 +5149,10 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
 
 
 @intimacy_generation_guard("room", "group")
-async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_key, _q, context_limit, *, tts_enabled=False, tts_aion_voice="", tts_connor_voice="", whisper_mode=False, first_responder: str | None = None):
+async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_key, _q, context_limit, *,
+                                  tts_enabled=False, tts_aion_voice="", tts_connor_voice="", whisper_mode=False,
+                                  first_responder: str | None = None, voice_call: bool = False,
+                                  voice_runtime_text: str = ""):
     """群聊回复：顺序执行，第二个 AI 能看到第一个的回复和工具执行结果"""
     query_text = msgs[-1]["content"] if msgs else ""
 
@@ -5180,24 +5205,36 @@ async def _generate_group_replies(room_id, room, msgs, model_key, connor_model_k
             room_id, msgs, context_limit, query_text, model_key, _q,
             tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
             digest_result=digest, whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
         )
         _, updated_msgs = await _load_room_and_messages(room_id)
-        await _reply_connor(room_id, updated_msgs, context_limit, query_text, _q,
-                            connor_model_key=connor_model_key, tts_enabled=tts_enabled, tts_voice=tts_connor_voice, digest_result=digest, whisper_mode=whisper_mode)
+        await _reply_connor(
+            room_id, updated_msgs, context_limit, query_text, _q,
+            connor_model_key=connor_model_key, tts_enabled=tts_enabled, tts_voice=tts_connor_voice,
+            digest_result=digest, whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
+        )
     else:
         digest = await _reply_connor(
             room_id, msgs, context_limit, query_text, _q,
             connor_model_key=connor_model_key, tts_enabled=tts_enabled,
             tts_voice=tts_connor_voice, digest_result=digest,
             whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
         )
         _, updated_msgs = await _load_room_and_messages(room_id)
-        await _reply_aion(room_id, updated_msgs, context_limit, query_text, model_key, _q,
-                          tts_enabled=tts_enabled, tts_voice=tts_aion_voice, digest_result=digest, whisper_mode=whisper_mode)
+        await _reply_aion(
+            room_id, updated_msgs, context_limit, query_text, model_key, _q,
+            tts_enabled=tts_enabled, tts_voice=tts_aion_voice,
+            digest_result=digest, whisper_mode=whisper_mode,
+            voice_call=voice_call, voice_runtime_text=voice_runtime_text,
+        )
 
 
 @_chatroom_reply_guard("aion")
-async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *, tts_enabled=False, tts_voice="", digest_result=None, whisper_mode=False, ambient_context: str = ""):
+async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *,
+                      tts_enabled=False, tts_voice="", digest_result=None, whisper_mode=False,
+                      ambient_context: str = "", voice_call: bool = False, voice_runtime_text: str = ""):
     ai_label = _name_for_identity("aion")
     await _q.put({"type": "preparing", "sender": "aion"})
     toc_meta: dict = {}
@@ -5208,6 +5245,7 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
         include_kitchen=True,
         digest_result=digest_result,
         whisper_mode=whisper_mode,
+        voice_runtime_text=voice_runtime_text,
         toc_meta=toc_meta,
     )
     if ambient_context:
@@ -5233,6 +5271,7 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
             manager,
             sse_queue=_q,
             low_latency_first_chunk=True,
+            paced_by_playback=voice_call,
         )
 
     with collect_turn_tools(turn_tools):
@@ -5337,7 +5376,7 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     tts_flush_task = None
     if tts_enabled and tts_voice and tts_text and tts_from_model:
         if live_tts is None:
-            live_tts = TTSStreamer(aion_msg_id, tts_voice, manager, sse_queue=_q)
+            live_tts = TTSStreamer(aion_msg_id, tts_voice, manager, sse_queue=_q, paced_by_playback=voice_call)
         if transport_outcome.used_fallback or transport_mode != "safe_live":
             live_tts.feed(tts_text)
         tts_flush_task = spawn_generation_task(live_tts.flush())
@@ -5375,7 +5414,9 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
 
 
 @_chatroom_reply_guard("connor")
-async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_model_key="Codex", tts_enabled=False, tts_voice="", digest_result=None, whisper_mode=False, ambient_context: str = ""):
+async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_model_key="Codex",
+                        tts_enabled=False, tts_voice="", digest_result=None, whisper_mode=False,
+                        ambient_context: str = "", voice_call: bool = False, voice_runtime_text: str = ""):
     connor_label = _name_for_identity("connor")
     await _q.put({"type": "preparing", "sender": "connor"})
     toc_meta: dict = {}
@@ -5387,6 +5428,7 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         include_kitchen=True,
         digest_result=digest_result,
         whisper_mode=whisper_mode,
+        voice_runtime_text=voice_runtime_text,
         toc_meta=toc_meta,
         recall_trace=recall_trace,
     )
@@ -5415,6 +5457,7 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
             manager,
             sse_queue=_q,
             low_latency_first_chunk=True,
+            paced_by_playback=voice_call,
         )
 
     with collect_turn_tools(turn_tools):
@@ -5531,6 +5574,7 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
                 tts_voice,
                 manager,
                 sse_queue=_q,
+                paced_by_playback=voice_call,
             )
         if transport_outcome.used_fallback or transport_mode != "safe_live":
             live_tts.feed(tts_text)

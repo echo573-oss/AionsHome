@@ -74,6 +74,7 @@ from context_blocks import (
 )
 from intimacy_skill import build_play_prompt
 from music_presence import build_now_playing_block
+from voice_call_context import append_voice_call_runtime_state
 from ws import manager
 
 # ── Connor-Codex 服务配置 ──
@@ -1611,6 +1612,7 @@ async def build_aion_group_context(
     whisper_mode: bool = False,
     include_cross_messages: bool | None = None,
     toc_refresh_out: dict | None = None,
+    voice_runtime_text: str = "",
 ) -> list[dict]:
     """为 Aion 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。"""
@@ -1692,6 +1694,7 @@ async def build_aion_group_context(
         if runtime_message is not None:
             state.append(runtime_message)
     await append_now_playing_state(state)
+    append_voice_call_runtime_state(state, voice_runtime_text)
     merged_background, toc_rev_before, bg_meta = await _build_merged_room_background_with_revision(
         room_id, actor="aion", merged=merged, mem_result=mem_result, fallback_background=background_block
     )
@@ -1762,6 +1765,7 @@ async def build_connor_group_context(
     include_cross_messages: bool | None = None,
     toc_refresh_out: dict | None = None,
     recall_trace=None,
+    voice_runtime_text: str = "",
 ) -> list[dict]:
     """为 Connor 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。
@@ -1863,6 +1867,7 @@ async def build_connor_group_context(
         if runtime_message is not None:
             state.append(runtime_message)
     await append_now_playing_state(state)
+    append_voice_call_runtime_state(state, voice_runtime_text)
     merged_background, toc_rev_before, bg_meta = await _build_merged_room_background_with_revision(
         room_id, actor="connor", merged=merged, mem_result=mem_result, fallback_background=background_block
     )
@@ -1933,6 +1938,7 @@ async def build_connor_1v1_context(
     include_cross_messages: bool | None = None,
     toc_refresh_out: dict | None = None,
     recall_trace=None,
+    voice_runtime_text: str = "",
 ) -> tuple[list[dict], dict]:
     """为 Connor 1v1 聊天构建 messages 列表（含本地路由、背景浮现、原文追溯、附件图片）。
     返回 (messages, digest_result)。"""
@@ -2034,6 +2040,7 @@ async def build_connor_1v1_context(
         if runtime_message is not None:
             state.append(runtime_message)
     await append_now_playing_state(state)
+    append_voice_call_runtime_state(state, voice_runtime_text)
     merged_background, toc_rev_before, bg_meta = await _build_merged_room_background_with_revision(
         room_id, actor="connor", merged=merged, mem_result=mem_result, fallback_background=background_block
     )

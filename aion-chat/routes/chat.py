@@ -62,6 +62,7 @@ from stream_safety import (
 from safe_live_stream import consume_safe_live_stream
 from realtime_stream_transport import consume_realtime_transport
 from tts import TTSStreamer
+from voice_call_context import consume_voice_call_runtime_block
 from wechat_bridge import (
     dispatch_wechat_message,
     process_wechat_outbound_commands,
@@ -421,6 +422,7 @@ async def _build_private_context_messages(
     conv_id: str = "",
     query_text: str = "",
     extra_rules: tuple = (),
+    voice_runtime_text: str = "",
 ) -> list:
     """构建主私聊的上下文消息（不含人设与真实对话）。
 
@@ -479,6 +481,8 @@ async def _build_private_context_messages(
     # 当前时间之后都是动态事实。没在听、或心跳过期时这里什么都不加。
     if now_playing_text:
         messages += segments_to_messages([ContextSegment(CTX_RUNTIME, now_playing_text)])
+    if voice_runtime_text.strip():
+        messages += segments_to_messages([ContextSegment(CTX_RUNTIME, voice_runtime_text)])
 
     messages += segments_to_messages(data)
     return messages
@@ -1471,6 +1475,8 @@ class MsgCreate(BaseModel):
     tts_voice: str = ""
     client_id: str = ""
     theater_session_id: str = ""
+    voice_call: bool = False
+    voice_prosody: Optional[dict] = None
 
 class MsgUpdate(BaseModel):
     content: str
@@ -2781,6 +2787,7 @@ async def send_message(conv_id: str, body: MsgCreate):
 - [剧场属性：属性名 +N] 或 [剧场属性：属性名 -N]  修改属性（属性名可以是：hp、力量、敏捷、智力、魅力、幸运）
 - [剧场道具：道具名]  赠送道具"""
 
+    voice_runtime_text = consume_voice_call_runtime_block("private", conv_id, prosody=body.voice_prosody)
     context_messages = await _build_private_context_messages(
         user_name=user_name,
         ai_name=ai_name,
@@ -2789,6 +2796,7 @@ async def send_message(conv_id: str, body: MsgCreate):
         conv_id=conv_id,
         query_text=body.content,
         extra_rules=(theater_block,) if theater_block else (),
+        voice_runtime_text=voice_runtime_text,
     )
     history[cap_idx:cap_idx] = context_messages
     inject_offset = len(context_messages)
@@ -2917,6 +2925,7 @@ async def send_message(conv_id: str, body: MsgCreate):
             body.tts_voice,
             manager,
             low_latency_first_chunk=resolve_model_transport_mode(model_key) == "safe_live",
+            paced_by_playback=bool(body.voice_call),
         )
     # 同步备用 TTS 状态，供 cam_check / schedule 等服务端触发场景使用
     manager.set_tts_fallback(body.tts_enabled, body.tts_voice)

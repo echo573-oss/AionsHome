@@ -27,6 +27,10 @@
     speechFrames: 0,
     silenceStartedAt: 0,
     segmentStartedAt: 0,
+    pauseCount: 0,
+    inMidPause: false,
+    bargeSpeechFrames: 0,
+    lastProsody: null,
     calibration: [],
     noiseFloor: 0.006,
     micLevel: 0,
@@ -414,6 +418,9 @@
     state.speechFrames = 0;
     state.silenceStartedAt = 0;
     state.segmentStartedAt = 0;
+    state.pauseCount = 0;
+    state.inMidPause = false;
+    state.bargeSpeechFrames = 0;
   }
 
   async function open(options) {
@@ -538,8 +545,48 @@
     const energy = input.reduce((sum, value) => sum + Math.abs(value), 0) / Math.max(1, input.length);
     state.micLevel = Math.min(1, energy * 38);
 
-    if (state.muted || state.speaking || state.processing) {
-      if (state.speaking) resetRecordingState();
+    if (state.muted || state.processing) {
+      return;
+    }
+
+    if (state.speaking) {
+      if (state.mode !== 'handsfree') {
+        resetRecordingState();
+        return;
+      }
+      const bargeThreshold = Math.max(state.noiseFloor * 2.5, 0.032);
+      state.bargeSpeechFrames = energy > bargeThreshold ? state.bargeSpeechFrames + 1 : 0;
+      const shouldBarge = window.VoiceCallPolicy?.shouldAutoInterrupt?.({
+        active: state.active,
+        speaking: state.speaking,
+        muted: state.muted,
+        mode: state.mode,
+        energy,
+        noiseFloor: state.noiseFloor,
+        speechFrames: state.bargeSpeechFrames,
+      });
+      if (!shouldBarge) return;
+      const interrupted = window.VoiceCallPolicy?.requestInterruption({
+        active: state.active,
+        speaking: state.speaking,
+        adapter: state.adapter,
+        msgId: state.ttsMsgId,
+      });
+      if (!interrupted) return;
+      state.speaking = false;
+      state.ttsMsgId = '';
+      clearCaptionSegments();
+      if (els.muteLabel) els.muteLabel.textContent = '静音';
+      state.bargeSpeechFrames = 0;
+      state.autoRecording = true;
+      state.manualRecording = false;
+      state.segmentStartedAt = Date.now();
+      state.speechFrames = 3;
+      state.silenceStartedAt = 0;
+      state.pauseCount = 0;
+      state.inMidPause = false;
+      state.frames = [new Float32Array(input)];
+      setStatus('recording', '已打断，我在听你说话...', '正在说话');
       return;
     }
 
@@ -565,6 +612,8 @@
         if (state.speechFrames >= 3) {
           state.autoRecording = true;
           state.segmentStartedAt = now;
+          state.pauseCount = 0;
+          state.inMidPause = false;
           state.frames = [new Float32Array(input)];
           setStatus('recording', '正在听你说话...', '正在说话');
         }
@@ -576,10 +625,18 @@
 
     state.frames.push(new Float32Array(input));
     if (isSpeech) {
+      if (state.inMidPause && state.silenceStartedAt && (now - state.silenceStartedAt >= 300)) {
+        state.pauseCount++;
+      }
+      state.inMidPause = false;
       state.silenceStartedAt = 0;
     } else {
       if (!state.silenceStartedAt) state.silenceStartedAt = now;
-      const silenceMs = window.VoiceCallPolicy?.silenceTimeoutMs(now - state.segmentStartedAt) || 1200;
+      if (now - state.silenceStartedAt >= 300) state.inMidPause = true;
+      const silenceMs = window.VoiceCallPolicy?.dynamicSilenceTimeoutMs?.({
+        segmentDurationMs: now - state.segmentStartedAt,
+        pauseCount: state.pauseCount,
+      }) || window.VoiceCallPolicy?.silenceTimeoutMs(now - state.segmentStartedAt) || 1200;
       if (now - state.silenceStartedAt >= silenceMs) {
         processFrames();
       }
@@ -643,13 +700,15 @@
       }
       const data = await resp.json();
       const text = String(data.text || '').trim();
+      const prosody = data.prosody && typeof data.prosody === 'object' ? data.prosody : null;
+      state.lastProsody = prosody;
       if (!text) {
         state.processing = false;
         setStatus('listening', '没有听清，再说一次。', '通话中');
         return;
       }
       setStatus('thinking', text, '等待回复');
-      await state.adapter.sendText(text);
+      await state.adapter.sendText(text, { prosody, voiceCall: true });
       state.processing = false;
       if (!state.speaking) {
         setStatus('listening', state.mode === 'handsfree' ? '我在听，你可以继续说。' : '按住按钮后继续说话。', '通话中');
@@ -719,9 +778,45 @@
     if (els.muteLabel) els.muteLabel.textContent = state.muted ? '已静音' : '静音';
     clearCaptionSegments();
     setTimeout(() => {
-      if (!state.active || state.speaking || state.processing || state.muted) return;
+      if (!state.active || state.speaking || state.processing || state.muted || state.autoRecording || state.manualRecording) return;
       setStatus('listening', state.mode === 'handsfree' ? '我在听，你可以继续说。' : '按住按钮后继续说话。', '通话中');
     }, 450);
+  }
+
+  function reportTTSPlayed(msgId, seq, { ws = null } = {}) {
+    if (!state.active || !msgId || seq == null || Number(seq) < 0) return;
+    const seqNum = Number(seq);
+    if (ws && typeof WebSocket !== 'undefined' && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: 'tts_played', msg_id: msgId, seq: seqNum }));
+        return;
+      } catch(e) {}
+    }
+    if (typeof fetch === 'function') {
+      fetch('/api/voice/tts-ack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ msg_id: msgId, seq: seqNum }),
+      }).catch(() => {});
+    }
+  }
+
+  function reportInterruption({ surface = '', targetId = '', msgId = '', chunkQueues = null, playOrder = null } = {}) {
+    const unheard = window.VoiceCallPolicy?.collectUnheardChunkTexts?.(chunkQueues, playOrder, msgId) || [];
+    const rawNext = msgId && chunkQueues?.[msgId] ? Number(chunkQueues[msgId].nextPlay) : NaN;
+    const playedSeq = Number.isFinite(rawNext) ? rawNext - 1 : null;
+    if (typeof fetch !== 'function') return;
+    fetch('/api/voice/interrupt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        surface,
+        target_id: targetId || '',
+        msg_id: msgId || '',
+        played_seq: playedSeq,
+        unheard_segments: unheard,
+      }),
+    }).catch(() => {});
   }
 
   function resizeCanvas() {
@@ -998,5 +1093,7 @@
     handleTTSChunkStart,
     handleTTSChunkEnd,
     handleTTSEnd,
+    reportTTSPlayed,
+    reportInterruption,
   };
 })();

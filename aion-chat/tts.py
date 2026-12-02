@@ -18,9 +18,27 @@ from http_pool import acquire_http_client
 from config import SETTINGS, get_key, TTS_CACHE_DIR, TTS_CACHE_MAX_BYTES
 from expressive_voice_markup import VOICE_SPAN, strip_voice_blocks
 from link_preview import strip_urls_for_message
+from tts_directives import DirectiveCarryState, strip_unsupported_directives
 
 log = logging.getLogger("tts")
 _message_streamers = weakref.WeakValueDictionary()
+
+
+def ack_message_tts_played(msg_id: str, seq: int) -> bool:
+    streamer = _message_streamers.get(msg_id)
+    if streamer is None:
+        return False
+    streamer.mark_played(seq)
+    return True
+
+
+def interrupt_message_tts(msg_id: str, *, played_seq: int | None = None) -> list[str]:
+    streamer = _message_streamers.get(msg_id)
+    if streamer is None:
+        return []
+    unheard = streamer.collect_unheard_segments(played_seq=played_seq)
+    streamer.cancel()
+    return unheard
 
 
 async def wait_message_tts(msg_id: str):
@@ -284,6 +302,16 @@ def _find_cut_position_for_text(buffer: str, min_chars: int, max_chars: int) -> 
             continue
 
         clean_count += 1
+
+        if ch == "." and buffer[i:i + 2] == ".." and i > 0 and (
+            "a" <= buffer[i - 1].lower() <= "z"
+        ):
+            end = i + 2
+            while end < len(buffer) and buffer[end] == ".":
+                end += 1
+            clean_count += end - i - 1
+            i = end
+            continue
 
         if clean_count >= min_chars:
             if ch in _SENTENCE_ENDS:
@@ -573,6 +601,9 @@ class TTSStreamer:
         max_pending_segments: int = 6,
         max_segments: int = 40,
         low_latency_first_chunk: bool = False,
+        paced_by_playback: bool = False,
+        playback_ahead_segments: int = 1,
+        playback_wait_timeout_cap: float = 18.0,
     ):
         self.msg_id = msg_id
         self.completed = asyncio.Event()
@@ -595,6 +626,13 @@ class TTSStreamer:
         self._max_pending_segments = max(1, int(max_pending_segments))
         self._max_segments = max(1, int(max_segments))
         self._queue: asyncio.Queue | None = None
+        self._directive_state = DirectiveCarryState()
+        self._paced_by_playback = bool(paced_by_playback)
+        self._playback_ahead_segments = max(1, int(playback_ahead_segments))
+        self._playback_wait_timeout_cap = max(1.0, float(playback_wait_timeout_cap))
+        self._played_seq = -1
+        self._playback_event = asyncio.Event()
+        self._segment_texts: dict[int, str] = {}
         self._workers: list[asyncio.Task] = []
         self._deferred_segments: deque[tuple[str, int, str]] = deque()
         self._segment_limit_reached = False
@@ -639,7 +677,7 @@ class TTSStreamer:
 
     async def rewind_before_audio(self) -> bool:
         """Cancel unplayed synthesis and make this streamer reusable for one retry."""
-        if self.has_emitted_audio:
+        if self.has_emitted_audio or self._cancelled:
             return False
         self._cancelled = True
         self._buffer = ""
@@ -657,7 +695,7 @@ class TTSStreamer:
                 task.cancel()
         if self._workers:
             await asyncio.gather(*self._workers, return_exceptions=True)
-        if self.has_emitted_audio:
+        if self.has_emitted_audio or self.completed.is_set():
             self._cleanup_owned_files()
             return False
         self._cleanup_owned_files()
@@ -665,6 +703,10 @@ class TTSStreamer:
         self._workers = []
         self._deferred_segments.clear()
         self._segment_paths.clear()
+        self._directive_state = DirectiveCarryState()
+        self._segment_texts.clear()
+        self._played_seq = -1
+        self._playback_event.clear()
         self._seq = 0
         self._segment_limit_reached = False
         self._merge_task = None
@@ -678,7 +720,9 @@ class TTSStreamer:
         """Suppress notifications and remove every file owned by this streamer."""
         self._cancelled = True
         self.completed.set()
+        self._playback_event.set()
         self._buffer = ""
+        self._segment_texts.clear()
         self._deferred_segments.clear()
         if self._queue is not None:
             while True:
@@ -692,6 +736,19 @@ class TTSStreamer:
             if not task.done():
                 task.cancel()
         self._cleanup_owned_files()
+
+    def mark_played(self, seq: int) -> None:
+        if seq is not None:
+            self._played_seq = max(self._played_seq, int(seq))
+            self._playback_event.set()
+
+    def collect_unheard_segments(self, *, played_seq: int | None = None) -> list[str]:
+        cutoff = self._played_seq if played_seq is None else max(self._played_seq, int(played_seq))
+        unheard = [text for seq, text in sorted(self._segment_texts.items()) if seq > cutoff and text]
+        remaining = strip_unsupported_directives(_strip_tags(self._buffer)).strip()
+        if remaining:
+            unheard.append(remaining)
+        return unheard
 
     def _cleanup_owned_files(self):
         safe_id = re.sub(r'[^a-zA-Z0-9_\-]', '', self.msg_id)
@@ -728,7 +785,7 @@ class TTSStreamer:
                     payload = routed_payload
             else:
                 await self._ws.broadcast(payload)
-        if self._sse_queue:
+        if self._sse_queue and (not self._cancelled or payload.get("type") == "tts_cancel"):
             await self._sse_queue.put(payload)
 
     def feed(self, chunk: str):
@@ -816,10 +873,15 @@ class TTSStreamer:
                 )
             self._segment_limit_reached = True
             return None
+        caption_text = strip_unsupported_directives(text).strip()
+        synth_text = self._directive_state.apply_to_segment(text, voice=self.voice).strip()
+        if not synth_text:
+            return None
         seq = self._seq
         self._seq += 1
+        self._segment_texts[seq] = caption_text
         safe_id = re.sub(r'[^a-zA-Z0-9_\-]', '', self.msg_id)
-        return text, seq, safe_id
+        return synth_text, seq, safe_id
 
     def _ensure_workers(self) -> None:
         if self._workers:
@@ -849,9 +911,9 @@ class TTSStreamer:
         while True:
             item = await self._queue.get()
             try:
-                if item is None:
-                    return
                 text, seq, safe_id = item
+                if self._paced_by_playback and seq:
+                    await self._wait_for_playback(seq)
                 if not self._cancelled:
                     await self._synthesize(text, seq, safe_id)
             finally:
@@ -863,6 +925,25 @@ class TTSStreamer:
                     else:
                         self._deferred_segments.popleft()
                 self._queue.task_done()
+            # 停播与 ACK 事件可能同时唤醒 wait_for；即使取消未传播也不能再取队列。
+            if self._cancelled:
+                return
+
+    async def _wait_for_playback(self, seq: int) -> None:
+        prev_chars = len(self._segment_texts.get(seq - 1, ""))
+        timeout = min(self._playback_wait_timeout_cap, max(3.0, prev_chars * 0.22 + 1.5))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        # ACK 表示上一段播放结束；可以预合成当前待播段及其之后的若干段。
+        while not self._cancelled and seq > self._played_seq + 1 + self._playback_ahead_segments:
+            self._playback_event.clear()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(self._playback_event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
 
     async def flush(self, *, wait_for_merge: bool = False):
         """流结束后，处理 buffer 中剩余文本并等待所有合成任务完成"""
@@ -880,15 +961,18 @@ class TTSStreamer:
             await self._enqueue_segment(segment)
 
         remaining = _strip_tags(self._buffer).strip()
+        self._buffer = ""
         if remaining:
             await self._enqueue_segment(remaining)
-        self._buffer = ""
 
         if self._workers:
             await self._queue.join()
-            for _worker in self._workers:
-                await self._queue.put(None)
+            # 队列已空；不再塞结束标记，避免打断后 worker 已退出而队列写满。
+            for worker in self._workers:
+                worker.cancel()
             await asyncio.gather(*self._workers, return_exceptions=True)
+        if self._cancelled:
+            return
 
         # 通知前端该消息的 TTS 分段已全部推送完毕
         await self._notify({
@@ -972,7 +1056,7 @@ class TTSStreamer:
                     "data": self._with_event_data({
                         "msg_id": self.msg_id, "seq": seq,
                         "url": f"{self._audio_url_prefix}/{chunk_name}",
-                        "text": text, "created_at": time.time(),
+                        "text": self._segment_texts.get(seq) or text, "created_at": time.time(),
                     }),
                 })
 

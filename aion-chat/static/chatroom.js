@@ -403,6 +403,7 @@ const _ttsEngine = (function() {
 	          if (myId !== _cbId) return;
 	          (q.offlinePlayed ||= new Set()).add(seq);
 	          window.AionTtsReplayPlaylist?.rememberFinished?.(msgId, q);
+	          window.VoiceCall?.reportTTSPlayed?.(msgId, seq, { ws: typeof crWs !== 'undefined' ? crWs : null });
 	          advance();
 	        };
 	        eng.audio.onerror = advance;
@@ -793,10 +794,18 @@ window.ChatroomVoiceCallAdapter = {
     return crSenderForTTSMsg(msgId);
   },
   interruptTTS(msgId) {
-    crSuppressTTSMsg(msgId);
+    const activeMsgId = msgId || _ttsEngine.playOrder[0] || "";
+    window.VoiceCall?.reportInterruption?.({
+      surface: "chatroom",
+      targetId: currentRoom?.id || "",
+      msgId: activeMsgId,
+      chunkQueues: _ttsEngine.chunkQueues,
+      playOrder: _ttsEngine.playOrder,
+    });
+    crSuppressTTSMsg(activeMsgId);
     crStopTTS();
   },
-  async sendText(text) {
+  async sendText(text, meta = null) {
     if (!crRequireModels()) return;
     const content = String(text || "").trim();
     if (!content) return;
@@ -826,7 +835,9 @@ window.ChatroomVoiceCallAdapter = {
           tts_enabled: true,
           tts_aion_voice: crTtsAionVoice,
           tts_connor_voice: crTtsConnorVoice,
-          whisper_mode: crWhisperMode
+          whisper_mode: crWhisperMode,
+          voice_call: true,
+          voice_prosody: meta?.prosody || null
         }),
       });
       await consumeChatroomSSE(resp);

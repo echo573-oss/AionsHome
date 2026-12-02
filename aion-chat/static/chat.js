@@ -1286,6 +1286,8 @@ function privateVoiceCallSpeakerName() {
   return (worldBook && worldBook.ai_name) || "AI";
 }
 
+let _pendingVoiceCallSendMeta = null;
+
 window.PrivateVoiceCallAdapter = {
   getDefaultSpeakerName() {
     return privateVoiceCallSpeakerName();
@@ -1297,10 +1299,18 @@ window.PrivateVoiceCallAdapter = {
     return "assistant";
   },
   interruptTTS(msgId) {
-    suppressTTSMsg(msgId);
+    const activeMsgId = msgId || ttsPlayOrder[0] || "";
+    window.VoiceCall?.reportInterruption?.({
+      surface: "private",
+      targetId: currentConvId || "",
+      msgId: activeMsgId,
+      chunkQueues: ttsChunkQueues,
+      playOrder: ttsPlayOrder,
+    });
+    suppressTTSMsg(activeMsgId);
     stopLiveTTSQueue();
   },
-  async sendText(text) {
+  async sendText(text, meta = null) {
     const content = String(text || "").trim();
     if (!content) return;
     if (!currentConvId) {
@@ -1328,9 +1338,11 @@ window.PrivateVoiceCallAdapter = {
       autoResize(input);
       _updateSendBtnState();
     }
+    _pendingVoiceCallSendMeta = meta && typeof meta === "object" ? meta : { voiceCall: true, prosody: null };
     try {
       await send();
     } finally {
+      _pendingVoiceCallSendMeta = null;
       ttsEnabled = previousTtsEnabled;
       if (ttsToggleEl) ttsToggleEl.checked = previousTtsEnabled;
       ttsPlaybackActiveAt = Date.now() / 1000;
@@ -1436,8 +1448,10 @@ async function playNextTTSChunk() {
 	      ttsAudio.src = url;
 	      _notifyVoiceCallPrivateTTSStart(msgId, q.nextPlay, chunk);
 	      ttsAudio.onended = () => {
+	        const playedSeq = q.nextPlay;
 	        (q.offlinePlayed ||= new Set()).add(q.nextPlay);
 	        window.AionTtsReplayPlaylist?.rememberFinished?.(msgId, q);
+	        window.VoiceCall?.reportTTSPlayed?.(msgId, playedSeq, { ws: typeof ws !== 'undefined' ? ws : null });
 	        clearTTSResumeTimer();
 	        ttsPlaying = false;
 	        q.nextPlay++;
@@ -4458,10 +4472,17 @@ async function send() {
     const contextLimit = parseInt($("contextSlider").value) || 30;
     const temperature = parseFloat($("tempSlider").value);
     const maxTokens = _getMaxTokens();
+    const voiceMeta = _pendingVoiceCallSendMeta;
+    _pendingVoiceCallSendMeta = null;
+    const payload = { content: text, rps_round_id: rpsRoundId, context_limit: contextLimit, attachments, whisper_mode: whisperMode, temperature, max_tokens: maxTokens, tts_enabled: ttsEnabled, tts_voice: ttsVoiceId, client_id: _clientId };
+    if (voiceMeta) {
+      payload.voice_call = true;
+      if (voiceMeta.prosody) payload.voice_prosody = voiceMeta.prosody;
+    }
     const res = await _chatControl.fetch(generation, `/api/conversations/${currentConvId}/send`, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ content: text, rps_round_id: rpsRoundId, context_limit: contextLimit, attachments, whisper_mode: whisperMode, temperature, max_tokens: maxTokens, tts_enabled: ttsEnabled, tts_voice: ttsVoiceId, client_id: _clientId }),
+      body: JSON.stringify(payload),
       signal: generation.controller.signal
     });
 

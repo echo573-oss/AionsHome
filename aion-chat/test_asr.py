@@ -88,10 +88,12 @@ class AsrTests(unittest.IsolatedAsyncioTestCase):
         import numpy as np
         import voice
         with patch.object(routes, 'transcribe_audio', new_callable=AsyncMock, return_value='你好') as recognize:
-            for endpoint in (routes.remote_asr, routes.transcribe_voice_message):
-                result = await endpoint(UploadFile(filename='fixture.wav', file=io.BytesIO(wav_audio())))
-                self.assertEqual(result, {'text': '你好'})
-                self.assertEqual(recognize.call_args.args[0], wav_audio())
+            result = await routes.remote_asr(UploadFile(filename='fixture.wav', file=io.BytesIO(wav_audio())))
+            self.assertEqual(result, {'text': '你好', 'prosody': {}})
+            self.assertEqual(recognize.call_args.args[0], wav_audio())
+            result = await routes.transcribe_voice_message(UploadFile(filename='fixture.wav', file=io.BytesIO(wav_audio())))
+            self.assertEqual(result, {'text': '你好'})
+            self.assertEqual(recognize.call_args.args[0], wav_audio())
             recognize.side_effect = RuntimeError('fixture error')
             result = await routes.remote_asr(UploadFile(filename='fixture.wav', file=io.BytesIO(wav_audio())))
             self.assertEqual(result['error'], 'fixture error')

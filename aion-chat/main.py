@@ -55,6 +55,7 @@ from home_authorization import AccessPolicy, HomeAuthorizationMiddleware
 from routes import lan_device_access
 from camera import cam
 from voice import voice
+from tts import ack_message_tts_played
 from schedule import schedule_mgr
 
 from routes import chat, cam as cam_routes, files, settings, memories
@@ -1098,6 +1099,17 @@ async def websocket_endpoint(ws: WebSocket):
                     can_play=msg.get("can_play", True),
                     active_at=active_at,
                 )
+            elif msg_type == "tts_played":
+                data = msg.get("data", msg)
+                if not isinstance(data, dict):
+                    continue
+                msg_id = str(data.get("msg_id") or "").strip()
+                try:
+                    seq = int(data.get("seq"))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if msg_id and seq >= 0:
+                    ack_message_tts_played(msg_id, seq)
             elif msg_type == "register_client":
                 manager.register_client_id(ws, msg.get("client_id", ""))
             elif msg_type == "pet_state":
