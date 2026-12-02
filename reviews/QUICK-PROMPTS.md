@@ -201,6 +201,7 @@ issue 由你这个 Review 方自己发现并登记，编号 AH-20261117-01、-02
 
 ## 4. 派活写独立模块：独立 `git worktree` 隔离开发
 
+> 已固化为工作区 Skill [cli-coder](../.agent/skills/cli-coder/SKILL.md) 与统一执行器 [scripts/cli_delegate.py](../scripts/cli_delegate.py)（默认 `--engine codex`，支持 `--engine kiro` 自动带 `--trust-all-tools`，自动隔离 worktree、拦截主工作区污染与白名单越权、导出 `worktree.patch` 并跑 `guard-check.py`）。日常直接说「用 `cli-coder` 让 Codex / Kiro 写某模块，写完你来审并整合」即可。
 > 适用场景：接口已经定死、不碰前端页面的成块后端/算法/工具脚本，外派给另一个 Agent 在独立 worktree 编写，避免多会话同时写入主工作区互相踩脚。前端、视觉、联调和提交推送仍留在主线由主 Agent 把关。
 
 ```text
