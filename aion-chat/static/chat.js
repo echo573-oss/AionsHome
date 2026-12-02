@@ -1289,6 +1289,9 @@ function privateVoiceCallSpeakerName() {
 let _pendingVoiceCallSendMeta = null;
 
 window.PrivateVoiceCallAdapter = {
+  getConversationId() {
+    return currentConvId || "";
+  },
   getDefaultSpeakerName() {
     return privateVoiceCallSpeakerName();
   },

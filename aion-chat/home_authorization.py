@@ -369,6 +369,13 @@ class HomeAuthorizationMiddleware:
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)
+        if kind == "http" and scope.get("method") == "POST" and scope.get("path") == "/api/voice/elevenlabs-llm/chat/completions":
+            from elevenlabs_agent import verify_custom_llm_headers
+            if verify_custom_llm_headers(headers):
+                await self.app(scope, receive, send)
+            else:
+                await self._deny(kind, scope, receive, send)
+            return
         lan_host = self.policy.lan_host
         if lan_host and headers.get("host", "").lower() in {lan_host, f"{lan_host}:443"}:
             await self._lan_request(scope, headers, receive, send)

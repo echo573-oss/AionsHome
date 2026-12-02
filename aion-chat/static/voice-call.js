@@ -34,6 +34,8 @@
     vadSession: null,
     vadReady: false,
     vadGate: null,
+    useElevenAgent: false,
+    elevenConversation: null,
     calibration: [],
     noiseFloor: 0.006,
     micLevel: 0,
@@ -378,6 +380,7 @@
   }
 
   function toggleMode() {
+    if (state.useElevenAgent) return;
     state.mode = state.mode === 'handsfree' ? 'push' : 'handsfree';
     localStorage.setItem('voice_call_mode', state.mode);
     resetRecordingState();
@@ -387,13 +390,20 @@
   function toggleMute() {
     state.muted = !state.muted;
     resetRecordingState();
+    if (state.useElevenAgent) {
+      try { state.elevenConversation?.setMicMuted?.(state.muted); } catch(e) {}
+    }
     els.muteBtn?.classList.toggle('muted', state.muted);
     if (els.muteLabel) els.muteLabel.textContent = state.muted ? '已静音' : '静音';
     if (state.muted) setStatus('muted', '麦克风已静音', '已静音');
-    else setStatus('listening', state.mode === 'handsfree' ? '我在听，你可以直接说话。' : '按住按钮后开始说话。', '通话中');
+    else setStatus('listening', state.useElevenAgent ? '我在听，你可以继续说。' : (state.mode === 'handsfree' ? '我在听，你可以直接说话。' : '按住按钮后开始说话。'), state.useElevenAgent ? '实时通话' : '通话中');
   }
 
   function handleMicAction() {
+    if (state.useElevenAgent) {
+      toggleMute();
+      return;
+    }
     const interrupted = window.VoiceCallPolicy?.requestInterruption({
       active: state.active,
       speaking: state.speaking,
@@ -428,6 +438,98 @@
     state.vadSession?.reset?.();
   }
 
+  function loadElevenLabsClient() {
+    if (window.ElevenLabsClient?.Conversation?.startSession) {
+      return Promise.resolve(window.ElevenLabsClient);
+    }
+    if (window.__aionElevenLabsClientPromise) return window.__aionElevenLabsClientPromise;
+    window.__aionElevenLabsClientPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = '/static/vendor/elevenlabs-client-1.38.0/lib.iife.js?v=20261202-1d91f7';
+      script.async = true;
+      script.onload = () => {
+        if (window.ElevenLabsClient?.Conversation?.startSession) {
+          resolve(window.ElevenLabsClient);
+        } else {
+          window.__aionElevenLabsClientPromise = null;
+          reject(new Error('ElevenLabs 实时通话 SDK 初始化失败'));
+        }
+      };
+      script.onerror = () => {
+        window.__aionElevenLabsClientPromise = null;
+        reject(new Error('加载 ElevenLabs 实时通话 SDK 失败'));
+      };
+      document.head.appendChild(script);
+    });
+    return window.__aionElevenLabsClientPromise;
+  }
+
+  async function openElevenAgentSession() {
+    setStatus('connecting', '正在连接 ElevenLabs 实时通话...', '正在连接');
+    const [sdk, resp] = await Promise.all([
+      loadElevenLabsClient(),
+      fetch('/api/voice/elevenlabs-agent/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conv_id: state.adapter?.getConversationId?.() || '' }),
+      }),
+    ]);
+    const payload = await resp.json().catch(() => ({}));
+    if (!resp.ok || !payload.token) {
+      throw new Error(payload.detail || '获取实时通话令牌失败');
+    }
+    if (!state.active) return;
+    const conv = await sdk.Conversation.startSession({
+      conversationToken: payload.token,
+      connectionType: 'webrtc',
+      customLlmExtraBody: {
+        conv_id: payload.conv_id || '',
+        session_id: payload.session_id || '',
+      },
+      onConnect: () => {
+        if (!state.active) return;
+        if (els.holdControl) els.holdControl.hidden = true;
+        setStatus('listening', 'ElevenLabs 实时通话已接通，直接说话即可。', '实时通话');
+      },
+      onDisconnect: () => {
+        if (!state.active) return;
+        state.speaking = false;
+        setStatus('connecting', '实时通话已断开。', '已断开');
+      },
+      onModeChange: info => {
+        if (!state.active) return;
+        const speaking = info?.mode === 'speaking';
+        state.speaking = speaking;
+        if (speaking) {
+          setStatus('speaking', null, '正在说话');
+        } else if (!state.muted) {
+          setStatus('listening', state.caption || '我在听，你可以继续说。', '实时通话');
+        }
+      },
+      onMessage: msg => {
+        if (!state.active || !msg) return;
+        const text = String(msg.message || '').trim();
+        if (!text) return;
+        if (msg.source === 'ai') {
+          startCaptionSegments(text);
+        } else if (msg.source === 'user') {
+          clearCaptionSegments();
+          setStatus('thinking', text, '已听清');
+        }
+      },
+      onError: err => {
+        if (!state.active) return;
+        const detail = typeof err === 'string' ? err : (err?.message || '实时通话出现异常');
+        setStatus('listening', `实时通话异常：${detail}`, '连接异常');
+      },
+    });
+    if (!state.active) {
+      try { await conv?.endSession?.(); } catch(e) {}
+      return;
+    }
+    state.elevenConversation = conv;
+  }
+
   async function open(options) {
     ensureUI();
     if (state.active) close();
@@ -439,17 +541,12 @@
     state.speaking = false;
     state.ttsMsgId = '';
     state.processing = false;
+    state.useElevenAgent = false;
+    state.elevenConversation = null;
     state.calibration = [];
     state.noiseFloor = 0.006;
     state.startedAt = Date.now();
     state.vadReady = false;
-    state.vadGate = window.VoiceCallVad?.createHysteresisGate?.() || null;
-    state.vadSession = window.VoiceCallVad?.createSileroVadSession?.() || null;
-    state.vadSession?.init?.().then(ok => {
-      if (state.active && state.vadSession) state.vadReady = !!ok;
-    }).catch(() => {
-      state.vadReady = false;
-    });
     resetRecordingState();
     setSpeaker('assistant', state.adapter.getDefaultSpeakerName?.() || state.adapter.getSpeakerName?.('assistant') || 'AI');
     els.overlay.classList.add('show');
@@ -459,6 +556,34 @@
     resizeCanvas();
     startTimer();
     startAnimation();
+
+    if (state.surface === 'private') {
+      try {
+        const cfgResp = await fetch('/api/voice/elevenlabs-agent/config');
+        if (cfgResp.ok) {
+          const cfg = await cfgResp.json();
+          if (state.active && cfg?.enabled && cfg?.configured) {
+            state.useElevenAgent = true;
+            if (els.holdControl) els.holdControl.hidden = true;
+            await openElevenAgentSession();
+            return;
+          }
+        }
+      } catch(e) {
+        if (state.useElevenAgent) {
+          setStatus('connecting', `实时通话连接失败：${e.message || e}`, '连接失败');
+          return;
+        }
+      }
+    }
+
+    state.vadGate = window.VoiceCallVad?.createHysteresisGate?.() || null;
+    state.vadSession = window.VoiceCallVad?.createSileroVadSession?.() || null;
+    state.vadSession?.init?.().then(ok => {
+      if (state.active && state.vadSession) state.vadReady = !!ok;
+    }).catch(() => {
+      state.vadReady = false;
+    });
     try {
       await startInput();
       if (!state.active) return;
@@ -469,12 +594,18 @@
   }
 
   function close() {
+    const elevenConv = state.elevenConversation;
     state.active = false;
     state.processing = false;
     state.speaking = false;
     state.ttsMsgId = '';
     state.vadReady = false;
+    state.useElevenAgent = false;
+    state.elevenConversation = null;
     resetRecordingState();
+    if (elevenConv) {
+      try { Promise.resolve(elevenConv.endSession?.()).catch(() => {}); } catch(e) {}
+    }
     state.vadSession?.dispose?.();
     state.vadSession = null;
     state.vadGate = null;
