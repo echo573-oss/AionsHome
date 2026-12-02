@@ -17,15 +17,13 @@ import httpx
 
 from ai_providers import CLI_STATUS_PREFIX, stream_ai
 from config import DEFAULT_MODEL, SETTINGS, get_key, load_codex_custom_instructions, load_worldbook
-from context_blocks import CTX_MEMORY, build_persona_prefix, insert_context_message
-from context_builder import _build_recall_query, fetch_merged_timeline, render_merged_timeline, render_transcript_note
+from context_blocks import build_persona_prefix
+from context_builder import fetch_merged_timeline, render_merged_timeline, render_transcript_note
 from database import get_db
 import elevenlabs_tts
 from memory import (
     build_surfacing_memories,
-    fetch_source_details,
     format_recalled_memories_for_prompt,
-    instant_digest,
     recall_memories,
     select_recalled_memories,
 )
@@ -299,7 +297,11 @@ async def _build_voice_turn_history(conv_id: str, user_text: str) -> tuple[list[
         "aion", 24, conv_id=conv_id, include_group=include_group, include_peer_dm=include_group
     )
     history = render_merged_timeline(merged, "aion", include_note=False)
-    actual_recent = [m for m in history if m.get("role") in ("user", "assistant")][-3:]
+    clean_user = str(user_text or "").strip()
+    if clean_user and not (
+        history and history[-1].get("role") == "user" and str(history[-1].get("content") or "").strip() == clean_user
+    ):
+        history.append({"role": "user", "content": clean_user})
 
     wb = load_worldbook()
     ai_name = wb.get("ai_name") or "AI"
@@ -331,30 +333,16 @@ async def _build_voice_turn_history(conv_id: str, user_text: str) -> tuple[list[
         history.insert(cap_idx + inject_offset, transcript_note)
         inject_offset += 1
 
-    surfaced, surfaced_ids, recalled, matched_mems, detail_text = [], set(), [], [], ""
+    surfaced, surfaced_ids, recalled, matched_mems = [], set(), [], []
     try:
-        async with asyncio.timeout(2.5):
-            digest_result = await instant_digest(actual_recent)
-            recall_keywords = digest_result.get("keywords", [])
-            topic = digest_result.get("topic", "")
-            recall_query = _build_recall_query(
-                topic,
-                recall_keywords,
-                query_text=user_text,
-                recent_messages=actual_recent,
-                status=digest_result.get("status", ""),
-            )
-            surfacing_topic = "" if recall_query else topic
+        async with asyncio.timeout(0.8):
             (surfaced, surfaced_ids), (matched_mems, _) = await asyncio.gather(
-                build_surfacing_memories(surfacing_topic, recall_keywords, worldbook_persona=wb.get("ai_persona")),
-                recall_memories(recall_query, query_keywords=recall_keywords, top_k=6, worldbook_persona=wb.get("ai_persona"))
-                if recall_query else asyncio.sleep(0, result=([], [])),
+                build_surfacing_memories("", [], worldbook_persona=wb.get("ai_persona")),
+                recall_memories(clean_user, query_keywords=[], top_k=5, worldbook_persona=wb.get("ai_persona"))
+                if clean_user else asyncio.sleep(0, result=([], [])),
             )
-            if recall_query:
+            if clean_user:
                 recalled = select_recalled_memories(matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids)
-                if (digest_result.get("is_search_needed") or digest_result.get("require_detail")) and recalled:
-                    top_source = next((r for r in recalled if r.get("source_start_ts")), None)
-                    detail_text = await fetch_source_details([top_source], recall_keywords) if top_source else ""
     except Exception:
         pass
 
@@ -371,11 +359,6 @@ async def _build_voice_turn_history(conv_id: str, user_text: str) -> tuple[list[
     if recalled:
         mem_lines = format_recalled_memories_for_prompt(recalled)
         mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
-        if detail_text:
-            mem_block += (
-                "\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文；"
-                f"旧记忆没有精确来源时才会按时间范围回退筛选原文：\n{detail_text}"
-            )
         _insert_private_recalled_memory(
             history,
             cap_idx + inject_offset,
@@ -384,42 +367,48 @@ async def _build_voice_turn_history(conv_id: str, user_text: str) -> tuple[list[
             surfaced=surfaced,
             surfaced_ids=surfaced_ids,
             recalled=recalled,
-            detail_text=detail_text,
+            detail_text="",
         )
-    elif detail_text:
-        insert_context_message(history, cap_idx + inject_offset, CTX_MEMORY, detail_text)
 
     return history, model_key
 
 
 async def stream_private_voice_turn(conv_id: str, user_text: str):
-    """处理一轮来自 ElevenLabs Agents 的私聊通话：入库用户话 -> 调用主模型流式清洗输出 -> 入库 AI 回复。"""
+    """处理一轮来自 ElevenLabs Agents 的私聊通话：首字输出后再入库用户话与 AI 回复，避免被取消的试探轮污染历史。"""
     clean_user = str(user_text or "").strip()
     if not clean_user:
         return
 
     resolved_conv = await ensure_private_conv_id(conv_id)
-    await _insert_and_broadcast_message(resolved_conv, "user", clean_user)
-
     history, model_key = await _build_voice_turn_history(resolved_conv, clean_user)
     usage_meta = {"_conv_id": resolved_conv, "_turn_id": f"voice_{int(time.time() * 1000)}"}
     tag_filter = SpeechTagFilter()
     spoken_parts: list[str] = []
+    user_persisted = False
+
+    async def persist_user_once():
+        nonlocal user_persisted
+        if not user_persisted:
+            await _insert_and_broadcast_message(resolved_conv, "user", clean_user)
+            user_persisted = True
 
     try:
         async for chunk in stream_ai(history, model_key, usage_meta):
             out = tag_filter.feed(chunk)
             if out:
+                await persist_user_once()
                 spoken_parts.append(out)
                 yield out
         tail = tag_filter.flush()
         if tail:
+            await persist_user_once()
             spoken_parts.append(tail)
             yield tail
     finally:
         reply_text = "".join(spoken_parts).strip()
         if reply_text:
             try:
+                await asyncio.shield(persist_user_once())
                 await asyncio.shield(_insert_and_broadcast_message(resolved_conv, "assistant", reply_text))
             except Exception:
                 pass

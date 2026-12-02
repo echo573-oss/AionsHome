@@ -145,8 +145,8 @@ class ElevenLabsAgentRouteAndMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(elevenlabs_agent, "get_key", return_value="el-key"), \
                  patch.object(agent_routes, "list_agents", new=AsyncMock(return_value=[{"agent_id": "agent_test_01", "name": "岚"}])), \
                  patch.object(agent_routes, "request_conversation_token", new=AsyncMock(return_value="tok_123")), \
-                 patch.object(elevenlabs_agent, "instant_digest", new=AsyncMock(return_value={"keywords": [], "topic": ""})), \
                  patch.object(elevenlabs_agent, "build_surfacing_memories", new=AsyncMock(return_value=([], set()))), \
+                 patch.object(elevenlabs_agent, "recall_memories", new=AsyncMock(return_value=([], []))), \
                  patch.object(elevenlabs_agent, "stream_ai", side_effect=fake_stream), \
                  patch.object(elevenlabs_agent.manager, "broadcast", side_effect=fake_broadcast):
 
@@ -187,6 +187,7 @@ class ElevenLabsAgentRouteAndMiddlewareTests(unittest.IsolatedAsyncioTestCase):
 
         runtime_msgs = [m for m in seen_history if m.get(CTX_KEY) == CTX_RUNTIME]
         self.assertTrue(any("[实时语音通话中]" in m.get("content", "") for m in runtime_msgs))
+        self.assertTrue(any(m.get("role") == "user" and m.get("content") == "喂，听得到吗？" for m in seen_history))
 
         async with database.get_db() as db:
             cur = await db.execute(
@@ -199,6 +200,36 @@ class ElevenLabsAgentRouteAndMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             ("assistant", "我在呢，刚在想你。"),
         ])
         self.assertEqual(len(broadcasts), 2)
+
+    async def test_cancelled_voice_turn_does_not_persist_user_message(self):
+        conv_id = await elevenlabs_agent.ensure_private_conv_id("")
+        async with database.get_db() as db:
+            cur = await db.execute(
+                "SELECT role, content FROM messages WHERE conv_id=? ORDER BY created_at ASC",
+                (conv_id,),
+            )
+            before_rows = await cur.fetchall()
+
+        async def cancelled_stream(_history, _model_key, _usage_meta):
+            raise asyncio.CancelledError()
+            yield ""
+
+        with patch.object(elevenlabs_agent, "build_surfacing_memories", new=AsyncMock(return_value=([], set()))), \
+             patch.object(elevenlabs_agent, "recall_memories", new=AsyncMock(return_value=([], []))), \
+             patch.object(elevenlabs_agent, "stream_ai", side_effect=cancelled_stream), \
+             patch.object(elevenlabs_agent.manager, "broadcast", new=AsyncMock()) as broadcast_mock:
+            with self.assertRaises(asyncio.CancelledError):
+                async for _ in elevenlabs_agent.stream_private_voice_turn(conv_id, "刚才那句被取消了"):
+                    pass
+
+        async with database.get_db() as db:
+            cur = await db.execute(
+                "SELECT role, content FROM messages WHERE conv_id=? ORDER BY created_at ASC",
+                (conv_id,),
+            )
+            after_rows = await cur.fetchall()
+        self.assertEqual(before_rows, after_rows)
+        broadcast_mock.assert_not_called()
 
 
 if __name__ == "__main__":
