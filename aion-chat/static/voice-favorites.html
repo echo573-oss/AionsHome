@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#151514">
   <title>听潮间 · 小家</title>
-  <link rel="stylesheet" href="/static/voice-favorites.css?v=20261203-8560cd">
-  <script defer src="/static/voice-favorites.js?v=20261203-4121b5"></script>
+  <link rel="stylesheet" href="/static/voice-favorites.css?v=20261203-271a61">
+  <script defer src="/static/voice-favorites.js?v=20261203-56a694"></script>
 </head>
 <body>
   <main>
@@ -14,7 +14,13 @@
       <aside class="room" aria-label="小家">
         <a class="home" href="/">小家</a>
         <h1>听潮间</h1>
-        <div class="room-current"><img id="wave-art" src="/static/voice-tide.png?v=20261203-81d98e" alt="">语音收藏</div>
+        <div class="room-current">
+          <svg viewBox="0 0 130 30" fill="none" aria-hidden="true">
+            <path d="M1 17C25 16 31 6 53 11S89 25 129 13M1 17C25 17 37 23 59 17S96 5 129 13" stroke="currentColor" stroke-width=".8"/>
+            <path d="M12 17C37 15 39 9 65 14S96 19 118 14M17 17C33 17 43 21 65 15S94 10 114 13" stroke="currentColor" opacity=".45" stroke-width=".6"/>
+          </svg><span>语音收藏</span>
+        </div>
+        <img hidden id="wave-art" src="/static/voice-tide.png?v=20261203-81d98e" alt="">
         <section class="catalog" aria-labelledby="catalog-title">
           <div class="heading"><h2 id="catalog-title">收藏的声音</h2><span id="count"></span></div>
           <label><span class="sr-only">搜索语音</span><input id="search" type="search" placeholder="搜索语音"></label>
@@ -41,7 +47,7 @@
         <div id="controls" hidden>
           <div class="transport">
             <span class="times"><span id="elapsed">00:00</span> / <span id="duration">—</span></span>
-            <button class="play" type="button" id="play" aria-label="播放">▶</button>
+            <button class="play" type="button" id="play" aria-label="播放"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="start" d="M7 3.8 20.5 12 7 20.2Z"/><path class="pause" d="M5 3.6h3.5v16.8H5zm10.5 0H19v16.8h-3.5z"/></svg></button>
             <label class="speed"><span class="sr-only">播放速度</span><select id="speed">
               <option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
             </select></label>

@@ -25,9 +25,9 @@
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
     ctx.clearRect(0, 0, w, h);
-    const base = h * .89;
-    ctx.globalAlpha = .46;
-    ctx.drawImage(wave, 72, 525, 2020, 45, 0, base - 4 * dpr, w, 8 * dpr);
+    const base = h * .86;
+    ctx.globalAlpha = .32;
+    ctx.drawImage(wave, 0, 480, wave.naturalWidth, 106, 0, base - 9 * dpr, w, 15 * dpr);
     if (!duration) return;
     const still = reduced.matches;
     const amount = still ? (at > 0 && at < duration ? .95 : 0)
@@ -35,22 +35,44 @@
     if (amount < .02) return;
     const width = Math.max(w * .96, 385 * dpr);
     const left = position * w - width * .523;
-    const height = Math.min(h * .91, width * .252);
-    const phase = still ? 0 : at * 3.15;
-    const strips = 28;
-    ctx.globalAlpha = .9 * Math.min(1, amount * 1.9);
+    const height = Math.min(h * .89, width * .265);
+    const phase = still ? 0 : at * 2.25;
+    const strips = 64;
+    const riseAt = u => height * amount * (still ? 1 : 1 + .037 * Math.sin(phase - u * 11)
+      + .011 * Math.sin(phase * 1.5 + u * 20)) + (1 - amount) * 4 * dpr;
+    ctx.globalAlpha = .84 * Math.min(1, amount * 1.9);
     for (let i = 0; i < strips; i++) {
       const start = i / strips;
-      const dx = left + width * start;
-      const dw = width / strips;
+      // 透明薄膜的相邻切片须共享整像素边界，否则高光处会叠出竖纹。
+      const dx = Math.round(left + width * start);
+      const dw = Math.round(left + width * (i + 1) / strips) - dx;
       if (dx + dw < 0 || dx > w) continue;
-      const flutter = still ? 0 : .045 * Math.sin(phase - start * 12)
-        + .018 * Math.sin(phase * 1.6 + start * 22);
-      const rise = height * amount * (1 + flutter) + (1 - amount) * 4 * dpr;
-      ctx.drawImage(wave, 72 + start * 2020, 198, 2020 / strips + 1, 380,
-        dx, base - rise * .916, dw + .65, rise);
+      const rise = riseAt(start);
+      ctx.drawImage(wave, 72 + start * 2020, 198, 2020 / strips, 380,
+        dx, base - rise * .916, dw, rise);
     }
+    // 微光沿原画浪脊走；用录音时刻定相，同一书签重听时会落在同一粒盐上。
+    const ridge = [420,391,345,309,293,262,241,235,238,260];
+    ctx.fillStyle = '#f7e6bf';
+    for (let i = 0; i < 19; i++) {
+      const u = .38 + i * .01;
+      const sy = (ridge[i >> 1] + ridge[Math.ceil(i / 2)]) * .5;
+      const light = Math.max(0, Math.cos(phase * .88 - i * .77)) ** 5;
+      ctx.globalAlpha = (.12 + light * .75) * amount;
+      ctx.beginPath();
+      ctx.arc(left + width * u, base + riseAt(u) * ((sy - 198) / 380 - .916)
+        - (i % 3 + light * 2) * dpr, (.4 + light * .65) * dpr, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+    // 只溶掉贴着水平线的下缘，保住上方薄膜的暗部和结晶。
     ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'destination-out';
+    const wash = ctx.createLinearGradient(0, base - 6 * dpr, 0, base + 7 * dpr);
+    wash.addColorStop(0, 'transparent');
+    wash.addColorStop(1, '#000');
+    ctx.fillStyle = wash;
+    ctx.fillRect(0, base - 6 * dpr, w, h - base + 6 * dpr);
+    ctx.globalCompositeOperation = 'source-over';
   }
 
   function getDuration() {
@@ -69,7 +91,7 @@
     $('elapsed').textContent = time(at);
     $('duration').textContent = duration ? time(duration) : '—';
     const playing = !audio.paused && !audio.ended;
-    play.textContent = playing ? 'Ⅱ' : '▶';
+    play.classList.toggle('playing', playing);
     play.setAttribute('aria-label', playing ? '暂停' : '播放');
     draw(at, duration);
     for (const button of $('marks').children) {
@@ -178,7 +200,7 @@
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({seconds:audio.currentTime}),
       });
       item.marks = data.marks;
-      if (item === active) renderMarks();
+      if (item === active) { renderMarks(); sync(); }
     } catch (error) { $('notice').textContent = error.message; }
   };
   $('remove').onclick = async () => {
