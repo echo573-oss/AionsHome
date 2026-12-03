@@ -85,6 +85,7 @@ from music import search_songs, get_audio_url
 from camera import cam, CAM_CHECK_CMD
 from luckin import handle_luckin_commands, luckin_payment_attachments
 from link_preview import build_link_preview_attachments, strip_urls_for_message
+from xhs_share import add_shared_post
 from song_gen import clean_song_visible_reply
 from stream_reply import resolve_stream_failure
 from widget_control import process_widget_control_commands
@@ -4976,6 +4977,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         recall_trace=recall_trace,
     )
     _process_voice_attachments(connor_messages)
+    await add_shared_post(connor_messages, query_text, room_messages=msgs)
 
     connor_msg_id = f"cm_{int(time.time() * 1000)}_c"
     turn_id = f"turn_{connor_msg_id}"
@@ -5251,6 +5253,8 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     if ambient_context:
         aion_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
     _process_voice_attachments(aion_history)
+    if not ambient_context:
+        await add_shared_post(aion_history, query_text, room_messages=msgs)
     aion_msg_id = f"cm_{int(time.time() * 1000)}_a"
     turn_id = f"turn_{aion_msg_id}"
     await _q.put({"type": "aion_start", "id": aion_msg_id})
@@ -5435,6 +5439,8 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     if ambient_context:
         connor_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
     _process_voice_attachments(connor_history)
+    if not ambient_context:
+        await add_shared_post(connor_history, query_text, room_messages=msgs)
     connor_msg_id = f"cm_{int(time.time() * 1000)}_c"
     turn_id = f"turn_{connor_msg_id}"
     await _q.put({"type": "connor_start", "id": connor_msg_id})

@@ -346,6 +346,7 @@ from luckin import (
     query_luckin_order_detail,
 )
 from link_preview import build_link_preview_attachments, strip_urls_for_message
+from xhs_share import add_shared_post
 from web_search import (
     WEB_EXTRACT_CMD_PATTERN,
     WEB_SEARCH_CMD_PATTERN,
@@ -2157,6 +2158,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         _tool_collector.__enter__()
         try:
             await _q.put({"id": ai_msg_id, "type": "start"})
+            await add_shared_post(history, body.content)
             try:
                 await inject_private_mcp_context(history, body.content, model_key, conv_id=conv_id)
             except Exception:
@@ -2941,6 +2943,7 @@ async def send_message(conv_id: str, body: MsgCreate):
         _tool_collector.__enter__()
         try:
             await _q.put({"id": ai_msg_id, "type": "start"})
+            await add_shared_post(history, body.content)
             try:
                 await inject_private_mcp_context(history, body.content, model_key, conv_id=conv_id)
             except Exception:
@@ -5100,6 +5103,8 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         _tool_collector.__enter__()
         try:
             await _q.put({"id": ai_msg_id, "type": "start"})
+            if trigger_user_id:
+                await add_shared_post(history, trigger_user.get("content") or "")
             kitchen_state = {}
 
             async def content_stream():

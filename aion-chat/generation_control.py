@@ -14,6 +14,7 @@ from collections import OrderedDict
 
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
+from local_http import require_local
 from reply_timing import ReplyTiming
 
 
@@ -24,6 +25,18 @@ _stopped = OrderedDict()
 
 def current_generation():
     return _current.get()
+
+
+def _allows_authenticated_reads(request: Request) -> bool:
+    """仅本机同源，或已由小家入口验证的同源请求，可以使用绑定的站点会话。"""
+    origin = getattr(request.state, "home_verified_origin", None)
+    if origin is not None:
+        return request.headers.getlist("origin") == [origin]
+    try:
+        require_local(request, mutation=True)
+    except HTTPException:
+        return False
+    return True
 
 
 def _remember_stop(key):
@@ -47,6 +60,7 @@ class Generation:
         self.queues = []
         self.save_partial = save_partial
         self.stop_task = None
+        self.allows_authenticated_reads = False
         _active[self.key] = self
 
     def start(self, coroutine):
@@ -253,6 +267,7 @@ def cancellable(surface, save_partial):
             if (surface, target, generation_id) in _active:
                 raise HTTPException(409, 'Generation already active')
             scope = Generation(surface, target, generation_id, save_partial)
+            scope.allows_authenticated_reads = _allows_authenticated_reads(request)
             # 主动语音默认仅生成并等待点击播放，不自动推流播报
             scope.expressive_autoplay = False
             try:
