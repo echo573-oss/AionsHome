@@ -63,7 +63,7 @@ def _read_json(path: Path):
 
 
 def lumi_config(aion_dir: Path) -> dict:
-    """读取 Lumi 的配置：显示名、人设、当前模型名。只读，不打印密钥。"""
+    """读取 Lumi 的全局配置：显示名、人设、全局默认模型。只读，不打印密钥。"""
     cfg = _read_json(aion_dir / "data" / "chatroom_config.json")
     persona = (cfg.get("connor_persona") or "").strip()
     sections = cfg.get("connor_persona_sections")

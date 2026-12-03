@@ -43,12 +43,13 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
         await page.waitForFunction(() => document.querySelector('#lumiDefaultModel').value === 'AGY · 已下架');
         assert.equal(await save.isDisabled(), true);
         assert.match(await panel.innerText(), /当前模型不在可用列表/);
+        assert.match(await panel.innerText(), /记忆星云下次整理时使用这里保存的模型/);
         await select.selectOption('Codex');
-        assert.match(await panel.innerText(), /星云无法用这条线路整理/);
+        assert.match(await panel.innerText(), /星云不支持这条线路/);
         await select.selectOption('已接好的 API');
-        assert.doesNotMatch(await panel.innerText(), /星云无法用这条线路整理/);
+        assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);
         await select.selectOption('AGY ACP · 实验（Carbon）');
-        assert.doesNotMatch(await panel.innerText(), /星云无法用这条线路整理/);
+        assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);
         await select.selectOption('AGY · 新模型');
         assert.deepEqual(writes, []);
         await save.click();

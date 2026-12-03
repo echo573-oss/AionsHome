@@ -27,7 +27,7 @@
       if (!models.has(select.value)) {
         status.textContent = saved ? '当前模型不在可用列表里，请重新选择。' : '请选择一个模型。';
       } else if (!canUseForNebula(select.value)) {
-        status.textContent = '如果 Lumi 私聊沿用这个默认模型，星云无法用这条线路整理。';
+        status.textContent = '星云不支持这条线路，选它作为全局默认模型会暂停星云整理。';
       } else {
         status.textContent = '';
       }
@@ -47,7 +47,7 @@
         saved = key;
         status.textContent = canUseForNebula(key)
           ? '已保存为 Lumi 的全局默认模型。'
-          : '已保存为聊天默认；星云不能用这条线路整理。';
+          : '已保存为 Lumi 的全局默认模型；星云不支持这条线路。';
         return true;
       }).catch(() => {
         status.textContent = '未能确认保存结果，请刷新设置后核对。';

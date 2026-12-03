@@ -124,8 +124,8 @@ def load_source_room() -> str:
     return room_id.strip()
 
 
-def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict], list[str], str]:
-    """从同一只读快照取指定私聊的消息与房间模型；换模型不改变读取范围。"""
+def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict], list[str]]:
+    """从只读快照取指定 Lumi 私聊的消息，不读取窗口的模型设置。"""
     tmp = Path(tempfile.gettempdir()) / f"lumi_sky_{os.getpid()}.db"
     src = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=30)
     try:
@@ -138,7 +138,7 @@ def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict]
         src.close()
     conn = sqlite3.connect(f"file:{tmp.as_posix()}?mode=ro", uri=True)
     try:
-        room = conn.execute("SELECT connor_model FROM chatroom_rooms WHERE id=? AND type='connor_1v1'", (room_id,)).fetchone()
+        room = conn.execute("SELECT 1 FROM chatroom_rooms WHERE id=? AND type='connor_1v1'", (room_id,)).fetchone()
         if not room:
             raise SourceRoomError("已指定的窗口不存在或不是 Lumi 私聊；未读取其他窗口。")
         last_ts, seen = float(state["last_ts"]), set(state.get("last_ids_at_ts") or [])
@@ -152,7 +152,7 @@ def fetch_messages(db_path: Path, state: dict, room_id: str) -> tuple[list[dict]
             Path(str(tmp) + suffix).unlink(missing_ok=True)
     msgs = [{"id": r[0], "room_id": r[1], "sender": r[2], "content": (r[3] or "").strip(), "created_at": float(r[4])}
             for r in rows if not (float(r[4]) == last_ts and r[0] in seen)]
-    return [m for m in msgs if m["content"]], [room_id], str(room[0] or "").strip()
+    return [m for m in msgs if m["content"]], [room_id]
 
 
 def make_batches(msgs: list[dict], lumi: str, user: str) -> list[dict]:
@@ -235,7 +235,7 @@ def run(args) -> int:
     source_room = load_source_room()
     state = load_state()
     db = Path(args.db) if args.db else AION / "data" / "chat.db"
-    msgs, rooms, room_model = fetch_messages(db, state, source_room)
+    msgs, rooms = fetch_messages(db, state, source_room)
     if not msgs:
         if not args.dry_run:
             state.update(last_run_at=now_iso(), last_decision="skipped")
@@ -244,10 +244,10 @@ def run(args) -> int:
         print("没有新的私聊消息，跳过。")
         return 0
     cfg = llm.lumi_config(AION)
-    # 一次运行沿用同一个模型；下一次运行重新读取这个房间的设置。
+    # 标记来源窗口只决定读哪些消息；每次运行读取一次 Lumi 全局默认模型。
     try:
         generate = None if args.fake_response else llm.prepare_lumi_call(
-            AION, DATA / "agy-workspace", room_model or cfg["model_key"],
+            AION, DATA / "agy-workspace", cfg["model_key"],
         )
     except llm.LlmError as exc:
         reason = f"模型调用失败：{exc}"
