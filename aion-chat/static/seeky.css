@@ -166,6 +166,8 @@ body[data-theme="dark"] .icon-btn {
 .top-bar .back-link {
   justify-self: start;
   text-decoration: none;
+  font-size: 24px;
+  line-height: 1;
 }
 
 

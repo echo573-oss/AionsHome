@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#ff8359">
-<link rel="stylesheet" href="/static/chat.css?v=20261203-9d25b0">
+<link rel="stylesheet" href="/static/chat.css?v=20261203-a97cde">
 <link rel="stylesheet" href="/static/xhs-share-card.css?v=20261203-a9d8d4">
 <link rel="stylesheet" href="/static/chat-quota.css?v=20261203-256c73">
 <script src="/static/chat-quota.js?v=20261203-8375ef" defer></script>
@@ -212,7 +212,7 @@
 
   <main class="chat-area">
     <div class="chat-header">
-      <button class="home-btn" onclick="openSubPage('/')" title="返回主页">⬅</button>
+      <button class="home-btn" onclick="openSubPage('/')" title="返回主页" aria-label="返回主页">‹</button>
       <button class="menu-btn" id="sidebarToggle" type="button" onclick="toggleSidebar()" aria-controls="sidebar" aria-expanded="false" aria-label="展开会话列表" title="展开会话列表">☰</button>
       <div class="title" id="chatTitle" onclick="renameCurrent()">Aion Chat</div>
       <div class="tts-toggle" title="自动朗读新回复">
@@ -245,14 +245,14 @@
         <option value="high">高</option>
         <option value="xhigh">更高</option>
       </select>
-      <label id="codexVerbosityLabel" for="codexVerbositySelect">Codex 输出详略</label>
+      <label id="codexVerbosityLabel" for="codexVerbositySelect">回复详略</label>
       <select id="codexVerbositySelect" onchange="syncCodexVerbosity()" style="width:100%;margin-bottom:10px">
-        <option value="low">简洁（low）</option>
-        <option value="medium">适中（medium）</option>
-        <option value="high" selected>详细（high）</option>
+        <option value="low">简洁</option>
+        <option value="medium">适中</option>
+        <option value="high" selected>详细</option>
       </select>
       <label for="tempSlider">模型温度</label>
-      <p class="config-setting-hint" id="temperatureHint">仅部分功能和模型线路使用。普通聊天与 SIWC 线路不会使用此值。</p>
+      <p class="config-setting-hint" id="temperatureHint">仅部分模型和功能生效，普通聊天通常不需要调整。</p>
       <div class="slider-row">
         <input type="range" id="tempSlider" aria-describedby="temperatureHint" min="0" max="2" step="0.1" value="1" oninput="document.getElementById('tempValue').textContent=this.value; localStorage.setItem('aion_temperature', this.value); syncTemperature()">
         <span class="slider-val" id="tempValue">1</span>

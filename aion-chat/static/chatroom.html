@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#261F1B">
-<link rel="stylesheet" href="/static/chatroom.css?v=20261203-93ff65">
+<link rel="stylesheet" href="/static/chatroom.css?v=20261203-34cfc3">
 <link rel="stylesheet" href="/static/xhs-share-card.css?v=20261203-a9d8d4">
 <link rel="stylesheet" href="/static/chat-quota.css?v=20261203-256c73">
 <script src="/static/chat-quota.js?v=20261203-8375ef" defer></script>
@@ -105,7 +105,7 @@
     <!-- 聊天区 -->
     <div class="chat-area" id="chatArea">
       <div class="chat-header">
-        <button class="home-btn" onclick="goHome()" title="返回主页" aria-label="返回主页">⬅</button>
+        <button class="home-btn" onclick="goHome()" title="返回主页" aria-label="返回主页">‹</button>
         <button class="menu-btn" id="menuBtn" type="button" aria-controls="sidebar" aria-expanded="true" aria-label="收起聊天室列表" title="收起聊天室列表">☰</button>
         <button type="button" class="room-title" id="roomTitle" onclick="renameCurrentRoom()" title="点击修改房间名称" aria-label="修改房间名称">聊天室</button>
         <h2 class="room-title" id="peerDmTitle" data-peer-only tabindex="-1">他们俩</h2>
@@ -113,7 +113,6 @@
           <button class="reply-once-btn aion" id="replyAionBtn" onclick="triggerReplyOnce('aion')" style="display:none">AI 说</button>
           <button class="reply-once-btn connor" id="replyConnorBtn" onclick="triggerReplyOnce('connor')" style="display:none">第二AI 说</button>
           <button class="ai-chat-btn" id="aiChatBtn" onclick="triggerAiChat()" style="display:none">💬 让他们聊</button>
-          <button id="chatSearchBtn" onclick="openChatSearch()" title="搜索聊天记录" hidden aria-hidden="true">搜索</button>
           <button type="button" class="chat-quota-trigger" data-chat-quota aria-label="查看账号额度" title="查看账号额度" aria-haspopup="dialog"></button>
           <button type="button" class="room-settings-btn" onclick="openSettings()" aria-label="聊天室设置">&#9881;</button>
         </div>
@@ -255,11 +254,11 @@
             </select>
           </div>
           <div class="field" id="fieldCodexVerbosity">
-            <label for="setCodexVerbosity">Codex 输出详略</label>
+            <label for="setCodexVerbosity">回复详略</label>
             <select id="setCodexVerbosity">
-              <option value="low">简洁（low）</option>
-              <option value="medium">适中（medium）</option>
-              <option value="high" selected>详细（high）</option>
+              <option value="low">简洁</option>
+              <option value="medium">适中</option>
+              <option value="high" selected>详细</option>
             </select>
           </div>
         </div>

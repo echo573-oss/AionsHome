@@ -239,7 +239,7 @@ body.studio-shell .sidebar-header { flex-shrink:0; align-items:center; gap:6px; 
 body.studio-shell .library-brand { flex:1; min-width:0; padding:0; }
 body.studio-shell .library-brand strong { font-size:21px; letter-spacing:.04em; white-space:nowrap; }
 body.studio-shell .sidebar-header button { flex:none; padding:8px 10px; min-height:36px; font-size:12px; white-space:nowrap; }
-body.studio-shell .sidebar-header .home-btn { width:36px; padding:6px; font-size:18px; }
+body.studio-shell .sidebar-header .home-btn { width:36px; padding:6px; font-size:22px; line-height:1; }
 body.studio-shell .conv-list { min-height:0; padding:8px 6px; }
 body.studio-shell .conv-item { display:grid; grid-template-columns:minmax(0,1fr) 30px 30px; column-gap:2px; row-gap:0; padding:8px 5px 8px 9px; margin-bottom:3px; }
 body.studio-shell .conv-item .title { grid-column:1; grid-row:1 / 3; min-width:0; white-space:normal; font-size:14px; line-height:1.45; }
