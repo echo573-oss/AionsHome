@@ -950,23 +950,12 @@ class SecurityAccessMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = {
-            name.decode("latin-1").lower(): value.decode("latin-1")
-            for name, value in scope.get("headers", [])
-        }
-        if (
-            scope.get("type") == "http"
-            and scope.get("method") == "POST"
-            and scope.get("path") == "/api/voice/elevenlabs-llm/chat/completions"
-        ):
-            from elevenlabs_agent import verify_custom_llm_headers
-
-            if verify_custom_llm_headers(headers):
-                await self.app(scope, receive, send)
-                return
-
         observation = None
         try:
+            headers = {
+                name.decode("latin-1").lower(): value.decode("latin-1")
+                for name, value in scope.get("headers", [])
+            }
             observation = self.service.observe(scope, headers)
             scope.setdefault("state", {})["security_access"] = observation
             self.service.submit(observation)

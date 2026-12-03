@@ -70,7 +70,6 @@ import backup_service
 from routes import life_diary as life_diary_routes
 from routes import kitchen as kitchen_routes
 from routes import voice as voice_routes
-from routes import elevenlabs_agent as elevenlabs_agent_routes
 from routes import music as music_routes
 from routes import music_presence as music_presence_routes
 from routes import music_station as music_station_routes
@@ -804,7 +803,6 @@ app.include_router(sync_routes.router)
 app.include_router(message_notification_routes.router)
 app.include_router(app_supervision_routes.router)
 app.include_router(homecoming_routes.router)
-app.include_router(elevenlabs_agent_routes.router)
 app.include_router(lounge_friends_routes.router)
 app.include_router(create_home_board_router())
 get_bridge_token()

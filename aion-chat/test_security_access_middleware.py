@@ -3,12 +3,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from config import SETTINGS
 from routes.security_access import create_security_access_router
 from security_access import SecurityAccessMiddleware, SecurityAccessService
 from test_security_access import make_scope
@@ -151,60 +149,6 @@ class SecurityAccessMiddlewareTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertLogs("security_access", level="WARNING"):
             await self.service.stop()
-
-    async def test_verified_elevenlabs_custom_llm_callback_skips_unknown_device_alert(self):
-        secret = "s" * 32
-        broadcasts = []
-
-        async def capture_broadcast(payload):
-            broadcasts.append(payload)
-
-        verified_service = SecurityAccessService(Path(self.temp_dir.name))
-        verified_service.start(capture_broadcast)
-        verified_app = SecurityAccessMiddleware(normal_http_app, verified_service)
-        verified_scope = {
-            "type": "http",
-            "scheme": "http",
-            "client": ("127.0.0.1", 54321),
-            "method": "POST",
-            "path": "/api/voice/elevenlabs-llm/chat/completions",
-            "query_string": b"",
-            "headers": [
-                (b"cf-connecting-ip", b"34.59.11.47"),
-                (b"authorization", f"Bearer {secret}".encode("ascii")),
-            ],
-        }
-
-        with patch.dict(
-            SETTINGS,
-            {"elevenlabs_agent_enabled": True, "elevenlabs_agent_llm_secret": secret},
-        ):
-            ok_messages = await call_asgi(verified_app, verified_scope)
-            await verified_service.stop()
-
-            self.assertEqual(201, ok_messages[0]["status"])
-            self.assertFalse(any(name == b"set-cookie" for name, _ in ok_messages[0]["headers"]))
-            self.assertEqual([], verified_service.pending_alerts())
-            self.assertEqual([], broadcasts)
-
-            bad_service = SecurityAccessService(Path(self.temp_dir.name))
-            bad_service.start(capture_broadcast)
-            bad_app = SecurityAccessMiddleware(normal_http_app, bad_service)
-            bad_scope = {
-                **verified_scope,
-                "headers": [
-                    (b"cf-connecting-ip", b"34.59.11.47"),
-                    (b"authorization", b"Bearer wrong-secret"),
-                ],
-            }
-            bad_messages = await call_asgi(bad_app, bad_scope)
-            await bad_service.stop()
-
-            self.assertEqual(201, bad_messages[0]["status"])
-            alerts = bad_service.pending_alerts()
-            self.assertEqual(1, len(alerts))
-            self.assertEqual("unknown_device", alerts[0]["reason"])
-            self.assertEqual(1, len(broadcasts))
 
 
 class SecurityAccessRouterTests(unittest.TestCase):
