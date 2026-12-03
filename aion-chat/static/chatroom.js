@@ -3148,7 +3148,10 @@ async function createRoom(type) {
 }
 
 async function deleteRoom(roomId) {
-  if (!confirm('确定删除此聊天室？消息和记忆将一并删除。')) return;
+  const confirmed = typeof aionConfirm === 'function'
+    ? await aionConfirm('确定删除此聊天室？消息和记忆将一并删除。', { title: '删除聊天室', confirmText: '删除', danger: true })
+    : confirm('确定删除此聊天室？消息和记忆将一并删除。');
+  if (!confirmed) return;
   await api(`/rooms/${roomId}`, { method: 'DELETE' });
   if (currentRoom && currentRoom.id === roomId) {
     currentRoom = null;
@@ -5536,7 +5539,9 @@ async function triggerReplyOnce(speaker) {
 async function renameCurrentRoom() {
   if (!currentRoom) { toast('请先选择一个房间'); return; }
   const roomId = currentRoom.id;
-  const title = prompt('修改房间名称：', currentRoom.title || '');
+  const title = typeof aionPrompt === 'function'
+    ? await aionPrompt('请输入新的房间名称', currentRoom.title || '', { title: '修改房间名称' })
+    : prompt('修改房间名称：', currentRoom.title || '');
   if (title === null || !title.trim() || title.trim() === currentRoom.title) return;
   const nextTitle = title.trim();
   roomTitleEl.disabled = true;
@@ -6293,7 +6298,10 @@ function openChatroomMemoryEditor(mem = {}) {
 }
 
 async function deleteMemory(memId) {
-  if (!confirm('确定删除此记忆？')) return;
+  const confirmed = typeof aionConfirm === 'function'
+    ? await aionConfirm('确定删除此记忆？', { title: '删除记忆', confirmText: '删除', danger: true })
+    : confirm('确定删除此记忆？');
+  if (!confirmed) return;
   await api(`/memories/${memId}`, { method: 'DELETE' });
   toast('已删除');
   loadMemories();
@@ -6448,7 +6456,12 @@ function setMemSourceSelection(mode) {
 async function saveMemSourceSelection() {
   if (!memSourceMemId) return;
   const selectedIds = memSourceMessages.filter(m => m.selected).map(m => m.id);
-  if (!selectedIds.length && !confirm('你没有保留任何原文。保存后这条记忆将不再追溯原文，确定继续吗？')) return;
+  if (!selectedIds.length) {
+    const confirmed = typeof aionConfirm === 'function'
+      ? await aionConfirm('你没有保留任何原文。保存后这条记忆将不再追溯原文，确定继续吗？', { title: '确认保存', confirmText: '继续保存' })
+      : confirm('你没有保留任何原文。保存后这条记忆将不再追溯原文，确定继续吗？');
+    if (!confirmed) return;
+  }
   const btn = document.getElementById('memSourceSaveBtn');
   btn.disabled = true;
   btn.textContent = '保存中...';
@@ -7743,7 +7756,7 @@ async function _crStartCam() {
       return;
     }
   }
-  alert('无法打开摄像头');
+  (typeof aionAlert === 'function' ? aionAlert : alert)('无法打开摄像头');
   crCloseCamera();
 }
 
@@ -7794,7 +7807,7 @@ async function crCapturePhoto() {
       dataUrl = canvas.toDataURL('image/jpeg', 0.9);
     }
   }
-  if (!dataUrl) { alert('拍照失败'); return; }
+  if (!dataUrl) { (typeof aionAlert === 'function' ? aionAlert : alert)('拍照失败'); return; }
   crCloseCamera();
   const resp = await fetch(dataUrl);
   const blob = await resp.blob();
@@ -7961,7 +7974,7 @@ async function _crVoiceStartRecord(evt) {
     _crVoiceMediaRecorder.start();
   } catch (e) {
     console.warn('[CR-Voice] getUserMedia failed:', e);
-    alert('无法访问麦克风');
+    (typeof aionAlert === 'function' ? aionAlert : alert)('无法访问麦克风');
     _crVoiceCleanup();
   }
 }

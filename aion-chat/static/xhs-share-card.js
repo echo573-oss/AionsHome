@@ -107,6 +107,9 @@
     footer.append(original);
     dialog.append(head, body, footer);
     document.body.append(dialog);
+    dialog.addEventListener('click', event => {
+      if (event.target === dialog) dialog.close();
+    });
     const abort = new AbortController();
     dialog.addEventListener('close', () => { abort.abort(); dialog.remove(); }, { once: true });
     dialog.showModal();

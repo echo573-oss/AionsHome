@@ -17,6 +17,9 @@
       <div class="chat-quota-sources"></div>
     </div>`;
   document.body.append(panel);
+  panel.addEventListener('click', event => {
+    if (event.target === panel) panel.close();
+  });
 
   const sources = {codex: 'Codex', agy: 'AGY', kiro: 'Kiro'};
   const sourcesNode = panel.querySelector('.chat-quota-sources');

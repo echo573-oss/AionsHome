@@ -468,7 +468,11 @@
     async deleteChapter(chapterId) {
       const originScopeId = this.scopeId;
       if (!originScopeId) return;
-      if (typeof global.confirm === 'function' && !global.confirm('确定删除这条目录章节？（不会删除原始聊天记录）')) {
+      const msg = '确定删除这条目录章节？（不会删除原始聊天记录）';
+      const confirmed = typeof global.aionConfirm === 'function'
+        ? await global.aionConfirm(msg, { title: '删除目录章节', confirmText: '删除', danger: true })
+        : (typeof global.confirm === 'function' ? global.confirm(msg) : true);
+      if (!confirmed) {
         return;
       }
       try {

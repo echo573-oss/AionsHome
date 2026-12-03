@@ -782,7 +782,7 @@ const remoteVoice = {
       });
     } catch(e) {
       console.error('[RemoteVoice] getUserMedia failed:', e);
-      alert('无法访问麦克风。如果在 App 外使用，需要 HTTPS 页面才能调用麦克风。');
+      (typeof aionAlert === 'function' ? aionAlert : alert)('无法访问麦克风。如果在 App 外使用，需要 HTTPS 页面才能调用麦克风。');
       $('voiceToggle').checked = false;
       return;
     }
@@ -3422,7 +3422,8 @@ async function copySystemLogEntry(id) {
   if (!item) return;
   try {
     await navigator.clipboard.writeText(_formatSystemLogForCopy(item));
-    alert('已复制本条系统日志全文');
+    if (typeof showToast === 'function') showToast('已复制本条系统日志全文');
+    else (typeof aionAlert === 'function' ? aionAlert : alert)('已复制本条系统日志全文');
   } catch (e) {
     console.error('复制系统日志失败:', e);
   }
@@ -3433,7 +3434,9 @@ async function copyAllSystemLogs() {
   if (!targets.length) return;
   try {
     await navigator.clipboard.writeText(targets.map(_formatSystemLogForCopy).join('\n\n==============================\n\n'));
-    alert(sysLogFilter === 'all' ? '已复制全部系统日志' : '已复制当前筛选的系统日志');
+    const msg = sysLogFilter === 'all' ? '已复制全部系统日志' : '已复制当前筛选的系统日志';
+    if (typeof showToast === 'function') showToast(msg);
+    else (typeof aionAlert === 'function' ? aionAlert : alert)(msg);
   } catch (e) {
     console.error('复制全部系统日志失败:', e);
   }
@@ -4347,7 +4350,10 @@ function updateBackToLatestBtn() { return privateHistoryPager?.updateButton(); }
 function backToLatestMessages() { return privateHistoryPager?.backToLatest(); }
 
 async function delConv(id) {
-  if (!confirm("确定删除此对话？")) return;
+  const confirmed = typeof aionConfirm === 'function'
+    ? await aionConfirm('确定删除此对话？', { title: '删除对话', confirmText: '删除', danger: true })
+    : confirm("确定删除此对话？");
+  if (!confirmed) return;
   await api("DELETE", `/api/conversations/${id}`);
   window.AionOfflineChat?.remove('private:' + id);
 }
@@ -4371,7 +4377,9 @@ async function toggleIncludeGroupMessages() {
 async function renameConv(id) {
   const conv = conversations.find(c => c.id === id);
   if (!conv) return;
-  const newTitle = prompt("重命名对话:", conv.title);
+  const newTitle = typeof aionPrompt === 'function'
+    ? await aionPrompt('请输入新的对话名称', conv.title, { title: '重命名对话' })
+    : prompt("重命名对话:", conv.title);
   if (newTitle !== null && newTitle.trim() && newTitle !== conv.title) {
     await api("PUT", `/api/conversations/${id}`, { title: newTitle.trim() });
   }
@@ -4477,7 +4485,11 @@ async function send() {
   const input = $("input");
   const rpsRoundId = window.AionRps?.pendingRoundId() || "";
   const text = input.value.trim() || (rpsRoundId ? "来猜拳吧" : "");
-  if (pendingAttachments.some(a => a.uploading)) { alert('图片或附件还在上传，请稍等'); return; }
+  if (pendingAttachments.some(a => a.uploading)) {
+    if (typeof showToast === 'function') showToast('图片或附件还在上传，请稍等');
+    else (typeof aionAlert === 'function' ? aionAlert : alert)('图片或附件还在上传，请稍等');
+    return;
+  }
   if ((!text && !pendingAttachments.length) || !currentConvId || sending) return;
   if (typeof privateHistoryPager !== 'undefined' && privateHistoryPager?.hasNewer) {
     const ok = await privateHistoryPager.ensureLatestBeforeAction();
@@ -4662,7 +4674,11 @@ function editAiMsg(id) {
   closeMsgMenus();
   const msg = currentMessages.find(m => m.id === id);
   if (!msg || msg.role !== 'assistant') return;
-  if (sending || streamingAiId) { alert('请等当前回复结束，或先停止回复后再编辑'); return; }
+  if (sending || streamingAiId) {
+    if (typeof showToast === 'function') showToast('请等当前回复结束，或先停止回复后再编辑');
+    else (typeof aionAlert === 'function' ? aionAlert : alert)('请等当前回复结束，或先停止回复后再编辑');
+    return;
+  }
   const convId = currentConvId;
   const row = document.getElementById(`m_${id}`);
   window.AIMessageEditor.open(row, row?.querySelector('.private-message-flow'), msg.content,
@@ -5931,7 +5947,7 @@ async function handleFileSelect(input) {
   input.value = '';
   for (const file of files) {
     try { await ChatImageUpload.add('/api/upload', file, pendingAttachments, renderPreview); }
-    catch (err) { alert(err.message); }
+    catch (err) { (typeof aionAlert === 'function' ? aionAlert : alert)(err.message); }
   }
 }
 
@@ -5945,7 +5961,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (files.length) e.preventDefault();
     for (const file of files) {
       try { await ChatImageUpload.add('/api/upload', file, pendingAttachments, renderPreview); }
-      catch (err) { alert(err.message); }
+      catch (err) { (typeof aionAlert === 'function' ? aionAlert : alert)(err.message); }
     }
   });
 });
@@ -6071,7 +6087,7 @@ async function startCam() {
       return;
     }
   }
-  alert('无法打开摄像头');
+  (typeof aionAlert === 'function' ? aionAlert : alert)('无法打开摄像头');
   closeCamera();
 }
 
@@ -6124,14 +6140,14 @@ async function capturePhoto() {
       dataUrl = canvas.toDataURL('image/jpeg', 0.9);
     }
   }
-  if (!dataUrl) { alert('拍照失败'); return; }
+  if (!dataUrl) { (typeof aionAlert === 'function' ? aionAlert : alert)('拍照失败'); return; }
   closeCamera();
   // 转 blob 上传
   const resp = await fetch(dataUrl);
   const blob = await resp.blob();
   const photo = new File([blob], 'photo_' + Date.now() + '.jpg', { type: blob.type });
   try { await ChatImageUpload.add('/api/upload', photo, pendingAttachments, renderPreview); }
-  catch (err) { alert(err.message); }
+  catch (err) { (typeof aionAlert === 'function' ? aionAlert : alert)(err.message); }
 }
 
 // ── 语音消息播放 ──
@@ -6278,10 +6294,10 @@ async function _voiceStartRecord(evt) {
       _voiceLocalSession = window.AionLocalVoice.start({
         onText: text => { subtitle.textContent = text || '正在听…'; subtitle.scrollTop = subtitle.scrollHeight; },
         onReady: () => { if (!subtitle.textContent || subtitle.textContent === '正在准备本地识别…') subtitle.textContent = '正在听…'; },
-        onError: message => { _voiceCleanup(); alert(message); },
+        onError: message => { _voiceCleanup(); (typeof aionAlert === 'function' ? aionAlert : alert)(message); },
         onCancel: () => _voiceCleanup()
       });
-    } catch (e) { _voiceCleanup(); alert(e.message || '本地识别启动失败'); }
+    } catch (e) { _voiceCleanup(); (typeof aionAlert === 'function' ? aionAlert : alert)(e.message || '本地识别启动失败'); }
     return;
   }
 
@@ -6299,7 +6315,7 @@ async function _voiceStartRecord(evt) {
       window._voiceNativeOnChunk = (b64) => { _voiceNativeChunks.push(b64); };
       window.AionAudio.start();
     } else {
-      alert('无法访问麦克风');
+      (typeof aionAlert === 'function' ? aionAlert : alert)('无法访问麦克风');
       _voiceCleanup();
       return;
     }
@@ -6365,7 +6381,11 @@ async function _voiceStopRecord(evt) {
       const result = await session.finish();
       _voiceCleanup();
       if (!result || targetId !== (currentConvId) || document.hidden || window.AionLocalVoice?.isVisible?.() === false) return;
-      if (!result.text?.trim()) { alert('没有听清，请再说一次'); return; }
+      if (!result.text?.trim()) {
+        if (typeof showToast === 'function') showToast('没有听清，请再说一次');
+        else (typeof aionAlert === 'function' ? aionAlert : alert)('没有听清，请再说一次');
+        return;
+      }
       if (result.duration < 0.5) return;
       await _voiceSendMessage(window.AionLocalVoice.wavBlob(result.wav), result.duration, result.text.trim(), targetId);
     } finally { _voiceFinishing = false; }
@@ -6459,9 +6479,9 @@ async function _voiceSendMessage(audioBlob, duration, localTranscript = null, ta
   try {
     const res = await fetch('/api/upload', { method: 'POST', body: fd });
     uploadRes = await res.json();
-    if (uploadRes.error) { alert(uploadRes.error); return; }
+    if (uploadRes.error) { (typeof aionAlert === 'function' ? aionAlert : alert)(uploadRes.error); return; }
   } catch (e) {
-    alert('语音上传失败'); return;
+    (typeof aionAlert === 'function' ? aionAlert : alert)('语音上传失败'); return;
   }
 
   // 2. 转写音频（失败自动重试一次）
@@ -6628,7 +6648,7 @@ async function loadFiles() {
 async function fmOpen(convId) {
   fmCurrentConvId = convId;
   const data = await api("GET", `/api/files/${convId}`);
-  if (data.error) { alert(data.error); return; }
+  if (data.error) { (typeof aionAlert === 'function' ? aionAlert : alert)(data.error); return; }
   $("fmEditorTitle").textContent = "编辑: " + data.filename;
   $("fmContent").value = data.content;
   $("fmList").style.display = "none";
@@ -6646,11 +6666,12 @@ async function fmSave() {
   try {
     res = await api("PUT", `/api/files/${fmCurrentConvId}`, { content: $("fmContent").value });
   } catch (error) {
-    alert(error.message || "保存失败，请稍后重试");
+    (typeof aionAlert === 'function' ? aionAlert : alert)(error.message || "保存失败，请稍后重试");
     return;
   }
   if (res.ok) {
-    alert("保存成功，已同步到对话！");
+    if (typeof showToast === 'function') showToast("保存成功，已同步到对话！");
+    else (typeof aionAlert === 'function' ? aionAlert : alert)("保存成功，已同步到对话！");
     if (fmCurrentConvId === currentConvId) {
       setCurrentMessages(await api("GET", `/api/conversations/${currentConvId}/messages?limit=${MSG_PAGE_SIZE}`));
       hasMoreMessages = currentMessages.length >= MSG_PAGE_SIZE;
@@ -7516,7 +7537,7 @@ window.AionRps?.bind({
     names: { user: worldBook.user_name || '你', aion: worldBook.ai_name || 'AI' }, actors: ['aion'] }),
   getOptions: () => ({ context_limit: parseInt($('contextSlider').value) || 30,
     tts_enabled: ttsEnabled, tts_voice: ttsVoiceId, whisper_mode: whisperMode }),
-  onError: message => alert(message),
+  onError: message => (typeof aionAlert === 'function' ? aionAlert : alert)(message),
 });
 window.AionPat?.bind({
   container: $('messages'),

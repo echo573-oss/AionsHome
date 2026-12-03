@@ -269,12 +269,14 @@ body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--t
 }
 </style>
 <link id="aion-theme-css" rel="stylesheet" href="/static/theme.css?v=20261114-953757">
-<link rel="stylesheet" href="/static/chat-day-glass.css?v=20261203-09b69c">
+<link rel="stylesheet" href="/static/aion-dialog.css?v=20261203-9174f4">
+<script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
+<link rel="stylesheet" href="/static/chat-day-glass.css?v=20261203-d7eaf6">
 <link rel="stylesheet" href="/static/theater-studio.css?v=20261203-7046b6">
 <link rel="stylesheet" href="/static/theater-lore.css?v=20261117-7096b9">
 <link rel="stylesheet" href="/static/theater-preset.css?v=20261123-301d3f">
 <link rel="stylesheet" href="/static/window-toc.css?v=20261121-56b7a0">
-<link rel="stylesheet" href="/static/theater-toc.css?v=20261203-eae62c">
+<link rel="stylesheet" href="/static/theater-toc.css?v=20261203-214c4e">
 <link rel="stylesheet" href="/static/theater-logs.css?v=20261127-56e9e0">
 <link rel="stylesheet" href="/static/theater-director.css?v=20261127-f54d7a">
 <link rel="stylesheet" href="/static/theater-rp.css?v=20261127-76d5cc">
@@ -773,7 +775,10 @@ async function newConversation() {
 }
 
 async function delConv(id) {
-  if (!confirm('删除这个剧场对话？')) return;
+  const confirmed = typeof aionConfirm === 'function'
+    ? await aionConfirm('删除这个剧场对话？', { title: '删除剧场', confirmText: '删除', danger: true })
+    : confirm('删除这个剧场对话？');
+  if (!confirmed) return;
   const deletedMessageIds = id === currentConvId ? currentMessages.map(m => m.id) : [];
   discardConversationTTS(id);
   try {
@@ -797,7 +802,9 @@ async function delConv(id) {
 
 async function renameConv(id) {
   const c = conversations.find(x => x.id === id);
-  const name = prompt('重命名', c ? c.title : '');
+  const name = typeof aionPrompt === 'function'
+    ? await aionPrompt('请输入新的剧场名称', c ? c.title : '', { title: '重命名剧场' })
+    : prompt('重命名', c ? c.title : '');
   if (!name) return;
   await api('PUT', `/api/theater/conversations/${id}`, { title: name });
   if (c) c.title = name;
@@ -1243,7 +1250,13 @@ async function send() {
 async function regenerateMsg(aiMsgId) {
   document.querySelectorAll('.msg-menu.show').forEach(m => m.classList.remove('show'));
   if (!currentConvId || isStreaming) return;
-  if (isVariantLocked(aiMsgId) && !confirm('这条回复之后已经继续聊了。重新生成会把它直接换成新版本（旧版本仍保留，但不能再翻回去），后面的对话不会跟着改。继续吗？')) return;
+  if (isVariantLocked(aiMsgId)) {
+    const msg = '这条回复之后已经继续聊了。重新生成会把它直接换成新版本（旧版本仍保留，但不能再翻回去），后面的对话不会跟着改。继续吗？';
+    const confirmed = typeof aionConfirm === 'function'
+      ? await aionConfirm(msg, { title: '重新生成回复', confirmText: '继续生成' })
+      : confirm(msg);
+    if (!confirmed) return;
+  }
   const requestConvId = currentConvId;
   const requestTtsEnabled = false;
   isStreaming = true;
@@ -2184,7 +2197,10 @@ async function useEditingPersona() {
 
 async function deletePersona(pid) {
   if (personaBusy || !pid) return;
-  if (!confirm('删除这个角色？')) return;
+  const confirmed = typeof aionConfirm === 'function'
+    ? await aionConfirm('删除这个角色？', { title: '删除角色', confirmText: '删除', danger: true })
+    : confirm('删除这个角色？');
+  if (!confirmed) return;
   setPersonaBusy(true);
   try {
     const result = await api('DELETE', `/api/theater/personas/${pid}`);
@@ -2231,7 +2247,7 @@ document.addEventListener('DOMContentLoaded', () => {
 <script src="/static/theater-preset.js?v=20261127-512068"></script>
 <script src="/static/theater-director.js?v=20261127-19bb59"></script>
 <script src="/static/theater-rp.js?v=20261127-c3585e"></script>
-<script src="/static/window-toc.js?v=20261127-f4a403"></script>
+<script src="/static/window-toc.js?v=20261203-0ee759"></script>
 <script src="/static/theater-toc.js?v=20261127-1624f1"></script>
 <script src="/static/theater-logs.js?v=20261127-77e12f"></script>
 </body>

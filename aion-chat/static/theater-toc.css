@@ -18,14 +18,19 @@
   color: var(--text, #f6edf4);
   background: var(--bg, #211923);
   border: 1px solid var(--border, #655361);
-  border-radius: 16px;
+  border-radius: 20px;
   width: min(42rem, calc(100vw - 24px));
   height: min(45rem, 88dvh);
   margin: auto;
-  padding: 14px;
+  padding: 16px;
+  box-shadow: 0 22px 72px rgba(0, 0, 0, 0.36);
 }
 .theater-toc-dialog[open] { display: flex; flex-direction: column; gap: 10px; }
-.theater-toc-dialog::backdrop { background: rgb(0 0 0 / 62%); }
+.theater-toc-dialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
 /* 弹层对齐整条顶栏，不跟着某个操作按钮横向移动。 */
 body.theater-page .chat-header .studio-menu { position: static; }
 body.theater-page .chat-header .studio-menu-panel {
@@ -72,6 +77,10 @@ body.theater-page .chat-header .studio-menu-panel {
   background: transparent;
   color: var(--text);
 }
-.theater-toc-editor::backdrop { background: rgb(0 0 0 / 48%); }
+.theater-toc-editor::backdrop {
+  background: rgb(0 0 0 / 48%);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
 .theater-toc-editor .wtoc-modal { width: 100%; max-width: none; }
 .theater-toc-editor [data-wtoc-error]:empty { display: none; }
