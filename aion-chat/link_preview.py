@@ -17,6 +17,20 @@ TRAILING_PUNCTUATION = ".,;:!?，。；：！？、"
 TRAILING_BRACKETS = ")]}）】》」』"
 MAX_PREVIEW_ITEMS = 3
 MAX_HTML_BYTES = 512 * 1024
+_XHS_NOTE_PATH = re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-f]{24})/[0-9a-f]{24}/?", re.I)
+_XHS_SHORT_PATH = re.compile(r"/(?:(?:a|o)/)?[a-zA-Z0-9_-]+/?")
+
+
+def is_xhs_note_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != parsed.hostname:
+            return False
+        if parsed.hostname in ("xhslink.com", "xhslink.cn"):
+            return bool(_XHS_SHORT_PATH.fullmatch(parsed.path))
+        return parsed.hostname in ("xiaohongshu.com", "www.xiaohongshu.com") and bool(_XHS_NOTE_PATH.fullmatch(parsed.path))
+    except ValueError:
+        return False
 
 
 def _clean_url(raw_url: str) -> str:
@@ -254,4 +268,8 @@ async def build_link_preview_attachments(
     timeout = httpx.Timeout(5.0, connect=2.0)
     limits = httpx.Limits(max_connections=max_items, max_keepalive_connections=0)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, limits=limits) as client:
-        return await asyncio.gather(*(_fetch_preview(client, url) for url in urls))
+        async def preview(url):
+            if is_xhs_note_url(url):
+                return {**link_preview_fallback(url), "site_name": "小红书", "title": "小红书笔记", "xhs": True}
+            return await _fetch_preview(client, url)
+        return await asyncio.gather(*(preview(url) for url in urls))

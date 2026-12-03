@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,9 +51,63 @@ test('从真实 Chrome 的离线页面提取正文及可见配图，不读侧栏
     assert.equal(result.status, 'ok');
     assert.equal(result.headline, '测试标题');
     assert.equal(result.body, '测试正文');
-    assert.equal(Buffer.from(result.image, 'base64').subarray(0, 3).toString('hex'), 'ffd8ff');
+    assert.equal(Buffer.from(result.photos[0].data, 'base64').subarray(0, 3).toString('hex'), 'ffd8ff');
     await page.locator('body').evaluate(body => body.insertAdjacentHTML('beforeend', '<div role="dialog">扫码登录</div>'));
     assert.deepEqual(await readVisibleNote(page), { status: 'login_required' });
+  } finally { await browser.close(); }
+});
+
+test('按顺序读取轮播图，加载失败的中间页不能让后续页消失', async () => {
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<div id="noteContainer"><div id="detail-desc">图文内容</div>
+      <div class="media-container"><div id="slide" class="swiper-slide-active"></div>
+      <button class="swiper-pagination-bullet" data-page="1">一</button><button class="swiper-pagination-bullet" data-page="2">二</button>
+      <button class="swiper-pagination-bullet" data-page="3">三</button>
+      <script>
+        function show(num) {
+          document.querySelectorAll('button').forEach(b => b.classList.toggle('swiper-pagination-bullet-active', Number(b.dataset.page) === num));
+          const img = document.createElement('img'); img.width=120; img.height=120;
+          img.src = num === 2 ? 'data:image/jpeg;base64,AA==' : 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="red"/></svg>');
+          document.querySelector('#slide').replaceChildren(img);
+        }
+        document.querySelectorAll('button').forEach(b => b.onclick = () => show(Number(b.dataset.page))); show(1);
+      </script></div></div>`);
+    const result = await readVisibleNote(page);
+    assert.equal(result.total, 3);
+    assert.deepEqual(result.photos.map(photo => photo.page), [1, 3]);
+  } finally { await browser.close(); }
+});
+
+test('电脑和手机视口都能从卡片查看图文并把追问带回输入框', async () => {
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    for (const width of [1080, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 760 } });
+      const prefix = 'http://localhost:8080';
+      await page.route(`${prefix}/**`, route => {
+        if (route.request().method() === 'POST') {
+          assert.equal(route.request().postDataJSON().url, note);
+          return route.fulfill({ json: { status: 'ok', headline: '真实标题', author: '示例作者', body: '原文正文', total: 2,
+            photos: [{ page: 2, data: '/9j/AQ==' }] } });
+        }
+        return route.fulfill({ body: '<textarea id="input"></textarea><div id="bubble"></div>', contentType: 'text/html' });
+      });
+      await page.goto(`${prefix}/chat`);
+      await page.addScriptTag({ content: await readFile(new URL('./static/xhs-share-card.js', import.meta.url), 'utf8') });
+      await page.addStyleTag({ content: await readFile(new URL('./static/xhs-share-card.css', import.meta.url), 'utf8') });
+      await page.evaluate(url => {
+        document.querySelector('#bubble').innerHTML = window.XhsShareCard.render({ url, title: '卡片标题', photo_total: 2 });
+      }, note);
+      await page.getByRole('button', { name: /卡片标题/ }).click();
+      await page.getByText('原文正文').waitFor();
+      assert.equal(await page.getByRole('dialog').isVisible(), true);
+      assert.equal(await page.getByText('已读 1 / 2 张 · 缺第 1 张').isVisible(), true);
+      await page.getByRole('button', { name: '接着聊这篇' }).click();
+      assert.match(await page.locator('#input').inputValue(), /接着聊这篇小红书/);
+      await page.close();
+    }
   } finally { await browser.close(); }
 });
 

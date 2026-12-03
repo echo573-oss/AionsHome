@@ -5805,6 +5805,7 @@ function openExternalLink(event, href) {
 }
 
 function buildLinkPreviewCard(item) {
+  if (item?.xhs && window.XhsShareCard) return window.XhsShareCard.render(item);
   const href = safeHttpUrl(item?.url || '');
   if (!href) return '';
   let host = '';

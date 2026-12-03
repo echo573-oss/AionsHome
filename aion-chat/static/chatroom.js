@@ -7409,6 +7409,7 @@ function crOpenExternalLink(event, href) {
 }
 
 function crBuildLinkPreviewCard(item) {
+  if (item?.xhs && window.XhsShareCard) return window.XhsShareCard.render(item);
   const href = crSafeHttpUrl(item?.url || '');
   if (!href) return '';
   let host = '';

@@ -85,7 +85,7 @@ from music import search_songs, get_audio_url
 from camera import cam, CAM_CHECK_CMD
 from luckin import handle_luckin_commands, luckin_payment_attachments
 from link_preview import build_link_preview_attachments, strip_urls_for_message
-from xhs_share import add_shared_post
+from xhs_share import add_shared_post, fill_shared_preview
 from song_gen import clean_song_visible_reply
 from stream_reply import resolve_stream_failure
 from widget_control import process_widget_control_commands
@@ -4209,6 +4209,8 @@ async def _save_msg(
     att_list = attachments or []
     if sender != "system":
         att_list = await _with_link_previews(content, att_list)
+        if sender == "user":
+            att_list = await fill_shared_preview(content, att_list)
         if sender in ("aion", "connor"):
             content = strip_urls_for_message(content)
     else:
@@ -4977,7 +4979,6 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         recall_trace=recall_trace,
     )
     _process_voice_attachments(connor_messages)
-    await add_shared_post(connor_messages, query_text, room_messages=msgs)
 
     connor_msg_id = f"cm_{int(time.time() * 1000)}_c"
     turn_id = f"turn_{connor_msg_id}"
@@ -4991,6 +4992,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
+    await add_shared_post(connor_messages, query_text, room_messages=msgs, meta=usage_meta)
     if recall_trace is not None:
         usage_meta["_recall_trace"] = recall_trace
     transport_mode = resolve_model_transport_mode(_resolve_connor_model(connor_model_key))
@@ -5253,8 +5255,6 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     if ambient_context:
         aion_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
     _process_voice_attachments(aion_history)
-    if not ambient_context:
-        await add_shared_post(aion_history, query_text, room_messages=msgs)
     aion_msg_id = f"cm_{int(time.time() * 1000)}_a"
     turn_id = f"turn_{aion_msg_id}"
     await _q.put({"type": "aion_start", "id": aion_msg_id})
@@ -5266,6 +5266,8 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": aion_msg_id, "actor": "aion"}, "_turn_id": turn_id}
+    if not ambient_context:
+        await add_shared_post(aion_history, query_text, room_messages=msgs, meta=usage_meta)
     transport_mode = resolve_model_transport_mode(model_key)
     live_tts = None
     if transport_mode == "safe_live" and tts_enabled and tts_voice:
@@ -5439,8 +5441,6 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     if ambient_context:
         connor_history.append({"role": "user", "content": append_message_meta(ambient_context, time.time(), "环境语音")})
     _process_voice_attachments(connor_history)
-    if not ambient_context:
-        await add_shared_post(connor_history, query_text, room_messages=msgs)
     connor_msg_id = f"cm_{int(time.time() * 1000)}_c"
     turn_id = f"turn_{connor_msg_id}"
     await _q.put({"type": "connor_start", "id": connor_msg_id})
@@ -5452,6 +5452,8 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
+    if not ambient_context:
+        await add_shared_post(connor_history, query_text, room_messages=msgs, meta=usage_meta)
     if recall_trace is not None:
         usage_meta["_recall_trace"] = recall_trace
     transport_mode = resolve_model_transport_mode(_resolve_connor_model(connor_model_key))

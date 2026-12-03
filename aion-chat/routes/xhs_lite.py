@@ -1,10 +1,14 @@
 from typing import Any, Optional
 import time
 
-from fastapi import APIRouter, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 import xhs_lite
+from generation_control import _allows_authenticated_reads
+from link_preview import is_xhs_note_url
+from xhs_share import read_shared_post
 
 
 router = APIRouter(prefix="/api/xhs-lite", tags=["xhs-lite"])
@@ -35,6 +39,21 @@ class XhsConfigUpdate(BaseModel):
 
 class XhsRunRequest(BaseModel):
     actor: str = "aion"
+
+
+class SharedNoteRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=4000)
+
+
+@router.post("/shared-note")
+async def shared_note(body: SharedNoteRequest, request: Request):
+    if not _allows_authenticated_reads(request):
+        raise HTTPException(403, "请使用已验证的小家入口查看图文")
+    if not is_xhs_note_url(body.url):
+        raise HTTPException(422, "不是小红书单篇笔记链接")
+    post = await read_shared_post(body.url)
+    return JSONResponse({key: post.get(key) for key in ("status", "headline", "author", "body", "body_truncated", "total", "photos")},
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/config")
