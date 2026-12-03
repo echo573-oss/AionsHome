@@ -264,17 +264,35 @@ body.desktop-sidebar-hidden .app > .sidebar {
 }
 .chat-header .header-actions {
   display: flex;
+  align-items: center;
   gap: 6px;
 }
 .chat-header .header-actions button {
   background: var(--surface2);
   border: none;
-  border-radius: 6px;
-  padding: 5px 10px;
+  border-radius: 10px;
+  min-height: 36px;
+  padding: 0 12px;
   font-size: 12px;
   cursor: pointer;
   color: var(--text);
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.chat-header .header-actions .room-settings-btn,
+.chat-header .header-actions .chat-quota-trigger {
+  display: grid;
+  place-items: center;
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
+  min-height: 42px;
+  padding: 0;
+  border-radius: 13px;
+  font-size: 16px;
+  line-height: 1;
 }
 .chat-header .header-actions button:hover { background: var(--border); }
 .chat-header .header-actions .ai-chat-btn { background: #ede4f7; color: #7c4dbd; }
@@ -3921,15 +3939,20 @@ body[data-theme="light"] .toast {
   }
   .chat-header .home-btn,
   .chat-header .menu-btn,
-  .chat-header .header-actions .room-settings-btn {
+  .chat-header .header-actions .room-settings-btn,
+  .chat-header .header-actions .chat-quota-trigger {
     display: grid;
     place-items: center;
-    flex-shrink: 0;
+    flex: 0 0 34px;
     width: 34px;
     height: 34px;
+    min-height: 34px;
     padding: 0;
     border-radius: 10px;
     font-size: 16px;
+  }
+  .chat-header .header-actions button {
+    min-height: 34px;
   }
   .messages {
     padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + 60px);
@@ -4247,11 +4270,17 @@ body[data-theme="light"] .room-item.active {
   .chat-header { min-height: 44px; gap: 4px; padding: 0 6px; }
   .chat-header .home-btn,
   .chat-header .menu-btn,
-  .chat-header .header-actions .room-settings-btn {
+  .chat-header .header-actions .room-settings-btn,
+  .chat-header .header-actions .chat-quota-trigger {
+    flex: 0 0 30px;
     width: 30px;
     height: 30px;
+    min-height: 30px;
     border-radius: 9px;
     font-size: 14px;
+  }
+  .chat-header .header-actions button {
+    min-height: 30px;
   }
   .chat-header button.room-title { font-size: 14px; }
 }

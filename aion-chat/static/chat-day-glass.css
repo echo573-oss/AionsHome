@@ -83,7 +83,7 @@ body[data-theme="light"] :is(
   .sidebar-header .settings-btn, .sidebar-header .home-btn,
   .sidebar-footer button, .sidebar-mem-btn button,
   .chat-header .home-btn, .chat-header .menu-btn,
-  .chat-header .header-actions button, .config-btn, .mobile-theme-btn,
+  .chat-header .header-actions button, .chat-header .chat-quota-trigger, .config-btn, .mobile-theme-btn,
   .upload-btn, .plus-btn, .voice-kbd-btn, .voice-hold-btn,
   .conv-count, .room-item .msg-count
 ) {
@@ -216,7 +216,7 @@ body[data-theme="light"] :is(.link-preview-card, .chat-search-result):hover {
 @media (hover: hover) {
   body[data-theme="light"] :is(
     .sidebar-header button, .sidebar-footer button, .sidebar-mem-btn button,
-    .chat-header .header-actions button, .config-btn, .upload-btn, .plus-btn
+    .chat-header .header-actions button, .chat-header .chat-quota-trigger, .config-btn, .upload-btn, .plus-btn
   ):hover {
     background: var(--surface3);
     border-color: var(--border-strong);

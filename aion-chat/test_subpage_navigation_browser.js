@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
-test('Hearttree and Chatroom remove the desktop shell inset without changing touch layouts or other pages', async () => {
+test('Desktop browsers remove the shell inset for subpages while touch layouts and Android app keep it', async () => {
   const browser = await chromium.launch({ headless: true, channel: 'chrome' });
   try {
     const read = name => fs.readFileSync(path.join(__dirname, 'static', name), 'utf8');
@@ -38,7 +38,11 @@ test('Hearttree and Chatroom remove the desktop shell inset without changing tou
       await page.goto('http://inset.test/chat?page=%2Fchatroom');
       assert.equal(await inset(), expected, 'group chat on first paint');
       await page.evaluate(() => syncSubPageMode('/settings'));
-      assert.equal(await inset(), '34px', 'other pages keep their existing inset');
+      assert.equal(await inset(), expected, 'settings follows desktop/touch inset');
+      await page.evaluate(() => syncSubPageMode('/theater'));
+      assert.equal(await inset(), expected, 'theater follows desktop/touch inset');
+      await page.evaluate(() => document.documentElement.classList.add('aion-app'));
+      assert.equal(await inset(), '34px', 'Android app keeps status bar inset');
       await page.close();
     }
   } finally {

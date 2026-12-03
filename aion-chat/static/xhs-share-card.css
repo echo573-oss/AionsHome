@@ -13,7 +13,7 @@
 .xhs-share-title, .xhs-share-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .xhs-share-author, .xhs-share-summary, .xhs-share-footer, .xhs-share-status { font-size: .8rem; opacity: .8; }
 .xhs-share-footer { text-align: right; border-top: 1px solid #fe2c5525; padding-top: .4rem; }
-.xhs-share-dialog { width: min(92vw, 42rem); max-width: 92vw; max-height: 84dvh; padding: 0; border: 1px solid #fe2c5545; border-radius: 1rem; background: var(--bg, Canvas); color: var(--text, CanvasText); }
+.xhs-share-dialog { width: min(92vw, 42rem); max-width: 92vw; max-height: 84dvh; margin: auto; padding: 0; border: 1px solid #fe2c5545; border-radius: 1rem; background: var(--bg, Canvas); color: var(--text, CanvasText); }
 .xhs-share-dialog[open] { display: flex; flex-direction: column; }
 .xhs-share-dialog::backdrop { background: #130c14a0; }
 .xhs-share-head, .xhs-share-actions { padding: .75rem 1rem; border-bottom: 1px solid #fe2c5530; }

@@ -1253,9 +1253,11 @@ body[data-theme="light"] .link-preview-card:hover {
 }
 #subPageOverlay.home-subpage::before { display:none; }
 #subPageOverlay.immersive-subpage::before { display:none; }
-/* 心树和群聊有自己的顶栏；桌面不再为手机状态栏额外留出一条。 */
+/* 电脑浏览器没有手机状态栏，非 Android App 时所有子页面浮层贴顶，不再多留一条空顶栏。 */
 @media (hover: hover) and (pointer: fine) {
+  html:not(.aion-app) #subPageOverlay,
   #subPageOverlay.desktop-flush-subpage { --subpage-safe-top: 0px; padding-top: 0; }
+  html:not(.aion-app) #subPageOverlay::before,
   #subPageOverlay.desktop-flush-subpage::before { display: none; }
 }
 #subPageOverlay.album-viewing { padding-top:0; background:#000; }
@@ -1482,6 +1484,7 @@ body[data-theme="light"] .chat-area::before {
 .sidebar-header .settings-btn,
 .sidebar-footer button,
 .config-btn,
+.chat-header .chat-quota-trigger,
 .chat-header .home-btn,
 .chat-header .menu-btn,
 .mobile-theme-btn,
@@ -1495,6 +1498,7 @@ body[data-theme="light"] .chat-area::before {
 body[data-theme="light"] .sidebar-header .settings-btn,
 body[data-theme="light"] .sidebar-footer button,
 body[data-theme="light"] .config-btn,
+body[data-theme="light"] .chat-header .chat-quota-trigger,
 body[data-theme="light"] .chat-header .home-btn,
 body[data-theme="light"] .chat-header .menu-btn,
 body[data-theme="light"] .mobile-theme-btn,
