@@ -3,46 +3,42 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#121819">
+  <meta name="theme-color" content="#151514">
   <title>听潮间 · 小家</title>
-  <link rel="stylesheet" href="/static/voice-favorites.css?v=20261203-600bcd">
-  <script defer src="/static/voice-favorites.js?v=20261203-8f71a0"></script>
+  <link rel="stylesheet" href="/static/voice-favorites.css?v=20261203-8560cd">
+  <script defer src="/static/voice-favorites.js?v=20261203-4121b5"></script>
 </head>
 <body>
   <main>
-    <header class="room-header">
-      <a href="/">‹ 小家</a>
-      <span>语音收藏</span>
-    </header>
-    <h1>听潮间</h1>
-    <p class="notice" id="notice" role="status"></p>
     <div class="layout">
+      <aside class="room" aria-label="小家">
+        <a class="home" href="/">小家</a>
+        <h1>听潮间</h1>
+        <div class="room-current"><img id="wave-art" src="/static/voice-tide.png?v=20261203-81d98e" alt="">语音收藏</div>
+        <section class="catalog" aria-labelledby="catalog-title">
+          <div class="heading"><h2 id="catalog-title">收藏的声音</h2><span id="count"></span></div>
+          <label><span class="sr-only">搜索语音</span><input id="search" type="search" placeholder="搜索语音"></label>
+          <p id="no-results" class="empty" hidden>没有找到匹配的语音。</p>
+          <ul id="list"></ul>
+        </section>
+      </aside>
       <section class="player" aria-label="语音播放器">
+        <header class="room-header"><a href="/">小家</a><span aria-hidden="true">/</span><span>语音收藏</span></header>
+        <p class="notice" id="notice" role="status"></p>
         <div id="current" hidden>
           <div class="heading">
-            <h2 id="speaker"></h2>
-            <time id="recorded"></time>
+            <div class="track-name"><span id="speaker"></span><h2 id="excerpt"></h2></div>
           </div>
         </div>
-        <svg id="tide" viewBox="0 0 720 176" preserveAspectRatio="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="salt">
-              <stop stop-color="#4e7971" stop-opacity=".16"/>
-              <stop offset=".42" stop-color="#c7e0cb" stop-opacity=".9"/>
-              <stop offset=".68" stop-color="#79b7b5" stop-opacity=".83"/>
-              <stop offset="1" stop-color="#4e7971" stop-opacity=".16"/>
-            </linearGradient>
-            <linearGradient id="crest" x2="0" y2="1" gradientUnits="objectBoundingBox">
-              <stop stop-color="#dceedd" stop-opacity=".34"/>
-              <stop offset="1" stop-color="#39655b" stop-opacity="0"/>
-            </linearGradient>
-          </defs>
-          <g id="water"></g>
-          <line id="needle" y1="18" y2="171" stroke="#ed9d87" stroke-width="1" visibility="hidden"/>
-        </svg>
+        <div id="stage">
+          <canvas id="tide" aria-hidden="true"></canvas>
+          <div id="ruler">
+            <i id="needle" aria-hidden="true" hidden></i>
+            <input id="seek" type="range" min="0" max="1" step="0.05" value="0" aria-label="播放进度" disabled>
+          </div>
+        </div>
         <p class="empty" id="empty" hidden>在聊天的语音卡片上点「收藏语音」，那段声音就会留在这里。</p>
         <div id="controls" hidden>
-          <input id="seek" type="range" min="0" max="1" step="0.05" value="0" aria-label="播放进度" disabled>
           <div class="transport">
             <span class="times"><span id="elapsed">00:00</span> / <span id="duration">—</span></span>
             <button class="play" type="button" id="play" aria-label="播放">▶</button>
@@ -58,12 +54,6 @@
           <footer class="heading"><a id="source" href="/">回到原对话 ↗</a><button type="button" id="remove">移除收藏</button></footer>
         </div>
         <audio id="audio" preload="metadata" playsinline></audio>
-      </section>
-      <section class="catalog" aria-labelledby="catalog-title">
-        <div class="heading"><h2 id="catalog-title">收藏的声音</h2><span id="count"></span></div>
-        <label><span class="sr-only">搜索语音</span><input id="search" type="search" placeholder="搜索说话人或语音里的字"></label>
-        <p id="no-results" class="empty" hidden>没有找到匹配的语音。</p>
-        <ul id="list"></ul>
       </section>
     </div>
   </main>

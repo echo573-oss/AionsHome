@@ -3,7 +3,8 @@
   const audio = $('audio'), seek = $('seek'), play = $('play');
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
   const endpoint = '/api/voice-favorites';
-  const svg = 'http://www.w3.org/2000/svg';
+  const canvas = $('tide'), wave = $('wave-art'), ctx = canvas.getContext('2d');
+  const needle = $('needle');
   let items = [], active, frame = 0;
 
   const date = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'short', day:'numeric'});
@@ -12,56 +13,44 @@
     return [Math.floor(n / 60), n % 60].map(x => String(x).padStart(2, '0')).join(':');
   };
 
-  const strands = Array.from({length:24}, (_, i) => {
-    const path = document.createElementNS(svg, 'path');
-    path.setAttribute('fill', i === 0 ? 'url(#crest)' : 'none');
-    path.setAttribute('stroke', 'url(#salt)');
-    path.setAttribute('stroke-width', i === 0 ? '.8' : '.65');
-    path.setAttribute('opacity', i === 0 ? '.95' : String(.19 + (i % 5) * .12));
-    $('water').append(path);
-    return path;
-  });
-  const foam = Array.from({length:32}, (_, i) => {
-    const dot = document.createElementNS(svg, 'circle');
-    dot.setAttribute('r', .45 + (i % 5) * .21);
-    dot.setAttribute('opacity', .19 + (i % 6) * .095);
-    dot.setAttribute('fill', '#dbebd7');
-    $('water').append(dot);
-    return dot;
-  });
-
-  // 这是跟着播放位置走的潮纹，不把没有分析过的录音画成伪波形。
-  function draw(progress, motion) {
-    const position = Math.max(0, Math.min(1, progress));
-    const center = 720 * position;
-    const raised = active && !audio.error && (audio.currentTime > 0 || !audio.paused);
-    function elevation(x, i) {
-      const edge = Math.max(0, Math.sin(Math.PI * x / 720)) ** .38;
-      const tip = center - i * 2.7;
-      const crest = raised ? 124 - i * 4.3 : 3 + i * .12;
-      const dx = (x - tip) / (x < tip ? 138 - i * 2 : 25 + i * 2.6);
-      const wave = Math.exp(-dx * dx);
-      const trail = raised ? 17 * Math.exp(-(((x - center - 63 - i * 4) / 104) ** 2))
-        * Math.sin(x * .037 - motion - i * .18) : 0;
-      const ripples = Math.sin(x * .054 - i * .42 - motion) * (1.8 + i * .1);
-      return 153 - edge * ((crest + 3 * Math.sin(motion + i * .17)) * wave + trail + ripples)
-        + (i - 8) * .38;
+  // 图层坐标来自透明原画：把浪尖锚到游标，按细条错相呼吸，保留盐粒和薄膜的原有光泽。
+  function draw(at, duration) {
+    const position = duration ? Math.min(1, at / duration) : 0;
+    needle.hidden = !duration;
+    needle.style.left = (position * 100).toFixed(3) + '%';
+    if (!ctx || !wave.complete || !wave.naturalWidth) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+    if (!w || !h) return;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    ctx.clearRect(0, 0, w, h);
+    const base = h * .89;
+    ctx.globalAlpha = .46;
+    ctx.drawImage(wave, 72, 525, 2020, 45, 0, base - 4 * dpr, w, 8 * dpr);
+    if (!duration) return;
+    const still = reduced.matches;
+    const amount = still ? (at > 0 && at < duration ? .95 : 0)
+      : Math.min(1, at / .68, Math.max(0, (duration - at) / .72));
+    if (amount < .02) return;
+    const width = Math.max(w * .96, 385 * dpr);
+    const left = position * w - width * .523;
+    const height = Math.min(h * .91, width * .252);
+    const phase = still ? 0 : at * 3.15;
+    const strips = 28;
+    ctx.globalAlpha = .9 * Math.min(1, amount * 1.9);
+    for (let i = 0; i < strips; i++) {
+      const start = i / strips;
+      const dx = left + width * start;
+      const dw = width / strips;
+      if (dx + dw < 0 || dx > w) continue;
+      const flutter = still ? 0 : .045 * Math.sin(phase - start * 12)
+        + .018 * Math.sin(phase * 1.6 + start * 22);
+      const rise = height * amount * (1 + flutter) + (1 - amount) * 4 * dpr;
+      ctx.drawImage(wave, 72 + start * 2020, 198, 2020 / strips + 1, 380,
+        dx, base - rise * .916, dw + .65, rise);
     }
-    strands.forEach((path, i) => {
-      const d = Array.from({length:73}, (_, s) => {
-        const x = s * 10, y = elevation(x, i);
-        return (s ? 'L' : 'M') + x + ' ' + y.toFixed(1);
-      }).join(' ');
-      path.setAttribute('d', i === 0 ? d + ' L720 158 L0 158 Z' : d);
-    });
-    foam.forEach((dot, i) => {
-      const x = Math.min(719, Math.max(1, raised ? center - 156 + i * 7.9 : i * 23.1));
-      dot.setAttribute('cx', x);
-      dot.setAttribute('cy', elevation(x, i % 3) - (i % 6) * 1.68);
-    });
-    $('needle').setAttribute('visibility', active && getDuration() ? 'visible' : 'hidden');
-    $('needle').setAttribute('x1', center);
-    $('needle').setAttribute('x2', center);
+    ctx.globalAlpha = 1;
   }
 
   function getDuration() {
@@ -82,7 +71,11 @@
     const playing = !audio.paused && !audio.ended;
     play.textContent = playing ? 'Ⅱ' : '▶';
     play.setAttribute('aria-label', playing ? '暂停' : '播放');
-    draw(duration ? at / duration : 0, at * 3);
+    draw(at, duration);
+    for (const button of $('marks').children) {
+      if (Math.abs(Number(button.dataset.seconds) - at) < .35) button.setAttribute('aria-current', 'time');
+      else button.removeAttribute('aria-current');
+    }
   }
 
   let lastPaint = 0;
@@ -107,6 +100,7 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = time(at);
+      button.dataset.seconds = at;
       button.setAttribute('aria-label', '跳到 ' + at + ' 秒');
       button.onclick = () => {
         const duration = getDuration();
@@ -149,7 +143,8 @@
     if (item) {
       if (navigate) history.replaceState(null, '', '#' + item.id);
       $('speaker').textContent = item.speaker;
-      $('recorded').textContent = date.format(new Date(item.created_at * 1000));
+      const title = item.transcript.split(/[。！？\r\n]/u)[0].trim();
+      $('excerpt').textContent = title ? title.slice(0, 24) + (title.length > 24 ? '…' : '') : '一段语音';
       $('source').href = item.source_url;
       $('transcript').textContent = item.transcript;
       $('text-block').hidden = !item.transcript;
@@ -200,6 +195,9 @@
     } catch (error) { $('notice').textContent = error.message; }
   };
 
+  wave.addEventListener('load', sync);
+  new ResizeObserver(sync).observe(canvas);
+  reduced.addEventListener('change', sync);
   audio.addEventListener('playing', () => { if (!frame) tick(); });
   for (const event of ['loadedmetadata','timeupdate','durationchange','seeking','pause','ended','emptied']) {
     audio.addEventListener(event, sync);
