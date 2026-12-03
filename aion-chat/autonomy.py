@@ -29,6 +29,7 @@ from ws import manager
 from autonomy_state import (
     ACTOR_IDS,
     WakeDeliverySkipped,
+    action_allowed_for_actor,
     check_wake_delivery,
     claim_due_wake,
     get_actor_config,
@@ -39,11 +40,13 @@ from autonomy_state import (
     wake_summary_timeline_title,
 )
 from autonomy_niches import archive_album_event, create_niche_card, recent_niche_index
-from autonomy_receipts import ACTION_NAMES, action_deliveries, action_outcome, today_wake_context
+from autonomy_receipts import ACTION_NAMES, _OUTCOME_LABELS, action_deliveries, action_outcome, today_wake_context
+from autonomy_trace import append_wake_trace, build_delivery_explanation, new_trace_id
 
 _AUTONOMY_WAKE_INTERNAL = ContextVar("autonomy_wake_internal", default=False)
 _AUTONOMY_WAKE_MONITOR_CONTEXT = ContextVar("autonomy_wake_monitor_context", default=None)
 _AUTONOMY_ACTIVITY_THOUGHT = ContextVar("autonomy_activity_thought", default=None)
+_AUTONOMY_WAKE_TRACE = ContextVar("autonomy_wake_trace", default=None)
 
 
 def _capture_activity_thought(data: dict) -> None:
@@ -679,61 +682,74 @@ async def _has_readable_river_chapters() -> bool:
 
 async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int = 0) -> dict:
     cfg = await get_actor_config(actor)
-    enabled = [
-        key for key in ACTION_DEFS
-        if bool(cfg.get("actions", {}).get(key, key == "rest"))
-    ]
-    if "river_browse" in enabled:
-        if actor != "aion" or not await _has_readable_river_chapters():
-            enabled.remove("river_browse")
+    actions = cfg.get("actions", {})
+    enabled = []
+    filtered_out = []
+    river_unavailable = "仅有岚可阅读或《河》暂无可读新章节"
+    for key, label in ACTION_DEFS.items():
+        if key == "river_browse" and not action_allowed_for_actor(key, actor):
+            filtered_out.append({"action": key, "label": label, "reason": river_unavailable})
+        elif actions.get(key, key == "rest"):
+            enabled.append(key)
+        else:
+            filtered_out.append({"action": key, "label": label, "reason": "自主行动开关未开启"})
+
+    def exclude(key: str, reason: str) -> None:
+        enabled.remove(key)
+        filtered_out.append({"action": key, "label": ACTION_DEFS[key], "reason": reason})
+
+    if "river_browse" in enabled and not await _has_readable_river_chapters():
+        exclude("river_browse", river_unavailable)
     if "album_browse" in enabled:
         if not await asyncio.to_thread(get_album_store().has_unseen_photos, actor):
-            enabled.remove("album_browse")
+            exclude("album_browse", "相册暂无未看照片")
     if "billiards_play" in enabled:
         try:
             from billiards.companionship import available_for_autonomy
             if not await available_for_autonomy(actor):
-                enabled.remove("billiards_play")
+                exclude("billiards_play", "台球当前不可约")
         except Exception:
-            enabled.remove("billiards_play")
+            exclude("billiards_play", "台球当前不可约")
     if "wish_pool" in enabled and not await _has_active_user_wishes():
-        enabled.remove("wish_pool")
+        exclude("wish_pool", "许愿池暂无活跃愿望")
     if "web_roam" in enabled and not manual and not _is_idle_web_roam_available():
-        enabled.remove("web_roam")
+        exclude("web_roam", "网上冲浪处于冷却或不可用窗口")
     if "friend_visit" in enabled:
         try:
             from visitor_lounge.home_board import live_chat_enabled
             if not live_chat_enabled() or not eligible_lounge_friends(actor):
-                enabled.remove("friend_visit")
+                exclude("friend_visit", "会客厅实时聊天未开或暂无可拜访好友")
         except Exception:
-            enabled.remove("friend_visit")
+            exclude("friend_visit", "会客厅实时聊天未开或暂无可拜访好友")
     if "board_check" in enabled:
         try:
             from visitor_lounge.home_board import BOARD, _enabled
             if not _enabled() or not BOARD.unread_threads(actor, limit=1):
-                enabled.remove("board_check")
+                exclude("board_check", "留言板未启用或暂无未读留言")
         except Exception:
-            enabled.remove("board_check")
+            exclude("board_check", "留言板未启用或暂无未读留言")
     if "board_visit" in enabled:
         try:
             from visitor_lounge.home_board import FRIENDS, _enabled
             if not _enabled() or not any(item["allow_autonomous"] for item in FRIENDS.public()):
-                enabled.remove("board_visit")
+                exclude("board_visit", "留言板未启用或暂无允许自主拜访的好友")
         except Exception:
-            enabled.remove("board_visit")
+            exclude("board_visit", "留言板未启用或暂无允许自主拜访的好友")
     if "xhs_roam" in enabled:
         try:
             from xhs_lite import is_ready_for_auto
             if not is_ready_for_auto(actor):
-                enabled.remove("xhs_roam")
+                exclude("xhs_roam", "小红书漫游未就绪")
         except Exception:
-            enabled.remove("xhs_roam")
+            exclude("xhs_roam", "小红书漫游未就绪")
     if "taobao_roam" in enabled:
         from taobao_shopping import SHOPPING_LOCK, get_store
         if SHOPPING_LOCK.locked() or not (await (await get_store()).settings())["autonomy_enabled"]:
-            enabled.remove("taobao_roam")
+            exclude("taobao_roam", "淘宝正在运行或未开启自主逛")
+    candidates = {"available_actions": list(enabled), "filtered_out": filtered_out}
     if not enabled:
-        return {"action": "", "outcome": "no_action", "reason": "当前没有可执行的已启用行动。"}
+        return {"action": "", "outcome": "no_action", "reason": "当前没有可执行的已启用行动。",
+                "message": "", **candidates}
     options = "\n".join(f"- {key}: {ACTION_DEFS[key]}" for key in enabled)
     try:
         niche_index = await recent_niche_index(actor, limit=6)
@@ -772,8 +788,10 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
     try:
         data = await _ask_actor_json(actor, instruction)
     except Exception:
-        return {"action": "", "outcome": "decision_failed", "reason": "行动选择时模型调用失败。"}
-    fallback = {"action": "", "outcome": "decision_failed", "reason": "模型没有返回有效的行动选择。"}
+        return {"action": "", "outcome": "decision_failed", "reason": "行动选择时模型调用失败。",
+                "message": "", **candidates}
+    fallback = {"action": "", "outcome": "decision_failed", "reason": "模型没有返回有效的行动选择。",
+                "message": "", **candidates}
     if not isinstance(data, dict):
         return fallback
     raw_action = str(data.get("action") or "").strip()
@@ -788,6 +806,8 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
         "action": action,
         "reason": "" if action == "role_chat" else str(data.get("reason") or "").strip(),
         "message": message if action == "private_chat" else "",
+        "outcome": "",
+        **candidates,
     }
 
 
@@ -3036,16 +3056,71 @@ async def _maybe_post_action_chat(actor: str, action: str, result: Any) -> dict 
     return {"mode": "role_chat", "exchange_id": started["exchange_id"], "summary": f"顺便{started['summary']}"}
 
 
+def _new_wake_record(actor: str, manual: bool, idle_minutes: int, started_at: float) -> dict:
+    return {
+        "trace_id": new_trace_id(actor),
+        "session_id": f"journey_{actor}_{int(started_at * 1000)}_{time.time_ns() % 100000}",
+        "actor": actor,
+        "actor_name": _actor_label(actor),
+        "created_at": started_at,
+        "trigger": {"mode": "manual" if manual else "scheduled", "idle_minutes": idle_minutes},
+        "candidates": {"available": [], "filtered_out": []},
+        "decision": {"action": "", "action_label": "", "reason": ""},
+    }
+
+
+def _finish_wake_record(
+    record: dict, outcome: str, *, trace: list, error: str, deliveries: set[str],
+    skipped: str = "", followup_chat: str = "",
+) -> None:
+    record.update({
+        "duration_ms": max(0, int((time.time() - record["created_at"]) * 1000)),
+        "execution": {
+            "outcome": outcome,
+            "outcome_label": _OUTCOME_LABELS.get(outcome, outcome),
+            "action_trace": trace,
+            "error": error,
+            "followup_chat": followup_chat,
+        },
+        "delivery": {
+            "sent": bool(deliveries),
+            "channels": sorted(deliveries),
+            "skipped": skipped,
+            "reason": build_delivery_explanation(
+                action=record["decision"]["action"], outcome=outcome, deliveries=deliveries,
+                skipped=skipped, followup_chat=followup_chat, error=error,
+            ),
+        },
+    })
+
+
 async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int = 0) -> dict:
+    started_at = time.time()
+    wake_record = _AUTONOMY_WAKE_TRACE.get()
+    if wake_record is None:
+        wake_record = {}
+    wake_record.update(_new_wake_record(actor, manual, idle_minutes, started_at))
+    trace_id = wake_record["trace_id"]
+    session_id = wake_record["session_id"]
+    actor_name = wake_record["actor_name"]
     selected = await _select_action(actor, manual=manual, idle_minutes=idle_minutes)
     action = selected["action"]
-    actor_name = _actor_label(actor)
-    session_id = f"journey_{actor}_{int(time.time() * 1000)}_{time.time_ns() % 100000}"
+    private_action = action in {"role_chat", "seeky_interaction"}
+    reason = "" if private_action else str(selected.get("reason") or "")
+    wake_record["candidates"] = {
+        "available": [{"action": k, "label": ACTION_DEFS.get(k, k)}
+                      for k in (selected.get("available_actions") or [])],
+        "filtered_out": list(selected.get("filtered_out") or []),
+    }
+    wake_record["decision"] = {
+        "action": action,
+        "action_label": ACTION_NAMES.get(action, ACTION_DEFS.get(action, action)) if action else "",
+        "reason": reason,
+    }
     if action:
         await append_idle_event(
-            actor, "select", f"{actor_name}进行了空闲行动",
-            "" if action == "role_chat" else selected.get("reason", ""),
-            metadata={"selected_action": action, "manual": manual, "session_id": session_id},
+            actor, "select", f"{actor_name}进行了空闲行动", reason,
+            metadata={"selected_action": action, "manual": manual, "session_id": session_id, "trace_id": trace_id},
         )
     thought_slot: dict[str, str] = {}
     thought_token = _AUTONOMY_ACTIVITY_THOUGHT.set(thought_slot)
@@ -3094,22 +3169,25 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         else:
             result = {}
         outcome = selected.get("outcome") or ("rested" if action == "rest" else action_outcome(action, result))
-        trace = list(getattr(result, "action_trace", []) or [])
+        trace = [] if private_action else list(getattr(result, "action_trace", []) or [])
         card = getattr(result, "card", None)
         deliveries = action_deliveries(action, result)
         error = ""
+        error_kind = ""
     except WakeDeliverySkipped as exc:
         result, trace, card, deliveries = {}, [], None, set()
         outcome = "cancelled"
         skipped = exc.reason
         error = ""
+        error_kind = ""
     except Exception as exc:
         result = {}
         outcome = "failed"
         trace = []
         card = None
         deliveries = set()
-        error = str(exc)
+        error_kind = type(exc).__name__
+        error = error_kind if private_action else str(exc)
     finally:
         _AUTONOMY_ACTIVITY_THOUGHT.reset(thought_token)
 
@@ -3159,7 +3237,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         title = f"{actor_name}：{status_messages[outcome]}"
     if outcome in {"round_limit", "failed", "no_direction", "tool_failed"}:
         title = f"{actor_name}的心树访问没有完成" if action == "seeky_interaction" else f"{actor_name}的这次旅行没有完成"
-    detail_parts = trace or ([] if action == "role_chat" else [selected.get("reason", "")])
+    detail_parts = trace or ([reason] if reason else [])
     if action == "taobao_roam" and outcome in {"finished", "unavailable"}:
         detail_parts = [result.get("message", "")]
         if not result.get("keyword"):
@@ -3191,14 +3269,16 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     if error:
         detail_parts.append(f"中断原因：{error}")
     followup_chat = None
+    delivery_skipped = skipped
     keep_activity_thought = outcome in {"finished", "rested", "partial", "started"}
     if outcome == "finished":
         try:
             followup_chat = await _maybe_post_action_chat(actor, action, result)
-        except WakeDeliverySkipped:
-            pass
+        except WakeDeliverySkipped as exc:
+            delivery_skipped = exc.reason
         except Exception as exc:
-            print(f"[idle_autonomy] post-action chat skipped: {type(exc).__name__}")
+            error_kind = type(exc).__name__
+            print(f"[idle_autonomy] post-action chat skipped: {error_kind}")
             outcome = "partial"
             detail_parts.append("这次行动已结束，但没能完成后续交流。")
     if isinstance(result, dict):
@@ -3210,6 +3290,10 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             detail_parts.append(followup_chat["summary"])
     # 部分完成仍表示行动已经发生；界面以 outcome/status_message 显示没做完的部分。
     ok = outcome in {"finished", "rested", "no_action", "started", "partial"}
+    _finish_wake_record(
+        wake_record, outcome, trace=trace, error=error_kind, deliveries=deliveries,
+        skipped=delivery_skipped, followup_chat=(followup_chat or {}).get("mode", ""),
+    )
     event = await append_idle_event(
         actor,
         "wake_summary",
@@ -3221,6 +3305,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             "autonomy_public_summary": True,
             "receipt_version": 1,
             "session_id": session_id,
+            "trace_id": trace_id,
             "selected_action": action,
             "selected_actions": [action] if action else [],
             "action_trace": trace,
@@ -3234,6 +3319,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
                if action == "album_browse" else {}),
         },
     )
+    await asyncio.to_thread(append_wake_trace, wake_record)
     recent_thought = None
     if keep_activity_thought:
         try:
@@ -3254,6 +3340,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         "outcome": outcome,
         "result": result,
         "session_id": session_id,
+        "trace_id": trace_id,
         "event": event,
     }
     if recent_thought:
@@ -3339,7 +3426,11 @@ class IdleAutonomyManager:
             current_cfg = await get_actor_config(actor)
             if not current_cfg.get("enabled"):
                 return {"ok": False, "actor": actor, "skipped": "disabled"}
-            idle_minutes = max(0, int((time.time() - latest_user) // 60)) if latest_user else 0
+            started_at = time.time()
+            idle_minutes = max(0, int((started_at - latest_user) // 60)) if latest_user else 0
+            # 选中动作后再遇到兜底异常，也沿用同一个回放 ID 和已知结果。
+            wake_record = {}
+            trace_token = _AUTONOMY_WAKE_TRACE.set(wake_record)
             try:
                 monitor_context = await _capture_autonomy_monitor_context(
                     actor,
@@ -3364,23 +3455,41 @@ class IdleAutonomyManager:
                     _AUTONOMY_WAKE_INTERNAL.reset(wake_token)
                     _AUTONOMY_WAKE_MONITOR_CONTEXT.reset(monitor_token)
             except Exception as exc:
+                if not wake_record:
+                    wake_record.update(_new_wake_record(actor, manual, idle_minutes, started_at))
+                trace_id = wake_record["trace_id"]
+                action = wake_record["decision"]["action"]
+                execution = wake_record.get("execution", {})
+                delivery = wake_record.get("delivery", {})
+                error_kind = type(exc).__name__
+                error = error_kind if action in {"role_chat", "seeky_interaction"} else str(exc)
+                _finish_wake_record(
+                    wake_record, "failed", trace=execution.get("action_trace", []), error=error_kind,
+                    deliveries=set(delivery.get("channels", [])), skipped=delivery.get("skipped", ""),
+                    followup_chat=execution.get("followup_chat", ""),
+                )
+                await asyncio.to_thread(append_wake_trace, wake_record)
                 await append_idle_event(
                     actor,
                     "wake_summary",
-                    f"{_actor_label(actor)}的这次旅行没有完成",
-                    str(exc),
+                    f"{wake_record['actor_name']}的这次旅行没有完成",
+                    error,
                     metadata={
                         "autonomy_public_summary": True,
                         "receipt_version": 1,
-                        "session_id": f"journey_{actor}_{int(time.time() * 1000)}_failed",
-                        "selected_action": "error",
-                        "selected_actions": [],
+                        "session_id": wake_record["session_id"],
+                        "trace_id": trace_id,
+                        "selected_action": action or "error",
+                        "selected_actions": [action] if action else [],
                         "outcome": "failed",
+                        "shared": wake_record["delivery"]["sent"],
+                        "deliveries": wake_record["delivery"]["channels"],
                         "manual": manual,
                     },
                 )
-                return {"ok": False, "actor": actor, "error": str(exc)}
+                return {"ok": False, "actor": actor, "error": error, "trace_id": trace_id}
             finally:
+                _AUTONOMY_WAKE_TRACE.reset(trace_token)
                 next_anchor = time.time()
                 latest_user_after_wake = await _latest_user_message_ts()
                 if latest_user_after_wake > latest_user:

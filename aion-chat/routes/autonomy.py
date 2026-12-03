@@ -17,6 +17,7 @@ from autonomy_state import (
     get_actor_config,
     update_actor_config,
 )
+from autonomy_trace import get_wake_trace, list_wake_traces
 from ws import manager
 from recent_thoughts import list_recent_thoughts, archive_recent_thought, promote_recent_thought
 
@@ -69,6 +70,20 @@ async def read_autonomy_status():
         for key, label in ACTION_DEFS.items()
     ]
     return payload
+
+
+@router.get("/traces")
+def read_wake_traces(actor: str = "", limit: int = 50, outcome: str = ""):
+    actor = _actor(actor) if actor else None
+    return {"items": list_wake_traces(actor, limit=limit, outcome=outcome.strip())}
+
+
+@router.get("/traces/{trace_id}")
+def read_wake_trace(trace_id: str):
+    item = get_wake_trace(trace_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="trace not found")
+    return {"trace": item}
 
 
 @router.get("/recent-thoughts")

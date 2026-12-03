@@ -236,6 +236,51 @@
 .timeline-meta {
   margin:0 0 6px 32px; color:var(--text3); font-size:11px;
 }
+/* ── 唤醒回放 ── */
+.replay-pane.active { overflow-y:auto; padding:2px 12px 12px; }
+.replay-list { display:flex; flex-direction:column; gap:10px; padding-bottom:12px; }
+.replay-empty { padding:32px 16px; text-align:center; color:var(--text3); font-size:13px; }
+.replay-card {
+  background:var(--surface); border:1px solid var(--border); border-radius:12px;
+  padding:10px 12px; box-shadow:0 2px 8px rgba(0,0,0,.04);
+}
+.replay-summary {
+  list-style:none; cursor:pointer; display:flex; flex-direction:column; gap:6px;
+}
+.replay-summary::-webkit-details-marker { display:none; }
+.replay-head {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13px;
+}
+.replay-time {
+  color:var(--accent); font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:12px;
+}
+.replay-actor { font-weight:700; color:var(--text); }
+.replay-action { font-weight:600; color:var(--text); margin-right:auto; }
+.replay-badges { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:11px; }
+.replay-badge {
+  padding:2px 8px; border-radius:999px; background:var(--surface2); color:var(--text2);
+  border:1px solid var(--border);
+}
+.replay-badge.sent { background:rgba(52,168,83,.14); color:#2e7d32; border-color:rgba(52,168,83,.3); }
+.replay-badge.failed { background:rgba(229,57,53,.12); color:#c62828; border-color:rgba(229,57,53,.28); }
+.replay-badge.cancelled { background:rgba(245,158,11,.14); color:#b45309; border-color:rgba(245,158,11,.3); }
+.replay-preview { font-size:12px; color:var(--text2); line-height:1.5; }
+.replay-chain {
+  margin-top:10px; padding-top:10px; border-top:1px dashed var(--border);
+  display:flex; flex-direction:column; gap:10px; font-size:12px; line-height:1.6;
+}
+.replay-step h4 { margin:0 0 4px; font-size:12px; color:var(--accent); }
+.replay-step p { margin:0; color:var(--text); white-space:pre-wrap; word-break:break-word; }
+.replay-sublist { margin:4px 0 0; padding-left:16px; color:var(--text2); }
+.replay-sublist li { margin:2px 0; }
+.replay-id {
+  font-family:ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size:11px; color:var(--text3); word-break:break-all;
+}
+@media (max-width:520px) {
+  .replay-pane.active { padding:2px 7px 8px; }
+  .replay-card { padding:9px 10px; border-radius:10px; }
+}
 </style>
 <link rel="stylesheet" href="/static/image-viewer.css?v=20261106-a1dcb4">
 <script src="/static/image-viewer.js?v=20261130-b7f97c"></script>
@@ -256,6 +301,7 @@
   <div class="activity-tabs">
     <button class="activity-tab active" id="tabContext" onclick="switchActivityTab('context')">当前状态</button>
     <button class="activity-tab" id="tabLogs" onclick="switchActivityTab('logs')">设备记录</button>
+    <button class="activity-tab" id="tabWakeReplay" onclick="switchActivityTab('replay')">唤醒回放</button>
   </div>
   <div class="page-content">
     <div class="activity-pane context-pane active" id="contextPane">
@@ -294,6 +340,27 @@
     <!-- 日志 -->
     <div class="log-list" id="logList"><div class="log-empty">暂无活动记录</div></div>
     </div>
+    <div class="activity-pane replay-pane" id="wakeReplayPane">
+      <div class="filter-row">
+        <select id="replayActorFilter" onchange="loadWakeTraces()">
+          <option value="">全部角色</option>
+          <option value="aion">岚</option>
+          <option value="connor">Connor</option>
+        </select>
+        <select id="replayOutcomeFilter" onchange="loadWakeTraces()">
+          <option value="">全部结果</option>
+          <option value="finished">已完成</option>
+          <option value="rested">选了休息</option>
+          <option value="cancelled">未发送/取消</option>
+          <option value="unavailable">条件不满足</option>
+          <option value="no_action">无可用动作</option>
+          <option value="decision_failed">决策失败</option>
+          <option value="failed">异常失败</option>
+        </select>
+        <button type="button" onclick="loadWakeTraces()">🔄 刷新</button>
+      </div>
+      <div class="replay-list" id="wakeReplayList"><div class="replay-empty">暂无自主唤醒回放记录</div></div>
+    </div>
   </div>
 </div>
 
@@ -320,6 +387,7 @@ let allEntries = [];
 let deviceFilter = 'all';
 let currentActivityTab = 'context';
 let logsLoaded = false;
+let wakeReplayLoaded = false;
 let timelineLoaded = false;
 let timelineItems = [];
 let timelinePressTimer = null;
@@ -412,10 +480,133 @@ function switchActivityTab(tab) {
   currentActivityTab = tab;
   $('tabContext').classList.toggle('active', tab === 'context');
   $('tabLogs').classList.toggle('active', tab === 'logs');
+  $('tabWakeReplay').classList.toggle('active', tab === 'replay');
   $('contextPane').classList.toggle('active', tab === 'context');
   $('logsPane').classList.toggle('active', tab === 'logs');
+  $('wakeReplayPane').classList.toggle('active', tab === 'replay');
   if (tab === 'context') loadDeviceContext();
   if (tab === 'logs' && !logsLoaded) loadRecent();
+  if (tab === 'replay' && !wakeReplayLoaded) loadWakeTraces();
+}
+
+function formatTraceTime(ts) {
+  if (!ts) return '未知时间';
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return '未知时间';
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+}
+
+async function loadWakeTraces() {
+  const list = $('wakeReplayList');
+  if (!list) return;
+  const actor = $('replayActorFilter')?.value || '';
+  const outcome = $('replayOutcomeFilter')?.value || '';
+  const params = new URLSearchParams({ limit: '50' });
+  if (actor) params.set('actor', actor);
+  if (outcome) params.set('outcome', outcome);
+  try {
+    const data = await api('GET', `/api/idle-autonomy/traces?${params.toString()}`);
+    wakeReplayLoaded = true;
+    renderWakeTraces(Array.isArray(data?.items) ? data.items : []);
+  } catch (_error) {
+    list.innerHTML = '<div class="replay-empty">唤醒回放暂时无法读取，请稍后重试</div>';
+  }
+}
+
+function renderWakeTraces(items) {
+  const list = $('wakeReplayList');
+  if (!list) return;
+  if (!items.length) {
+    list.innerHTML = '<div class="replay-empty">暂无自主唤醒回放记录（仅记录新触发的唤醒）</div>';
+    return;
+  }
+  const deliveryLabels = {
+    private: '私聊', group: '群聊', active_chat: '聊天窗口', moment: '朋友圈/评论', external: '对外留言',
+  };
+  list.innerHTML = items.map((item) => {
+    const trigger = item.trigger || {};
+    const candidates = item.candidates || {};
+    const decision = item.decision || {};
+    const execution = item.execution || {};
+    const delivery = item.delivery || {};
+    const modeLabel = trigger.mode === 'manual' ? '手动测试' : '定时唤醒';
+    const idleText = Number.isFinite(trigger.idle_minutes) ? `用户已空闲 ${trigger.idle_minutes} 分钟` : '空闲时长未记录';
+    const durationText = Number.isFinite(item.duration_ms) ? `，耗时 ${item.duration_ms} ms` : '';
+    const actionName = decision.action_label || decision.action || '未选出动作';
+    const outcome = execution.outcome || '';
+    const outcomeLabel = execution.outcome_label || outcome || '未知';
+    const outcomeCls = outcome === 'failed' || outcome === 'decision_failed'
+      ? 'failed'
+      : (outcome === 'cancelled' || outcome === 'unavailable' ? 'cancelled' : '');
+    const sent = !!delivery.sent;
+    const deliveryCls = sent ? 'sent' : (delivery.skipped ? 'cancelled' : '');
+    const deliveryBadge = sent ? '已发消息' : '未发消息';
+
+    const available = Array.isArray(candidates.available) ? candidates.available : [];
+    const unselected = available.filter((c) => c && c.action && c.action !== decision.action);
+    const filteredOut = Array.isArray(candidates.filtered_out) ? candidates.filtered_out : [];
+    const traceSteps = Array.isArray(execution.action_trace) ? execution.action_trace : [];
+    const channels = Array.isArray(delivery.channels) ? delivery.channels : [];
+
+    const unselectedText = unselected.length
+      ? unselected.map((c) => `${c.label || c.action}`).join('、')
+      : '无其他候选';
+    const filteredHtml = filteredOut.length
+      ? `<ul class="replay-sublist">${filteredOut.map((c) =>
+          `<li>${escHtml(c.label || c.action)}：${escHtml(c.reason || '未满足条件')}</li>`).join('')}</ul>`
+      : '<p>前置条件全部满足，无动作被刷掉。</p>';
+    const traceHtml = traceSteps.length
+      ? `<ul class="replay-sublist">${traceSteps.map((s) => `<li>${escHtml(s)}</li>`).join('')}</ul>`
+      : '';
+    const channelText = channels.length
+      ? `（渠道：${channels.map((ch) => deliveryLabels[ch] || ch).join('、')}）`
+      : '';
+    const reasonText = decision.reason
+      ? `动机：${decision.reason}`
+      : (decision.action === 'role_chat' || decision.action === 'seeky_interaction'
+          ? '动机：私密互动不记录具体理由'
+          : '动机：无记录');
+
+    return `<details class="replay-card">
+      <summary class="replay-summary">
+        <div class="replay-head">
+          <span class="replay-time">${escHtml(formatTraceTime(item.created_at))}</span>
+          <span class="replay-actor">${escHtml(item.actor_name || item.actor || 'AI')}</span>
+          <span class="replay-action">${escHtml(actionName)}</span>
+        </div>
+        <div class="replay-badges">
+          <span class="replay-badge">${escHtml(modeLabel)}</span>
+          <span class="replay-badge ${outcomeCls}">${escHtml(outcomeLabel)}</span>
+          <span class="replay-badge ${deliveryCls}">${escHtml(deliveryBadge)}</span>
+        </div>
+        <div class="replay-preview">${escHtml(delivery.reason || '暂无送达说明')}</div>
+      </summary>
+      <div class="replay-chain">
+        <div class="replay-step">
+          <h4>1. 触发原因</h4>
+          <p>${escHtml(`${modeLabel} · ${idleText}${durationText}`)}</p>
+        </div>
+        <div class="replay-step">
+          <h4>2. 选中与落选动作</h4>
+          <p>选中：${escHtml(actionName)}（${escHtml(reasonText)}）</p>
+          <p>同批可选但未选：${escHtml(unselectedText)}</p>
+          ${filteredHtml}
+        </div>
+        <div class="replay-step">
+          <h4>3. 执行结果</h4>
+          <p>状态：${escHtml(outcomeLabel)}${execution.error ? `（异常：${escHtml(execution.error)}）` : ''}${execution.followup_chat ? ` · 后续交流：${escHtml(execution.followup_chat)}` : ''}</p>
+          ${traceHtml}
+        </div>
+        <div class="replay-step">
+          <h4>4. 为什么发了或没发消息</h4>
+          <p>${escHtml(delivery.reason || '暂无说明')}${escHtml(channelText)}</p>
+          <div class="replay-id">追踪 ID：${escHtml(item.trace_id || '')}</div>
+        </div>
+      </div>
+    </details>`;
+  }).join('');
 }
 
 function timelineDate(ts) {
@@ -918,7 +1109,9 @@ async function runIdleTest() {
     if (res.ok) {
       showToast('AI空闲互动已触发');
       timelineLoaded = false;
+      wakeReplayLoaded = false;
       if (currentActivityTab === 'timeline') loadTimeline();
+      if (currentActivityTab === 'replay') loadWakeTraces();
     } else {
       showToast(res.error || res.skipped || '触发失败');
     }
