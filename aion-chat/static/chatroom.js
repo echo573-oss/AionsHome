@@ -7493,6 +7493,7 @@ function renderAttachments(atts, options = {}) {
         <span class="vb-dur">${durStr}</span>
       </div>`;
       if (item.transcript) html += `<div class="vb-transcript">${esc(item.transcript)}</div>`;
+      html += window.VoiceFavoriteAction?.render(item.url, 'chatroom') || '';
       html += '</div>';
     } else if (url) {
       if (/\.(mp4|webm|mov)(?:[?#].*)?$/i.test(url)) {

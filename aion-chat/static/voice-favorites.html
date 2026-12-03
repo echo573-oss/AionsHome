@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#121819">
+  <title>听潮间 · 小家</title>
+  <link rel="stylesheet" href="/static/voice-favorites.css?v=20261203-600bcd">
+  <script defer src="/static/voice-favorites.js?v=20261203-8f71a0"></script>
+</head>
+<body>
+  <main>
+    <header class="room-header">
+      <a href="/">‹ 小家</a>
+      <span>语音收藏</span>
+    </header>
+    <h1>听潮间</h1>
+    <p class="notice" id="notice" role="status"></p>
+    <div class="layout">
+      <section class="player" aria-label="语音播放器">
+        <div id="current" hidden>
+          <div class="heading">
+            <h2 id="speaker"></h2>
+            <time id="recorded"></time>
+          </div>
+        </div>
+        <svg id="tide" viewBox="0 0 720 176" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="salt">
+              <stop stop-color="#4e7971" stop-opacity=".16"/>
+              <stop offset=".42" stop-color="#c7e0cb" stop-opacity=".9"/>
+              <stop offset=".68" stop-color="#79b7b5" stop-opacity=".83"/>
+              <stop offset="1" stop-color="#4e7971" stop-opacity=".16"/>
+            </linearGradient>
+            <linearGradient id="crest" x2="0" y2="1" gradientUnits="objectBoundingBox">
+              <stop stop-color="#dceedd" stop-opacity=".34"/>
+              <stop offset="1" stop-color="#39655b" stop-opacity="0"/>
+            </linearGradient>
+          </defs>
+          <g id="water"></g>
+          <line id="needle" y1="18" y2="171" stroke="#ed9d87" stroke-width="1" visibility="hidden"/>
+        </svg>
+        <p class="empty" id="empty" hidden>在聊天的语音卡片上点「收藏语音」，那段声音就会留在这里。</p>
+        <div id="controls" hidden>
+          <input id="seek" type="range" min="0" max="1" step="0.05" value="0" aria-label="播放进度" disabled>
+          <div class="transport">
+            <span class="times"><span id="elapsed">00:00</span> / <span id="duration">—</span></span>
+            <button class="play" type="button" id="play" aria-label="播放">▶</button>
+            <label class="speed"><span class="sr-only">播放速度</span><select id="speed">
+              <option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+            </select></label>
+          </div>
+          <div class="chapter">
+            <div class="heading"><h3>时间书签</h3><button id="mark" type="button" disabled>＋ 记下此刻</button></div>
+            <div id="marks"></div>
+          </div>
+          <div class="chapter" id="text-block" hidden><h3>这段话</h3><p id="transcript"></p></div>
+          <footer class="heading"><a id="source" href="/">回到原对话 ↗</a><button type="button" id="remove">移除收藏</button></footer>
+        </div>
+        <audio id="audio" preload="metadata" playsinline></audio>
+      </section>
+      <section class="catalog" aria-labelledby="catalog-title">
+        <div class="heading"><h2 id="catalog-title">收藏的声音</h2><span id="count"></span></div>
+        <label><span class="sr-only">搜索语音</span><input id="search" type="search" placeholder="搜索说话人或语音里的字"></label>
+        <p id="no-results" class="empty" hidden>没有找到匹配的语音。</p>
+        <ul id="list"></ul>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

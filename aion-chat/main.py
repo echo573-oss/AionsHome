@@ -794,6 +794,8 @@ from routes import compositions as composition_routes
 app.include_router(composition_routes.router)
 from routes import song_library as song_library_routes
 app.include_router(song_library_routes.router)
+from routes import voice_favorites as voice_favorites_routes
+app.include_router(voice_favorites_routes.router)
 app.include_router(english_corner_routes.router)
 app.include_router(wechat_routes.router)
 app.include_router(hearttree_routes.router)

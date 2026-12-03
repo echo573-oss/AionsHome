@@ -5892,6 +5892,7 @@ function renderAttachments(atts) {
       if (transcript) {
         voiceHtml += `<div class="voice-transcript">${escHtml(transcript)}</div>`;
       }
+      voiceHtml += window.VoiceFavoriteAction?.render(item.url, 'private') || '';
       voiceHtml += `</div>`;
     } else if (typeof item === 'object' && item.type === 'video_clip') {
       const dur = item.duration || 0;
