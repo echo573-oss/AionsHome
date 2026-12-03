@@ -4,6 +4,21 @@
 
 ---
 
+## 已关闭事项与复查条件（2026-12-03）
+
+接续优化时先查本节；没有触发复查条件，就沿用已有证据，只查这次的新问题。按流程运行发布门禁不算重做审计。表中区分代码已落地、已亲测和实测来源待补；找不到报告时补出处，不为补档重跑，也不把旧结果当作当前状态。
+
+| 事项 | 已有结论与证据 | 何时复查 |
+| --- | --- | --- |
+| 备份恢复与聊天室附件 | 12 月 1 日在临时目录从本地备份恢复，主库、摘要锚点和两个月度日志分片验过；当时发现 37 个聊天室附件没进包，随后只读确认原件都在。`9230ca9` 修复打包、还原路径与缺失统计，15 项定向测试通过。上线验收已由用户确认收尾；首份正式新包的验收报告出处待补，不拿旧包或测试样本代替上线证据。 | 备份范围、附件存放位置或恢复脚本变了，或新包报缺失。只复查受影响的一段。 |
+| 主站访问边界 | 用户确认核对已收尾；代码入口见 [home_authorization.py](../aion-chat/home_authorization.py)，配对表单修复见 `686cb55`。各入口实测矩阵出处待补；不从代码推断本机、家庭局域网、Tailscale 或 Cloudflare 的实际配置。 | 防火墙、组网、隧道、配对或鉴权规则变了，或用户报告异常访问。只查变化的入口。 |
+| WebDAV 备份传输 | `925fc44` 已移除不安全回退；代码与回归在 [backup_service.py](../aion-chat/backup_service.py)、[test_backup_service.py](../aion-chat/test_backup_service.py)。真实配置下的上传、取回实测出处待补，不能用本地备份成功代替。 | NAS 端点、证书、代理或凭据变了，或远端备份报错。按需先用非敏感样包核对。 |
+| 发布与回滚 | `f2ac95b` 增加运行版本核对；[发布、回退与恢复](release-and-rollback.md) 是现行操作入口，区分代码回退和数据恢复。源码和操作流程已落地；旧库升版、线上数据恢复不在已验范围。 | 启停方式、预览隔离、版本识别或 schema 边界变化；正常发版只按既有流程核对，不另开审计。 |
+| 快测分层与本地发布门禁 | `3b3befa` 加入快、慢、浏览器分流；`88ef77f` 收口后一次 `-Profile fast` 实测 **712 通过、0 失败、0 跳过**。`f2ac95b` 加入 [本地发布门禁](../scripts/release-check.py)。历史通过仅适用于当时的检出和环境；不等于全量、Playwright 或真机回归已经通过。 | 日常按改动范围跑定向测试；发布按现行文档跑门禁。只有框架、分组、依赖或运行环境变动，或结果漂移，才回查相应部分。 |
+| 聊天与语音体检 | 用户确认首响、首播体检已做完。私聊正文和 Android 首播计时见 `a7dc96b`，Kiro 会话就绪与首段正文拆分见 `07ca2fb`。实测样本和瓶颈结论出处待补，不把加了计时点当成速度改善的证据。 | 常用模型、设备或语音链路变化，或同一种卡顿再次出现。复用已有计时，只量受影响的路径。 |
+
+---
+
 ## 待规划 / 长期优化项目
 
 ### 1. 图片 / 壁纸 / 静态资源加载体系（等你换完背景后开工）
@@ -30,14 +45,10 @@
 - **现状**：前端 [chatroom.js](../aion-chat/static/chatroom.js)（约 357 KB）、[chat.js](../aion-chat/static/chat.js)（约 302 KB），后端 [routes/chatroom.py](../aion-chat/routes/chatroom.py)（约 241 KB）、[routes/chat.py](../aion-chat/routes/chat.py)（约 235 KB），以及 [window_toc.py](../aion-chat/window_toc.py)、[autonomy.py](../aion-chat/autonomy.py)、[ai_providers.py](../aion-chat/ai_providers.py)、[memory.py](../aion-chat/memory.py) 均在 100 KB 以上；同时仓库中仍残留 `aion-chat/_ondemand_tts_backup/` 旧版本备份。
 - **规划方向**：不一次推倒重来，按清晰边界渐进拆分（例如抽离私聊/聊天室共用的流式渲染、SSE 消费者与系统日志渲染逻辑，注意兼顾测试切片边界），并确认无引用后清理 `_ondemand_tts_backup/`。
 
-### 6. 全链路“小家体检 / 耗时观测”轻量面板
-- **现状**：系统日志弹窗目前已展示 CLI 会话复用率、缓存 token 命中率、累计节省字数与工具执行耗时，`/api/system-logs/cache-stats` 可读实时汇总。
-- **规划方向**：扩展记录每轮完整耗时拆解（上下文加载耗时 / 排队等待耗时 / 模型首字 TTFT / 流式总耗时）、各后台任务最近运行状态与耗时、向量召回延迟和 `chat.db` 体积变化，方便快速定位卡顿源头。
+### 6. 更广的耗时观测（按需，不重开首响和首播体检）
+- **现状**：首响、首播这轮体检已归档，见上节。系统日志已有 CLI 会话复用率、缓存命中和工具耗时。
+- **规划方向**：只有遇到现有字段解释不了的持续卡顿，再按故障补上必要的排队、后台任务或召回耗时；不为补齐指标先做大面板。
 - **关联位置**：[aion-chat/reply_timing.py](../aion-chat/reply_timing.py)、[aion-chat/system_logs.py](../aion-chat/system_logs.py)。
-
-### 7. 测试基线分层提速与漂移修复
-- **现状**：目前已有约 283 个 Python 测试与 113 个 JS 测试，全量运行约 9 分钟；另有个别历史用例随前端初始化调整产生漂移（例如 [aion-chat/test_chat_initial_conversation.js](../aion-chat/test_chat_initial_conversation.js) 的 VM 桩缺 `window.addEventListener`），且 [aion-chat/test_asset_manifest.py](../aion-chat/test_asset_manifest.py) 因未显式 `import pytest` 不会被 [scripts/run-tests.ps1](../scripts/run-tests.ps1) 的 `-Suite pytest` 自动扫出。
-- **规划方向**：修回漂移旧基线、完善 pytest 收集扫描，并将测试分层为“快单测”与“慢集成测”以缩短日常回归耗时。
 
 ### 8. 长期记忆周 / 月压缩实战调优（数据满 90 天后）
 - **现状**：[aion-chat/memory_compression.py](../aion-chat/memory_compression.py) 的日历三级阶梯已上线运行，日记忆压缩已开始累积产物，但最早数据尚未跨过 90 天 / 365 天门槛，周压缩与月压缩尚未进入实战验证期。
