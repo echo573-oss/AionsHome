@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,11 @@ import ai_providers
 import config
 import kiro_acp
 from acp_stdio import AcpProtocolError
+from context_builder import render_merged_timeline
 
 OPUS = "claude-opus-5.5"
 KIMI = "kimi-k3"
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pekAAAAASUVORK5CYII=")
 
 
 def _stream(prompt, **kwargs):
@@ -39,7 +42,9 @@ class _Wire:
         method = message.get("method")
         ident = message.get("id")
         if method == "initialize":
-            self.answer(id=ident, result={"protocolVersion": 1})
+            self.answer(id=ident, result={"protocolVersion": 1, "agentCapabilities": {
+                "promptCapabilities": {"image": self.scenario != "no-images"},
+            }})
         elif method == "session/new":
             if self.scenario == "auth":
                 self.answer(id=ident, error={"code": -32000, "message": "Authentication required"})
@@ -66,6 +71,15 @@ class _Wire:
                 raise AssertionError(key)
             self.answer(id=ident, result={"configOptions": options})
         elif method == "session/prompt":
+            has_image = any(part["type"] == "image" for part in message["params"]["prompt"])
+            if has_image and self.scenario in ("image-rejected", "image-after-output", "generic-error"):
+                if self.scenario == "image-after-output":
+                    self.answer(method="session/update", params={"sessionId": "aion", "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "已输出"},
+                    }})
+                error = "Request failed" if self.scenario == "generic-error" else "Image input is not supported"
+                self.answer(id=ident, error={"code": -32602, "message": error})
+                return
             if self.scenario == "permission":
                 self.answer(id=155, method="session/request_permission", params={"sessionId": "aion"})
                 return
@@ -317,6 +331,105 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wire.requests[3]["params"]["value"], "max")
         self.assertEqual(params.call_args.kwargs["actual_sent"], {"reasoning_effort": "max"})
 
+    def image_uploads(self):
+        box = Path(self.enterContext(TemporaryDirectory()))
+        uploads = box / "uploads"
+        uploads.mkdir()
+        (uploads / "fixture.png").write_bytes(PNG)
+        (box / "outside.png").write_bytes(b"not a chat attachment")
+        self.enterContext(patch.object(ai_providers, "UPLOADS_DIR", uploads))
+        return uploads
+
+    @staticmethod
+    def prompts(wire):
+        return [row["params"]["prompt"] for row in wire.requests if row["method"] == "session/prompt"]
+
+    async def test_direct_image_and_text_followup_in_private_and_room(self):
+        self.image_uploads()
+        spawned = []
+        self.fake("ok", spawned)
+        with (patch.object(ai_providers, "_sentinel_describe_images", new_callable=AsyncMock) as sentinel,
+              patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock) as log_prompt,
+              patch("capabilities.is_capability_enabled", return_value=True)):
+            for surface, model in (("private", "Kiro ACP · Claude Opus 5.5"), ("group", "Kiro ACP · Kimi K3")):
+                with self.subTest(surface=surface):
+                    timeline = []
+                    for turn in range(1, 5):
+                        atts = ["/uploads/fixture.png", "/uploads/../outside.png"] if turn == 2 else []
+                        timeline.append({"id": f"u{turn}", "source": surface, "sender": "user",
+                                         "content": f"第 {turn} 条", "created_at": turn * 10, "attachments": atts})
+                        meta = {"_conv_id": "image-test"} if surface == "private" else {
+                            "_room_log": {"room_id": "image-test", "actor": "aion"},
+                        }
+                        chunks = [chunk async for chunk in ai_providers.stream_ai(
+                            render_merged_timeline(timeline, "aion"), model, meta, include_device_context=False,
+                        )]
+                        self.assertIn("正文", chunks)
+                        timeline.append({"id": f"a{turn}", "source": surface, "sender": "aion",
+                                         "content": "正文", "created_at": turn * 10 + 1})
+                    first, fresh = spawned[-2:]
+                    self.assertEqual(first.returncode, 0)
+                    initial, picture, followup = self.prompts(first)
+                    self.assertEqual([len(initial), len(picture), len(followup)], [1, 3, 1])
+                    self.assertEqual(len(self.prompts(fresh)[0]), 1)
+                    self.assertEqual(picture[2], {"type": "image", "mimeType": "image/png",
+                                                  "data": base64.b64encode(PNG).decode("ascii")})
+                    label = picture[1]["text"].removeprefix("附件：")
+                    self.assertIn(label, picture[0]["text"])
+                    self.assertNotIn("fixture.png", picture[0]["text"])
+                    self.assertNotIn(label, followup[0]["text"])
+                    self.assertTrue(any(call.kwargs.get("images") == (label,) for call in log_prompt.call_args_list))
+            sentinel.assert_not_awaited()
+
+    async def test_explicit_image_failure_uses_sentinel_then_the_same_model(self):
+        self.image_uploads()
+        messages = [{"role": "user", "content": "看图", "attachments": [
+            "/uploads/fixture.png", "/uploads/../outside.png",
+        ]}]
+        for scenario in ("no-images", "image-rejected", "image-over-limit"):
+            with self.subTest(scenario=scenario):
+                spawned = []
+                self.fake(scenario, spawned)
+                limit = 1 if scenario == "image-over-limit" else kiro_acp._MAX_TURN_IMAGE_BYTES
+                with (patch("memory._call_sentinel_vision", new_callable=AsyncMock, return_value="代看内容") as sentinel,
+                      patch.object(kiro_acp, "_MAX_TURN_IMAGE_BYTES", limit),
+                      patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock)):
+                    chunks = [chunk async for chunk in ai_providers.stream_ai(
+                        messages, "Kiro ACP · Claude Opus 5.5", {"reasoning_effort": "low"},
+                        include_device_context=False,
+                    )]
+                self.assertIn("正文", chunks)
+                self.assertTrue(any(isinstance(c, str) and "哨兵正在识别" in c for c in chunks))
+                sentinel.assert_awaited_once()
+                self.assertEqual(base64.b64decode(sentinel.await_args.args[2]), PNG)
+                attempted = self.prompts(spawned[0])
+                if scenario == "image-rejected":
+                    self.assertEqual(attempted[0][-1]["type"], "image")
+                else:
+                    self.assertEqual(attempted, [])
+                self.assertEqual(len(spawned), 2)
+                self.assertEqual(spawned[0].returncode, 0)
+                self.assertEqual(len(self.prompts(spawned[1])[0]), 1)
+                self.assertIn("[图片内容：代看内容]", self.prompts(spawned[1])[0][0]["text"])
+                for wire in spawned:
+                    self.assertEqual(wire.requests[2]["params"]["value"], OPUS)
+
+    async def test_does_not_retry_after_output_or_on_generic_error(self):
+        self.image_uploads()
+        for scenario in ("image-after-output", "generic-error"):
+            with self.subTest(scenario=scenario):
+                spawned = []
+                self.fake(scenario, spawned)
+                with (patch.object(ai_providers, "_sentinel_describe_images", new_callable=AsyncMock) as sentinel,
+                      patch.object(ai_providers, "record_cli_prompt", new_callable=AsyncMock)):
+                    chunks = [chunk async for chunk in ai_providers.call_kiro_acp(
+                        [{"role": "user", "content": "看图", "attachments": ["/uploads/fixture.png"]}],
+                        OPUS, {"reasoning_effort": "low"},
+                    )]
+                self.assertTrue(any(isinstance(c, str) and c.startswith("[Kiro错误]") for c in chunks))
+                sentinel.assert_not_awaited()
+                self.assertEqual(len(spawned), 1)
+
     async def test_picker_catalog_only_exposes_the_two_kiro_models(self):
         from routes import settings
 
@@ -326,6 +439,10 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["key"] for row in rows if row["provider"] == "kiro_acp"}, {
             "Kiro ACP · Claude Opus 5.5", "Kiro ACP · Kimi K3",
         })
+        for row in rows:
+            if row["provider"] == "kiro_acp":
+                self.assertTrue(config.MODELS[row["key"]]["vision"])
+                self.assertFalse(config.MODELS[row["key"]]["audio"])
 
     async def test_call_kiro_acp_maps_tokens_only_when_reported(self):
         self.fake("with-tokens")

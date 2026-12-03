@@ -59,7 +59,7 @@ from codex_chat_profile import prepare_chat_model_catalog
 import antigravity_cli
 import antigravity_acp
 import kiro_acp
-from acp_stdio import AcpProtocolError
+from acp_stdio import AcpProtocolError, image_label
 from config import antigravity_model_supports_audio
 from memory_observability import note_session_recall
 from session_cache_helpers import (
@@ -1737,29 +1737,39 @@ async def call_antigravity_cli(messages: list, model: str, meta: dict | None = N
         yield f"[AntigravityCLI错误] {error}"
 
 
+def _cli_media_roots():
+    return tuple(path.resolve() for path in (
+        UPLOADS_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, SCREENSHOTS_DIR, DATA_DIR / "qq_social" / "media",
+    ))
+
+
+def _prepare_acp_images(messages: list, media_roots: tuple[Path, ...]):
+    image_paths = tuple(path for path in _collect_cli_image_paths(messages)
+                        if any(Path(path).is_relative_to(root) for root in media_roots) and Path(path).is_file())
+    if not image_paths:
+        return messages, ()
+    allowed_images = set(image_paths)
+    prompt_messages = []
+    for message in messages:
+        labels = [image_label(path) for path in _collect_cli_image_paths([message]) if path in allowed_images]
+        if labels:
+            message = {**message, "content": str(message.get("content") or "") + "\n（随这条消息附：" + "、".join(labels) + "）"}
+        prompt_messages.append(message)
+    return prompt_messages, image_paths
+
+
 @logged_ai_call("antigravity_acp")
 async def call_antigravity_acp(messages: list, model: str, meta: dict | None = None):
     """正文和思考事件分流；原图按现有时间线保留边界随会话续用。"""
     effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").lower()
-    media_roots = tuple(path.resolve() for path in (
-        UPLOADS_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, SCREENSHOTS_DIR, DATA_DIR / "qq_social" / "media",
-    ))
-    image_paths = tuple(path for path in _collect_cli_image_paths(messages)
-                        if any(Path(path).is_relative_to(root) for root in media_roots))
+    media_roots = _cli_media_roots()
+    prompt_messages, image_paths = _prepare_acp_images(messages, media_roots)
     audio_paths = ()
     if antigravity_model_supports_audio(model):
         current_user_messages = [m for m in current_turn_messages(messages)
                                  if m.get("_timeline_sender") in (None, "", "user")]
         audio_paths = tuple(path for path in _collect_cli_media_paths(current_user_messages, "audio/")
                             if any(Path(path).is_relative_to(root) for root in media_roots))
-    allowed_images = set(image_paths)
-    prompt_messages = []
-    for message in messages:
-        labels = [antigravity_acp.image_label(path) for path in _collect_cli_image_paths([message])
-                  if path in allowed_images] if allowed_images else []
-        if labels:
-            message = {**message, "content": str(message.get("content") or "") + "\n（随这条消息附：" + "、".join(labels) + "）"}
-        prompt_messages.append(message)
     prompt = _build_cli_prompt(prompt_messages, include_image_refs=False, include_audio_refs=False)
     resolver = None
     scope = None
@@ -1815,11 +1825,26 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
 
 @logged_ai_call("kiro_acp")
 async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *, timeout: float = 120):
+    prompt_messages, image_paths = _prepare_acp_images(messages, _cli_media_roots())
+    try:
+        async with aclosing(_stream_kiro_acp(prompt_messages, image_paths, model, meta, timeout=timeout)) as source:
+            async for chunk in source:
+                yield chunk
+    except kiro_acp.KiroImageUnsupported:
+        # 仅在没有任何模型输出且明确拒绝原图时重试；不能混用有图和代看会话。
+        yield f"{CLI_STATUS_PREFIX}Kiro 无法接收本轮原图，哨兵正在识别图片..."
+        prepared = await _sentinel_describe_images(messages, allowed_image_paths=set(image_paths))
+        async with aclosing(_stream_kiro_acp(prepared, (), model, meta, timeout=timeout, sentinel=True)) as source:
+            async for chunk in source:
+                yield chunk
+
+
+async def _stream_kiro_acp(messages, image_paths, model, meta, *, timeout, sentinel=False):
     prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
     effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").strip().lower()
     scope = None
     resolver = None
-    if _should_use_persistent_cli_session(meta):
+    if not sentinel and _should_use_persistent_cli_session(meta):
         sources = meta or {}
         private_id = str(sources.get("_conv_id") or sources.get("conv_id") or "").strip()
         room_log = sources.get("_room_log")
@@ -1834,12 +1859,13 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
             resolver = _build_cli_session_resolver(
                 messages, capability_name="kiro_session_cache",
                 max_incremental_turns=kiro_acp.MAX_INCREMENTAL_TURNS,
-                full_prompt=prompt, full_image_paths=(), allow_delta_images=False,
+                full_prompt=prompt, full_image_paths=image_paths,
                 sig_extra={"provider": "kiro_acp", "model": model, "effort": effort},
             )
     unsupported = ("temperature", "top_p", "max_tokens", "seed")
     record_runtime_info(provider="kiro_acp", endpoint="stdio://kiro-cli", api_interface="kiro_acp_v3",
-                        environment={"kiro_cache_tokens_reported": False})
+                        environment={"kiro_cache_tokens_reported": False,
+                                     **({"kiro_image_route": "sentinel"} if sentinel else {})})
     record_generation_params(unsupported=unsupported, unavailable=("reasoning_effort",))
     started = time.monotonic()
     ready_at = None
@@ -1848,6 +1874,7 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
     try:
         async with aclosing(kiro_acp.stream(
             prompt, model=model, effort=effort, timeout=timeout, scope=scope, resolve_turn=resolver,
+            image_paths=image_paths,
         )) as source:
             async for kind, data in source:
                 if kind == "text":
@@ -1861,13 +1888,15 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
                     yield data
                 else:
                     if kind == "session":
-                        reused, state, sent_prompt = data
-                        await record_cli_prompt(sent_prompt)
+                        reused, state, sent_prompt, sent_images = data
+                        await record_cli_prompt(sent_prompt, images=tuple(map(image_label, sent_images)))
                         note_session_recall(meta, state)
                         environment = _build_session_runtime_environment(reused, state)
                         # 单次调用并不是一次热会话未命中，不纳入复用率分母。
                         if resolver is None:
                             environment.pop("session_reuse", None)
+                        if image_paths:
+                            environment.update(kiro_image_route="direct", kiro_sent_image_count=len(sent_images))
                         update_runtime_info({"environment": environment})
                     elif kind == "model":
                         # 适配器在新会话配置完成或复用到已有会话后才发出 model。
@@ -1895,6 +1924,8 @@ async def call_kiro_acp(messages: list, model: str, meta: dict | None = None, *,
                                 "reasoning_output_tokens": tokens.get("thoughtTokens"),
                             })
                     yield StreamActivity()
+    except kiro_acp.KiroImageUnsupported:
+        raise
     except (AcpProtocolError, OSError) as error:
         yield f"[Kiro错误] {error}"
 
@@ -3369,7 +3400,7 @@ def _messages_have_images(messages: list) -> bool:
     return False
 
 
-async def _sentinel_describe_images(messages: list) -> list:
+async def _sentinel_describe_images(messages: list, *, allowed_image_paths: set[str] | None = None) -> list:
     """用哨兵模型识别消息中的图片，将描述注入文本并剥离图片附件。
     优先使用用户配置的哨兵模型，失败则回退到 gemini-3.1-flash-lite。"""
     from memory import _call_sentinel_vision
@@ -3398,6 +3429,10 @@ async def _sentinel_describe_images(messages: list) -> list:
             if not mime.startswith("image/"):
                 non_img_atts.append(att)
                 continue
+            if allowed_image_paths is not None:
+                fpath = fpath.resolve()
+                if str(fpath) not in allowed_image_paths:
+                    continue
             # 识图
             img_b64 = base64.b64encode(fpath.read_bytes()).decode()
             prompt = "请详细描述这张图片的内容，包括画面中的人物、物体、文字、场景、颜色、构图等关键信息。用中文回答，尽量简洁但不遗漏重要细节。"

@@ -3,7 +3,6 @@
 import asyncio
 import base64
 from contextlib import AsyncExitStack, aclosing, suppress
-import hashlib
 import json
 import mimetypes
 from pathlib import Path
@@ -12,7 +11,7 @@ import tempfile
 import time
 
 import antigravity_cli as agy
-from acp_stdio import AcpProtocolError, StdioRpc
+from acp_stdio import AcpProtocolError, StdioRpc, image_label
 from generation_control import terminate_process_tree
 from system_logs import record_cli_prompt
 
@@ -23,11 +22,6 @@ _HANDSHAKE_TIMEOUT = 30
 _MAX_AUDIO_READ_FAILURES = 2
 # AGY 1.5 的无工具陪伴 agent 仍会公布这三个内置斜杠命令。
 _COMPANION_COMMANDS = {"plan", "grill-me", "learn"}
-
-
-def image_label(path: str) -> str:
-    """用稳定的图片编号对齐消息与图片块，不把磁盘路径发给模型。"""
-    return "图片 " + hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
 
 
 def _stage_audio(stack, workspace, paths):

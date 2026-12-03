@@ -1,6 +1,12 @@
 """ACP 服务的通用 JSON-RPC 行式传输，不包含供应商权限与会话策略。"""
 
+import hashlib
 import json
+
+
+def image_label(path: str) -> str:
+    """用稳定的图片编号对齐消息与图片块，不把磁盘路径发给模型。"""
+    return "图片 " + hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
 
 
 class AcpProtocolError(RuntimeError):

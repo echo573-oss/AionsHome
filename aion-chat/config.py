@@ -578,7 +578,7 @@ for label, model_id in (
     ("Claude Opus 5.5", "claude-opus-5.5"),
     ("Kimi K3", "kimi-k3"),
 ):
-    BUILTIN_MODELS[f"Kiro ACP · {label}"] = {"provider": "kiro_acp", "model": model_id, "vision": False, "audio": False}
+    BUILTIN_MODELS[f"Kiro ACP · {label}"] = {"provider": "kiro_acp", "model": model_id, "vision": True, "audio": False}
 
 if VERTEX_CREDENTIALS_PATH.is_file():
     for label, model_id in (("Vertex · 3.8 Flash", "gemini-3.8-flash"), ("Vertex · 4 Argon", "gemini-4-argon")):

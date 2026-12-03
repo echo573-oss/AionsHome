@@ -1,16 +1,19 @@
-"""小家的 Kiro CLI V3 纯文字 ACP 适配器，不开放编码工具。"""
+"""小家的 Kiro CLI V3 文字与图片 ACP 适配器，不开放编码工具。"""
 
 import asyncio
+import base64
 from contextlib import aclosing, suppress
 import json
 import math
+import mimetypes
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 
-from acp_stdio import AcpProtocolError, StdioRpc
+from acp_stdio import AcpProtocolError, StdioRpc, image_label
 from generation_control import terminate_process_tree
 
 
@@ -18,9 +21,15 @@ _MODE = "aionshome-chat"
 _MAX_IDLE = 4
 _IDLE_SECONDS = 30 * 60
 MAX_INCREMENTAL_TURNS = 16
+_MAX_TURN_IMAGE_BYTES = 20 * 1024 * 1024
+_IMAGE_REJECTION = re.compile(
+    r"\b(?:does not support (?:images?|vision)|(?:image input|image content|images?) (?:is |are )?not supported"
+    r"|unsupported image format|invalid image format)\b",
+    re.IGNORECASE,
+)
 _PROFILE = {
     "name": _MODE,
-    "description": "小家纯文字聊天",
+    "description": "小家陪伴聊天",
     "prompt": "你在小家里陪用户聊天，不是编程代理。按小家提供的人设和对话上下文自然回复，不调用工具。",
     "tools": [],
     "excludedTools": ["*"],
@@ -30,6 +39,34 @@ _PROFILE = {
     "resources": [],
     "hooks": [],
 }
+
+
+class KiroImageUnsupported(AcpProtocolError):
+    """本轮尚未输出，且已明确无法发送原图，可以交给哨兵。"""
+
+
+def _image_blocks(image_paths):
+    # 限制单轮原图总量，避免把大量历史图片一次编码进 stdio。
+    remaining = _MAX_TURN_IMAGE_BYTES
+    blocks = []
+    for filename in image_paths:
+        path = Path(filename)
+        mime = mimetypes.guess_type(path.name)[0] or ""
+        if not mime.startswith("image/"):
+            raise KiroImageUnsupported("Kiro 无法发送此图片格式")
+        try:
+            with path.open("rb") as source:
+                data = source.read(remaining + 1)
+        except OSError as error:
+            raise AcpProtocolError("Kiro 未能读取聊天图片") from error
+        remaining -= len(data)
+        if remaining < 0:
+            raise KiroImageUnsupported("本轮原图总量超过 Kiro 聊天发送上限")
+        blocks.extend((
+            {"type": "text", "text": f"附件：{image_label(filename)}"},
+            {"type": "image", "mimeType": mime, "data": base64.b64encode(data).decode("ascii")},
+        ))
+    return blocks
 
 
 def find_binary():
@@ -111,6 +148,7 @@ class _Session:
         self.id = None
         self.confirmed_mode = None
         self.configuration = {}
+        self.accepts_images = False
 
     async def _read(self):
         message = await self.rpc.read()
@@ -174,6 +212,7 @@ class _Session:
         })
         if hello.get("protocolVersion") != 1:
             raise AcpProtocolError("Kiro 的 ACP 协议版本不兼容")
+        self.accepts_images = hello.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image") is True
         session = await self._call("session/new", {"cwd": str(workspace), "mcpServers": [],
                                                      "_meta": {"kiro": {"modeId": _MODE}}})
         self.id = session["sessionId"]
@@ -201,14 +240,21 @@ class _Session:
         await self._set_choice("effortLevel", effective_effort, "推理强度")
         return effective_effort
 
-    async def reply(self, prompt):
+    async def reply(self, prompt, image_paths=()):
+        blocks = [{"type": "text", "text": prompt}]
+        if image_paths:
+            blocks.extend(await asyncio.to_thread(_image_blocks, image_paths))
         ident = await self.rpc.request("session/prompt", {"sessionId": self.id,
-                                    "prompt": [{"type": "text", "text": prompt}]})
+                                    "prompt": blocks})
         text_parts = []
         credits = None
+        started_output = False
         while True:
             response, update = await self._read()
             if response.get("id") == ident:
+                error = response.get("error") or {}
+                if image_paths and not started_output and _IMAGE_REJECTION.search(str(error.get("message") or "")):
+                    raise KiroImageUnsupported("Kiro 拒绝了本轮图片输入")
                 result = self._result(response)
                 reply = "".join(text_parts)
                 if result.get("stopReason") != "end_turn" or not reply.strip():
@@ -225,9 +271,11 @@ class _Session:
                 continue
             text = part["text"]
             if update.get("sessionUpdate") == "agent_message_chunk" and text:
+                started_output = True
                 text_parts.append(text)
                 yield "text", text
             elif update.get("sessionUpdate") == "agent_thought_chunk" and text:
+                started_output = True
                 yield "thought", text
 
 
@@ -268,6 +316,7 @@ class _Worker:
         self.process = self.stderr = self.session = self.expiry = None
         self.effective_effort = None
         self.state = None
+        self.image_paths = ()
 
     async def start(self, binary):
         workspace = Path(self.directory.name).resolve()
@@ -340,7 +389,7 @@ async def close_sessions():
     await asyncio.gather(*_closing, return_exceptions=True)
 
 
-async def stream(prompt, *, model, effort=None, timeout=120, scope=None, resolve_turn=None):
+async def stream(prompt, *, model, effort=None, timeout=120, scope=None, resolve_turn=None, image_paths=()):
     """仅复用已完整结束且历史对齐的会话；失败或中止后不重放请求。"""
     if not resolve_turn:
         scope = None
@@ -358,6 +407,11 @@ async def stream(prompt, *, model, effort=None, timeout=120, scope=None, resolve
             reason = "model_or_effort_changed" if worker.selection != (model, effort) else "process_exited"
             await worker.close()
             worker = None
+        if worker is not None and set(worker.image_paths).difference(image_paths):
+            # 旧会话里仍看得到已离开上下文的图，不能继续使用。
+            reason = "images_left_context"
+            await worker.close()
+            worker = None
         stats = {"full_prompt_chars": len(prompt), "sent_prompt_chars": len(prompt), "cache_miss_reason": reason}
         reused = False
         if leased:
@@ -367,18 +421,22 @@ async def stream(prompt, *, model, effort=None, timeout=120, scope=None, resolve
             if worker is not None and not reused:
                 await worker.close()
                 worker = None
-        yield "session", (reused, stats, prompt)
+        already_sent = set(worker.image_paths) if reused and worker else set()
+        outgoing_images = tuple(path for path in image_paths if path not in already_sent)
         if worker is None:
             binary = find_binary()
             if not binary:
                 raise AcpProtocolError("未找到 Kiro CLI，请先安装 Windows 原生版")
             worker = _Worker(model, effort)
             await worker.start(binary)
+        if outgoing_images and not worker.session.accepts_images:
+            raise KiroImageUnsupported("Kiro 未声明图片输入能力")
+        yield "session", (reused, stats, prompt, outgoing_images)
         yield "model", model
         if worker.effective_effort is not None:
             yield "effort", worker.effective_effort
         deadline = asyncio.get_running_loop().time() + timeout
-        async with aclosing(worker.session.reply(prompt)) as reply:
+        async with aclosing(worker.session.reply(prompt, outgoing_images)) as reply:
             while True:
                 async with asyncio.timeout_at(deadline):
                     event = await anext(reply, None)
@@ -391,6 +449,7 @@ async def stream(prompt, *, model, effort=None, timeout=120, scope=None, resolve
                 reply_text, metrics = data
                 if leased:
                     worker.state = {**stats, "last_reply_text": reply_text}
+                    worker.image_paths = tuple(image_paths)
                     _keep(scope, worker)
                     kept = True
                 yield "usage", metrics
