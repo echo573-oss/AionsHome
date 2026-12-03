@@ -27,8 +27,12 @@ class XhsShareTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(xhs_share._shared_url(f"复制这条笔记看看 {NOTE}?xsec_token=test。"), NOTE + "?xsec_token=test")
         short = "http://xhslink.com/a/read-me"
         self.assertEqual(xhs_share._shared_url(f"看看 {short}】"), short)
+        for host in ("xhslink.cn", "xhslink.com"):
+            copied = f"http://{host}/o/example-123"
+            self.assertEqual(xhs_share._shared_url(f"这篇给你看 {copied} 复制本条信息，打开小红书查看！"), copied)
         for url in (NOTE.replace("www.xiaohongshu.com", "www.xiaohongshu.com.invalid"),
                     NOTE.replace("www.", "someone@www."), "https://www.xiaohongshu.com/explore",
+                    "https://xhslink.cn.invalid/o/example-123",
                     NOTE.replace(".com/", ".com:8080/"), "http://["):
             self.assertIsNone(xhs_share._shared_url(url))
 

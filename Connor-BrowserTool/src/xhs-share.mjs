@@ -6,12 +6,13 @@ import { fileURLToPath } from 'node:url';
 
 const profile = join(process.env.LOCALAPPDATA || homedir(), 'AionsHome', 'xhs-share-browser');
 const home = 'https://www.xiaohongshu.com/explore';
+const shortHosts = new Set(['xhslink.com', 'xhslink.cn']);
 
 export function sharedUrl(raw) {
   let url;
   try { url = new URL(raw); } catch { return null; }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return null;
-  const short = url.hostname === 'xhslink.com' && /^\/(?:a\/)?[\w-]+\/?$/.test(url.pathname);
+  const short = shortHosts.has(url.hostname) && /^\/(?:(?:a|o)\/)?[\w-]+\/?$/.test(url.pathname);
   const note = ['xiaohongshu.com', 'www.xiaohongshu.com'].includes(url.hostname) &&
     /^\/(?:explore|discovery\/item|user\/profile\/[\da-f]{24})\/[\da-f]{24}\/?$/i.test(url.pathname);
   if (!short && !note) return null;
@@ -24,7 +25,7 @@ export function sharedUrl(raw) {
 export async function resolveNote(raw, request = fetch) {
   let url = sharedUrl(raw);
   for (let hop = 0; url && hop < 5; hop += 1) {
-    if (url.hostname !== 'xhslink.com') return url;
+    if (!shortHosts.has(url.hostname)) return url;
     const response = await request(url, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
     await response.body?.cancel();
     const next = response.headers.get('location');

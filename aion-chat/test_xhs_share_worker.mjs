@@ -19,8 +19,13 @@ test('分享短链只跟到指定笔记，不请求外部跳转', async () => {
   };
   const short = 'https://xhslink.com/a/read-me';
   assert.equal((await resolveNote(short, redirectTo(note))).href, note);
+  const mobile = 'https://xhslink.cn/o/shared-note';
+  const mobileNote = note.replace('/explore/', '/discovery/item/') + '&xsec_source=app_share';
+  assert.equal((await resolveNote(mobile, (url, options) =>
+    redirectTo(url.hostname === 'xhslink.cn' ? 'https://xhslink.com/o/shared-note' : mobileNote)(url, options))).href, mobileNote);
   assert.equal(await resolveNote(short, redirectTo('https://outside.invalid/')), null);
-  assert.equal(calls, 2);
+  assert.equal(await resolveNote(mobile, redirectTo('https://xhslink.cn.invalid/o/shared-note')), null);
+  assert.equal(calls, 5);
 });
 
 test('读取浏览器只访问当前笔记及小红书资源，不发互动请求', () => {

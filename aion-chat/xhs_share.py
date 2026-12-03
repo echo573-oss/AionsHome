@@ -19,7 +19,8 @@ from link_preview import extract_urls
 _READER = BASE_DIR.parent / "Connor-BrowserTool" / "src" / "xhs-share.mjs"
 _BROWSER_LOCK = asyncio.Lock()
 _NOTE_PATH = re.compile(r"/(?:explore|discovery/item|user/profile/[0-9a-f]{24})/[0-9a-f]{24}/?", re.I)
-_SHORT_PATH = re.compile(r"/(?:a/)?[a-zA-Z0-9_-]+/?")
+_SHORT_HOSTS = {"xhslink.com", "xhslink.cn"}
+_SHORT_PATH = re.compile(r"/(?:(?:a|o)/)?[a-zA-Z0-9_-]+/?")
 
 
 def _shared_url(text: str) -> str | None:
@@ -32,7 +33,7 @@ def _shared_url(text: str) -> str | None:
             parsed = urlsplit(url)
             if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != parsed.hostname:
                 continue
-            if parsed.hostname == "xhslink.com" and _SHORT_PATH.fullmatch(parsed.path):
+            if parsed.hostname in _SHORT_HOSTS and _SHORT_PATH.fullmatch(parsed.path):
                 return url
             if parsed.hostname in ("xiaohongshu.com", "www.xiaohongshu.com") and _NOTE_PATH.fullmatch(parsed.path):
                 return url
