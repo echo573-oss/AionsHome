@@ -44,6 +44,7 @@ body .conv-item.active { border:1px solid var(--border-strong); background:var(-
 .studio-mode-mark { font-size:10px; color:var(--accent); display:block; margin-top:5px; letter-spacing:.1em; }
 .studio-header-actions { display:flex; align-items:center; gap:6px; }
 .studio-btn { display:inline-flex; align-items:center; justify-content:center; min-height:36px; border:1px solid var(--border); color:var(--text2); background:var(--surface2); border-radius:8px; padding:0 13px; cursor:pointer; font-size:12px; line-height:1.3; white-space:nowrap; }
+.studio-btn[hidden] { display:none; }
 .studio-btn:hover { border-color:var(--accent); color:var(--text); }
 .studio-btn.primary { color:#fff; background:var(--accent); border-color:var(--accent); }
 .studio-btn.quiet { background:transparent; }

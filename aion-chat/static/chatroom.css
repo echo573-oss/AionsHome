@@ -281,6 +281,9 @@ body.desktop-sidebar-hidden .app > .sidebar {
   align-items: center;
   justify-content: center;
 }
+.chat-header .header-actions button[hidden] {
+  display: none;
+}
 .chat-header .header-actions .room-settings-btn,
 .chat-header .header-actions .chat-quota-trigger {
   display: grid;
