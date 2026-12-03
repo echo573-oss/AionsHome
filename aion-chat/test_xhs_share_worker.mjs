@@ -5,10 +5,27 @@ import { mkdtemp, readFile, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { chromium } from '../Connor-BrowserTool/node_modules/playwright/index.mjs';
 import { allowResource, readVisibleNote, resolveNote, sharedUrl } from '../Connor-BrowserTool/src/xhs-share.mjs';
 
 const note = 'https://www.xiaohongshu.com/explore/0123456789abcdef01234567?xsec_token=fake';
+
+test('已有小红书卡片时隐藏复制口令，保留用户的话和其他链接', async () => {
+  const window = {};
+  runInNewContext(await readFile(new URL('./static/xhs-share-card.js', import.meta.url), 'utf8'), {
+    window, URL, document: { addEventListener() {} },
+  });
+  const share = 'https://xhslink.cn/o/synthetic-001';
+  const card = { type: 'link_preview', xhs: true, url: share, title: '长文测试：从第二页说起' };
+  const copied = `长文测试：从第二页说起 后面还有很多……\n${share} 来【小红书】逛逛这篇笔记吧～`;
+  const displayText = window.XhsShareCard.displayText;
+  assert.equal(displayText(copied, [card]), '');
+  assert.equal(displayText(`我主要想看第二页。\n${copied}\n你觉得呢？`, [card]), '我主要想看第二页。\n\n你觉得呢？');
+  assert.equal(displayText(`${share} 请对照 https://example.com`, [card]), '请对照 https://example.com');
+  assert.equal(displayText(`看看这条 [原帖](${share})`, [card]), '看看这条');
+  assert.equal(displayText(copied, []), copied);
+});
 
 test('分享短链只跟到指定笔记，不请求外部跳转', async () => {
   let calls = 0;

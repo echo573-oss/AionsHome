@@ -2397,7 +2397,8 @@ function renderPrivateMessageHTML(m) {
   const bandVibrationHtml = renderBandVibrationNote(messageAttachments);
   const rawContent = isUser ? (m.content || '') : (m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
   const inlineToy = !isUser && window.SystemNoticeUI?.splitInlineToyCommands?.(rawContent);
-  const displayContent = stripWishFulfillmentMarker(inlineToy ? inlineToy.content : rawContent).trim();
+  const contentForDisplay = stripWishFulfillmentMarker(inlineToy ? inlineToy.content : rawContent);
+  const displayContent = (window.XhsShareCard?.displayText?.(contentForDisplay, messageAttachments) ?? contentForDisplay).trim();
   const hasVoiceAtt = messageAttachments.some(a => typeof a === 'object' && (a.type === 'voice' || a.type === 'video_clip'));
   const hasWishFulfillmentAtt = messageAttachments.some(a => typeof a === 'object' && a.type === 'wish_fulfillment');
   const hasStandaloneCard = messageAttachments.some(a => typeof a === 'object' && (a.type === 'date_summary' || a.type === 'lounge_visit_report'));

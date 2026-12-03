@@ -12,6 +12,37 @@
         ['xhslink.com', 'xhslink.cn', 'xiaohongshu.com', 'www.xiaohongshu.com'].includes(url.hostname) ? url.href : '';
     } catch { return ''; }
   }
+  function displayText(value, attachments) {
+    const source = String(value || '');
+    const cards = new Map((attachments || []).filter(item => item?.type === 'link_preview' && item.xhs)
+      .map(item => [safeUrl(item.url), item.title]).filter(([url]) => url));
+    if (!cards.size) return source;
+    const links = /\[([^\]\r\n]*)\]\((https?:\/\/[^\s<>]+?)\)|(https?:\/\/[^\s<>"'`，。；：！？、）】]+)/gi;
+    const boilerplate = /^[ \t]*(?:\r?\n[ \t]*)?(?:来\s*【小红书】\s*(?:逛逛|看看)这篇笔记吧|复制本条信息[，,]\s*打开\s*(?:【小红书】|小红书)\s*(?:App\s*)?查看(?:精彩内容|这篇笔记))[~～！!。]*[ \t]*(?=\r?\n|$)/;
+    const normalized = text => String(text || '').normalize('NFKC').replace(/\s/g, '');
+    let cursor = 0;
+    let result = '';
+    for (const match of source.matchAll(links)) {
+      if (match.index < cursor) continue;
+      const url = safeUrl(match[2] || match[3]);
+      if (!cards.has(url)) continue;
+      let before = source.slice(cursor, match.index);
+      cursor = match.index + match[0].length;
+      const trailer = source.slice(cursor).match(boilerplate);
+      if (trailer) {
+        cursor += trailer[0].length;
+        const excerpt = before.match(/[^\r\n]+[ \t]*(?:\r?\n[ \t]*)?$/);
+        const title = normalized(cards.get(url));
+        const line = normalized(excerpt?.[0]);
+        const shared = Math.min(line.length, title.length);
+        if (excerpt && title !== '小红书笔记' && shared >= 6 && line.slice(0, shared) === title.slice(0, shared)) {
+          before = before.slice(0, excerpt.index);
+        }
+      }
+      result += before;
+    }
+    return (result + source.slice(cursor)).trim();
+  }
   function photo(data, alt, className) {
     if (typeof data !== 'string' || data.length > 1_100_000 || !/^\/9j\/[A-Za-z0-9+/=]+$/.test(data)) return null;
     const image = node('img', className);
@@ -126,5 +157,5 @@
     const href = safeUrl(event.target.closest?.('[data-xhs-share]')?.dataset.xhsShare);
     if (href) void open(href);
   });
-  window.XhsShareCard = { render };
+  window.XhsShareCard = { render, displayText };
 })();

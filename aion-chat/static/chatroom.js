@@ -4358,8 +4358,9 @@ function msgHTML(m, nextMessage = null) {
   const isUser = sender === 'user';
   const originalRaw = m.content || '';
   const inlineToy = !isUser && window.SystemNoticeUI?.splitInlineToyCommands?.(originalRaw);
-  const raw = crStripWishFulfillmentMarker(inlineToy ? inlineToy.content : originalRaw);
   const messageAttachments = crWithWishFallbackAttachments(m);
+  const contentForDisplay = crStripWishFulfillmentMarker(inlineToy ? inlineToy.content : originalRaw);
+  const raw = window.XhsShareCard?.displayText?.(contentForDisplay, messageAttachments) ?? contentForDisplay;
   const imageRetry = !isUser && messageAttachments.find(a => a?.type === 'chatroom_image_retry');
 
   // 判断是否为纯语音消息（只有语音附件，content 是转写文本或为空）
