@@ -1,0 +1,217 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const crypto = require('node:crypto');
+const { chromium } = require('playwright');
+
+const STATIC = path.join(__dirname, 'static');
+const read = name => fs.readFileSync(path.join(STATIC, name), 'utf8');
+
+test('手账入口配置沿用交接基准，且正式页不带预览件', () => {
+  const plan = JSON.parse(read('journal-plan.json'));
+  assert.deepEqual(plan.space, [852, 1846]);
+  assert.equal(plan.targets.length, 11);
+  const ids = plan.targets.map(t => t.id).sort();
+  assert.deepEqual(ids, ['circulate', 'contents', 'ink', 'key', 'lan', 'letter', 'lumi', 'pen', 'river', 'us', 'washi']);
+
+  const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(STATIC, 'journal-assets/journal-blank.png'))).digest('hex').toUpperCase();
+  assert.equal(digest, plan.source.sha256, '母图必须与交接基准一致');
+
+  const rect = id => plan.targets.find(t => t.id === id).rect;
+  assert.deepEqual(rect('washi'), [26, 822, 210, 904], '家庭动态只盖胶带');
+  assert.deepEqual(rect('river'), [528, 1222, 630, 1254], '河只盖船与系船桩');
+  for (const t of plan.targets) {
+    const [l, top, r, bottom] = t.rect;
+    assert.ok(l >= 0 && top >= 0 && r <= plan.space[0] && bottom <= plan.space[1], `${t.id} 超出母图`);
+    assert.ok(r > l && bottom > top, `${t.id} 矩形无效`);
+    assert.ok(t.route.startsWith('/') || t.route === 'prototype:directory', `${t.id} 路由形态不对`);
+  }
+  assert.equal(plan.targets.find(t => t.id === 'contents').route, 'prototype:directory');
+
+  const html = read('journal.html');
+  assert.doesNotMatch(html, /check-zones/, '正式页不带热区校对按钮');
+  assert.doesNotMatch(html, /entry-name/, '正式页不带预览名称页');
+  assert.match(html, /journal-creative\/active\.js/);
+  assert.match(html, /\/static\/journal\.js\?v=/);
+  assert.match(html, /\/static\/journal\.css\?v=/);
+  assert.match(html, /\/static\/home-apps\.js\?v=/);
+
+  const js = read('journal.js');
+  assert.match(js, /openSubPageFrom/);
+  assert.match(js, /openChatFromSubPage/);
+  assert.match(js, /prototype:directory/);
+  assert.doesNotMatch(js, /badge-dot/, '未读不加红点');
+
+  const home = read('home.html');
+  assert.match(home, /\/static\/home-apps\.js\?v=/);
+  assert.match(home, /const APPS = window\.AION_HOME_APPS/);
+  assert.doesNotMatch(home, /const APPS = \[/, '应用清单只保留一份');
+  assert.match(home, /openApp\('\/static\/journal\.html'\)/);
+
+  const apps = read('home-apps.js');
+  assert.match(apps, /window\.AION_HOME_APPS = \[/);
+  assert.ok(apps.split('\n').filter(line => line.includes('{ id:')).length >= 40, '目录要覆盖完整应用清单');
+});
+
+test('父壳记住来源页：返回回到书页，深层跳转与显式回主页不受影响', () => {
+  const source = read('chat.js');
+  const pick = pattern => {
+    const match = source.match(pattern);
+    assert.ok(match, `chat.js 里找不到 ${pattern}`);
+    return match[0];
+  };
+  const code = [
+    pick(/function subPagePath\(url\) \{[\s\S]*?\r?\n\}/),
+    pick(/let _subPageReturnTo = ''[\s\S]*?(?=\r?\nfunction getSubPageFrame\()/),
+    pick(/function navigateToHome\(\) \{[\s\S]*?\r?\n\}/),
+    pick(/function closeSubPageFromHeader\(\) \{[\s\S]*?\r?\n\}/),
+  ].join('\n');
+
+  const calls = [];
+  const sandbox = {
+    console,
+    location: { origin: 'http://shell.test' },
+    currentSubPage: null,
+    openSubPage(url) { calls.push(['open', url]); sandbox.currentSubPage = url; },
+    closeSubPage() { calls.push(['close']); sandbox.currentSubPage = null; },
+    returnFromToyControls() { calls.push(['toy']); },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox);
+  const JOURNAL = '/static/journal.html';
+  const last = () => calls[calls.length - 1];
+
+  sandbox.openSubPageFrom(JOURNAL, '/river');
+  assert.deepEqual(last(), ['open', '/river']);
+  sandbox.navigateToHome();
+  assert.deepEqual(last(), ['open', JOURNAL], '从书页打开的页面，返回回到书页');
+  sandbox.navigateToHome();
+  assert.deepEqual(last(), ['open', '/'], '提示只用一次，之后回到原有行为');
+
+  calls.length = 0;
+  sandbox.openSubPageFrom(JOURNAL, '/river');
+  sandbox.openSubPage('/river/deeper');
+  sandbox.navigateToHome();
+  assert.deepEqual(last(), ['open', '/'], '继续往里跳后不再强行回书页');
+
+  calls.length = 0;
+  sandbox.openSubPageFrom(JOURNAL, '/river');
+  sandbox.openSubPage('/');
+  sandbox.navigateToHome();
+  assert.deepEqual(last(), ['open', '/'], '显式回主页后提示作废');
+
+  calls.length = 0;
+  sandbox.openChatFromSubPage(JOURNAL);
+  assert.deepEqual(last(), ['close'], '主私聊关掉浮层回到聊天页');
+  sandbox.navigateToHome();
+  assert.deepEqual(last(), ['open', JOURNAL], '从聊天页返回回到书页');
+
+  calls.length = 0;
+  sandbox.openSubPageFrom(JOURNAL, '/river');
+  sandbox.closeSubPageFromHeader();
+  assert.deepEqual(last(), ['open', JOURNAL], '顶栏关闭也回到书页');
+
+  calls.length = 0;
+  sandbox.currentSubPage = '/toys/svakom';
+  sandbox.closeSubPageFromHeader();
+  assert.deepEqual(last(), ['toy'], '密语时刻的返回逻辑不受影响');
+});
+
+test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单，未读只写可访问名称', async () => {
+  const browser = await chromium.launch({ headless: true, channel: 'chrome' });
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true });
+    const json = body => ({ contentType: 'application/json', body: JSON.stringify(body) });
+    const typeOf = name => name.endsWith('.js') ? 'text/javascript'
+      : name.endsWith('.css') ? 'text/css'
+      : name.endsWith('.json') ? 'application/json'
+      : name.endsWith('.svg') ? 'image/svg+xml'
+      : name.endsWith('.png') ? 'image/png'
+      : name.endsWith('.webp') ? 'image/webp'
+      : name.endsWith('.jpg') ? 'image/jpeg' : 'text/html';
+    await page.route('http://journal.test/**', async route => {
+      const url = new URL(route.request().url());
+      const p = decodeURIComponent(url.pathname);
+      if (p === '/shell') {
+        return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8">
+          <iframe id="f" src="/static/journal.html" style="width:390px;height:780px;border:0"></iframe>
+          <script>
+          window.calls = [];
+          window.openSubPageFrom = (from, to) => calls.push(['from', from, to]);
+          window.openChatFromSubPage = from => calls.push(['chat', from]);
+          window.openSubPage = to => calls.push(['open', to]);
+          window.closeSubPage = () => calls.push(['close']);
+          </script>` });
+      }
+      if (p === '/api/moments/unread') return route.fulfill(json({ has_unread: true }));
+      if (p === '/api/rooms/unread') return route.fulfill(json({ has_unread: false }));
+      if (p === '/api/memory-library/mailbox/unread') return route.fulfill(json({ count: 2 }));
+      if (p === '/api/search/messages') {
+        return route.fulfill(json({ items: [{ source_label: '私聊', target_title: '岚', speaker_name: 'Aion', content: '今天的手账好看', created_at: 1796390000, url: '/chat?conv=1' }] }));
+      }
+      if (p === '/api/themes/active') return route.fulfill(json({ id: 'default-starlight', backgrounds: {}, avatars: {}, icons: {} }));
+      if (p.startsWith('/api/')) return route.fulfill(json({}));
+      if (p.startsWith('/static/') || p.startsWith('/public/')) {
+        const base = p.startsWith('/static/') ? STATIC : path.join(__dirname, '..', 'public');
+        const file = path.join(base, p.replace(/^\/(static|public)\//, ''));
+        if (fs.existsSync(file) && fs.statSync(file).isFile()) return route.fulfill({ path: file, contentType: typeOf(file) });
+        return route.fulfill({ status: 404, body: '' });
+      }
+      return route.fulfill({ status: 404, body: '' });
+    });
+
+    await page.goto('http://journal.test/shell');
+    const frame = page.frameLocator('#f');
+    await frame.locator('.hot').first().waitFor();
+    const calls = () => page.evaluate(() => window.calls);
+    const shape = await frame.locator('body').evaluate(() => ({
+      hot: [...document.querySelectorAll('.hot')].map(b => ({ id: b.dataset.targetId, label: b.getAttribute('aria-label'), w: b.getBoundingClientRect().width, h: b.getBoundingClientRect().height })),
+      dots: document.querySelectorAll('.badge-dot').length,
+      works: document.querySelectorAll('iframe.work').length,
+      preview: !!document.querySelector('#check-zones, #entry-name'),
+    }));
+    assert.equal(shape.hot.length, 11);
+    assert.equal(shape.dots, 0, '未读不画红点');
+    assert.equal(shape.works, 0, '默认不挂作品');
+    assert.equal(shape.preview, false, '正式页不带预览件');
+    for (const h of shape.hot) assert.ok(h.w >= 43.9 && h.h >= 43.9, `${h.id} 触控下限不足`);
+
+    const label = id => shape.hot.find(h => h.id === id).label;
+    assert.equal(label('circulate'), '传阅栏，有未读消息');
+    assert.equal(label('letter'), '记忆信笺，有未读消息');
+    assert.equal(label('pen'), '私人页');
+
+    await frame.locator('#go-river').click();
+    assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/river']);
+    await frame.locator('#go-lan').click();
+    assert.deepEqual((await calls()).at(-1), ['chat', '/static/journal.html']);
+    await frame.locator('#go-us').click();
+    assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/chatroom']);
+    await frame.locator('#go-lumi').click();
+    assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/chatroom?view=lumi']);
+
+    await frame.locator('#go-contents').click();
+    await frame.locator('#journalDirectory').waitFor({ state: 'visible' });
+    const dirCount = await frame.locator('.dir-item').count();
+    const appCount = read('home-apps.js').split('\n').filter(line => line.includes('{ id:')).length;
+    assert.ok(dirCount >= appCount, `目录条目 ${dirCount} 少于应用清单 ${appCount}`);
+    await frame.locator('.dir-item', { hasText: '相册' }).click();
+    assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/album']);
+
+    await frame.locator('#journalSearchToggle').click();
+    await frame.locator('#journalSearchInput').fill('手账');
+    await frame.locator('#journalSearchInput').press('Enter');
+    await frame.locator('.dir-result').first().waitFor();
+    assert.equal(await frame.locator('.dir-result').count(), 1);
+    await frame.locator('.dir-result').first().click();
+    assert.deepEqual((await calls()).at(-1), ['chat', '/static/journal.html'], '搜索结果跳回私聊');
+
+    await frame.locator('#journalDirectoryClose').click();
+    assert.equal(await frame.locator('#journalDirectory').isVisible(), false);
+  } finally {
+    await browser.close();
+  }
+});

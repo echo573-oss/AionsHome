@@ -300,13 +300,14 @@ class AppSupervisionV1FrontendTest(unittest.TestCase):
             self.assertNotIn(name, page)
 
     def test_home_registers_supplied_supervision_icon_exactly_once(self):
-        home = (BASE_DIR / "static" / "home.html").read_text(encoding="utf-8")
+        home = (BASE_DIR / "static" / "home-apps.js").read_text(encoding="utf-8")
         entries = re.findall(r"\{\s*id: 'app-supervision'[^{}]*\}", home)
         self.assertEqual(len(entries), 1)
         self.assertIn("url: '/app-supervision'", entries[0])
         icon = re.search(r"\bicon:\s*'(/public/[^']+)'", entries[0])
         self.assertIsNotNone(icon)
         self.assertTrue((BASE_DIR.parent / icon[1].lstrip("/")).is_file())
+        self.assertIn("home-apps.js", (BASE_DIR / "static" / "home.html").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

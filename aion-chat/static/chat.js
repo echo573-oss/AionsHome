@@ -7272,6 +7272,39 @@ function replaceSubPageFrame(frame) {
   return replacement;
 }
 
+// 记录"从哪个子页跳进来的"：返回时回到来源页，而不是一律回旧主页。
+// 只有显式调用 openSubPageFrom / openChatFromSubPage 的页面才会设置它；
+// 一旦离开当时那个目标页（继续往里跳），提示作废，回到原有行为。
+let _subPageReturnTo = '';
+let _subPageReturnVia = '';
+function openSubPageFrom(sourceUrl, url) {
+  const from = subPagePath(sourceUrl || '');
+  const to = subPagePath(url);
+  if (from && from !== '/' && to !== from) {
+    _subPageReturnTo = sourceUrl;
+    _subPageReturnVia = to;
+  } else {
+    _subPageReturnTo = '';
+    _subPageReturnVia = '';
+  }
+  openSubPage(url);
+}
+function openChatFromSubPage(sourceUrl) {
+  const from = subPagePath(sourceUrl || '');
+  _subPageReturnTo = from && from !== '/' ? sourceUrl : '';
+  _subPageReturnVia = '/chat';
+  closeSubPage();
+}
+function takeSubPageReturnTo() {
+  if (!_subPageReturnTo) return '';
+  const current = currentSubPage ? subPagePath(currentSubPage) : '/chat';
+  const target = _subPageReturnTo;
+  const via = _subPageReturnVia;
+  _subPageReturnTo = '';
+  _subPageReturnVia = '';
+  return current === via ? target : '';
+}
+
 function getSubPageFrame(url) {
   const path = subPagePath(url);
   if (!isPersistentSubPage(path)) {
@@ -7346,10 +7379,18 @@ function returnFromToyControls() {
 function closeSubPageFromHeader() {
   if (currentSubPage && /^\/(?:toys(?:\/|$)|whisper$)/.test(subPagePath(currentSubPage))) {
     returnFromToyControls();
-  } else closeSubPage();
+    return;
+  }
+  const returnTo = takeSubPageReturnTo();
+  if (returnTo) { openSubPage(returnTo); return; }
+  closeSubPage();
 }
 
 function openSubPage(url) {
+  if (subPagePath(url) === '/') {
+    _subPageReturnTo = '';
+    _subPageReturnVia = '';
+  }
   rememberToyReturnPage(url);
   closeSidebar();
   syncSubPageMode(url);
@@ -7411,6 +7452,8 @@ function closeSubPage(skipReload = false) {
 }
 // 导航到 Home（从任何功能页返回 Home）
 function navigateToHome() {
+  const returnTo = takeSubPageReturnTo();
+  if (returnTo) { openSubPage(returnTo); return; }
   const path = (() => {
     try { return new URL(currentSubPage || '', location.origin).pathname; } catch(e) { return currentSubPage || ''; }
   })();
@@ -7448,6 +7491,8 @@ function handleNativeBack() {
     return 'handled';
   }
   // 无浮层（Chat 聊天界面）→ 打开 Home
+  const returnTo = takeSubPageReturnTo();
+  if (returnTo) { openSubPage(returnTo); return 'handled'; }
   openSubPage('/');
   return 'handled';
 }

@@ -6,6 +6,7 @@ const fs = require('fs');
 const family = fs.readFileSync('static/family-dynamics.html', 'utf8');
 const activity = fs.readFileSync('static/activity-logs.html', 'utf8');
 const home = fs.readFileSync('static/home.html', 'utf8');
+const homeApps = fs.readFileSync('static/home-apps.js', 'utf8');
 const privateSpaceAssets = [
   '../public/private-space/board.webp',
   '../public/private-space/aion-door.webp',
@@ -86,8 +87,9 @@ assert.doesNotMatch(family, /状态包历史/);
 assert.doesNotMatch(family, /醒来目的/);
 assert.doesNotMatch(family, /打扰策略/);
 assert.doesNotMatch(activity, /id="tabTimeline"/);
-assert.match(home, /(?:funIcon_0031_家庭动态\.png|home-icons-v4\/family-dynamics\.svg)/);
-assert.match(home, /url: '\/family-dynamics'/);
+assert.match(homeApps, /(?:funIcon_0031_家庭动态\.png|home-icons-v4\/family-dynamics\.svg)/);
+assert.match(homeApps, /url: '\/family-dynamics'/);
+assert.match(home, /home-apps\.js\?v=/);
 
 const vm = require('vm');
 const renderContext = {

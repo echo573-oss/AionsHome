@@ -1,0 +1,295 @@
+'use strict';
+/* 手账主页：等比纸面、语义热区、目录与未读。
+   导航全部复用父壳（openSubPageFrom / openChatFromSubPage / openSubPage），不新造路由。 */
+(function () {
+  const viewport = document.querySelector('.viewport');
+  const paper = document.querySelector('.paper');
+  const zones = document.querySelector('.zones');
+  const fallback = document.getElementById('journalFallback');
+  const fallbackHome = document.getElementById('journalFallbackHome');
+  const directory = document.getElementById('journalDirectory');
+  const dirList = document.getElementById('journalDirectoryList');
+  const dirClose = document.getElementById('journalDirectoryClose');
+  const oldHome = document.getElementById('journalOldHome');
+  const searchToggle = document.getElementById('journalSearchToggle');
+  const searchForm = document.getElementById('journalSearchForm');
+  const searchInput = document.getElementById('journalSearchInput');
+  const searchMeta = document.getElementById('journalSearchMeta');
+  const searchResults = document.getElementById('journalSearchResults');
+  const params = new URLSearchParams(location.search);
+  const SELF = location.pathname + location.search;
+
+  // 未读来源与首页一致：chat / chatroom / lumi 走通知模块，其余走各自接口。
+  const unread = { chat: false, chatroom: false, lumi: false, moments: false, diary: false, 'memory-mailbox': false };
+  // 书页入口 → 未读来源
+  const HOTSPOT_UNREAD = { lan: 'chat', lumi: 'lumi', us: 'chatroom', circulate: 'moments', letter: 'memory-mailbox', pen: 'diary' };
+  // 目录条目 → 未读来源（与首页 _homeBadgeState 同键）
+  const APP_UNREAD = { chat: 'chat', chatroom: 'chatroom', lumi: 'lumi', moments: 'moments', diary: 'diary', 'memory-mailbox': 'memory-mailbox' };
+
+  function inShell() { return window.parent !== window; }
+
+  function openRoute(route) {
+    if (!route) return;
+    if (route === 'prototype:directory') { openDirectory(); return; }
+    const parent = window.parent;
+    if (inShell()) {
+      if (route === '/chat' || route.startsWith('/chat?')) {
+        // 主私聊就是外层聊天页：关掉浮层，并记住从书页进来，返回时回到书页。
+        if (typeof parent.openChatFromSubPage === 'function') { parent.openChatFromSubPage(SELF); return; }
+        if (typeof parent.closeSubPage === 'function') { parent.closeSubPage(); return; }
+      }
+      if (typeof parent.openSubPageFrom === 'function') { parent.openSubPageFrom(SELF, route); return; }
+      if (typeof parent.openSubPage === 'function') { parent.openSubPage(route); return; }
+    }
+    window.location.href = route;
+  }
+
+  /* ── 等比纸面 ── */
+  function fit() {
+    const s = getComputedStyle(viewport);
+    const a = viewport.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+    const b = viewport.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom);
+    const [w, h] = planSpace;
+    const k = Math.min(a / w, b / h);
+    paper.style.width = (w * k) + 'px';
+    paper.style.height = (h * k) + 'px';
+  }
+  let planSpace = [852, 1846];
+
+  /* ── 热区 ── */
+  function buildHotspots(plan) {
+    const [w, h] = plan.space;
+    for (const t of plan.targets) {
+      const [l, top, r, bottom] = t.rect;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'hot';
+      b.id = 'go-' + t.id;
+      b.dataset.targetId = t.id;
+      b.dataset.baseLabel = t.name;
+      b.setAttribute('aria-label', t.name);
+      b.style.left = ((r + l) / 2 / w * 100) + '%';
+      b.style.top = ((bottom + top) / 2 / h * 100) + '%';
+      b.style.width = ((r - l) / w * 100) + '%';
+      b.style.height = ((bottom - top) / h * 100) + '%';
+      b.addEventListener('click', () => openRoute(t.route));
+      zones.append(b);
+    }
+  }
+
+  /* ── 作品层（默认空白；只保护装订与已确认的器物） ── */
+  function mountArtwork(plan) {
+    const art = window.JOURNAL_ARTWORK || '';
+    if (params.get('blank') === '1' || !/^works\/[a-zA-Z0-9_-]+\/index\.html$/.test(art)) return;
+    const [w, h] = plan.space;
+    const f = document.createElement('iframe');
+    f.className = 'work';
+    f.setAttribute('sandbox', '');
+    f.setAttribute('aria-hidden', 'true');
+    f.setAttribute('inert', '');
+    f.tabIndex = -1;
+    f.referrerPolicy = 'no-referrer';
+    f.title = '本期艺术作品';
+    const protect = plan.targets.filter(t => ['letter', 'pen', 'washi', 'ink', 'key'].includes(t.id)).map(t => t.rect);
+    protect.push([0, 0, 30, h], [0, 0, w, 18], [688, 0, w, h], [0, 1796, w, h], [518, 1215, 636, 1280]);
+    const cuts = protect.map(([x, y, r, b]) => '<rect x="' + x + '" y="' + y + '" width="' + (r - x) + '" height="' + (b - y) + '"/>').join('');
+    const guard = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '"><mask id="p"><rect width="100%" height="100%" fill="white"/><g fill="black">' + cuts + '</g></mask><rect width="100%" height="100%" fill="white" mask="url(#p)"/></svg>';
+    const stencil = 'url("data:image/svg+xml,' + encodeURIComponent(guard) + '")';
+    f.style.maskImage = stencil;
+    f.style.webkitMaskImage = stencil;
+    f.style.maskSize = '100% 100%';
+    f.style.webkitMaskSize = '100% 100%';
+    f.src = 'journal-creative/' + art;
+    paper.insertBefore(f, zones);
+  }
+
+  /* ── 未读（只写可访问名称，不加红点） ── */
+  function applyUnread() {
+    for (const b of zones.querySelectorAll('.hot')) {
+      const key = HOTSPOT_UNREAD[b.dataset.targetId];
+      b.setAttribute('aria-label', b.dataset.baseLabel + (key && unread[key] ? '，有未读消息' : ''));
+    }
+    for (const b of dirList.querySelectorAll('.dir-item')) {
+      const key = APP_UNREAD[b.dataset.appId];
+      b.setAttribute('aria-label', b.dataset.baseLabel + (key && unread[key] ? '，有未读消息' : ''));
+    }
+  }
+
+  async function fetchJson(url) {
+    try {
+      const res = await fetch(url, { cache: 'no-store' });
+      return res.ok ? await res.json() : null;
+    } catch (e) { return null; }
+  }
+
+  async function refreshUnread() {
+    const [moments, rooms, mailbox] = await Promise.all([
+      fetchJson('/api/moments/unread'),
+      fetchJson('/api/rooms/unread'),
+      fetchJson('/api/memory-library/mailbox/unread'),
+    ]);
+    if (moments) unread.moments = Boolean(moments.has_unread);
+    if (rooms) unread.diary = Boolean(rooms.has_unread);
+    if (mailbox) unread['memory-mailbox'] = Number(mailbox.count || 0) > 0;
+    applyUnread();
+  }
+
+  /* ── 目录：复用首页完整应用清单，保证低频功能仍可达 ── */
+  function dirItem(app, route, extraLabel) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'dir-item';
+    b.dataset.appId = app.id;
+    const base = app.name + (extraLabel || '');
+    b.dataset.baseLabel = base;
+    b.setAttribute('aria-label', base);
+    const img = document.createElement('img');
+    const skinKey = route === '/lounge-board' ? 'lounge-board' : app.id;
+    img.src = window.AionSkin ? window.AionSkin.getHomeIcon(skinKey, app.icon) : app.icon;
+    img.alt = '';
+    img.draggable = false;
+    img.loading = 'lazy';
+    const span = document.createElement('span');
+    span.textContent = app.name;
+    b.append(img, span);
+    b.addEventListener('click', () => openRoute(route));
+    return b;
+  }
+
+  function buildDirectory() {
+    const apps = Array.isArray(window.AION_HOME_APPS) ? window.AION_HOME_APPS : [];
+    dirList.textContent = '';
+    for (const app of apps) {
+      if (app.url) {
+        dirList.append(dirItem(app, app.url, ''));
+        if (app.board && app.board.url) {
+          dirList.append(dirItem({ id: app.board.url === '/lounge-board' ? 'lounge-board' : app.id + '-board', name: app.board.name, icon: app.board.icon }, app.board.url, ''));
+        }
+      } else {
+        // 没有独立页面的条目（例如小荷包）仍在原来的主页里打开。
+        dirList.append(dirItem(app, '/', '（在原来的主页打开）'));
+      }
+    }
+    applyUnread();
+  }
+
+  function openDirectory() {
+    directory.hidden = false;
+    dirClose.focus({ preventScroll: true });
+    refreshUnread();
+  }
+
+  function closeDirectory() {
+    directory.hidden = true;
+    const back = document.getElementById('go-contents');
+    if (back) back.focus({ preventScroll: true });
+  }
+
+  /* ── 聊天记录搜索（沿用首页接口与跳转口径） ── */
+  let searchItems = [];
+
+  function formatTime(ts) {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function snippet(content, keyword) {
+    const text = String(content || '').replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    const lower = text.toLocaleLowerCase();
+    const idx = lower.indexOf(String(keyword || '').toLocaleLowerCase());
+    if (idx < 0) return text.length > 110 ? text.slice(0, 110) + '…' : text;
+    const start = Math.max(0, idx - 32);
+    return (start > 0 ? '…' : '') + text.slice(start, start + 32 + String(keyword).length + 70);
+  }
+
+  function renderResults(keyword) {
+    searchResults.textContent = '';
+    searchItems.forEach((item, index) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'dir-result';
+      const top = document.createElement('div');
+      top.className = 'dir-result-top';
+      const badge = document.createElement('span');
+      badge.textContent = item.source_label || '';
+      const time = document.createElement('span');
+      time.textContent = formatTime(item.created_at);
+      top.append(badge, time);
+      const body = document.createElement('div');
+      body.className = 'dir-result-snippet';
+      body.textContent = `${item.target_title || ''} · ${item.speaker_name || ''}　${snippet(item.content, keyword)}`.trim();
+      b.append(top, body);
+      b.addEventListener('click', () => {
+        const parent = window.parent;
+        if (inShell() && typeof parent.jumpToGlobalSearchTarget === 'function') { parent.jumpToGlobalSearchTarget(item); return; }
+        if (item.url) openRoute(item.url);
+      });
+      searchResults.append(b);
+    });
+  }
+
+  searchToggle.addEventListener('click', () => {
+    const show = searchForm.hidden;
+    searchForm.hidden = !show;
+    if (show) searchInput.focus();
+  });
+
+  searchForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const keyword = searchInput.value.trim();
+    if (!keyword) {
+      searchMeta.textContent = '会搜索群聊和两边私聊';
+      searchResults.textContent = '';
+      return;
+    }
+    searchMeta.textContent = '搜索中…';
+    const data = await fetchJson(`/api/search/messages?q=${encodeURIComponent(keyword)}&limit=80`);
+    if (!data) { searchMeta.textContent = '搜索失败'; searchResults.textContent = ''; return; }
+    searchItems = Array.isArray(data.items) ? data.items : [];
+    searchMeta.textContent = searchItems.length ? `找到 ${searchItems.length} 条，点击可跳转` : '没有匹配的聊天记录';
+    renderResults(keyword);
+  });
+
+  dirClose.addEventListener('click', closeDirectory);
+  oldHome.addEventListener('click', () => openRoute('/'));
+  if (fallbackHome) fallbackHome.addEventListener('click', () => openRoute('/'));
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !directory.hidden) closeDirectory();
+  });
+
+  /* ── 启动 ── */
+  buildDirectory();
+  if (window.AionMessageNotifications && typeof window.AionMessageNotifications.watchHome === 'function') {
+    window.AionMessageNotifications.watchHome(badges => {
+      for (const kind of ['chat', 'chatroom', 'lumi']) {
+        if (badges && kind in badges) unread[kind] = Boolean(badges[kind]);
+      }
+      applyUnread();
+    });
+  }
+  refreshUnread();
+  window.addEventListener('focus', refreshUnread);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshUnread(); });
+
+  (async function init() {
+    let plan;
+    try {
+      const res = await fetch('journal-plan.json', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      plan = await res.json();
+    } catch (e) {
+      viewport.hidden = true;
+      fallback.hidden = false;
+      return;
+    }
+    planSpace = plan.space;
+    buildHotspots(plan);
+    mountArtwork(plan);
+    if (params.get('proof') === '1') paper.classList.add('proof');
+    fit();
+    new ResizeObserver(fit).observe(viewport);
+    applyUnread();
+  })();
+})();

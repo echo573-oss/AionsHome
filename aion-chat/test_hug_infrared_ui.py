@@ -188,19 +188,19 @@ class HugInfraredPageTest(unittest.TestCase):
         self.assertEqual("frontend", files["/static/hug.js"]["category"])
 
     def test_hug_entry_lives_in_entertainment_instead_of_home(self):
-        home_path = STATIC_DIR / "home.html"
+        apps_path = STATIC_DIR / "home-apps.js"
         script = """
 const fs = require('fs');
 const vm = require('vm');
 const source = fs.readFileSync(process.argv[1], 'utf8');
-const match = source.match(/const APPS = (\\[[\\s\\S]*?\\n\\]);/);
+const match = source.match(/window\\.AION_HOME_APPS = (\\[[\\s\\S]*?\\n\\]);/);
 if (!match) throw new Error('APPS registry not found');
 const apps = vm.runInNewContext(match[1]);
 const hug = apps.find(app => app.id === 'hug');
 process.stdout.write(JSON.stringify(hug || null));
 """
         completed = subprocess.run(
-            ["node", "-e", script, str(home_path)],
+            ["node", "-e", script, str(apps_path)],
             check=True,
             capture_output=True,
             text=True,

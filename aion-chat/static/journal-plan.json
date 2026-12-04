@@ -1,0 +1,144 @@
+{
+  "space": [
+    852,
+    1846
+  ],
+  "units": "母图像素，矩形为左、上、右、下。等比放入可用区域，触控按钮独立扩大但不改变艺术像素。",
+  "tabs": "一签一个入口；母版无默认激活项。",
+  "targets": [
+    {
+      "id": "lan",
+      "name": "岚",
+      "route": "/chat",
+      "rect": [
+        721,
+        222,
+        846,
+        368
+      ],
+      "mark": "water"
+    },
+    {
+      "id": "lumi",
+      "name": "Lumi",
+      "route": "/chatroom?view=lumi",
+      "rect": [
+        718,
+        396,
+        846,
+        541
+      ],
+      "mark": "lantern"
+    },
+    {
+      "id": "us",
+      "name": "我们",
+      "route": "/chatroom",
+      "rect": [
+        719,
+        568,
+        847,
+        716
+      ],
+      "mark": "spark"
+    },
+    {
+      "id": "circulate",
+      "name": "传阅栏",
+      "route": "/moments",
+      "rect": [
+        719,
+        740,
+        847,
+        885
+      ],
+      "mark": "post"
+    },
+    {
+      "id": "contents",
+      "name": "目录",
+      "route": "prototype:directory",
+      "rect": [
+        719,
+        909,
+        846,
+        1053
+      ],
+      "mark": "three-index-lines"
+    },
+    {
+      "id": "letter",
+      "name": "记忆信笺",
+      "route": "/memory-mailbox",
+      "rect": [
+        499,
+        27,
+        706,
+        206
+      ]
+    },
+    {
+      "id": "pen",
+      "name": "私人页",
+      "route": "/rooms",
+      "rect": [
+        524,
+        533,
+        697,
+        734
+      ]
+    },
+    {
+      "id": "washi",
+      "name": "家庭动态",
+      "route": "/family-dynamics",
+      "rect": [
+        26,
+        822,
+        210,
+        904
+      ]
+    },
+    {
+      "id": "river",
+      "name": "河",
+      "route": "/river",
+      "rect": [
+        528,
+        1222,
+        630,
+        1254
+      ]
+    },
+    {
+      "id": "ink",
+      "name": "工具与能力",
+      "route": "/capabilities",
+      "rect": [
+        76,
+        1533,
+        235,
+        1697
+      ]
+    },
+    {
+      "id": "key",
+      "name": "设置",
+      "route": "/settings",
+      "rect": [
+        536,
+        1516,
+        683,
+        1726
+      ]
+    }
+  ],
+  "version": "20261204-final",
+  "source": {
+    "file": "assets/journal-blank.png",
+    "width": 852,
+    "height": 1846,
+    "sha256": "45F71AB808254DA45E0286DB21C50FBD38DEC28931862AFCB2F1F9E9BDCF37DE"
+  },
+  "creative": "默认空白，无编辑入口；独立作品目录 creative/works，公共素材 creative/assets。"
+}

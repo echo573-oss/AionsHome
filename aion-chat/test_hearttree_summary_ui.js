@@ -166,7 +166,7 @@ test('断流恢复原文，重发沿用同一请求和上下文设置', async ()
 });
 
 test('主页独立入口和心树返回入口相互对应', () => {
-  assert.match(readPage('static/home.html'), /id: 'hearttree', name: '心树', icon: '[^']+', url: '\/hearttree'/);
+  assert.match(readPage('static/home-apps.js'), /id: 'hearttree', name: '心树', icon: '[^']+', url: '\/hearttree'/);
   assert.doesNotMatch(readPage('entertainment/lobby.html'), /href="\/(hearttree|seeky)"/);
   const markup = readPage('static/seeky.html');
   assert.match(markup, /id="homeBtn" href="\/" aria-label="返回主页"/);

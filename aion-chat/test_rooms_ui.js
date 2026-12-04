@@ -13,6 +13,7 @@ test('rooms.js parses cleanly without syntax errors', () => {
 test('rooms.html, home.html, river.html, chat.html and chatroom.html wire rooms and river cleanly', () => {
   const roomsHtml = fs.readFileSync(path.join(__dirname, 'static', 'rooms.html'), 'utf8');
   const homeHtml = fs.readFileSync(path.join(__dirname, 'static', 'home.html'), 'utf8');
+  const homeApps = fs.readFileSync(path.join(__dirname, 'static', 'home-apps.js'), 'utf8');
   const riverHtml = fs.readFileSync(path.join(__dirname, 'static', 'river.html'), 'utf8');
   const chatHtml = fs.readFileSync(path.join(__dirname, 'static', 'chat.html'), 'utf8');
   const chatJs = fs.readFileSync(path.join(__dirname, 'static', 'chat.js'), 'utf8');
@@ -30,8 +31,9 @@ test('rooms.html, home.html, river.html, chat.html and chatroom.html wire rooms 
   assert.match(roomsHtml, /chatroom-markdown\.js/);
   assert.match(roomsHtml, /rooms\.js\?v=/);
 
-  assert.match(homeHtml, /id:\s*'diary'[^}]*url:\s*'\/rooms'/);
-  assert.match(homeHtml, /id:\s*'river'[^}]*url:\s*'\/river'/);
+  assert.match(homeApps, /id:\s*'diary'[^}]*url:\s*'\/rooms'/);
+  assert.match(homeApps, /id:\s*'river'[^}]*url:\s*'\/river'/);
+  assert.match(homeHtml, /home-apps\.js\?v=/);
   assert.match(homeHtml, /id="roomsBadge"/);
   assert.match(homeHtml, /\/api\/rooms\/unread/);
 
