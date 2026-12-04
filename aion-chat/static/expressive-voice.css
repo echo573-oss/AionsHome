@@ -8,8 +8,10 @@
 .expressive-voice-retry:disabled{opacity:.5;cursor:default}
 .expressive-voice-source-toggle{font:inherit;font-size:11px;line-height:1.4;padding:4px 6px;border:0;border-radius:4px;background:transparent;color:inherit;opacity:.6;cursor:pointer}
 .expressive-voice-source-toggle:hover{opacity:1;background:#8baf9918}
-.voice-favorite-action{display:inline-flex;align-items:center;min-height:32px;padding:2px 8px;border:0;border-radius:4px;background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
-.voice-favorite-action:hover{background:#8baf9918}
+[data-favorite-url]{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.voice-favorite-menu{position:fixed;z-index:10010;padding:3px;border:1px solid var(--border,#91a69a66);border-radius:10px;background:var(--surface,#f5f3ee);color:var(--text,#222);box-shadow:0 4px 16px #0003}
+.voice-favorite-menu :is(button,a){display:flex;align-items:center;min-height:44px;padding:0 15px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;text-decoration:none}
+.voice-favorite-menu :is(button,a):hover{background:#8baf992b}
 .expressive-voice-source{font:inherit;font-size:11px;line-height:1.7;margin:7px 0 0;padding:0;border:0;background:transparent;color:inherit;opacity:.7;white-space:pre-wrap;overflow-wrap:anywhere}
 .expressive-voice-source[hidden]{display:none}
 .expressive-voice-error{display:block;font-size:11px;opacity:.7;margin-top:5px}

@@ -7500,13 +7500,12 @@ function renderAttachments(atts, options = {}) {
       const durStr = dur < 60 ? `${Math.round(dur)}"` : `${Math.floor(dur/60)}'${Math.round(dur%60)}"`;
       const waveBars = Array.from({length: 6}, () => `<span style="height:${4 + Math.random()*14}px"></span>`).join('');
       html += '<div class="voice-wrapper">';
-      html += `<div class="voice-bubble" onclick="crPlayVoice(this,'${esc(url)}')">
+      html += `<div class="voice-bubble" onclick="crPlayVoice(this,'${esc(url)}')" ${window.VoiceFavoriteAction?.attributes(item.url, 'chatroom') || ''}>
         <span class="vb-play">▶</span>
         <span class="vb-wave">${waveBars}</span>
         <span class="vb-dur">${durStr}</span>
       </div>`;
       if (item.transcript) html += `<div class="vb-transcript">${esc(item.transcript)}</div>`;
-      html += window.VoiceFavoriteAction?.render(item.url, 'chatroom') || '';
       html += '</div>';
     } else if (url) {
       if (/\.(mp4|webm|mov)(?:[?#].*)?$/i.test(url)) {

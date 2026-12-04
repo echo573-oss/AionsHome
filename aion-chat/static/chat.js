@@ -5903,12 +5903,11 @@ function renderAttachments(atts) {
       const url = escHtml(item.url || '');
       const transcript = item.transcript || '';
       voiceHtml += `<div class="voice-wrapper">`;
-      voiceHtml += `<div class="voice-bubble" onclick="playVoiceMsg(this,'${url}')" data-url="${url}">`;
+      voiceHtml += `<div class="voice-bubble" onclick="playVoiceMsg(this,'${url}')" data-url="${url}" ${window.VoiceFavoriteAction?.attributes(item.url, 'private') || ''}>`;
       voiceHtml += `<span class="vb-play">▶</span><span class="vb-waves">${bars}</span><span class="vb-dur">${durText}</span></div>`;
       if (transcript) {
         voiceHtml += `<div class="voice-transcript">${escHtml(transcript)}</div>`;
       }
-      voiceHtml += window.VoiceFavoriteAction?.render(item.url, 'private') || '';
       voiceHtml += `</div>`;
     } else if (typeof item === 'object' && item.type === 'video_clip') {
       const dur = item.duration || 0;
