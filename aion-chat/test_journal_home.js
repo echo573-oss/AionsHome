@@ -120,8 +120,12 @@ test('父壳记住来源页：返回回到书页，深层跳转与显式回主�
   assert.deepEqual(last(), ['toy'], '密语时刻的返回逻辑不受影响');
 });
 
-test('主页样式开关：默认旧主页，选手账后根路由换成书页，?classic=1 可临时回旧主页', async () => {
-  assert.match(read('home.html'), /aion_home_style_v1/);
+test('主页样式：手机默认书页、电脑默认旧主页，手动选择优先，?classic=1 可临时回旧主页', async () => {
+  assert.match(read('home.html'), /home-style\.js\?v=/);
+  assert.match(read('home.html'), /AION_HOME_STYLE\.resolve\(\) === 'journal'/);
+  assert.match(read('settings.html'), /home-style\.js\?v=/);
+  assert.match(read('home-style.js'), /aion_home_style_v1/);
+  assert.match(read('home-style.js'), /AionChatApp/);
   assert.match(read('home.html'), /get\('classic'\) !== '1'/);
   assert.match(read('home.html'), /location\.replace\('\/static\/journal\.html'\)/);
   assert.match(read('settings.html'), /id="homeStyleSelect"/);
@@ -151,30 +155,56 @@ test('主页样式开关：默认旧主页，选手账后根路由换成书页�
       return r.fulfill({ status: 404, body: '' });
     };
 
-    const open = async style => {
-      const page = await browser.newPage({ viewport: { width: 360, height: 780 } });
+    const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+    const APP_UA = MOBILE_UA + ' AionChatApp';
+    const open = async (style, ua) => {
+      const page = await browser.newPage({ viewport: { width: 360, height: 780 }, userAgent: ua });
       await page.route('http://style.test/**', route);
       if (style) await page.addInitScript(value => localStorage.setItem('aion_home_style_v1', value), style);
       return page;
     };
 
-    let page = await open('');
+    let page = await open('', undefined);
     await page.goto('http://style.test/');
     await page.waitForLoadState('domcontentloaded');
-    assert.equal(new URL(page.url()).pathname, '/', '默认仍是原来的主页');
+    assert.equal(new URL(page.url()).pathname, '/', '电脑没选过时仍是原来的主页');
     await page.close();
 
-    page = await open('journal');
+    page = await open('', MOBILE_UA);
     await page.goto('http://style.test/');
     await page.waitForURL(/\/static\/journal\.html/, { timeout: 15000 });
     await page.locator('.hot').first().waitFor();
-    assert.equal(await page.locator('.hot').count(), 11);
+    assert.equal(await page.locator('.hot').count(), 11, '手机没选过时默认书页');
     await page.close();
 
-    page = await open('journal');
+    page = await open('', APP_UA);
+    await page.goto('http://style.test/');
+    await page.waitForURL(/\/static\/journal\.html/, { timeout: 15000 });
+    await page.close();
+
+    page = await open('classic', MOBILE_UA);
+    await page.goto('http://style.test/');
+    await page.waitForLoadState('domcontentloaded');
+    assert.equal(new URL(page.url()).pathname, '/', '手机手动选过原来的主页就听手动选的');
+    await page.close();
+
+    page = await open('journal', undefined);
+    await page.goto('http://style.test/');
+    await page.waitForURL(/\/static\/journal\.html/, { timeout: 15000 });
+    await page.locator('.hot').first().waitFor();
+    assert.equal(await page.locator('.hot').count(), 11, '电脑手动选手账后也换书页');
+    await page.close();
+
+    page = await open('journal', undefined);
     await page.goto('http://style.test/?classic=1');
     await page.waitForLoadState('domcontentloaded');
     assert.equal(new URL(page.url()).pathname, '/', '?classic=1 临时看原来的主页');
+    await page.close();
+
+    page = await open('', MOBILE_UA);
+    await page.goto('http://style.test/?classic=1');
+    await page.waitForLoadState('domcontentloaded');
+    assert.equal(new URL(page.url()).pathname, '/', '手机默认书页时 ?classic=1 也能临时看旧主页');
     await page.close();
   } finally {
     await browser.close();

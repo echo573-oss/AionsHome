@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/static/common.css?v=20260514-077017">
 <link rel="stylesheet" href="/static/image-anchors.css?v=20261127-ffe22c">
 <script src="/static/skin-loader.js?v=20261114-83815b"></script>
+<script src="/static/home-style.js?v=20261205-64f9b2"></script>
 <link rel="manifest" href="/manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#ff8359">
@@ -578,7 +579,7 @@ body[data-theme="light"] .transport-mode-btn.is-active {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px">
         <div>
           <strong>📖 主页样式</strong>
-          <p class="hint" id="homeStyleHint" style="margin-top:4px">选这台设备打开小家时先看到哪一页，随时可以切回原来的主页。</p>
+          <p class="hint" id="homeStyleHint" style="margin-top:4px">选这台设备打开小家时先看到哪一页。手机默认手账主页，电脑默认原来的主页，随时可以改。</p>
         </div>
       </div>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -1964,9 +1965,11 @@ async function applyQuickTheme() {
 window.addEventListener('aion-skin-changed', loadQuickThemes);
 loadQuickThemes();
 
-// 主页样式：只存在这台设备上，默认「原来的主页」，随时可切回。
+// 主页样式：只存在这台设备上；没手动选过时手机默认手账、电脑默认原来的主页，随时可改。
 const HOME_STYLE_KEY = 'aion_home_style_v1';
 function readHomeStyle() {
+  const helper = window.AION_HOME_STYLE;
+  if (helper && typeof helper.resolve === 'function') return helper.resolve();
   try { return localStorage.getItem(HOME_STYLE_KEY) === 'journal' ? 'journal' : 'classic'; } catch (_) { return 'classic'; }
 }
 function loadHomeStyle() {

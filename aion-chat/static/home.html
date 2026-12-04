@@ -4,11 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Aion Home</title>
+<script src="/static/home-style.js?v=20261205-64f9b2"></script>
 <script>
-// 主页样式开关：设置里选了「手账主页」时，根路由直接换成书页。
+// 主页样式：手机默认手账主页，电脑默认原来的主页；手动选过以这台设备存的为准。
 // 地址带 ?classic=1 时临时看原来的主页，不改开关。
 try {
-  if (localStorage.getItem('aion_home_style_v1') === 'journal'
+  if (window.AION_HOME_STYLE && window.AION_HOME_STYLE.resolve() === 'journal'
       && new URLSearchParams(location.search).get('classic') !== '1') {
     location.replace('/static/journal.html');
   }
