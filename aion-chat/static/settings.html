@@ -574,6 +574,23 @@ body[data-theme="light"] .transport-mode-btn.is-active {
       </div>
     </section>
 
+    <section class="settings-card" id="homeStyleSection" style="padding:20px;margin-bottom:16px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+        <div>
+          <strong>📖 主页样式</strong>
+          <p class="hint" id="homeStyleHint" style="margin-top:4px">选这台设备打开小家时先看到哪一页，随时可以切回原来的主页。</p>
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <select id="homeStyleSelect" class="form-input" style="flex:1;min-width:180px">
+          <option value="classic">原来的主页</option>
+          <option value="journal">手账主页</option>
+        </select>
+        <button type="button" class="action-btn secondary" id="homeStyleApplyBtn" onclick="applyHomeStyle()">切换主页样式</button>
+      </div>
+      <p class="hint" id="homeStyleStatus" role="status" style="margin-top:8px"></p>
+    </section>
+
     <section class="settings-card" id="lumiDefaultModelSettings">
       <div class="card-body">
         <div class="field">
@@ -2018,6 +2035,30 @@ async function applyQuickTheme() {
 
 window.addEventListener('aion-skin-changed', loadQuickThemes);
 loadQuickThemes();
+
+// 主页样式：只存在这台设备上，默认「原来的主页」，随时可切回。
+const HOME_STYLE_KEY = 'aion_home_style_v1';
+function readHomeStyle() {
+  try { return localStorage.getItem(HOME_STYLE_KEY) === 'journal' ? 'journal' : 'classic'; } catch (_) { return 'classic'; }
+}
+function loadHomeStyle() {
+  const select = document.getElementById('homeStyleSelect');
+  if (select) select.value = readHomeStyle();
+}
+function applyHomeStyle() {
+  const select = document.getElementById('homeStyleSelect');
+  const status = document.getElementById('homeStyleStatus');
+  if (!select) return;
+  const style = select.value === 'journal' ? 'journal' : 'classic';
+  try { localStorage.setItem(HOME_STYLE_KEY, style); } catch (_) {}
+  if (status) {
+    status.textContent = style === 'journal'
+      ? '已设为手账主页。下次打开小家会直接看到书页；想临时看原来的主页，可以在书页的目录里点「回到原来的主页」。'
+      : '已设为原来的主页。';
+  }
+  showToast(style === 'journal' ? '已切换到手账主页' : '已切换到原来的主页');
+}
+loadHomeStyle();
 </script>
 </body>
 </html>

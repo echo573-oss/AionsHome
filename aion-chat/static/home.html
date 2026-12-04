@@ -4,6 +4,16 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Aion Home</title>
+<script>
+// 主页样式开关：设置里选了「手账主页」时，根路由直接换成书页。
+// 地址带 ?classic=1 时临时看原来的主页，不改开关。
+try {
+  if (localStorage.getItem('aion_home_style_v1') === 'journal'
+      && new URLSearchParams(location.search).get('classic') !== '1') {
+    location.replace('/static/journal.html');
+  }
+} catch (e) {}
+</script>
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/public/icon-192.png" type="image/png">
 <link rel="apple-touch-icon" href="/public/icon-192.png">

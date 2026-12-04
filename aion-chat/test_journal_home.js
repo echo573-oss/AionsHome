@@ -120,6 +120,67 @@ test('父壳记住来源页：返回回到书页，深层跳转与显式回主�
   assert.deepEqual(last(), ['toy'], '密语时刻的返回逻辑不受影响');
 });
 
+test('主页样式开关：默认旧主页，选手账后根路由换成书页，?classic=1 可临时回旧主页', async () => {
+  assert.match(read('home.html'), /aion_home_style_v1/);
+  assert.match(read('home.html'), /get\('classic'\) !== '1'/);
+  assert.match(read('home.html'), /location\.replace\('\/static\/journal\.html'\)/);
+  assert.match(read('settings.html'), /id="homeStyleSelect"/);
+  assert.match(read('settings.html'), /const HOME_STYLE_KEY = 'aion_home_style_v1'/);
+  assert.match(read('settings.html'), /function applyHomeStyle\(\)/);
+  assert.match(read('journal.js'), /const OLD_HOME = '\/\?classic=1'/);
+
+  const browser = await chromium.launch({ headless: true, channel: 'chrome' });
+  try {
+    const typeOf = name => name.endsWith('.js') ? 'text/javascript'
+      : name.endsWith('.css') ? 'text/css'
+      : name.endsWith('.json') ? 'application/json'
+      : name.endsWith('.svg') ? 'image/svg+xml'
+      : name.endsWith('.png') ? 'image/png'
+      : name.endsWith('.webp') ? 'image/webp'
+      : name.endsWith('.jpg') ? 'image/jpeg' : 'text/html';
+    const route = async r => {
+      const url = new URL(r.request().url());
+      const p = decodeURIComponent(url.pathname);
+      if (p.startsWith('/api/')) return r.fulfill({ contentType: 'application/json', body: '{}' });
+      if (p === '/' || p === '/static/home.html') return r.fulfill({ path: path.join(STATIC, 'home.html'), contentType: 'text/html' });
+      if (p.startsWith('/static/') || p.startsWith('/public/')) {
+        const base = p.startsWith('/static/') ? STATIC : path.join(__dirname, '..', 'public');
+        const file = path.join(base, p.replace(/^\/(static|public)\//, ''));
+        if (fs.existsSync(file) && fs.statSync(file).isFile()) return r.fulfill({ path: file, contentType: typeOf(file) });
+      }
+      return r.fulfill({ status: 404, body: '' });
+    };
+
+    const open = async style => {
+      const page = await browser.newPage({ viewport: { width: 360, height: 780 } });
+      await page.route('http://style.test/**', route);
+      if (style) await page.addInitScript(value => localStorage.setItem('aion_home_style_v1', value), style);
+      return page;
+    };
+
+    let page = await open('');
+    await page.goto('http://style.test/');
+    await page.waitForLoadState('domcontentloaded');
+    assert.equal(new URL(page.url()).pathname, '/', '默认仍是原来的主页');
+    await page.close();
+
+    page = await open('journal');
+    await page.goto('http://style.test/');
+    await page.waitForURL(/\/static\/journal\.html/, { timeout: 15000 });
+    await page.locator('.hot').first().waitFor();
+    assert.equal(await page.locator('.hot').count(), 11);
+    await page.close();
+
+    page = await open('journal');
+    await page.goto('http://style.test/?classic=1');
+    await page.waitForLoadState('domcontentloaded');
+    assert.equal(new URL(page.url()).pathname, '/', '?classic=1 临时看原来的主页');
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+});
+
 test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单，未读只写可访问名称', async () => {
   const browser = await chromium.launch({ headless: true, channel: 'chrome' });
   try {
@@ -208,6 +269,9 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
     assert.equal(await frame.locator('.dir-result').count(), 1);
     await frame.locator('.dir-result').first().click();
     assert.deepEqual((await calls()).at(-1), ['chat', '/static/journal.html'], '搜索结果跳回私聊');
+
+    await frame.locator('#journalOldHome').click();
+    assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/?classic=1'], '回原来的主页要绕开主页样式开关');
 
     await frame.locator('#journalDirectoryClose').click();
     assert.equal(await frame.locator('#journalDirectory').isVisible(), false);

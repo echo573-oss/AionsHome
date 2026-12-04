@@ -18,6 +18,8 @@
   const searchResults = document.getElementById('journalSearchResults');
   const params = new URLSearchParams(location.search);
   const SELF = location.pathname + location.search;
+  // 回原来的主页：带 ?classic=1 临时绕开主页样式开关，不改设置。
+  const OLD_HOME = '/?classic=1';
 
   // 未读来源与首页一致：chat / chatroom / lumi 走通知模块，其余走各自接口。
   const unread = { chat: false, chatroom: false, lumi: false, moments: false, diary: false, 'memory-mailbox': false };
@@ -167,7 +169,7 @@
         }
       } else {
         // 没有独立页面的条目（例如小荷包）仍在原来的主页里打开。
-        dirList.append(dirItem(app, '/', '（在原来的主页打开）'));
+        dirList.append(dirItem(app, OLD_HOME, '（在原来的主页打开）'));
       }
     }
     applyUnread();
@@ -253,8 +255,8 @@
   });
 
   dirClose.addEventListener('click', closeDirectory);
-  oldHome.addEventListener('click', () => openRoute('/'));
-  if (fallbackHome) fallbackHome.addEventListener('click', () => openRoute('/'));
+  oldHome.addEventListener('click', () => openRoute(OLD_HOME));
+  if (fallbackHome) fallbackHome.addEventListener('click', () => openRoute(OLD_HOME));
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && !directory.hidden) closeDirectory();
   });
