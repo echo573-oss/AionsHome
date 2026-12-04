@@ -175,6 +175,8 @@ def get_key(provider: str) -> str:
         return SETTINGS.get("elevenlabs_tts_key", "")
     if provider == "gemini":
         return SETTINGS.get("gemini_key", "")
+    if provider == "vertex":
+        return _clean_text(SETTINGS.get("vertex_key", ""))
     if provider == "gemini_free":
         return SETTINGS.get("gemini_free_key", "") or SETTINGS.get("gemini_key", "")
     if provider == "aipro":
@@ -580,9 +582,9 @@ for label, model_id in (
 ):
     BUILTIN_MODELS[f"Kiro ACP · {label}"] = {"provider": "kiro_acp", "model": model_id, "vision": True, "audio": False}
 
-if VERTEX_CREDENTIALS_PATH.is_file():
-    for label, model_id in (("Vertex · 3.8 Flash", "gemini-3.8-flash"), ("Vertex · 4 Argon", "gemini-4-argon")):
-        BUILTIN_MODELS[label] = {"provider": "vertex", "model": model_id, "vision": True, "audio": True}
+VERTEX_MODELS = (
+    ("Vertex · 4 Argon", "gemini-4-argon"),
+)
 
 
 SIWC_DEFAULT_BASE_URL = "http://127.0.0.1:18765"
@@ -702,6 +704,9 @@ def refresh_custom_models() -> None:
     """根据 settings.json 里的自定义线路刷新运行时模型列表。"""
     MODELS.clear()
     MODELS.update(BUILTIN_MODELS)
+    if get_key("vertex") or VERTEX_CREDENTIALS_PATH.is_file():
+        for label, model_id in VERTEX_MODELS:
+            MODELS[label] = {"provider": "vertex", "model": model_id, "vision": True, "audio": True}
     MODELS.update(ANTIGRAVITY_MODELS)
     for route in normalize_custom_model_routes(SETTINGS.get("custom_model_routes")):
         for item in route.get("models", []):

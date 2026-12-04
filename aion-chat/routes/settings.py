@@ -100,6 +100,7 @@ class SettingsUpdate(BaseModel):
     elevenlabs_aion_voice_id: Optional[str] = None
     elevenlabs_connor_voice_id: Optional[str] = None
     gemini_key: Optional[str] = None
+    vertex_key: Optional[str] = None
     siliconflow_key: Optional[str] = None
     minimax_tts_key: Optional[str] = None
     minimax_tts_model: Optional[str] = None
@@ -227,6 +228,7 @@ async def get_settings():
         minimax_aion_name, minimax_connor_name = "AI", "第二AI"
     return {
         "gemini_key": SETTINGS.get("gemini_key", ""),
+        "vertex_key": SETTINGS.get("vertex_key", ""),
         **{field: SETTINGS.get(field, "openai" if field == "asr_provider" else "") for field in ASR_FIELDS},
         "siliconflow_key": SETTINGS.get("siliconflow_key", ""),
         "minimax_tts_key": SETTINGS.get("minimax_tts_key", ""),
@@ -269,6 +271,7 @@ async def get_settings():
         "siwc_reasoning_effort": (SETTINGS.get("siwc_reasoning_effort") or "medium"),
         "codex_verbosity": normalize_codex_verbosity(SETTINGS.get("codex_verbosity")),
         "gemini_key_masked": mask(SETTINGS.get("gemini_key", "")),
+        "vertex_key_masked": mask(SETTINGS.get("vertex_key", "")),
         "siliconflow_key_masked": mask(SETTINGS.get("siliconflow_key", "")),
         "minimax_tts_key_masked": mask(SETTINGS.get("minimax_tts_key", "")),
         "gemini_free_key_masked": mask(SETTINGS.get("gemini_free_key", "")),
@@ -348,6 +351,9 @@ async def update_settings(body: SettingsUpdate):
     luckin_changed = False
     if body.gemini_key is not None:
         SETTINGS["gemini_key"] = body.gemini_key
+    if body.vertex_key is not None:
+        SETTINGS["vertex_key"] = body.vertex_key.strip()
+        refresh_custom_models()
     if body.siliconflow_key is not None:
         SETTINGS["siliconflow_key"] = body.siliconflow_key
     if body.siwc_base_url is not None:

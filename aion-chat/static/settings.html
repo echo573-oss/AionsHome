@@ -790,6 +790,10 @@ body[data-theme="light"] .transport-mode-btn.is-active {
           <input class="form-input mono-input" type="text" id="geminiFreeKeyInput" placeholder="留空则复用上方 Key" autocomplete="off">
         </div>
         <div class="field">
+          <label class="form-label">Vertex AI Express Key（AQ. 开头）</label>
+          <input class="form-input mono-input" type="text" id="vertexKeyInput" placeholder="输入 Vertex Express API Key（AQ. 开头）..." autocomplete="off">
+        </div>
+        <div class="field">
           <label class="form-label">硅基流动 API Key</label>
           <input class="form-input mono-input" type="text" id="sfKeyInput" placeholder="输入硅基流动 API Key..." autocomplete="off">
         </div>
@@ -1486,6 +1490,7 @@ async function siwcContinueWithChatGPT() {
   var s = await api("GET", "/api/settings");
   $("geminiKeyInput").value = s.gemini_key || "";
   $("geminiFreeKeyInput").value = s.gemini_free_key || "";
+  $("vertexKeyInput").value = s.vertex_key || "";
   $("sentinelRouteInput").value = s.sentinel_route === "codex_luna" ? "codex_luna" : "original";
   $("sentinelBaseUrlInput").value = s.sentinel_base_url || "";
   $("sentinelApiKeyInput").value = s.sentinel_api_key || "";
@@ -1743,6 +1748,7 @@ async function saveSettings() {
     ...asrConfig,
     gemini_key: $("geminiKeyInput").value.trim(),
     gemini_free_key: $("geminiFreeKeyInput").value.trim(),
+    vertex_key: $("vertexKeyInput").value.trim(),
     sentinel_route: $("sentinelRouteInput").value,
     sentinel_base_url: $("sentinelBaseUrlInput").value.trim(),
     sentinel_api_key: $("sentinelApiKeyInput").value.trim(),

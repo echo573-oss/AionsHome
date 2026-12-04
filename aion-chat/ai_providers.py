@@ -718,7 +718,30 @@ def _vertex_credentials():
     )
 
 
+_VERTEX_THINKING_LEVELS = {
+    "low": "LOW",
+    "medium": "MEDIUM",
+    "high": "HIGH",
+    "xhigh": "HIGH",
+}
+
+
+def _normalize_vertex_thinking_level(effort: str | None) -> tuple[str | None, str | None]:
+    raw = str(effort or "").strip().lower()
+    level = _VERTEX_THINKING_LEVELS.get(raw)
+    note = "Vertex 最高支持 high，已由 xhigh 映射为 HIGH" if raw == "xhigh" else None
+    return level, note
+
+
 def _vertex_endpoint(model: str):
+    api_key = get_key("vertex")
+    if api_key:
+        url = (
+            "https://aiplatform.googleapis.com/v1/publishers/google/"
+            f"models/{model}:streamGenerateContent?alt=sse"
+        )
+        return url, {"x-goog-api-key": api_key}
+
     from google.auth.transport.requests import Request
 
     with _vertex_refresh_lock:
@@ -733,17 +756,18 @@ def _vertex_endpoint(model: str):
 
 
 @logged_ai_call("vertex")
-async def call_vertex(messages: list, model: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None, include_audio: bool = False):
+async def call_vertex(messages: list, model: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None, include_audio: bool = False, reasoning_effort: str | None = None):
     try:
         url, headers = await asyncio.to_thread(_vertex_endpoint, model)
     except Exception as error:
         yield f"[Gemini错误] Vertex 认证失败（{type(error).__name__}），请检查本机凭证和到 Google 的网络连接。"
         return
-    async for chunk in _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio):
+    eff = reasoning_effort if reasoning_effort is not None else (meta.get("reasoning_effort") if meta else None)
+    async for chunk in _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio, reasoning_effort=eff):
         yield chunk
 
 
-async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio):
+async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio, reasoning_effort: str | None = None):
     normal_stop_seen = False
     dropped_chunks = 0  # 解析失败被丢弃的流式分片计数
     provider_name = "vertex" if "aiplatform.googleapis.com" in url else "gemini"
@@ -762,6 +786,15 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         gen_config["temperature"] = temperature
     if max_tokens is not None:
         gen_config["maxOutputTokens"] = max_tokens
+    thinking_level = None
+    thinking_note = None
+    if provider_name == "vertex":
+        thinking_level, thinking_note = _normalize_vertex_thinking_level(reasoning_effort)
+        if thinking_level:
+            gen_config["thinkingConfig"] = {
+                "thinkingLevel": thinking_level,
+                "includeThoughts": True,
+            }
     if gen_config:
         payload["generationConfig"] = gen_config
     record_runtime_info(
@@ -771,10 +804,22 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         api_interface="vertex_streamGenerateContent" if provider_name == "vertex" else "gemini_streamGenerateContent",
         environment={"include_audio": bool(include_audio)},
     )
+    actual_sent = {k: v for k, v in gen_config.items() if k != "thinkingConfig"}
+    actual_sent["stream"] = True
+    field_aliases = {"max_tokens": "maxOutputTokens"}
+    unsupported = ("reasoning_effort",)
+    notes = {}
+    if thinking_level:
+        actual_sent["reasoning_effort"] = thinking_level.lower()
+        field_aliases["reasoning_effort"] = "thinkingConfig.thinkingLevel"
+        unsupported = ()
+        if thinking_note:
+            notes["reasoning_effort"] = thinking_note
     record_generation_params(
-        actual_sent={**gen_config, "stream": True},
-        field_aliases={"max_tokens": "maxOutputTokens"},
-        unsupported=("reasoning_effort",),
+        actual_sent=actual_sent,
+        field_aliases=field_aliases,
+        unsupported=unsupported,
+        notes=notes or None,
     )
     version_recorded = False
     await record_sent_messages(
@@ -3695,12 +3740,20 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
             async for chunk in call_siliconflow(normalized, cfg["model"], call_meta, temperature, max_tokens):
                 yield chunk
         elif cfg["provider"] in ("gemini", "vertex"):
-            gemini_call = call_vertex if cfg["provider"] == "vertex" else call_gemini
-            async for chunk in gemini_call(
-                normalized, cfg["model"], call_meta, temperature, max_tokens,
-                include_audio=bool(cfg.get("audio", False)),
-            ):
-                yield chunk
+            if cfg["provider"] == "vertex":
+                vertex_effort = (call_meta and call_meta.get("reasoning_effort")) or SETTINGS.get("siwc_reasoning_effort")
+                async for chunk in call_vertex(
+                    normalized, cfg["model"], call_meta, temperature, max_tokens,
+                    include_audio=bool(cfg.get("audio", False)),
+                    reasoning_effort=vertex_effort,
+                ):
+                    yield chunk
+            else:
+                async for chunk in call_gemini(
+                    normalized, cfg["model"], call_meta, temperature, max_tokens,
+                    include_audio=bool(cfg.get("audio", False)),
+                ):
+                    yield chunk
         elif cfg["provider"] == "aipro":
             async for chunk in call_aipro(normalized, cfg["model"], call_meta, temperature, max_tokens):
                 yield chunk
