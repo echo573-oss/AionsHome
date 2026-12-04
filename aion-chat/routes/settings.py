@@ -99,9 +99,6 @@ class SettingsUpdate(BaseModel):
     elevenlabs_expressive_model: Optional[str] = None
     elevenlabs_aion_voice_id: Optional[str] = None
     elevenlabs_connor_voice_id: Optional[str] = None
-    elevenlabs_agent_enabled: Optional[bool] = None
-    elevenlabs_agent_agent_id: Optional[str] = None
-    elevenlabs_agent_llm_secret: Optional[str] = None
     gemini_key: Optional[str] = None
     siliconflow_key: Optional[str] = None
     minimax_tts_key: Optional[str] = None
@@ -238,9 +235,6 @@ async def get_settings():
         "elevenlabs_expressive_model": elevenlabs_tts.model_for(expressive=True, settings=SETTINGS),
         "elevenlabs_aion_voice_id": SETTINGS.get("elevenlabs_aion_voice_id", ""),
         "elevenlabs_connor_voice_id": SETTINGS.get("elevenlabs_connor_voice_id", ""),
-        "elevenlabs_agent_enabled": bool(SETTINGS.get("elevenlabs_agent_enabled", False)),
-        "elevenlabs_agent_agent_id": SETTINGS.get("elevenlabs_agent_agent_id", ""),
-        "elevenlabs_agent_llm_secret": SETTINGS.get("elevenlabs_agent_llm_secret", ""),
         "minimax_tts_model": SETTINGS.get("minimax_tts_model", "speech-2.8-hd"),
         "minimax_aion_voice_id": SETTINGS.get("minimax_aion_voice_id", ""),
         "minimax_connor_voice_id": SETTINGS.get("minimax_connor_voice_id", ""),
@@ -329,21 +323,6 @@ async def update_settings(body: SettingsUpdate):
         value = getattr(body, field)
         if value is not None:
             SETTINGS[field] = value.strip()
-    if body.elevenlabs_agent_agent_id is not None:
-        agent_id = body.elevenlabs_agent_agent_id.strip()
-        if agent_id and not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", agent_id):
-            raise HTTPException(400, "ElevenLabs Agent ID 格式不正确")
-        SETTINGS["elevenlabs_agent_agent_id"] = agent_id
-    if body.elevenlabs_agent_llm_secret is not None:
-        secret = body.elevenlabs_agent_llm_secret.strip()
-        if secret and len(secret) < 24:
-            raise HTTPException(400, "Custom LLM 回调密钥长度至少 24 位")
-        SETTINGS["elevenlabs_agent_llm_secret"] = secret
-    if body.elevenlabs_agent_enabled is not None:
-        SETTINGS["elevenlabs_agent_enabled"] = bool(body.elevenlabs_agent_enabled)
-        if SETTINGS["elevenlabs_agent_enabled"] and len(str(SETTINGS.get("elevenlabs_agent_llm_secret") or "").strip()) < 24:
-            from elevenlabs_agent import generate_llm_secret
-            SETTINGS["elevenlabs_agent_llm_secret"] = generate_llm_secret()
     SETTINGS.update(image_config)
     if body.image_gen_provider is not None:
         SETTINGS['image_gen_provider'] = body.image_gen_provider

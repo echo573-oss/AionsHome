@@ -723,36 +723,6 @@ body[data-theme="light"] .transport-mode-btn.is-active {
         <div class="field"><label class="form-label" id="elevenConnorLabel" for="elevenConnor">第二 AI 的主动语音音色</label><input class="form-input" id="elevenConnor" list="elevenVoiceOptions" placeholder="选择或粘贴 voice_id"></div>
         <datalist id="elevenVoiceOptions"></datalist>
         <div class="field full"><button class="action-btn primary" type="button" onclick="loadElevenVoices()">保存 ElevenLabs 配置并加载音色</button><p id="elevenStatus" class="hint" role="status">普通朗读需在聊天中选用 ElevenLabs 音色；主动语音可单独开启，不用打开普通朗读。</p></div>
-        <div class="field full" style="margin-top:8px;padding-top:12px;border-top:1px solid rgba(128,128,128,0.2)">
-          <label class="form-label" style="display:flex;align-items:center;gap:8px;cursor:pointer">
-            <input type="checkbox" id="elevenAgentEnabled">
-            <span><strong>实时语音通话（ElevenLabs Agents · 私聊）</strong>（关闭或未配齐时保留原本地通话）</span>
-          </label>
-        </div>
-        <div class="field full">
-          <label class="form-label" for="elevenAgentId">Agent ID</label>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <input class="form-input mono-input" style="flex:1;min-width:200px" id="elevenAgentId" list="elevenAgentOptions" placeholder="如 agent_xxxx，可点右侧自动读取">
-            <button class="action-btn" type="button" onclick="loadElevenAgents()">加载 Agent 列表</button>
-          </div>
-          <datalist id="elevenAgentOptions"></datalist>
-        </div>
-        <div class="field full">
-          <label class="form-label" for="elevenAgentCallbackUrl">Custom LLM 回调地址（填进 ElevenLabs 控制台）</label>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <input class="form-input mono-input" style="flex:1;min-width:200px" id="elevenAgentCallbackUrl" readonly>
-            <button class="action-btn" type="button" onclick="copyElevenAgentField('elevenAgentCallbackUrl', '回调地址')">复制地址</button>
-          </div>
-        </div>
-        <div class="field full">
-          <label class="form-label" for="elevenAgentSecret">Custom LLM 回调密钥（至少 24 位，留空开启时自动生成）</label>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <input class="form-input mono-input" style="flex:1;min-width:200px" type="password" id="elevenAgentSecret" autocomplete="off" placeholder="至少 24 位高熵密钥">
-            <button class="action-btn" type="button" onclick="rotateElevenAgentSecret()">生成新密钥</button>
-            <button class="action-btn" type="button" onclick="copyElevenAgentField('elevenAgentSecret', '回调密钥')">复制密钥</button>
-          </div>
-          <p id="elevenAgentStatus" class="hint" role="status">在 ElevenLabs 控制台将 LLM 设为 Custom LLM，填入上方回调地址与密钥（Bearer），并在 Security 开启 Custom LLM extra body；若公网域名启用了 Cloudflare Access 登录拦截，请单独放行该路径。</p>
-        </div>
       </div>
     </details>
 
@@ -1542,10 +1512,6 @@ async function siwcContinueWithChatGPT() {
   applyElevenModel($("elevenExpressiveModel"), s.elevenlabs_expressive_model || s.elevenlabs_tts_model);
   $("elevenAion").value = s.elevenlabs_aion_voice_id || "";
   $("elevenConnor").value = s.elevenlabs_connor_voice_id || "";
-  $("elevenAgentEnabled").checked = !!s.elevenlabs_agent_enabled;
-  $("elevenAgentId").value = s.elevenlabs_agent_agent_id || "";
-  $("elevenAgentSecret").value = s.elevenlabs_agent_llm_secret || "";
-  $("elevenAgentCallbackUrl").value = `${window.location.origin}/api/voice/elevenlabs-llm/chat/completions`;
   $("elevenAionLabel").textContent = (s.minimax_aion_name || "AI") + " 的主动语音音色";
   $("elevenConnorLabel").textContent = (s.minimax_connor_name || "第二 AI") + " 的主动语音音色";
   $("minimaxTtsModelInput").value = s.minimax_tts_model || "speech-2.8-hd";
@@ -1701,51 +1667,7 @@ function applyElevenModel(select, model) {
 function elevenSettings() {
   return {elevenlabs_tts_key: $("elevenKey").value.trim(), elevenlabs_tts_model: $("elevenModel").value,
     elevenlabs_expressive_model: $("elevenExpressiveModel").value,
-    elevenlabs_aion_voice_id: $("elevenAion").value.trim(), elevenlabs_connor_voice_id: $("elevenConnor").value.trim(),
-    elevenlabs_agent_enabled: !!$("elevenAgentEnabled").checked,
-    elevenlabs_agent_agent_id: $("elevenAgentId").value.trim(),
-    elevenlabs_agent_llm_secret: $("elevenAgentSecret").value.trim()};
-}
-async function loadElevenAgents() {
-  $("elevenAgentStatus").textContent = "正在读取账号下的 Agent 列表…";
-  try {
-    await api("PUT", "/api/settings", { elevenlabs_tts_key: $("elevenKey").value.trim() });
-    const data = await api("GET", "/api/voice/elevenlabs-agent/agents", undefined, {timeoutMs: 25000});
-    $("elevenAgentOptions").replaceChildren();
-    const list = data.agents || [];
-    for (const agent of list) {
-      const option = document.createElement('option');
-      option.value = agent.agent_id;
-      option.label = agent.name || agent.agent_id;
-      $("elevenAgentOptions").append(option);
-    }
-    if (!$("elevenAgentId").value.trim() && list.length === 1) {
-      $("elevenAgentId").value = list[0].agent_id;
-    }
-    $("elevenAgentStatus").textContent = list.length
-      ? `已加载 ${list.length} 个 Agent，选好后点击上方“保存全部设置”。`
-      : "当前账号下还没有 Agent，请先在 ElevenLabs 控制台创建一个。";
-  } catch (err) { $("elevenAgentStatus").textContent = err.message || "Agent 列表加载失败"; }
-}
-async function rotateElevenAgentSecret() {
-  try {
-    const data = await api("POST", "/api/voice/elevenlabs-agent/rotate-secret");
-    if (data && data.secret) {
-      $("elevenAgentSecret").value = data.secret;
-      showToast("已生成新的回调密钥，请同步更新到 ElevenLabs 控制台");
-    }
-  } catch (err) { showToast(err.message || "生成密钥失败"); }
-}
-async function copyElevenAgentField(id, label) {
-  const val = ($(id)?.value || "").trim();
-  if (!val) { showToast(`${label}为空`); return; }
-  try {
-    await navigator.clipboard.writeText(val);
-    showToast(`已复制${label}`);
-  } catch (err) {
-    $(id).select?.();
-    showToast(`请手动复制${label}`);
-  }
+    elevenlabs_aion_voice_id: $("elevenAion").value.trim(), elevenlabs_connor_voice_id: $("elevenConnor").value.trim()};
 }
 async function loadElevenVoices() {
   $("elevenStatus").textContent = "正在保存并加载音色…";
