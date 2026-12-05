@@ -1,43 +1,35 @@
-/* 聊天「边注」折角标记与页边手稿面板 */
+/* 聊天「边注」折角标记与消息下方手稿面板 */
 .msg-marginalia-stage {
   display: grid;
-  grid-template-columns: minmax(0, max-content) 24px;
-  column-gap: 4px;
-  row-gap: 6px;
+  grid-template-columns: 22px minmax(0, 1fr);
+  column-gap: 6px;
+  row-gap: 4px;
   align-items: start;
   width: 100%;
   max-width: 100%;
   min-width: 0;
 }
 
-.msg-marginalia-stage[data-marginalia-state="expanded"] {
-  grid-template-columns: minmax(0, max-content) 24px minmax(0, 1fr);
-}
-
 .msg-marginalia-main {
-  grid-column: 1;
+  grid-column: 1 / -1;
   grid-row: 1;
+  width: 100%;
   min-width: 0;
   max-width: 100%;
 }
 
-.msg-marginalia-main > .private-message-flow,
-.msg-marginalia-main > .message-text-flow {
-  width: auto;
-  max-width: 100%;
-}
-
 .msg-marginalia-toggle {
-  grid-column: 2;
-  grid-row: 1;
+  grid-column: 1;
+  grid-row: 2;
   position: relative;
-  width: 24px;
-  height: 24px;
-  padding: 2px 0 0 2px;
+  width: 22px;
+  height: 20px;
+  margin-left: 2px;
+  padding: 3px 0 0 2px;
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: rgba(176, 186, 166, 0.56);
+  color: rgba(182, 194, 170, 0.72);
   cursor: pointer;
   display: inline-flex;
   align-items: flex-start;
@@ -48,7 +40,7 @@
 
 .msg-marginalia-toggle:hover,
 .msg-marginalia-stage[data-marginalia-state="expanded"] > .msg-marginalia-toggle {
-  color: rgba(196, 206, 186, 0.92);
+  color: rgba(204, 216, 192, 0.96);
 }
 
 .msg-marginalia-stage[data-marginalia-state="expanded"] > .msg-marginalia-toggle {
@@ -70,19 +62,19 @@
   .msg-marginalia-toggle::after {
     content: "";
     position: absolute;
-    inset: -10px;
+    inset: -12px;
   }
 }
 
 .msg-marginalia-panel {
-  grid-column: 1 / -1;
+  grid-column: 2;
   grid-row: 2;
   min-width: 0;
-  max-width: min(560px, 100%);
-  padding: 7px 11px;
-  border-left: 2px solid rgba(176, 186, 166, 0.48);
+  max-width: min(640px, 100%);
+  padding: 6px 11px;
+  border-left: 2px solid rgba(176, 186, 166, 0.50);
   border-radius: 0 8px 8px 0;
-  background: rgba(20, 24, 38, 0.52);
+  background: rgba(20, 24, 38, 0.54);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   color: var(--text2);
@@ -109,47 +101,20 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* 日间主题：贴合淡灰绿折角与柔和纸感页边 */
+/* 日间主题：贴合淡灰绿折角与柔和纸感底色 */
 body[data-theme="light"] .msg-marginalia-toggle {
-  color: rgba(130, 140, 118, 0.72);
+  color: rgba(130, 140, 118, 0.78);
 }
 
 body[data-theme="light"] .msg-marginalia-toggle:hover,
 body[data-theme="light"] .msg-marginalia-stage[data-marginalia-state="expanded"] > .msg-marginalia-toggle {
-  color: rgba(98, 112, 86, 0.96);
+  color: rgba(98, 112, 86, 0.98);
 }
 
 body[data-theme="light"] .msg-marginalia-panel {
   background: rgba(252, 249, 244, 0.74);
   border-left-color: rgba(130, 140, 118, 0.56);
   color: var(--text2);
-}
-
-/* 桌面端：展开在消息右侧页边 */
-@media (min-width: 960px) {
-  .msg-marginalia-stage[data-marginalia-state="expanded"] {
-    grid-template-columns: minmax(0, max-content) 24px clamp(200px, 27%, 280px);
-  }
-  .msg-marginalia-panel {
-    grid-column: 3;
-    grid-row: 1;
-    align-self: start;
-    max-width: 100%;
-    padding: 6px 10px;
-  }
-}
-
-@media (min-width: 769px) {
-  body.desktop-sidebar-hidden .msg-marginalia-stage[data-marginalia-state="expanded"] {
-    grid-template-columns: minmax(0, max-content) 24px clamp(200px, 27%, 280px);
-  }
-  body.desktop-sidebar-hidden .msg-marginalia-panel {
-    grid-column: 3;
-    grid-row: 1;
-    align-self: start;
-    max-width: 100%;
-    padding: 6px 10px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
