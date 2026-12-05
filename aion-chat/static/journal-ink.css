@@ -1,0 +1,89 @@
+/* 「墨迹醒来」未读标记 · 独立样张。
+   只叠在书签边缘的极小区域：几团边缘羽化的淡墨，按纸纤维方向错开扩散，最后停成一枚静态墨痕。
+   不用红点、角标、闪烁或循环呼吸；不混合模式，只用低透明度让纸纹透出来。 */
+
+.inks {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* 墨迹原点：宽高为 0，位置用母图百分比；--u 由脚本设成「母图 1 像素 = 多少 CSS 像素」 */
+.ink {
+  position: absolute;
+  width: 0;
+  height: 0;
+  font-size: var(--u, 1px);
+  pointer-events: none;
+}
+.ink i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 50%;
+  opacity: 0;
+  transform: var(--tf, translate(-50%, -50%)) scale(var(--s0, .3));
+  background: radial-gradient(ellipse at 50% 50%, rgba(var(--ink), .96) 0%, rgba(var(--ink), .84) 46%, rgba(var(--ink), .4) 74%, rgba(var(--ink), 0) 100%);
+  will-change: transform, opacity;
+}
+
+/* 扩散：先冒出一个小墨滴，再沿纤维方向慢慢洇开，最后稳定在 --o 的低存在感 */
+.ink[data-state="bloom"] i {
+  animation: inkSpread var(--dur, 1600ms) cubic-bezier(.16, .72, .28, 1) var(--delay, 0ms) forwards;
+}
+@keyframes inkSpread {
+  0% { opacity: 0; transform: var(--tf, translate(-50%, -50%)) scale(var(--s0, .3)); }
+  38% { opacity: calc(var(--o, .3) * 1.22); }
+  100% { opacity: var(--o, .3); transform: var(--tf, translate(-50%, -50%)) scale(1); }
+}
+
+/* 扩散结束：停在最终墨痕上（与动画终点同一组数值，切换时不跳） */
+.ink[data-state="settled"] i {
+  opacity: var(--o, .3);
+  transform: var(--tf, translate(-50%, -50%)) scale(1);
+}
+
+/* 已读：自然淡去，恢复书签原样 */
+.ink[data-state="fading"] i {
+  animation: none;
+  opacity: 0;
+  transition: opacity .9s ease-in;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ink[data-state="bloom"] i {
+    animation: none;
+    opacity: var(--o, .3);
+    transform: var(--tf, translate(-50%, -50%)) scale(1);
+  }
+  .ink[data-state="fading"] i { transition: none; }
+}
+
+/* ── 样张控制条（只在样张页出现） ── */
+.inkpanel {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9;
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  background: rgba(40, 34, 28, .78);
+  color: #f6f1e6;
+  font: 13px/1.5 system-ui, sans-serif;
+}
+.inkpanel-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.inkpanel button {
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid rgba(246, 241, 230, .5);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.inkpanel p { margin: 6px 0 0; font-size: 12px; opacity: .85; }
+
+/* 放大查看：纸面按 3 倍铺开，可横向、纵向滑动看细节 */
+body.zoom .viewport { overflow: auto; place-items: start; }
+body.zoom .paper { margin: 0 auto; }

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>书页之间 · 墨迹醒来（未读标记样张）</title>
+<link rel="stylesheet" href="/static/journal.css?v=20261205-be8054">
+<link rel="stylesheet" href="/static/journal-ink.css?v=20261205-54b10e">
+</head>
+<body>
+<main class="viewport" id="viewport" aria-label="手账主页样张">
+  <div class="paper" id="paper">
+    <img class="base" src="journal-assets/journal-blank.png" alt="" draggable="false">
+    <div class="inks" id="inks" aria-hidden="true"></div>
+    <nav class="zones" id="zones" aria-label="书页入口（样张不跳转）"></nav>
+  </div>
+</main>
+
+<div class="inkpanel" id="inkPanel">
+  <div class="inkpanel-row">
+    <button type="button" data-act="arrive" data-tab="lan">岚 · 新消息</button>
+    <button type="button" data-act="arrive" data-tab="lumi">Lumi · 新消息</button>
+    <button type="button" data-act="arrive" data-tab="us">我们 · 新消息</button>
+    <button type="button" data-act="arrive" data-tab="circulate">传阅栏 · 新消息</button>
+  </div>
+  <div class="inkpanel-row" style="margin-top:6px">
+    <button type="button" data-act="read-all">全部已读</button>
+    <button type="button" data-act="replay">重播全部</button>
+    <button type="button" data-act="zoom">放大 3× 看细节</button>
+  </div>
+  <p id="inkStatus" role="status">正在铺开纸面…</p>
+</div>
+
+<script src="/static/journal-ink.js?v=20261205-5c26f0"></script>
+</body>
+</html>
