@@ -7,7 +7,6 @@ import logging
 from functools import lru_cache
 from contextlib import aclosing, nullcontext
 from pathlib import Path
-from threading import Lock
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +73,7 @@ from session_cache_helpers import (
     normalize_device_context_for_dedup,
 )
 from config import VERTEX_CREDENTIALS_PATH
+from vertex_route import load_vertex_credentials, vertex_endpoint
 from stream_safety import StreamActivity
 
 # CLI 状态前缀：yield 此前缀的 chunk 会被 _bg_generate 拦截为状态事件，不送入 TTS 和正文
@@ -705,17 +705,8 @@ async def call_gemini(messages: list, model: str, meta: dict | None = None, temp
         yield chunk
 
 
-_vertex_refresh_lock = Lock()
-
-
-@lru_cache(maxsize=1)
 def _vertex_credentials():
-    from google.oauth2.service_account import Credentials
-
-    return Credentials.from_service_account_file(
-        str(VERTEX_CREDENTIALS_PATH),
-        scopes=["https://www.googleapis.com/auth/cloud-platform"],
-    )
+    return load_vertex_credentials(VERTEX_CREDENTIALS_PATH)
 
 
 _VERTEX_THINKING_LEVELS = {
@@ -734,25 +725,7 @@ def _normalize_vertex_thinking_level(effort: str | None) -> tuple[str | None, st
 
 
 def _vertex_endpoint(model: str):
-    api_key = get_key("vertex")
-    if api_key:
-        url = (
-            "https://aiplatform.googleapis.com/v1/publishers/google/"
-            f"models/{model}:streamGenerateContent?alt=sse"
-        )
-        return url, {"x-goog-api-key": api_key}
-
-    from google.auth.transport.requests import Request
-
-    with _vertex_refresh_lock:
-        credentials = _vertex_credentials()
-        if not credentials.valid:
-            credentials.refresh(Request())
-        url = (
-            f"https://aiplatform.googleapis.com/v1/projects/{credentials.project_id}/locations/global/"
-            f"publishers/google/models/{model}:streamGenerateContent?alt=sse"
-        )
-        return url, {"Authorization": f"Bearer {credentials.token}"}
+    return vertex_endpoint(model, get_key("vertex"), _vertex_credentials, stream=True)
 
 
 @logged_ai_call("vertex")

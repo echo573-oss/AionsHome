@@ -31,6 +31,7 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
             { key: 'AGY · 新模型', provider: 'antigravity_cli' }, { key: 'Codex', provider: 'codex_cli' },
             { key: '已接好的 API', provider: 'custom_openai' },
             { key: 'AGY ACP · 实验（Carbon）', provider: 'antigravity_acp' },
+            { key: 'Vertex · 4 Argon', provider: 'vertex' },
           ] });
           if (url.pathname.startsWith('/api/')) return route.fulfill({ json: {} });
           if (url.pathname.startsWith('/static/')) return route.fulfill({ path: path.join(__dirname, url.pathname) }).catch(() => route.abort());
@@ -50,7 +51,8 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
         assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);
         await select.selectOption('AGY ACP · 实验（Carbon）');
         assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);
-        await select.selectOption('AGY · 新模型');
+        await select.selectOption('Vertex · 4 Argon');
+        assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);
         assert.deepEqual(writes, []);
         await save.click();
         await panel.getByText('未能确认保存结果，请刷新设置后核对。').waitFor();
@@ -58,9 +60,9 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
         failSave = false;
         await save.click();
         await panel.getByText('已保存为 Lumi 的全局默认模型。').waitFor();
-        assert.deepEqual(writes, Array(2).fill(['/api/chatroom/config', { connor_model: 'AGY · 新模型' }]));
+        assert.deepEqual(writes, Array(2).fill(['/api/chatroom/config', { connor_model: 'Vertex · 4 Argon' }]));
         await page.reload();
-        await page.waitForFunction(() => document.querySelector('#lumiDefaultModel').value === 'AGY · 新模型');
+        await page.waitForFunction(() => document.querySelector('#lumiDefaultModel').value === 'Vertex · 4 Argon');
         assert.equal(await save.isDisabled(), true);
       } finally {
         await page.close();

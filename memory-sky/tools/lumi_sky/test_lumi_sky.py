@@ -224,6 +224,31 @@ class EndToEnd(unittest.TestCase):
             transport=httpx.MockTransport(respond), **kwargs,
         ))
 
+    def test_vertex_global_model_uses_existing_key_and_preserves_cursor_on_incomplete_reply(self):
+        self.set_global_model("Vertex · 4 Argon")
+        self.m.write_json_atomic(self.db.parent / "settings.json", {"vertex_key": "fixture-vertex-key"})
+        finish = "MAX_TOKENS"
+        sent = []
+
+        def respond(request):
+            sent.append(str(request.url))
+            self.assertEqual(request.headers["x-goog-api-key"], "fixture-vertex-key")
+            contents = json.loads(request.content)["contents"]
+            self.assertIn("晚上好", contents[0]["parts"][0]["text"])
+            return httpx.Response(200, json={"candidates": [{"finishReason": finish, "content": {"parts": [
+                {"text": "内部推理", "thought": True}, {"text": '{"skip":true}'},
+            ]}}]})
+
+        with self.mock_api_client(respond), patch.object(llm, "find_agy", side_effect=AssertionError("不能切线")):
+            self.assertEqual(self.m.main([]), 1)
+            self.assertFalse(self.m.STATE_FILE.exists())
+            self.assertEqual(self.runs()[-1]["decision"], "error")
+            finish = "STOP"
+            self.assertEqual(self.m.main([]), 0)
+        self.assertEqual(sent, ["https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-argon:generateContent"] * 2)
+        self.assertEqual(self.runs()[-1]["provider"], "vertex")
+        self.assertEqual(self.m.load_state()["last_ids_at_ts"], ["m2"])
+
     def test_switching_global_model_changes_next_run_destination_and_keeps_cursor(self):
         self.configure_api_models()
         self.set_global_model("API 一号")

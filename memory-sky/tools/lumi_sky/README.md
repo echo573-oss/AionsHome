@@ -71,7 +71,7 @@ Start-ScheduledTask -TaskName AionsHome-LumiSky                                 
 ## 限制
 
 - 星云每次运行都读取设置页的「Lumi 全局默认模型」，不看私聊窗口单独选的模型。`source_room.json` 只决定读取哪个窗口的消息。保存全局模型后，下次运行生效；一次运行不在中途换线路。
-- 支持 AGY CLI、AGY ACP 实验模型（包括 Carbon）和小家「自定义主模型线路」中已保存的 OpenAI 兼容 API。待整理的私聊文本只发给选定线路；不支持或请求失败时不换线路，保留尚未处理的进度。
+- 支持 AGY CLI、AGY ACP 实验模型（包括 Carbon）、Vertex（使用小家已有的 Express Key 或服务账号）和小家已保存的 OpenAI 兼容 API。待整理的私聊文本只发给选定线路；不支持或请求失败时不换线路，保留尚未处理的进度。
 - AGY 需要本机 `agy` 已登录；ACP 每批使用一次性纯文本会话，不接聊天热会话、附件或工具。API 需要返回完整的文本回复。各线路都不需要 AionsHome 在运行。电脑关机或未登录时任务不会执行。
 - 许可：memory-sky 原版是 PolyForm Noncommercial，只限个人自用，保留 `LICENSE`。
 

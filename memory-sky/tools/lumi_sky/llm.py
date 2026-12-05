@@ -93,7 +93,7 @@ def resolve_model(aion_dir: Path, model_key: str, *, allow_override: bool = True
         return override
     entry = _agy_catalog(aion_dir).get(model_key)
     if not isinstance(entry, dict) or entry.get("provider") != "antigravity_cli" or not entry.get("model"):
-        raise LlmError("当前模型不可用；星云支持 AGY CLI、AGY ACP 和小家自定义的 OpenAI 兼容 API。")
+        raise LlmError("当前模型不可用；星云支持 AGY CLI、AGY ACP、Vertex 和小家自定义的 OpenAI 兼容 API。")
     return str(entry["model"])
 
 
@@ -198,6 +198,20 @@ def _api_url(base_url: str) -> str:
     return base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
 
 
+def _post_model_json(url, headers, payload, timeout_s):
+    try:
+        # 不跟随跳转，也不把响应正文写进错误日志。
+        with httpx.Client(timeout=min(timeout_s, 120), follow_redirects=False) as client:
+            response = client.post(url, json=payload, headers=headers)
+    except httpx.TimeoutException:
+        raise LlmError("整理模型 API 请求超时。") from None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        raise LlmError("未能连接选定的整理模型 API。") from None
+    if not response.is_success:
+        raise LlmError(f"整理模型 API 返回 HTTP {response.status_code}。")
+    return response
+
+
 def call_api(prompt: str, key: str, route: dict, model: dict, timeout_s: float) -> dict:
     url = _api_url(str(route.get("base_url") or ""))
     token = str(route.get("api_key") or "").strip()
@@ -206,16 +220,7 @@ def call_api(prompt: str, key: str, route: dict, model: dict, timeout_s: float) 
     if model.get("use_default_reasoning_effort") is False:
         payload["reasoning_effort"] = model.get("reasoning_effort") or "high"
     start = time.monotonic()
-    try:
-        # 不跟随跳转；不把私聊正文或凭据发到另一地址，也不把响应正文写进错误日志。
-        with httpx.Client(timeout=min(timeout_s, 120), follow_redirects=False) as client:
-            response = client.post(url, json=payload, headers={"Authorization": f"Bearer {token}"} if token else {})
-    except httpx.TimeoutException:
-        raise LlmError("整理模型 API 请求超时。") from None
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        raise LlmError("未能连接选定的整理模型 API。") from None
-    if not response.is_success:
-        raise LlmError(f"整理模型 API 返回 HTTP {response.status_code}。")
+    response = _post_model_json(url, {"Authorization": f"Bearer {token}"} if token else {}, payload, timeout_s)
     try:
         data = response.json()
         first = data["choices"][0]
@@ -231,6 +236,56 @@ def call_api(prompt: str, key: str, route: dict, model: dict, timeout_s: float) 
         raise LlmError("整理模型 API 未返回完整的文本回复。") from None
     return {"text": text, "model": key, "provider": "custom_openai", "slug": slug, "effort": None,
             "seconds": round(time.monotonic() - start, 1), "usage": usage}
+
+
+def _prepare_vertex_call(aion_dir, model_key, timeout_s):
+    source = str(Path(__file__).resolve().parents[3] / "aion-chat")
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    from vertex_route import VERTEX_CREDENTIALS_PATH, VERTEX_MODELS, load_vertex_credentials, vertex_endpoint
+
+    slug = dict(VERTEX_MODELS).get(model_key)
+    if not slug:
+        raise LlmError("选定的 Vertex 模型不在小家的模型列表里。")
+    try:
+        api_key = str(_read_json(aion_dir / "data" / "settings.json").get("vertex_key") or "").strip()
+    except FileNotFoundError:
+        api_key = ""
+    except (OSError, ValueError, AttributeError):
+        raise LlmError("无法读取小家的 Vertex 设置。") from None
+    if not api_key and not VERTEX_CREDENTIALS_PATH.is_file():
+        raise LlmError("没有找到小家配置的 Vertex 凭据。")
+
+    def generate(prompt):
+        start = time.monotonic()
+        try:
+            url, headers = vertex_endpoint(slug, api_key, lambda: load_vertex_credentials(VERTEX_CREDENTIALS_PATH))
+        except Exception:
+            raise LlmError("Vertex 认证失败，请检查小家已有的凭据和网络。") from None
+        response = _post_model_json(url, headers, {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}, timeout_s)
+        try:
+            data = response.json()
+            candidate = data["candidates"][0]
+            if candidate.get("finishReason") != "STOP":
+                raise ValueError
+            parts = candidate["content"]["parts"]
+            if any("functionCall" in p for p in parts):
+                raise ValueError
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            if not text.strip():
+                raise ValueError
+            counters = data.get("usageMetadata") or {}
+            usage = {name: counters[field] for name, field in (
+                ("prompt_tokens", "promptTokenCount"), ("completion_tokens", "candidatesTokenCount"),
+                ("total_tokens", "totalTokenCount"),
+            ) if type(counters.get(field)) is int}
+        except (ValueError, AttributeError, IndexError, KeyError, TypeError):
+            raise LlmError("Vertex 未返回完整的文本回复。") from None
+        return {"text": text, "model": model_key, "provider": "vertex", "slug": slug, "effort": None,
+                "seconds": round(time.monotonic() - start, 1), "usage": usage}
+
+    return generate
+
 
 def reasoning_effort(aion_dir: Path) -> str:
     try:
@@ -386,6 +441,8 @@ def prepare_lumi_call(aion_dir: Path, workspace: Path, model_key: str, timeout_s
     if api_model is not None:
         route, model = api_model
         return partial(call_api, key=model_key, route=route, model=model, timeout_s=timeout_s)
+    if model_key.startswith("Vertex · "):
+        return _prepare_vertex_call(aion_dir, model_key, timeout_s)
     slug = resolve_model(aion_dir, model_key, allow_override=False)
     return partial(call_agy, aion_dir=aion_dir, workspace=workspace, key=model_key, slug=slug, timeout_s=timeout_s)
 

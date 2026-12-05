@@ -4,6 +4,7 @@
 
 import atexit, json, os, re, shutil, sys, tempfile, threading, time
 from pathlib import Path
+from vertex_route import VERTEX_CREDENTIALS_PATH, VERTEX_MODELS
 
 # ── 路径 ─────────────────────────────────────────
 BASE_DIR = Path(__file__).parent
@@ -554,7 +555,6 @@ def _read_antigravity_models() -> dict:
 
 ANTIGRAVITY_MODELS = _read_antigravity_models()
 
-VERTEX_CREDENTIALS_PATH = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "AionsHome" / "credentials" / "vertex.json"
 
 BUILTIN_MODELS = {
     "硅基GLM-5.2":      {"provider": "siliconflow", "model": "zai-org/GLM-5.2", "vision": False},
@@ -581,11 +581,6 @@ for label, model_id in (
     ("Kimi K3", "kimi-k3"),
 ):
     BUILTIN_MODELS[f"Kiro ACP · {label}"] = {"provider": "kiro_acp", "model": model_id, "vision": True, "audio": False}
-
-VERTEX_MODELS = (
-    ("Vertex · 4 Argon", "gemini-4-argon"),
-)
-
 
 SIWC_DEFAULT_BASE_URL = "http://127.0.0.1:18765"
 
