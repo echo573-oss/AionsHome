@@ -119,6 +119,7 @@
   function applyUnread() {
     if (penHeart) penHeart.hidden = !unread.diary;
     if (envelope) envelope.hidden = !unread['memory-mailbox'];
+    if (window.JournalInkMark) window.JournalInkMark.sync(unread, HOTSPOT_UNREAD);
     for (const b of zones.querySelectorAll('.hot')) {
       const key = HOTSPOT_UNREAD[b.dataset.targetId];
       b.setAttribute('aria-label', b.dataset.baseLabel + (key && unread[key] ? '，有未读消息' : ''));
@@ -349,6 +350,7 @@
     }
     planSpace = plan.space;
     buildHotspots(plan);
+    if (window.JournalInkMark) window.JournalInkMark.mount(paper, plan);
     mountArtwork(plan);
     if (params.get('proof') === '1') paper.classList.add('proof');
     fit();
