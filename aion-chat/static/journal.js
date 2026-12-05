@@ -112,7 +112,9 @@
 
   /* ── 未读名称与信封纸角 ── */
   const envelope = document.querySelector('.journal-envelope');
+  const penHeart = document.querySelector('.journal-pen-heart');
   function applyUnread() {
+    if (penHeart) penHeart.hidden = !unread.diary;
     if (envelope) envelope.hidden = !unread['memory-mailbox'];
     for (const b of zones.querySelectorAll('.hot')) {
       const key = HOTSPOT_UNREAD[b.dataset.targetId];

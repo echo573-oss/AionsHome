@@ -1,0 +1,10 @@
+/* 爱心右缘与母图的墨线尾端相接，不改变钢笔热区。 */
+.journal-pen-heart {
+  position: absolute;
+  z-index: 1;
+  left: 25.29343%;
+  top: 41.33939%;
+  width: 3.69719%;
+  height: 1.58451%;
+  pointer-events: none;
+}

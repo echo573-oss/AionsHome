@@ -224,6 +224,7 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
       : name.endsWith('.webp') ? 'image/webp'
       : name.endsWith('.jpg') ? 'image/jpeg' : 'text/html';
     let mailboxCount = 2;
+    let roomsUnread = false;
     await page.route('http://journal.test/**', async route => {
       const url = new URL(route.request().url());
       const p = decodeURIComponent(url.pathname);
@@ -239,7 +240,7 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
           </script>` });
       }
       if (p === '/api/moments/unread') return route.fulfill(json({ has_unread: true }));
-      if (p === '/api/rooms/unread') return route.fulfill(json({ has_unread: false }));
+      if (p === '/api/rooms/unread') return route.fulfill(json({ has_unread: roomsUnread }));
       if (p === '/api/memory-library/mailbox/unread') return route.fulfill(json({ count: mailboxCount }));
       if (p === '/api/search/messages') {
         return route.fulfill(json({ items: [{ source_label: '私聊', target_title: '岚', speaker_name: 'Aion', content: '今天的手账好看', created_at: 1796390000, url: '/chat?conv=1' }] }));
@@ -275,6 +276,19 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
     assert.equal(label('circulate'), '传阅栏，有未读消息');
     assert.equal(label('letter'), '记忆信笺，有未读消息');
     assert.equal(label('pen'), '私人页');
+
+    const heart = frame.locator('.journal-pen-heart');
+    assert.equal(await heart.isVisible(), false);
+    roomsUnread = true;
+    await heart.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await heart.waitFor({ state: 'visible' });
+    assert.ok(await heart.evaluate(async img => { await img.decode(); return img.naturalWidth > 0; }));
+    await frame.locator('#go-pen').click();
+    assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/rooms']);
+    assert.equal(await heart.isVisible(), true, '仅进入私人页不代替已读确认');
+    roomsUnread = false;
+    await heart.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await heart.waitFor({ state: 'hidden' });
 
     const flap = frame.locator('.journal-envelope');
     await flap.waitFor({ state: 'visible' });
