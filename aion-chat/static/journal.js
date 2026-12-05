@@ -14,6 +14,7 @@
   const searchToggle = document.getElementById('journalSearchToggle');
   const searchForm = document.getElementById('journalSearchForm');
   const searchInput = document.getElementById('journalSearchInput');
+  const searchFilters = document.getElementById('journalSearchFilters');
   const searchMeta = document.getElementById('journalSearchMeta');
   const searchResults = document.getElementById('journalSearchResults');
   const params = new URLSearchParams(location.search);
@@ -23,6 +24,8 @@
 
   // ── 临时验收入口（动效第一轮）：验收完删掉这一段与 buildDirectory 里对应的两行即可 ──
   const TEMP_ENTRIES = [
+    { id: 'journal-motion-dev', name: '动效开发版', icon: '/public/home-icons-v4/capabilities.svg', url: '/static/journal-dev.html' },
+    { id: 'journal-ink-sample', name: '墨迹样张', icon: '/public/home-icons-v4/capabilities.svg', url: '/static/journal-ink-sample.html' },
     { id: 'journal-letter-sample', name: '信笺样张', icon: '/public/home-icons-v4/capabilities.svg', url: '/static/journal-letter-sample.html' },
   ];
 
@@ -200,6 +203,48 @@
 
   /* ── 聊天记录搜索（沿用首页接口与跳转口径） ── */
   let searchItems = [];
+  let searchSource = 'all';
+  let searchSeq = 0;
+
+  function sourceLabel(source, fallback) {
+    const btn = searchFilters?.querySelector(`[data-search-source="${source}"]`);
+    return (btn?.textContent || '').trim() || fallback;
+  }
+
+  function emptySearchHint() {
+    if (searchSource === 'aion_private') return `只搜索和${sourceLabel('aion_private', '岚')}的私聊`;
+    if (searchSource === 'connor_private') return `只搜索和${sourceLabel('connor_private', 'Lumi')}的私聊`;
+    if (searchSource === 'group') return '只搜索群聊';
+    return '会搜索群聊和两边私聊';
+  }
+
+  function syncSearchNames(names) {
+    if (!names || typeof names !== 'object' || !searchFilters) return;
+    const aionBtn = searchFilters.querySelector('[data-search-source="aion_private"]');
+    const connorBtn = searchFilters.querySelector('[data-search-source="connor_private"]');
+    if (aionBtn && names.aion) aionBtn.textContent = String(names.aion).trim() || '岚';
+    if (connorBtn && names.connor) connorBtn.textContent = String(names.connor).trim() || 'Lumi';
+  }
+
+  async function executeSearch() {
+    const keyword = searchInput.value.trim();
+    const seq = ++searchSeq;
+    if (!keyword) {
+      searchItems = [];
+      searchMeta.textContent = emptySearchHint();
+      searchResults.textContent = '';
+      return;
+    }
+    searchMeta.textContent = '搜索中…';
+    const query = `/api/search/messages?q=${encodeURIComponent(keyword)}&limit=80${searchSource !== 'all' ? `&source=${encodeURIComponent(searchSource)}` : ''}`;
+    const data = await fetchJson(query);
+    if (seq !== searchSeq) return;
+    if (!data) { searchItems = []; searchMeta.textContent = '搜索失败'; searchResults.textContent = ''; return; }
+    syncSearchNames(data.names);
+    searchItems = Array.isArray(data.items) ? data.items : [];
+    searchMeta.textContent = searchItems.length ? `找到 ${searchItems.length} 条，点击可跳转` : '没有匹配的聊天记录';
+    renderResults(keyword);
+  }
 
   function formatTime(ts) {
     if (!ts) return '';
@@ -249,21 +294,26 @@
     if (show) searchInput.focus();
   });
 
-  searchForm.addEventListener('submit', async event => {
+  searchForm.addEventListener('submit', event => {
     event.preventDefault();
-    const keyword = searchInput.value.trim();
-    if (!keyword) {
-      searchMeta.textContent = '会搜索群聊和两边私聊';
-      searchResults.textContent = '';
-      return;
-    }
-    searchMeta.textContent = '搜索中…';
-    const data = await fetchJson(`/api/search/messages?q=${encodeURIComponent(keyword)}&limit=80`);
-    if (!data) { searchMeta.textContent = '搜索失败'; searchResults.textContent = ''; return; }
-    searchItems = Array.isArray(data.items) ? data.items : [];
-    searchMeta.textContent = searchItems.length ? `找到 ${searchItems.length} 条，点击可跳转` : '没有匹配的聊天记录';
-    renderResults(keyword);
+    executeSearch();
   });
+
+  if (searchFilters) {
+    searchFilters.addEventListener('click', event => {
+      const btn = event.target.closest('[data-search-source]');
+      if (!btn) return;
+      const nextSource = btn.dataset.searchSource || 'all';
+      if (nextSource === searchSource) return;
+      searchSource = nextSource;
+      for (const item of searchFilters.querySelectorAll('[data-search-source]')) {
+        const active = item === btn;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      executeSearch();
+    });
+  }
 
   dirClose.addEventListener('click', closeDirectory);
   oldHome.addEventListener('click', () => openRoute(OLD_HOME));

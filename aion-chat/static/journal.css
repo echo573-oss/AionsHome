@@ -29,6 +29,9 @@ body{font:16px system-ui,sans-serif}
 .dir-tools{display:flex;flex-wrap:wrap;gap:8px;padding:0 16px 8px}
 .dir-search{padding:0 16px 8px}
 .dir-search input{width:100%;min-height:44px;padding:0 12px;border:1px solid #a49c8b;border-radius:3px;background:transparent;color:inherit;font:inherit}
+.dir-search-filters{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.dir-search-filter{touch-action:manipulation}
+.dir-search-filter.active{background:#423c35;color:#eeece7;border-color:#423c35}
 .dir-meta{margin:8px 0;font-size:14px;color:#635c54}
 .dir-results{display:grid;gap:8px;max-height:40vh;overflow:auto}
 .dir-result{display:block;width:100%;text-align:left;padding:10px 12px;border:1px solid #cfc8b8;border-radius:6px;background:transparent;color:inherit;font:inherit;cursor:pointer}

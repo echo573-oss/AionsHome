@@ -225,6 +225,7 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
       : name.endsWith('.jpg') ? 'image/jpeg' : 'text/html';
     let mailboxCount = 2;
     let roomsUnread = false;
+    const searchCalls = [];
     await page.route('http://journal.test/**', async route => {
       const url = new URL(route.request().url());
       const p = decodeURIComponent(url.pathname);
@@ -243,7 +244,15 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
       if (p === '/api/rooms/unread') return route.fulfill(json({ has_unread: roomsUnread }));
       if (p === '/api/memory-library/mailbox/unread') return route.fulfill(json({ count: mailboxCount }));
       if (p === '/api/search/messages') {
-        return route.fulfill(json({ items: [{ source_label: '私聊', target_title: '岚', speaker_name: 'Aion', content: '今天的手账好看', created_at: 1796390000, url: '/chat?conv=1' }] }));
+        const source = url.searchParams.get('source') || 'all';
+        searchCalls.push({ q: url.searchParams.get('q'), source });
+        const allItems = [
+          { source: 'aion_private', source_label: '岚私聊', target_title: '岚', speaker_name: '岚', content: '今天的手账好看', created_at: 1796390000, url: '/chat?conv=1' },
+          { source: 'connor_private', source_label: 'Lumi私聊', target_title: 'Lumi 私聊', speaker_name: 'Lumi', content: 'Lumi 也看了手账', created_at: 1796390100, url: '/chatroom?view=lumi&room=r1' },
+          { source: 'group', source_label: '群聊', target_title: '小家群聊', speaker_name: '你', content: '群里聊聊手账', created_at: 1796390200, url: '/chatroom?room=r2' },
+        ];
+        const items = source === 'all' ? allItems : allItems.filter(item => item.source === source);
+        return route.fulfill(json({ items, source, names: { aion: '岚', connor: 'Lumi' } }));
       }
       if (p === '/api/themes/active') return route.fulfill(json({ id: 'default-starlight', backgrounds: {}, avatars: {}, icons: {} }));
       if (p.startsWith('/api/')) return route.fulfill(json({}));
@@ -323,9 +332,27 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
     await frame.locator('#journalSearchInput').fill('手账');
     await frame.locator('#journalSearchInput').press('Enter');
     await frame.locator('.dir-result').first().waitFor();
-    assert.equal(await frame.locator('.dir-result').count(), 1);
+    assert.equal(await frame.locator('.dir-result').count(), 3);
     await frame.locator('.dir-result').first().click();
     assert.deepEqual((await calls()).at(-1), ['chat', '/static/journal.html'], '搜索结果跳回私聊');
+
+    for (const [source, expectedText] of [
+      ['connor_private', 'Lumi 也看了手账'],
+      ['group', '群里聊聊手账'],
+      ['aion_private', '今天的手账好看'],
+    ]) {
+      const btn = frame.locator(`#journalSearchFilters [data-search-source="${source}"]`);
+      await btn.click();
+      assert.equal(await btn.getAttribute('aria-pressed'), 'true');
+      assert.equal(searchCalls.at(-1).source, source);
+      assert.equal(await frame.locator('.dir-result').count(), 1);
+      assert.match(await frame.locator('.dir-result').first().textContent(), new RegExp(expectedText));
+    }
+    const allBtn = frame.locator('#journalSearchFilters [data-search-source="all"]');
+    await allBtn.click();
+    assert.equal(await allBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(searchCalls.at(-1).source, 'all');
+    assert.equal(await frame.locator('.dir-result').count(), 3);
 
     await frame.locator('#journalOldHome').click();
     assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/?classic=1'], '回原来的主页要绕开主页样式开关');

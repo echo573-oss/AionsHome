@@ -467,6 +467,44 @@ body[data-theme="dark"] .global-search-head .global-search-close {
   background: rgba(255,255,255,0.10);
   color: #f4f6ff;
 }
+.global-search-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px 0;
+}
+.global-search-filter {
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid rgba(120,95,70,0.22);
+  border-radius: 999px;
+  background: rgba(255,255,255,0.62);
+  color: #49392b;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.global-search-filter:focus-visible {
+  outline: 2px solid #ff8359;
+  outline-offset: 2px;
+}
+body[data-theme="dark"] .global-search-filter {
+  border-color: rgba(157,166,255,0.22);
+  background: rgba(255,255,255,0.08);
+  color: #f4f6ff;
+}
+.global-search-filter.active {
+  border-color: #ff8359;
+  background: #ff8359;
+  color: #fff;
+}
+body[data-theme="dark"] .global-search-filter.active {
+  border-color: #ff8359;
+  background: #ff8359;
+  color: #fff;
+}
 .global-search-meta {
   padding: 9px 14px 0;
   color: rgba(58,46,34,0.68);
@@ -614,6 +652,12 @@ body[data-theme="dark"] .gsi-title { color: rgba(244,246,255,0.70); }
           <button type="submit">搜索</button>
           <button type="button" class="global-search-close" onclick="closeGlobalSearch()" title="关闭">×</button>
         </form>
+        <div class="global-search-filters" id="globalSearchFilters" role="group" aria-label="按对话范围筛选">
+          <button type="button" class="global-search-filter active" data-search-source="all" aria-pressed="true">全部</button>
+          <button type="button" class="global-search-filter" data-search-source="aion_private" aria-pressed="false">岚</button>
+          <button type="button" class="global-search-filter" data-search-source="connor_private" aria-pressed="false">Lumi</button>
+          <button type="button" class="global-search-filter" data-search-source="group" aria-pressed="false">群聊</button>
+        </div>
         <div class="global-search-meta" id="globalSearchMeta">会搜索群聊和两边私聊</div>
         <div class="global-search-results" id="globalSearchResults"></div>
       </div>
@@ -1400,6 +1444,25 @@ function openApp(url) {
 
 /* ── Toast ── */
 let globalSearchItems = [];
+let globalSearchSource = 'all';
+let globalSearchSeq = 0;
+function getGlobalSearchSourceLabel(source, fallback) {
+  const btn = document.querySelector(`#globalSearchFilters [data-search-source="${source}"]`);
+  return (btn?.textContent || '').trim() || fallback;
+}
+function globalSearchEmptyHint() {
+  if (globalSearchSource === 'aion_private') return `只搜索和${getGlobalSearchSourceLabel('aion_private', '岚')}的私聊`;
+  if (globalSearchSource === 'connor_private') return `只搜索和${getGlobalSearchSourceLabel('connor_private', 'Lumi')}的私聊`;
+  if (globalSearchSource === 'group') return '只搜索群聊';
+  return '会搜索群聊和两边私聊';
+}
+function syncGlobalSearchNames(names) {
+  if (!names || typeof names !== 'object') return;
+  const aionBtn = document.querySelector('#globalSearchFilters [data-search-source="aion_private"]');
+  const connorBtn = document.querySelector('#globalSearchFilters [data-search-source="connor_private"]');
+  if (aionBtn && names.aion) aionBtn.textContent = String(names.aion).trim() || '岚';
+  if (connorBtn && names.connor) connorBtn.textContent = String(names.connor).trim() || 'Lumi';
+}
 function hsEsc(s) {
   const d = document.createElement('div');
   d.textContent = s == null ? '' : String(s);
@@ -1457,19 +1520,26 @@ async function runGlobalSearch(e) {
   const input = document.getElementById('globalSearchInput');
   const meta = document.getElementById('globalSearchMeta');
   const keyword = input.value.trim();
+  const seq = ++globalSearchSeq;
   if (!keyword) {
-    meta.textContent = '会搜索群聊和两边私聊';
+    globalSearchItems = [];
+    meta.textContent = globalSearchEmptyHint();
     document.getElementById('globalSearchResults').innerHTML = '';
     return;
   }
   meta.textContent = '搜索中...';
   try {
-    const res = await fetch(`/api/search/messages?q=${encodeURIComponent(keyword)}&limit=80`);
+    const query = `/api/search/messages?q=${encodeURIComponent(keyword)}&limit=80${globalSearchSource !== 'all' ? `&source=${encodeURIComponent(globalSearchSource)}` : ''}`;
+    const res = await fetch(query);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
+    if (seq !== globalSearchSeq) return;
+    syncGlobalSearchNames(data.names);
     globalSearchItems = Array.isArray(data.items) ? data.items : [];
     meta.textContent = globalSearchItems.length ? `找到 ${globalSearchItems.length} 条，点击可跳转` : '没有匹配的聊天记录';
     renderGlobalSearch(globalSearchItems, keyword);
   } catch(e) {
+    if (seq !== globalSearchSeq) return;
     meta.textContent = '搜索失败';
   }
 }
@@ -1592,6 +1662,25 @@ document.addEventListener('visibilitychange', () => {
 refreshHomeStorage();
 setInterval(() => { if (!document.hidden) refreshHomeStorage(); }, 15000);
 document.getElementById('globalSearchForm').addEventListener('submit', runGlobalSearch);
+document.getElementById('globalSearchFilters').addEventListener('click', e => {
+  const btn = e.target.closest('[data-search-source]');
+  if (!btn) return;
+  const nextSource = btn.dataset.searchSource || 'all';
+  if (nextSource === globalSearchSource) return;
+  globalSearchSource = nextSource;
+  for (const item of document.querySelectorAll('#globalSearchFilters [data-search-source]')) {
+    const active = item === btn;
+    item.classList.toggle('active', active);
+    item.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  if (document.getElementById('globalSearchInput').value.trim()) {
+    runGlobalSearch();
+  } else {
+    globalSearchItems = [];
+    document.getElementById('globalSearchMeta').textContent = globalSearchEmptyHint();
+    document.getElementById('globalSearchResults').innerHTML = '';
+  }
+});
 document.getElementById('globalSearchOverlay').addEventListener('click', e => {
   if (e.target.id === 'globalSearchOverlay') closeGlobalSearch();
 });
