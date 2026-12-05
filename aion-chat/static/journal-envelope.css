@@ -1,0 +1,9 @@
+/* C 方案：按正式母图坐标叠加透明纸角。 */
+.journal-envelope {
+  position:absolute;
+  left:calc(502 / 852 * 100%);
+  top:calc(93 / 1846 * 100%);
+  width:calc(64 / 852 * 100%);
+  height:calc(54 / 1846 * 100%);
+  pointer-events:none;
+}

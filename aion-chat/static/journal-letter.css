@@ -1,0 +1,29 @@
+/* ── 样张控制条（只在样张页出现） ── */
+.inkpanel {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9;
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  background: rgba(40, 34, 28, .78);
+  color: #f6f1e6;
+  font: 13px/1.5 system-ui, sans-serif;
+}
+.inkpanel-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.inkpanel button {
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid rgba(246, 241, 230, .5);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.inkpanel p { margin: 6px 0 0; font-size: 12px; opacity: .85; }
+
+.paper-detail { width:min(94vw,720px); max-height:90dvh; padding:12px; border:0; border-radius:8px; background:#f4f0e9; color:#463f34; }
+.paper-detail::backdrop { background:rgb(45 40 33 / .52); }
+.paper-detail img { display:block; width:100%; height:auto; }
+.paper-detail form { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; }
+.paper-detail button { min-height:44px; padding:0 14px; font:inherit; color:inherit; border:1px solid #b7aa99; background:transparent; border-radius:6px; }

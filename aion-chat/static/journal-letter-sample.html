@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>书页之间 · 信笺未读标记（样张）</title>
+<link rel="stylesheet" href="/static/journal.css?v=20261205-be8054">
+<link rel="stylesheet" href="/static/journal-letter.css?v=20261205-be71a3">
+<link rel="stylesheet" href="/static/journal-envelope.css?v=20261205-a9ae77">
+</head>
+<body>
+<main class="viewport" id="viewport" aria-label="手账主页样张">
+  <div class="paper" id="paper">
+    <img class="base" src="journal-assets/journal-blank.png" alt="" draggable="false">
+    <img class="journal-envelope" id="letterMarks" src="journal-assets/journal-envelope-c.png" alt="" draggable="false">
+    <nav class="zones" id="zones" aria-label="书页入口（样张不跳转）"></nav>
+  </div>
+</main>
+
+<div class="inkpanel" id="letterPanel">
+  <div class="inkpanel-row">
+    <button type="button" data-act="arrive">信笺 · 新信件</button>
+    <button type="button" data-act="read">已读</button>
+    <button type="button" data-act="detail" aria-haspopup="dialog">查看纸纹</button>
+  </div>
+  <p id="letterStatus" role="status">正在铺开纸面…</p>
+</div>
+
+<dialog class="paper-detail" id="paperDetail" aria-labelledby="detailTitle">
+  <img src="journal-assets/journal-envelope-c-detail.png" loading="lazy" width="1402" height="1122" alt="灰绿色信纸藏在左侧封口下，纸面上印着细枝叶纹">
+  <form method="dialog"><span id="detailTitle">鼠尾草笺 · 纸纹原稿</span><button autofocus>返回书页</button></form>
+</dialog>
+<script src="/static/journal-letter.js?v=20261205-657036"></script>
+</body>
+</html>

@@ -21,6 +21,11 @@
   // 回原来的主页：带 ?classic=1 临时绕开主页样式开关，不改设置。
   const OLD_HOME = '/?classic=1';
 
+  // ── 临时验收入口（动效第一轮）：验收完删掉这一段与 buildDirectory 里对应的两行即可 ──
+  const TEMP_ENTRIES = [
+    { id: 'journal-letter-sample', name: '信笺样张', icon: '/public/home-icons-v4/capabilities.svg', url: '/static/journal-letter-sample.html' },
+  ];
+
   // 未读来源与首页一致：chat / chatroom / lumi 走通知模块，其余走各自接口。
   const unread = { chat: false, chatroom: false, lumi: false, moments: false, diary: false, 'memory-mailbox': false };
   // 书页入口 → 未读来源
@@ -105,8 +110,10 @@
     paper.insertBefore(f, zones);
   }
 
-  /* ── 未读（只写可访问名称，不加红点） ── */
+  /* ── 未读名称与信封纸角 ── */
+  const envelope = document.querySelector('.journal-envelope');
   function applyUnread() {
+    if (envelope) envelope.hidden = !unread['memory-mailbox'];
     for (const b of zones.querySelectorAll('.hot')) {
       const key = HOTSPOT_UNREAD[b.dataset.targetId];
       b.setAttribute('aria-label', b.dataset.baseLabel + (key && unread[key] ? '，有未读消息' : ''));
@@ -172,6 +179,8 @@
         dirList.append(dirItem(app, OLD_HOME, '（在原来的主页打开）'));
       }
     }
+    // 临时验收入口（动效第一轮）：验收完删掉这一段与上面的 TEMP_ENTRIES。
+    for (const entry of TEMP_ENTRIES) dirList.append(dirItem(entry, entry.url, '（临时验收）'));
     applyUnread();
   }
 
