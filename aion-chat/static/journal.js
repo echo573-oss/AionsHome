@@ -25,7 +25,6 @@
   // ── 临时验收入口（动效第一轮）：验收完删掉这一段与 buildDirectory 里对应的两行即可 ──
   const TEMP_ENTRIES = [
     { id: 'journal-motion-dev', name: '动效开发版', icon: '/public/home-icons-v4/capabilities.svg', url: '/static/journal-dev.html' },
-    { id: 'journal-ink-sample', name: '墨迹样张', icon: '/public/home-icons-v4/capabilities.svg', url: '/static/journal-ink-sample.html' },
     { id: 'journal-letter-sample', name: '信笺样张', icon: '/public/home-icons-v4/capabilities.svg', url: '/static/journal-letter-sample.html' },
   ];
 
