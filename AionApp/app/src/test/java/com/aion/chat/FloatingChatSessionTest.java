@@ -44,6 +44,9 @@ public class FloatingChatSessionTest {
         assertFalse(session.offer(context("chatroom", "group"), "chatroom_msg_created",
                 new JSONObject().put("id", "thought").put("room_id", "group").put("sender", "connor")
                         .put("content", "【心里嘀咕：想抱抱她。】")));
+        assertFalse(session.offer(context("chatroom", "group"), "chatroom_msg_created",
+                new JSONObject().put("id", "marginalia").put("room_id", "group").put("sender", "connor")
+                        .put("content", "[边注：先不提那件事]")));
         assertFalse(session.offer(context("private", "private"), "msg_created",
                 new JSONObject().put("id", "meta").put("conv_id", "private").put("role", "assistant")
                         .put("content", "<meta>内部状态</meta>")));
@@ -58,7 +61,7 @@ public class FloatingChatSessionTest {
     @Test public void floatingBodyHidesControlMarkersAndPreservesOrdinaryText() {
         assertEquals("看看【这个帖子】：[链接](https://example.com)", FloatingChatSession.displayBody(
                 "看看【这个帖子】：[链接](https://example.com)[SVAKOM: 1]\n"
-                        + "<autonomy_state>内部状态</autonomy_state>\u2063wish_fulfillment:abc\u2063"));
+                        + "<autonomy_state>内部状态</autonomy_state>\u2063wish_fulfillment:abc\u2063[边注：先按下不表]"));
     }
 
     @Test public void streamingFailuresAreVisibleInsteadOfLookingLikeSuccess() {

@@ -9,7 +9,7 @@ public final class FloatingChatSession {
     private final LinkedHashSet<String> seen = new LinkedHashSet<>();
     // Match the main chat's separate monologue/metadata/command rendering.
     private static final Pattern INNER_MONOLOGUE = Pattern.compile(
-            "[\\[【](?:心里嘀咕|内心嘀咕)\\s*[：:]\\s*[^\\]】]*[\\]】]");
+            "[\\[【]\\s*(?:心里嘀咕|内心嘀咕|边注)\\s*[：:]\\s*[^\\]】]*[\\]】]");
     private static final Pattern INTERNAL_METADATA = Pattern.compile(
             "<(meta|autonomy_state)\\b[^>]*>.*?</\\1\\s*>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
     private static final Pattern INLINE_TOY_COMMAND = Pattern.compile(

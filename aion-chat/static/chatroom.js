@@ -3993,7 +3993,11 @@ function renderCrStarredList(items) {
     const t = m.created_at ? new Date(m.created_at * 1000) : null;
     const timeStr = t ? `${t.getMonth()+1}/${t.getDate()} ${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}` : '';
     const roleLabel = esc(crName(m.sender || 'user'));
-    const preview = esc(String(m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim().slice(0, 80));
+    const rawPreview = String(m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
+    const cleanPreview = (m.sender || 'user') !== 'user' && window.ChatMarginalia?.strip
+      ? window.ChatMarginalia.strip(rawPreview)
+      : rawPreview;
+    const preview = esc(cleanPreview.slice(0, 80));
     const msgId = esc(m.id);
     return `<div class="starred-item" onclick="jumpToCrStarredMsg('${msgId}')">
       <div class="starred-item-header">
@@ -4218,7 +4222,7 @@ function crMarkdownMessageHtml(raw, isUser = false) {
   return html;
 }
 
-function crRenderMessageItems(items, { sender, name, avatar, msgId, msg, fmt, isUser }) {
+function crRenderMessageItems(items, { sender, name, avatar, msgId, msg, fmt, isUser, marginaliaNote = '' }) {
   const senderLine = crMsgSenderLineHtml(sender, name, msgId, msg, {
     tts: !isUser,
     memory: !isUser && crMemoryRecordMsgIds.has(msgId),
@@ -4231,12 +4235,16 @@ function crRenderMessageItems(items, { sender, name, avatar, msgId, msg, fmt, is
       ? `<div class="inner-monologue-line">${esc(item.text)}</div>`
       : `<div class="bubble ${isUser ? '' : 'ai-message-content '}markdown-body">${crMarkdownMessageHtml(item.text, isUser)}</div>`
   ).join('');
+  const flowHtml = `<div class="message-text-flow ${sender}">${contentHtml}</div>`;
+  const wrappedFlowHtml = !isUser && marginaliaNote && window.ChatMarginalia?.wrapHtml
+    ? window.ChatMarginalia.wrapHtml(flowHtml, marginaliaNote, { msgId, sender })
+    : flowHtml;
   return crMessageUnitHtml({
     sender,
     name,
     avatar,
     senderLine,
-    contentHtml: `<div class="message-text-flow ${sender}">${contentHtml}</div>`,
+    contentHtml: wrappedFlowHtml,
   });
 }
 
@@ -4363,7 +4371,12 @@ function msgHTML(m, nextMessage = null) {
   const inlineToy = !isUser && window.SystemNoticeUI?.splitInlineToyCommands?.(originalRaw);
   const messageAttachments = crWithWishFallbackAttachments(m);
   const contentForDisplay = crStripWishFulfillmentMarker(inlineToy ? inlineToy.content : originalRaw);
-  const raw = window.XhsShareCard?.displayText?.(contentForDisplay, messageAttachments) ?? contentForDisplay;
+  const rawWithMarginalia = window.XhsShareCard?.displayText?.(contentForDisplay, messageAttachments) ?? contentForDisplay;
+  const marginalia = !isUser && window.ChatMarginalia?.extract
+    ? window.ChatMarginalia.extract(rawWithMarginalia)
+    : { text: rawWithMarginalia, note: '' };
+  const raw = marginalia.text;
+  const marginaliaNote = marginalia.note;
   const imageRetry = !isUser && messageAttachments.find(a => a?.type === 'chatroom_image_retry');
 
   // 判断是否为纯语音消息（只有语音附件，content 是转写文本或为空）
@@ -4411,8 +4424,8 @@ function msgHTML(m, nextMessage = null) {
     })}</div>`;
   } else if (rendersText) {
     const items = crMessageContentItemsWithInlinePats(raw, isUser, m._inlinePatNotices, messageAttachments);
-    bubblesHtml = items.length
-      ? `<div class="message-stack">${crRenderMessageItems(items, { sender, name, avatar, msgId: m.id || '', msg: m, fmt, isUser })}</div>`
+    bubblesHtml = (items.length || marginaliaNote)
+      ? `<div class="message-stack">${crRenderMessageItems(items, { sender, name, avatar, msgId: m.id || '', msg: m, fmt, isUser, marginaliaNote })}</div>`
       : `<div class="message-stack">${crBubbleUnitHtml({
           sender, name, avatar, msgId: m.id || '', msg: m,
           html: '',
@@ -5073,18 +5086,25 @@ function crStripScheduleCommands(text) {
     : text;
 }
 
+function crStripStreamingDisplay(text) {
+  const stripped = crStripScheduleCommands(text);
+  return window.ChatMarginalia?.stripStreaming
+    ? window.ChatMarginalia.stripStreaming(stripped)
+    : stripped;
+}
+
 function feedStreamingChunk(text) {
   if (!streamingBubble) return;
   messagesEl.querySelector('.typing-indicator')?.remove();
   streamingText += text;
   if (streamingLookup) renderStreamingLookup();
-  else streamingBubble.textContent = crStripScheduleCommands(streamingText);
+  else streamingBubble.textContent = crStripStreamingDisplay(streamingText);
   scrollToBottom();
 }
 
 function renderStreamingLookup() {
   if (!streamingBubble) return;
-  const parts = window.KitchenCards.contentParts(crStripScheduleCommands(streamingText),[],[streamingLookup]);
+  const parts = window.KitchenCards.contentParts(crStripStreamingDisplay(streamingText),[],[streamingLookup]);
   streamingBubble.innerHTML = parts.map(part => part.type === 'kitchen_lookup'
     ? window.KitchenCards.lookupHTML(part.lookup,crName(part.lookup.actor))
     : `<span style="white-space:pre-wrap">${esc(part.text)}</span>`).join('');
@@ -5142,13 +5162,18 @@ function endStreamingBubble(messageOrAttachments) {
     const avatar = (typeof window !== 'undefined' ? window.AionSkin?.getAvatar(sender === 'aion' ? 'aion_group' : (sender === 'connor' ? 'connor' : 'user'), AVATARS[sender] || AVATARS.user) : null) || AVATARS[sender] || AVATARS.user;
     const msgId = streamRow?.id?.startsWith('streaming-') ? streamRow.id.replace('streaming-', '') : '';
     const stack = streamingBubble.closest('.message-stack') || streamingBubble.closest('.msg-content');
-    const items = crMessageContentItemsWithInlinePats(streamingText, sender === 'user', [], attachments);
+    const isUser = sender === 'user';
+    const marginalia = !isUser && window.ChatMarginalia?.extract
+      ? window.ChatMarginalia.extract(streamingText)
+      : { text: streamingText, note: '' };
+    const items = crMessageContentItemsWithInlinePats(marginalia.text, isUser, [], attachments);
     if (stack) {
       stack.innerHTML = crRenderMessageItems(items, {
         sender, name, avatar, msgId,
         msg: { id: msgId, sender },
-        fmt: sender === 'user' ? escWithTransfer : escWithImages,
-        isUser: sender === 'user',
+        fmt: isUser ? escWithTransfer : escWithImages,
+        isUser,
+        marginaliaNote: marginalia.note,
       });
       const attHtml = renderAttachments(attachments);
       if (attHtml) stack.insertAdjacentHTML('afterend', attHtml);

@@ -196,6 +196,7 @@ _STRIP_PATTERNS = [
     re.compile(r'\[\s*猜拳\s*[：:][^\]]*(?:\]|$)'),
     re.compile(r'\[\s*小游戏\s*[：:][^\]]*(?:\]|$)'),
     re.compile(r'[\[【]心里嘀咕\s*[：:]\s*[^\]】]*[\]】]'),
+    re.compile(r'[\[【]\s*边注\s*[：:]\s*[^\]】]*[\]】]'),
     re.compile(r'\[查看动态:\d+\]'),
     re.compile(r'\[SELFIE:[^\]]*\]'),
     re.compile(r'\[DRAW:[^\]]*\]'),

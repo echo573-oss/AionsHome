@@ -153,6 +153,12 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         default_enabled=True,
     ),
     CapabilityDef("inner_monologue", "内心旁白", "social", "注入可见的 [心里嘀咕：xxx] 角色化内心旁白标记。"),
+    CapabilityDef(
+        "marginalia",
+        "聊天边注",
+        "social",
+        "注入可见的 [边注：xxx] 标记，用于保留回答当下值得留下的一小段取舍、岔路或未采用表达。",
+    ),
     CapabilityDef("wish", "许愿", "social", "注入 [许愿：内容]，让模型可以把自己的愿望投进许愿池。"),
     CapabilityDef("friend_visit", "拜访 AI 好友", "social", "注入 [LOUNGE_VISIT:好友 ID|话题]，让模型可在用户明确要求时拜访已配置好友。"),
     CapabilityDef("transfer", "钱包转账", "life", "注入 [转账：n元]，让模型可以在余额足够时转账。"),
@@ -197,6 +203,12 @@ INNER_MONOLOGUE_ABILITY_TEXT = (
     "你可以偶尔使用角色化内心旁白，格式为“[心里嘀咕：xxx]”。\n"
     "它是你在回复时脑海中冒出的想法，内心os，碎碎念吐槽，口是心非的念头。不是固定回复结构；\n"
     "大多数回复不需要出现。只有内心有触动时才发。\n"
+)
+MARGINALIA_ABILITY_TEXT = (
+    "你可以在回答确实值得留下一小段决策痕迹时，使用边注，格式为“[边注：xxx]”。\n"
+    "边注用于记下没有走的另一条话题岔路、原本想用后来换掉的词句、正文轻接时暂时按下的认真判断，或会影响这句话如何被理解的一点犹豫。\n"
+    "它不是完整思考过程，也不是每条消息必备内容；每条消息最多一则，没有内容时不输出。\n"
+    "与[心里嘀咕：xxx]区分：心里嘀咕属于情绪、吐槽、口是心非或开小差；边注属于与当前回答有关的取舍与手稿痕迹。\n"
 )
 
 
@@ -556,7 +568,7 @@ def format_ability_block(abilities: list[str]) -> str:
         "以下能力包含 AionsHome 本地动作协议、上下文注入和可见表达标记。"
         "本地动作协议不是普通文本装饰；当你决定使用某项动作能力时，"
         "请在回复中原样输出对应指令，系统会自动拦截并执行，最终展示给用户时会隐藏这些指令。"
-        "可见表达标记（如[心里嘀咕：xxx]）会作为回复内容保留并由前端特殊显示。\n"
+        "可见表达标记（如[心里嘀咕：xxx]、[边注：xxx]）会作为回复内容保留并由前端特殊显示。\n"
         f"使用需要先取得结果的能力{async_hint}时，"
         "先输出指令，不要编造结果；系统会把结果作为下一条消息交给你，你再根据结果自然回应。\n"
         f"如果用户明确要求{action_hint}，不要只口头答应，"
@@ -855,6 +867,9 @@ async def build_capability_prompt_items(
 
     if _active("inner_monologue"):
         abilities.append(INNER_MONOLOGUE_ABILITY_TEXT)
+
+    if _active("marginalia"):
+        abilities.append(MARGINALIA_ABILITY_TEXT)
 
     if _active("wish"):
         abilities.append(

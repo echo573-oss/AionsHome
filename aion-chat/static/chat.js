@@ -2398,11 +2398,16 @@ function renderPrivateMessageHTML(m) {
   const rawContent = isUser ? (m.content || '') : (m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
   const inlineToy = !isUser && window.SystemNoticeUI?.splitInlineToyCommands?.(rawContent);
   const contentForDisplay = stripWishFulfillmentMarker(inlineToy ? inlineToy.content : rawContent);
-  const displayContent = (window.XhsShareCard?.displayText?.(contentForDisplay, messageAttachments) ?? contentForDisplay).trim();
+  const displayContentWithMarginalia = (window.XhsShareCard?.displayText?.(contentForDisplay, messageAttachments) ?? contentForDisplay).trim();
+  const marginalia = !isUser && window.ChatMarginalia?.extract
+    ? window.ChatMarginalia.extract(displayContentWithMarginalia)
+    : { text: displayContentWithMarginalia, note: '' };
+  const displayContent = marginalia.text;
+  const marginaliaNote = marginalia.note;
   const hasVoiceAtt = messageAttachments.some(a => typeof a === 'object' && (a.type === 'voice' || a.type === 'video_clip'));
   const hasWishFulfillmentAtt = messageAttachments.some(a => typeof a === 'object' && a.type === 'wish_fulfillment');
   const hasStandaloneCard = messageAttachments.some(a => typeof a === 'object' && (a.type === 'date_summary' || a.type === 'lounge_visit_report'));
-  const isEmptyMessage = !displayContent && messageAttachments.length === 0 && !m._inlinePatNotices?.length;
+  const isEmptyMessage = !displayContent && !marginaliaNote && messageAttachments.length === 0 && !m._inlinePatNotices?.length;
   const items = privateMessageContentItemsWithInlinePats(displayContent, isUser, m._inlinePatNotices, messageAttachments);
   const textHtml = items.map(item => item.type === 'kitchen_lookup'
     ? window.KitchenCards.lookupHTML(item.lookup,roleLabel)
@@ -2431,11 +2436,15 @@ function renderPrivateMessageHTML(m) {
   const roleRow = `<div class="msg-role-row">${dotsLeft}<span class="msg-role-name">${escHtml(roleLabel)}</span>${reasoningHtml}<span class="msg-time">${time}</span>${dotsRight}${feedbackHtml}${ttsBtn}${starBadge}<div class="msg-menu" id="menu_${m.id}">${actionsHtml}</div></div>`;
   const avatar = `<div class="msg-avatar-col"><img class="msg-avatar" src="${avatarSrc}" alt="" data-pat-target="${isUser ? 'user' : 'aion'}" role="button" tabindex="0" title="双击拍拍" aria-label="双击拍拍" draggable="false"></div>`;
   const header = isUser ? `${roleRow}${avatar}` : `${avatar}${roleRow}`;
+  const flowHtml = `<div class="private-message-flow">${contentHtml}</div>`;
+  const bodyFlowHtml = marginaliaNote && window.ChatMarginalia?.wrapHtml
+    ? window.ChatMarginalia.wrapHtml(flowHtml, marginaliaNote, { msgId: m.id })
+    : flowHtml;
   return `
   <div class="msg-row ${m.role}${isEmptyMessage ? ' empty-message' : ''}" id="m_${m.id}" data-msg-id="${m.id}" tabindex="0" onclick="MessageRowFocus.focusRowFromClick(event, this)">
     <div class="private-message-unit ${isUser ? 'user-message-unit' : 'assistant-message-unit'}">
       <div class="private-message-header${isUser ? ' user-message-header' : ''}">${header}</div>
-      <div class="msg-body"><div class="private-message-flow">${contentHtml}</div>${bandVibrationHtml}</div>
+      <div class="msg-body">${bodyFlowHtml}${bandVibrationHtml}</div>
     </div>
   </div>`;
 }
@@ -2444,7 +2453,10 @@ function updatePrivateStreamingMessage(messageId, display) {
   const flow = document.querySelector(`#m_${messageId} .private-message-flow`);
   if (!flow) return;
   const message = currentMessages.find(m => m.id === messageId);
-  const items = privateMessageContentItemsWithInlinePats(display,false,[],message?.attachments);
+  const visibleDisplay = window.ChatMarginalia?.stripStreaming
+    ? window.ChatMarginalia.stripStreaming(display)
+    : display;
+  const items = privateMessageContentItemsWithInlinePats(visibleDisplay,false,[],message?.attachments);
   flow.innerHTML = items.map(item => item.type === 'kitchen_lookup'
     ? window.KitchenCards.lookupHTML(item.lookup,worldBook.ai_name)
     : item.type === 'monologue'
@@ -3850,7 +3862,11 @@ function renderStarredList(items) {
     const timeStr = t ? `${t.getMonth()+1}/${t.getDate()} ${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}` : '';
     const convTitle = escHtml(m.conv_title || '未知对话');
     const roleLabel = m.role === 'user' ? (worldBook.user_name || '你') : (worldBook.ai_name || 'AI');
-    const preview = escHtml((m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim().slice(0, 80));
+    const rawPreview = (m.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim();
+    const cleanPreview = m.role !== 'user' && window.ChatMarginalia?.strip
+      ? window.ChatMarginalia.strip(rawPreview)
+      : rawPreview;
+    const preview = escHtml(cleanPreview.slice(0, 80));
     return `<div class="starred-item" onclick="jumpToStarredMsg('${m.conv_id}','${m.id}')">
       <div class="starred-item-header">
         <span class="starred-item-conv">${convTitle}</span>

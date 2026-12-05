@@ -451,8 +451,9 @@ function wallpaperBubbleParts(raw) {
 
 function wallpaperMessageItems(raw) {
   const items = [];
+  const cleaned = String(raw || '').replace(/[\[【]\s*边注\s*[：:]\s*[^\]】]*?[\]】]/g, '');
   const monologueRe = /[\[【]心里嘀咕[：:]\s*([^\]】]+?)[\]】]/g;
-  for (const part of wallpaperBubbleParts(raw)) {
+  for (const part of wallpaperBubbleParts(cleaned)) {
     let last = 0;
     let match;
     monologueRe.lastIndex = 0;

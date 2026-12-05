@@ -12,7 +12,7 @@ from . import store
 
 
 def spoken_text(text: str) -> str:
-    text = re.sub(r'[\[【](?:心里嘀咕|内心嘀咕|内心独白|心理活动)\s*[：:][^\]】]*(?:[\]】]|$)', '', text)
+    text = re.sub(r'[\[【](?:心里嘀咕|内心嘀咕|内心独白|心理活动|边注)\s*[：:][^\]】]*(?:[\]】]|$)', '', text)
     text = re.sub(r'<(think|thinking)>[\s\S]*?(?:</\1>|$)', '', text, flags=re.I)
 
     def voice(match):

@@ -12,6 +12,7 @@ WECHAT_MODE_ENABLE_TEXT = "[微信模式开启]"
 WECHAT_MODE_DISABLE_TEXT = "[微信模式关闭]"
 _META_TAG_PATTERN = re.compile(r"\s*<meta\b[^>]*>.*?</meta\s*>", re.DOTALL | re.IGNORECASE)
 _INNER_MONOLOGUE_PATTERN = re.compile(r"[\[【]心里嘀咕[：:]\s*[^\]】]*[\]】]")
+_MARGINALIA_PATTERN = re.compile(r"[\[【]\s*边注\s*[：:]\s*[^\]】]*[\]】]")
 
 
 def parse_wechat_mode_command(text: str) -> str:
@@ -189,7 +190,8 @@ def _clean_final_text(text: str) -> str:
 
 
 def _render_visible_text(text: str) -> str:
-    return _INNER_MONOLOGUE_PATTERN.sub("", text or "").strip()
+    cleaned = _INNER_MONOLOGUE_PATTERN.sub("", text or "")
+    return _MARGINALIA_PATTERN.sub("", cleaned).strip()
 
 
 def _attachment_bubbles(attachments: list[dict[str, Any]]) -> list[str]:
