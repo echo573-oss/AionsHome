@@ -1,0 +1,44 @@
+[
+  {
+    "id": "visual-fixture0",
+    "conv_id": "visual-fixture",
+    "role": "user",
+    "content": "你想在窗边放什么？",
+    "created_at": "2026-01-01T18:07:00",
+    "reasoning_content": ""
+  },
+  {
+    "id": "visual-fixture1",
+    "conv_id": "visual-fixture",
+    "role": "assistant",
+    "content": "放一本薄薄的书。平时摊开，有风的时候，就用桌上那块小石头压着。\n\n我记得你喜欢这一页。\n[心里嘀咕：她那天读了两遍，我一直记着。]\n等到下午，光会慢慢挪过来。靠窗那一行先亮起来，然后是下一行，好像有人正陪着我们往下读。\n\n要是你更喜欢另一页，也可以明天再换。",
+    "created_at": "2026-01-01T18:07:00",
+    "reasoning_content": "测试页边批注。"
+  },
+  {
+    "id": "visual-action",
+    "conv_id": "visual-fixture",
+    "role": "system",
+    "created_at": "2026-01-01T18:07:00",
+    "content": "想了想，望向窗边的书桌。",
+    "attachments": [
+      {
+        "type": "pat",
+        "actor": "aion"
+      },
+      {
+        "type": "system_notice_order",
+        "after_msg_id": "visual-fixture1",
+        "inline_offset": 0
+      }
+    ]
+  },
+  {
+    "id": "visual-fixture2",
+    "conv_id": "visual-fixture",
+    "role": "user",
+    "content": "那我来选书吧。等过几天有太阳，我们就把它翻到喜欢的那一页。",
+    "created_at": "2026-01-01T18:07:00",
+    "reasoning_content": ""
+  }
+]

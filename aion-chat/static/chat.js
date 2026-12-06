@@ -3755,6 +3755,7 @@ function openMsgReasoning(ev, msgId) {
   closeMsgReasoningPopover();
   const reasoning = currentMessages.find(m => m.id === msgId)?.reasoning_content || '';
   if (!reasoning.trim()) return;
+  if (window.LetterTheme?.reasoning(ev?.currentTarget, reasoning)) return;
   const pop = document.createElement('div');
   pop.className = 'msg-reasoning-popover';
   const title = document.createElement('div');
@@ -6183,6 +6184,7 @@ function playVoiceMsg(el, url) {
   if (_voiceAudio) { _voiceAudio.pause(); _voiceAudio = null; }
   const audio = window.createAionVoiceMessageAudio?.(url) || new Audio(url);
   _voiceAudio = audio;
+  window.LetterTheme?.bindAudio(el, audio);
   el.classList.add('playing');
   el.querySelector('.vb-play').textContent = '⏸';
   const reset = () => {

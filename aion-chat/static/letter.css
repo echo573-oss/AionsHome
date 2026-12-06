@@ -1,0 +1,76 @@
+@font-face{font-family:信笺宋;src:url(letter/song.woff2) format("woff2");font-display:swap}
+@font-face{font-family:信笺楷;src:local("KaiTi"),url(letter/kai.woff2) format("woff2");font-display:swap}
+body.letter{--ink:#25281e;--green:#344633;--muted:#626955;--red:#9c3929;--leaf:#e5e7d6;--book:信笺宋,"Songti SC",SimSun,serif}
+body.letter .chat-area,#letterPanel{--text:var(--ink);--text2:var(--muted);--text3:#696e5c;--accent:var(--red);--border:#a8ad99;--surface:#efefdf;--surface2:#e3e5d4;color:var(--ink);font-family:var(--book)}
+body.letter .chat-area{isolation:isolate;background:var(--leaf)!important}
+body.letter .chat-area::before,body.letter .chat-area::after{content:"";display:block!important;position:absolute!important;inset:0!important;pointer-events:none;transform:none!important;z-index:-1!important;mix-blend-mode:normal!important}
+body.letter .chat-area::before{background:#e2e4d2 url(letter/paper.webp) repeat center/720px auto!important;opacity:1!important;filter:brightness(var(--lt-brightness)) sepia(var(--lt-warm))}
+body.letter .chat-area::after{background:url(letter/light.webp) center/100% 100% no-repeat!important;opacity:var(--lt-light)!important;filter:brightness(var(--lt-brightness)) sepia(var(--lt-warm))}
+body.letter .chat-area :is(.chat-header,.input-area,.input-row,.upload-btn,.send-btn,.home-btn,.input-row textarea,.private-ai-message-content,.msg-bubble,.expressive-voice-button,.voice-bubble){background:transparent!important;border:0!important;box-shadow:none!important;text-shadow:none!important;backdrop-filter:none!important;color:inherit}
+body.letter .chat-header{display:flex;justify-content:flex-start;gap:2px;margin:0;padding:0 12px;min-height:48px;position:relative;z-index:12}
+body.letter .chat-header :is(#sidebarToggle,#chatTitle,.tts-toggle,.chat-quota-trigger,.config-btn){display:none!important}
+body.letter .letter-title,body.letter .letter-more{display:block!important;font:24px var(--book);color:var(--ink)}
+body.letter .letter-more{margin-left:auto;min-width:44px;min-height:44px;border:none;background:none;letter-spacing:2px}
+body.letter .chat-header .home-btn{display:block;font:30px var(--book);min-width:32px;color:var(--ink)}
+body.letter .messages{background:none!important;padding:8px clamp(24px,6vw,65px) 14px;gap:0}
+body.letter #messages>.msg-row:not(.system){margin:0 0 var(--lt-turn)}
+body.letter .private-message-unit{position:relative;width:min(var(--lt-ai),760px);display:grid;grid-template-areas:"cloud" "note" "body" "info";grid-template-columns:minmax(0,1fr);font-family:var(--book)}
+body.letter .user-message-unit{width:min(var(--lt-user),700px);margin-left:auto;color:var(--green)}
+body.letter .private-message-header,body.letter .private-message-header .msg-role-row{display:contents}
+body.letter .private-message-unit>.msg-body{grid-area:body;min-width:0}
+body.letter .private-message-header .msg-avatar-col{grid-area:body;place-self:start;position:relative;width:0;height:0;z-index:2;overflow:visible}
+body.letter .user-message-header .msg-avatar-col{justify-self:end}
+body.letter .msg-avatar-col>.msg-avatar{box-sizing:border-box;width:44px!important;height:44px!important;max-width:none;position:absolute;top:calc(var(--lt-size)*var(--lt-leading)/2 - 22px + var(--lt-ry));left:calc(-36px + var(--lt-rx));padding:0;margin:0;content:url(letter/cinnabar.png);object-fit:contain;object-position:center;border:0!important;border-radius:0!important;background:none!important;box-shadow:none!important;padding-block:calc((44px - var(--lt-red))/2);touch-action:manipulation}
+body.letter .user-message-header .msg-avatar{left:calc(-8px + var(--lt-gx));top:calc(var(--lt-size)*var(--lt-leading)/2 - 22px + var(--lt-gy));content:url(letter/moss.png);padding-block:calc((44px - var(--lt-green))/2)}
+body.letter .private-message-unit .msg-role-name,body.letter .private-message-unit:not(.letter-info) .private-message-header :is(.msg-time,.msg-dots,.msg-feedback-actions,.tts-replay-btn,.msg-star-badge){display:none!important}
+body.letter .private-message-unit.letter-info .msg-role-row{display:flex;grid-area:info;position:relative;gap:6px}
+body.letter .letter-info .private-message-header :is(.msg-time,.msg-dots,.msg-feedback-actions,.tts-replay-btn){display:inline-flex!important;opacity:1;background:none;color:var(--muted)}
+body.letter .private-message-unit .msg-reasoning-btn{grid-area:cloud;justify-self:start;position:relative;display:block!important;width:44px;height:30px;color:transparent!important;font-size:0;opacity:1;border:0;box-shadow:none;background:transparent url(letter/cloud.png) no-repeat left center/var(--lt-cloud) auto!important}
+body.letter .letter-info .msg-reasoning-btn{display:none!important}
+body.letter .letter-reason{grid-area:note;margin:0 0 8px 7px;padding-left:10px;border-left:1px solid #989e86;font:14px/1.6 var(--book);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
+body.letter .private-message-flow{gap:0}
+body.letter #messages :is(.private-ai-message-content,.user-message-unit .msg-bubble,.private-message-flow .pat-text){font-family:var(--book)!important;font-size:var(--lt-size)!important;line-height:var(--lt-leading)!important;letter-spacing:var(--lt-tracking);padding:0!important;margin:0;filter:none;color:var(--ink)!important;text-shadow:none!important}
+body.letter #messages .user-message-unit .msg-bubble{color:var(--green)!important;text-align:right}
+body.letter .user-message-unit :is(pre,table,ul,ol,blockquote){text-align:left}
+body.letter .private-message-flow .markdown-body p{margin:0;text-indent:0}
+body.letter .private-message-flow .markdown-body p+p,body.letter .private-message-flow>:not(:first-child,:is(.inner-monologue-line)){margin-top:var(--lt-para)}
+body.letter #messages .inner-monologue-line{margin:var(--lt-whisper) 0 0 .8em;color:var(--muted)!important;font:var(--lt-aside)/1.5 信笺楷,var(--book)!important}
+body.letter #messages .inner-monologue-line+*{margin-top:var(--lt-whisper)}
+body.letter .inner-monologue-content p{font:inherit!important;text-indent:0!important}
+body.letter .inner-monologue-line::before{content:"「";opacity:.6}
+body.letter .private-message-flow .pat-notice .system-notice-marker,body.letter .user-message-unit .msg-bubble::after,body.letter .line-indent,body.letter .bottom-fade-overlay{display:none!important}
+body.letter #messages .private-message-flow .pat-text{font-style:oblique 7deg;color:var(--muted)!important}
+body.letter .markdown-body :is(pre,code){background:#d5d9c6;color:var(--ink)}
+body.letter .chat-area .input-area{margin:0 15px;padding:3px 0 max(5px,env(safe-area-inset-bottom));border-radius:0;border-top:1px solid #9caa92!important}
+body.letter .input-row{padding:0;gap:5px}
+body.letter .input-row textarea{font:16px var(--book)!important;color:var(--ink)!important}
+body.letter .input-row .send-btn:not(.stop-mode){font-size:0!important;color:var(--red)!important}
+body.letter .input-row .send-btn:not(.stop-mode)::after{content:"发送";font:16px var(--book)}
+body.letter .input-row .send-btn:disabled{color:var(--muted)!important}
+body.letter .back-to-latest-btn{width:44px;height:44px;min-width:0;padding:0;border:0;font-size:0;box-shadow:none;background:transparent url(letter/bookmark.png) center/30px no-repeat}
+body.letter :is(#letterMenu,.config-popup,.msg-menu,.plus-menu,.voice-favorite-menu,#letterPanel){background:#ebeddd url(letter/paper.webp) center/790px auto!important;color:var(--ink)!important;border:1px solid #c6cbb8!important;border-radius:2px!important;box-shadow:1px 3px 8px #40452f24!important;backdrop-filter:none!important}
+#letterMenu{position:absolute;right:12px;top:100%;z-index:50;min-width:145px;padding:5px 8px}
+#letterMenu button,#letterPanel button,#letterTune{font:inherit;color:inherit;background:none;border:0;min-height:44px}
+#letterMenu button{display:block;width:100%;text-align:left;padding:0 10px}
+#letterPanel{position:fixed;z-index:1001;bottom:0;right:0;width:min(100%,430px);box-sizing:border-box;padding:12px 16px max(10px,env(safe-area-inset-bottom))}
+#letterPanel header,#letterPanel footer,#letterPanel label{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.letter-fields{max-height:min(31dvh,300px);overflow:auto}
+#letterPanel label{min-height:44px;font-size:14px}#letterPanel input{width:38%;margin-left:auto;accent-color:var(--green)}#letterPanel output{width:44px;text-align:right}
+body.letter .vb-waves{position:relative;display:inline-block;width:clamp(80px,37vw,190px);height:32px;background:url(letter/silk.png) center/100% 60% no-repeat;touch-action:pan-y}
+body.letter .vb-waves>*{display:none!important}
+body.letter .vb-waves::before{content:"";position:absolute;inset:0;background:url(letter/silk-played.png) center/100% 60% no-repeat;clip-path:inset(0 calc(100% - var(--played,0%)) 0 0)}
+body.letter .vb-waves::after{content:"";position:absolute;left:var(--played,0%);top:50%;transform:translate(-50%,-50%);width:9px;height:9px;background:url(letter/knot.png) center/contain no-repeat}
+/* 外屏真机：返回符号与名字在同一中线上；输入区线条不被旧底板的 border 简写覆盖。 */
+body.letter .chat-header .home-btn{display:grid;place-items:center;padding:0;font-size:0}
+body.letter .chat-header .home-btn::after{content:"";width:10px;height:10px;border:solid currentColor;border-width:0 0 1.5px 1.5px;transform:rotate(45deg)}
+body.letter .chat-area .input-area::before{content:"";display:block;height:1px;background:#99a18d;pointer-events:none}
+@media(max-width:768px){
+  body.letter .chat-area .chat-header{position:relative!important;inset:auto!important;margin-top:max(env(safe-area-inset-top),28px);flex:none}
+  body.letter .chat-area .messages{min-height:0;padding-top:5px}
+  body.letter .chat-area .input-area{position:relative!important;inset:auto!important;width:auto;flex:none;margin:0 15px;padding-bottom:max(9px,env(safe-area-inset-bottom));}
+}
+body.letter .chat-area .input-area::before{position:static!important;width:100%;opacity:1;background:#929c88!important}
+body.letter .chat-area #messages{overflow-x:hidden;scrollbar-width:none}
+body.letter .input-area #sendBtn:disabled:not(.stop-mode){color:var(--muted)!important;opacity:.65}
+body.letter .inner-monologue-line::before{content:""}
+body.letter .private-message-unit .inner-monologue-line{padding-left:.3em}

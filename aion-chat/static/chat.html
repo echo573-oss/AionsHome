@@ -214,6 +214,7 @@
   <main class="chat-area">
     <div class="chat-header">
       <button class="home-btn" onclick="openSubPage('/')" title="返回主页" aria-label="返回主页">‹</button>
+      <span class="letter-title" hidden>岚</span><button hidden type="button" class="letter-more" aria-expanded="false" aria-controls="letterMenu" aria-label="聊天菜单">···</button>
       <button class="menu-btn" id="sidebarToggle" type="button" onclick="toggleSidebar()" aria-controls="sidebar" aria-expanded="false" aria-label="展开会话列表" title="展开会话列表">☰</button>
       <div class="title" id="chatTitle" onclick="renameCurrent()">Aion Chat</div>
       <div class="tts-toggle" title="自动朗读新回复">
@@ -226,6 +227,8 @@
       <button class="config-btn" onclick="toggleConfig(event)">&#9881;</button>
     </div>
     <div class="config-popup" id="configPopup">
+      <label for="letterStyle">私聊主题</label><select id="letterStyle"><option value="classic">原有主题</option><option value="paper">针脚信笺</option></select>
+      <button type="button" id="letterTune" hidden>高级主题设置</button>
       <div class="chat-font-size-control" data-chat-font-size role="group" aria-label="聊天字号">
         <span>聊天字号</span>
         <button type="button" data-font-decrease aria-label="缩小聊天字号" title="缩小字号">A−</button>
@@ -601,7 +604,7 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/recall-verdict.js?v=20261128-a1da63"></script>
 <script src="/static/xhs-share-card.js?v=20261203-0dbef4"></script>
 <script src="/static/chat-marginalia.js?v=20261205-fd0070"></script>
-<script src="/static/chat.js?v=20261205-9165df"></script>
+<script src="/static/chat.js?v=20261206-5d3eda"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'private', scope_id:window.getCurrentConversationId?.() || ''}));</script>
@@ -639,5 +642,7 @@ window.AionSubPageNavigation = (() => {
 </div>
 <script>if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');</script>
 <script src="/static/video-call.js?v=20260514-ec3e4a"></script>
+<link rel="stylesheet" href="/static/letter.css?v=20261206-ba65bf">
+<script src="/static/letter.js?v=20261206-9bd1f6"></script>
 </body>
 </html>
