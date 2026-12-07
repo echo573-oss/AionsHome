@@ -119,3 +119,42 @@ body[data-theme="dark"] .ctx-para mark.hl { background: #8c623366; }
 @media (max-width: 520px) {
   .ctx-para { padding: 12px 12px 10px; border-radius: 14px; }
 }
+
+/* 书架延续活页手账；讨论页保留原来的字距与卡片。 */
+:root { --shelf-paper:#f7f4eb; --shelf-ink:#354138; --moss:#596b52; --shelf-rule:#d8ded1; --shelf-muted:#596358; }
+html[data-theme="dark"] { --shelf-paper:#232821; --shelf-ink:#e6ebdf; --moss:#a6bd9c; --shelf-rule:#3f4a3e; --shelf-muted:#c0cbb9; }
+.library-tabs { display:grid;grid-template-columns:1.28fr repeat(3,1fr);gap:3px;margin:20px 0 22px;border-bottom:1px solid var(--shelf-rule); }
+.library-tabs button { min-height:46px;padding:5px 3px;border:0;border-bottom:2px solid transparent;background:none;color:var(--shelf-muted);cursor:pointer; }
+.library-tabs button[aria-pressed="true"] { border-color:var(--moss);color:var(--shelf-ink);font-weight:650; }
+.library-tabs .journal-tab { font-style:italic;border-right:1px dashed var(--shelf-rule); }
+[hidden] { display:none !important; }
+.shelf-continue { display:flex;align-items:center;gap:18px;padding:15px 16px;margin:0 0 24px;background:var(--shelf-paper);color:var(--shelf-ink);
+  border:1px solid var(--shelf-rule);border-left:3px solid var(--moss);border-radius:3px 13px 13px 3px; }
+.shelf-continue .book-cover { width:63px; flex:0 0 63px; }
+.shelf-continue .book-cover > span { font-size:12px; }
+.shelf-continue h2,.shelf-heading h2 { margin:0;font-size:17px;line-height:1.45; }
+.eyebrow { color:var(--shelf-muted);font-size:12px;margin:0 0 4px; }
+.continue-link { color:var(--moss);display:inline-flex;align-items:center;gap:9px;min-height:44px;font-weight:620; }
+.shelf-heading { display:flex;align-items:baseline;justify-content:space-between;color:var(--shelf-ink);padding:0 1px 10px;border-bottom:1px dashed var(--shelf-rule);margin:0 0 14px; }
+.shelf-heading span { color:var(--shelf-muted);font-size:12px; }
+.book-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:19px 16px; }
+.book-tile { min-width:0; }
+.book-visual { position:relative; }
+.book-link { position:relative;display:block;width:100%;border:0;background:none;padding:0;text-align:left;color:var(--shelf-ink);cursor:pointer; }
+.book-cover { position:relative;display:grid;align-items:center;justify-items:center;aspect-ratio:3/4;isolation:isolate;overflow:hidden;
+  padding:8px;background:var(--shelf-paper);border:1px solid var(--shelf-rule);border-left:3px solid var(--moss);border-radius:3px 7px 7px 3px;color:var(--shelf-ink);
+  box-shadow:2px 3px 7px #323b3212;text-align:center; }
+.book-cover > span { max-width:100%;overflow-wrap:anywhere;font-size:clamp(12px,2.7vw,17px);line-height:1.35; }
+.book-cover img { position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--shelf-paper);z-index:1; }
+.silk { position:absolute;top:0;right:8px;display:flex;gap:3px;z-index:2; }
+.silk i { width:4px;height:16px;background:var(--moss);border-radius:0 0 4px 4px; }
+.silk .aion { background:#6686a3; }.silk .connor { background:#a6717e; }
+.book-title { display:block;padding:7px 2px 3px 0;font-size:14px;font-weight:600;overflow-wrap:anywhere; }
+.book-menu { position:absolute;right:0;bottom:0;z-index:3; }
+.book-menu > summary { list-style:none;display:grid;place-items:center;width:44px;height:44px;cursor:pointer;color:var(--shelf-ink);font-weight:700;border-radius:9px 0 7px 0;background:var(--shelf-paper); }
+.book-menu > summary::-webkit-details-marker { display:none; }
+.book-menu > div { position:absolute;top:100%;z-index:4;right:0;min-width:130px;padding:5px;background:var(--shelf-paper);border:1px solid var(--shelf-rule);border-radius:8px;box-shadow:var(--shadow); }
+.book-menu button,.book-menu a { display:flex;align-items:center;padding:0 8px;min-height:44px;border:0;background:none;color:var(--shelf-ink);white-space:nowrap;cursor:pointer;font-size:13px; }
+.shelf-empty { padding:26px 12px;text-align:center;color:var(--shelf-muted);font-size:14px; }
+.detail-back { min-height:44px;margin-bottom:10px; }
+@media(max-width:520px) { .book-grid { grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:14px 11px; } }

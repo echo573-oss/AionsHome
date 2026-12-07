@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#f3e6cf">
   <title>书房</title>
-  <link rel="stylesheet" href="/study-assets/study.css?v=20261207-3fee2c">
+  <link rel="stylesheet" href="/study-assets/study.css?v=20261207-73987a">
 </head>
 <body>
   <nav class="masthead">
@@ -17,8 +17,16 @@
     <div id="browse">
       <header class="room-head">
         <h1>书房</h1>
-        <p class="lead">书在共读室里读，批注和对话在这里慢慢翻。</p>
+        <p class="lead">各自读书，也在页边碰面。</p>
       </header>
+      <nav class="library-tabs" id="libraryTabs" aria-label="书房"></nav>
+      <section id="library" aria-label="个人书架">
+        <div id="shelfContinue"></div>
+        <section id="shelfGrid"></section>
+      </section>
+      <p class="status" id="shelfStatus" role="status" hidden></p>
+      <section id="bookDetail" hidden aria-label="书页边的笔记">
+      <button class="ghost detail-back" id="backToShelf" type="button">‹ 返回书架</button>
       <section class="shelf-bar">
         <label class="book-pick">
           <span class="sr">选择书</span>
@@ -30,7 +38,8 @@
       <div class="invite" id="invitePanel" hidden></div>
       <nav class="tabs" id="tabs" role="tablist"></nav>
       <section id="list" class="list" aria-live="polite"></section>
-      <p class="status" id="status" hidden></p>
+      </section>
+      <p class="status" id="status" role="status" hidden></p>
     </div>
     <section id="context" class="context" hidden>
       <header class="ctx-head">
@@ -43,6 +52,6 @@
       <button class="ghost ctx-more" type="button" id="ctxAfter">再往后</button>
     </section>
   </main>
-  <script src="/study-assets/study.js?v=20261207-eb57e1"></script>
+  <script src="/study-assets/study.js?v=20261207-734bea"></script>
 </body>
 </html>

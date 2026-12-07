@@ -9,7 +9,7 @@
   const POLL_MS = 5000;
   const STEP = 5;
   const state = {
-    people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [],
+    people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [], shelves: {}, shelfTab: 'user', removedBook: null,
     tab: 'user', bookId: null, view: null, version: '', coreadUrl: '',
     drafts: {}, targets: {}, sending: new Set(), openComposer: null, focusKey: null, flash: null,
     contextFocus: null, returnTo: {}, listScroll: 0,
@@ -37,7 +37,8 @@
   function readHash() {
     const q = new URLSearchParams(location.hash.slice(1));
     if (q.get('tab')) state.tab = q.get('tab');
-    if (q.get('book')) state.bookId = Number(q.get('book'));
+    state.shelfTab = PERSONAL.includes(q.get('shelf')) || q.get('shelf') === 'journal' ? q.get('shelf') : 'user';
+    state.bookId = Number(q.get('book')) || null;
     state.flash = q.get('thread') || null;
     state.returnTo = {};
     if (q.get('thread')) state.returnTo.thread = q.get('thread');
@@ -45,14 +46,14 @@
     state.contextFocus = q.get('p') != null && q.get('p') !== '' ? Number(q.get('p')) : null;
   }
   function listHash() {
-    const q = new URLSearchParams({ tab: state.tab });
+    const q = new URLSearchParams({ shelf: state.shelfTab, tab: state.tab });
     if (state.bookId) q.set('book', state.bookId);
     if (state.returnTo.thread) q.set('thread', state.returnTo.thread);
     if (state.returnTo.card) q.set('card', state.returnTo.card);
     return '#' + q.toString();
   }
   function contextHash(focus) {
-    const q = new URLSearchParams({ tab: state.tab, p: String(focus) });
+    const q = new URLSearchParams({ shelf: state.shelfTab, tab: state.tab, p: String(focus) });
     if (state.bookId) q.set('book', state.bookId);
     if (state.returnTo.thread) q.set('thread', state.returnTo.thread);
     if (state.returnTo.card) q.set('card', state.returnTo.card);
@@ -129,48 +130,90 @@
   }
 
   /* ── shelf ──────────────────────────────────── */
-  const shelfOwner = () => (state.tab === 'discuss' ? 'user' : state.tab);
-  const onShelf = (b, who) => b.owner === who || (b.members || []).includes(who);
-  function shelfBooks() { return state.books.filter((b) => onShelf(b, shelfOwner())); }
-
-  function renderShelf() {
-    const list = shelfBooks();
-    const sel = $('bookSelect');
-    if (list.length && !list.some((b) => b.id === state.bookId)) {
-      const all = state.books.find((b) => b.id === state.bookId);
-      if (!all || state.tab === 'discuss' || !onShelf(all, shelfOwner())) state.bookId = list[0].id;
-    }
-    sel.innerHTML = list.length
-      ? list.map((b) => `<option value="${b.id}" ${b.id === state.bookId ? 'selected' : ''}>${esc(b.title)}</option>`).join('')
-      : `<option value="">${esc(state.names[shelfOwner()])} 的书架还是空的</option>`;
-    sel.disabled = !list.length;
-    const book = state.books.find((b) => b.id === state.bookId);
-    const note = $('shelfNote');
-    if (!book) { note.textContent = ''; return; }
-    const others = (book.members || []).map((m) => state.names[m]).filter(Boolean);
-    note.textContent = `${state.names[book.owner]}的书架` + (others.length ? ` · 和 ${others.join('、')} 共读` : ' · 还没邀请别人');
+  const shelfBooks = () => state.shelves[state.shelfTab] || [];
+  const onShelf = (b, who) => (b.members || []).includes(who);
+  const readingUrl = (book) => {
+    if (!state.coreadUrl) return '';
+    const url = new URL(state.coreadUrl);
+    if (book) url.searchParams.set('book', String(book.id));
+    return url.href;
+  };
+  function bookCover(book) {
+    const cover = /\.(png|jpe?g|gif|webp|bmp)$/i.test(book.cover_image || '')
+      ? `<img loading="lazy" alt="" src="/api/study/cover/${book.id}/${encodeURIComponent(book.cover_image)}">` : '';
+    return `<span class="book-cover"><span>${esc(book.title)}</span>${cover}</span>`;
   }
-
+  function ribbons(book) {
+    return `<span class="silk" aria-label="共读：${esc((book.members || []).map(p=>state.names[p]).join('、'))}">${(book.members || []).map(p=>`<i class="${p}" aria-hidden="true"></i>`).join('')}</span>`;
+  }
+  function showShelfStatus(message, undo = false) {
+    const box = $('shelfStatus');
+    box.replaceChildren(document.createTextNode(message));
+    if (undo) {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'ghost'; button.dataset.undoRemoval = '1'; button.textContent = '撤销';
+      box.append(' ', button);
+    }
+    box.hidden = !message;
+  }
+  async function shelfAction(book, action, target, button) {
+    if (button) button.disabled = true;
+    try {
+      await api(`/api/study/shelf/${book}`, { method: 'POST', body: JSON.stringify({action, target}) });
+      await loadShelf();
+      if (action === 'remove') { state.removedBook = book; showShelfStatus('已从你的书架移出，书签和笔记仍保留。', true); }
+      else { state.removedBook = null; showShelfStatus(action === 'invite' ? `这本书已放到${state.names[target]}的书架。` : '已放到你的书架。'); }
+    } catch (e) { showShelfStatus(e.message); }
+    finally { if (button) button.disabled = false; }
+  }
+  function renderShelf() {
+    $('libraryTabs').innerHTML = ['journal', ...PERSONAL].map(p =>
+      `<button type="button" class="${p === 'journal' ? 'journal-tab' : ''}" data-library-tab="${p}" aria-pressed="${p === state.shelfTab}">${p === 'journal' ? '阅读手记' : esc(state.names[p])}</button>`).join('');
+    const list = shelfBooks();
+    const book = state.books.find(b=>b.id===state.bookId);
+    $('library').hidden = !!book;
+    $('bookDetail').hidden = !book;
+    const href = readingUrl(book);
+    if (href) { $('goRead').href = href; $('goRead').removeAttribute('aria-disabled'); }
+    if (book) {
+      $('bookSelect').innerHTML = list.concat(list.some(item=>item.id===book.id)?[]:[book]).map(b=>
+        `<option value="${b.id}" ${b.id === state.bookId ? 'selected' : ''}>${esc(b.title)}</option>`).join('');
+      $('shelfNote').textContent = `在${(book.members || []).map(p=>state.names[p]).join('、')}的书架上`;
+      $('inviteBtn').hidden = !onShelf(book,'user');
+      return;
+    }
+    $('invitePanel').hidden = true;
+    const current = list.filter(b=>b.last_read_at).sort((a,b)=>b.last_read_at.localeCompare(a.last_read_at))[0];
+    $('shelfContinue').innerHTML = current ? `<article class="shelf-continue">${bookCover(current)}
+      <div><p class="eyebrow">${state.shelfTab === 'user' ? '读到这里' : `${esc(state.names[state.shelfTab])}最近在读`}</p><h2>${esc(current.title)}</h2>
+      ${state.shelfTab === 'user' && readingUrl(current) ? `<a class="continue-link" href="${esc(readingUrl(current))}">继续阅读 <span aria-hidden="true">→</span></a>` : ''}</div></article>` : '';
+    if (state.shelfTab === 'journal') {
+      $('shelfGrid').innerHTML = '<div class="shelf-empty">阅读手记还没装订好，先去翻翻书架吧。</div>';
+      return;
+    }
+    $('shelfGrid').innerHTML = `<header class="shelf-heading"><h2>藏书</h2><span>${list.length} 本</span></header>` +
+      (list.length ? `<div class="book-grid">${list.map(b=>`<article class="book-tile"><div class="book-visual">
+        <button type="button" class="book-link" data-shelf-book="${b.id}" aria-label="查看《${esc(b.title)}》的笔记">
+          ${bookCover(b)}${ribbons(b)}
+        </button>
+        <details class="book-menu"><summary aria-label="《${esc(b.title)}》更多操作">⋯</summary>
+          <div>${readingUrl(b) ? `<a href="${esc(readingUrl(b))}">打开阅读器</a>` : ''}
+            <button type="button" data-shelf-action="${onShelf(b,'user') ? 'remove' : 'save'}" data-book-id="${b.id}">${onShelf(b,'user') ? '从我的书架移出' : '放到我的书架'}</button></div>
+        </details></div><span class="book-title">${esc(b.title)}</span></article>`).join('')}</div>` : '<div class="shelf-empty">这里还没有藏书。去别人的书架上看看吧。</div>');
+  }
   function renderInvite() {
-    const panel = $('invitePanel');
-    const book = state.books.find((b) => b.id === state.bookId);
-    if (!book) { panel.hidden = true; return; }
-    panel.innerHTML = PERSONAL.filter((p) => p !== book.owner).map((p) =>
-      `<label><input type="checkbox" value="${p}" ${(book.members || []).includes(p) ? 'checked' : ''}> ${esc(state.names[p])}</label>`).join('') +
-      '<button class="send" type="button" id="inviteSave">好了</button>';
-    $('inviteSave').onclick = async () => {
-      const members = [...panel.querySelectorAll('input:checked')].map((i) => i.value);
-      try {
-        const r = await api(`/api/study/shelf/${book.id}/members`, { method: 'POST', body: JSON.stringify({ members }) });
-        book.members = r.members; panel.hidden = true; renderShelf(); render();
-      } catch (e) { status(e.message); }
-    };
+    const panel = $('invitePanel'), book = state.books.find(b=>b.id===state.bookId);
+    if (!book || !onShelf(book,'user')) { panel.hidden=true; return; }
+    panel.innerHTML = PERSONAL.filter(p=>p!=='user').map(p=>onShelf(book,p)
+      ? `<span>${esc(state.names[p])}的书架上已有</span>`
+      : `<button class="ghost" type="button" data-shelf-invite="${p}" data-book-id="${book.id}">邀请 ${esc(state.names[p])}</button>`).join('');
   }
 
   /* ── rendering ──────────────────────────────── */
   function marksFor(id) { return (state.view.marks || []).filter((m) => m.comment_id === id && m.kind === 'reply'); }
   function markHtml(m) {
     const n = esc(state.names[m.speaker] || m.speaker);
+    if (m.status === 'unread') return `<span class="mark">${esc(state.names[m.speaker])}还没读到这里</span>`;
     if (m.status === 'pending') return `<span class="mark pending">${n} 正在读…</span>`;
     if (m.status === 'read') return `<span class="mark">${n} 已读</span>`;
     if (m.status === 'error') return `<span class="mark" title="${esc(m.detail || '')}">${n} 没接上</span>`;
@@ -258,7 +301,7 @@
     const v = state.view;
     const book = state.books.find((b) => b.id === state.bookId);
     if (!book || !v) {
-      const who = state.names[shelfOwner()];
+      const who = state.names[PERSONAL.includes(state.shelfTab) ? state.shelfTab : 'user'];
       list.innerHTML = `<div class="empty">${esc(who)} 的书架上还没有书。<br>在共读室上传后，用「邀请共读」把书放到大家的书架上。</div>`;
       return;
     }
@@ -422,14 +465,24 @@
     const data = await api('/api/study/shelf');
     state.people = data.people || [];
     for (const p of state.people) state.names[p.key] = p.label;
-    state.books = data.books || [];
+    state.shelves = data.shelves || {};
+    const items = [...(state.shelves.user || []), ...(state.shelves.aion || []), ...(state.shelves.connor || [])];
+    state.books = [...new Map(items.slice().reverse().map(b=>[b.id,b])).values()];
     renderShelf();
   }
   async function loadBook(force) {
     if (!state.bookId) { state.view = null; if (!inContext()) render(); return; }
-    const data = await api(`/api/study/books/${state.bookId}`);
-    const book = state.books.find((b) => b.id === state.bookId);
-    if (book && data.shelf) { book.owner = data.shelf.owner; book.members = data.shelf.members; }
+    const bookId = state.bookId;
+    let data;
+    try { data = await api(`/api/study/books/${bookId}`); }
+    catch (e) {
+      if (state.bookId === bookId) {
+        state.view = null; state.version = '';
+        if (!inContext()) render();
+      }
+      throw e;
+    }
+    if (bookId !== state.bookId) return;
     if (!force && data.version === state.version) return;
     state.version = data.version;
     state.view = data;
@@ -477,6 +530,23 @@
     if (t.id === 'ctxBefore') { extendContext('before'); return; }
     if (t.id === 'ctxAfter') { extendContext('after'); return; }
     if (t.dataset.gotoThread) { goToThread(t.dataset.gotoThread); return; }
+    if (t.dataset.libraryTab || t.id === 'backToShelf') {
+      if(t.dataset.libraryTab) state.shelfTab=t.dataset.libraryTab;
+      state.bookId=null; state.view=null; state.returnTo={}; state.contextFocus=null;state.version='';
+      showShelfStatus('');writeListHash();renderShelf();return;
+    }
+    if (t.dataset.shelfBook) {
+      state.bookId=Number(t.dataset.shelfBook);state.tab='user';state.returnTo={};
+      $('invitePanel').hidden=true;writeListHash();renderShelf();
+      await loadBook(true).catch(e=>status(e.message));return;
+    }
+    if (t.dataset.shelfAction || t.dataset.shelfInvite || t.dataset.undoRemoval) {
+      const action=t.dataset.shelfAction || (t.dataset.shelfInvite?'invite':'save');
+      const book=Number(t.dataset.bookId || state.removedBook);
+      await shelfAction(book,action,t.dataset.shelfInvite,t);
+      if(action==='invite')renderInvite();
+      return;
+    }
     if (t.dataset.tab) {
       state.tab = t.dataset.tab; state.openComposer = null; state.returnTo = {};
       renderShelf(); writeListHash(); await loadBook(true).catch((x) => status(x.message)); return;
@@ -485,13 +555,6 @@
     if (t.dataset.compose) { state.openComposer = state.openComposer === t.dataset.compose ? null : t.dataset.compose; state.focusKey = t.dataset.compose; render(); return; }
     if (t.dataset.pick) { state.targets[t.dataset.pick] = Number(t.dataset.target); state.focusKey = t.dataset.pick; render(); return; }
     if (t.dataset.send) { send(t.dataset.send, t.dataset.target, t.dataset.discussion === '1'); return; }
-    if (t.dataset.invite) {
-      const book = state.books.find((b) => b.id === state.bookId);
-      const members = [...new Set([...(book.members || []), t.dataset.invite])];
-      try { const r = await api(`/api/study/shelf/${book.id}/members`, { method: 'POST', body: JSON.stringify({ members }) }); book.members = r.members; renderShelf(); render(); }
-      catch (x) { status(x.message); }
-      return;
-    }
     if (t.dataset.open != null && t.dataset.open !== '') {
       const from = {};
       if (t.dataset.fromThread) from.thread = t.dataset.fromThread;
@@ -504,13 +567,14 @@
     writeListHash(); renderShelf();
     await loadBook(true).catch((x) => status(x.message));
   });
+  document.addEventListener('error', (e) => { if(e.target.matches?.('.book-cover img')) e.target.remove(); }, true);
   $('inviteBtn').addEventListener('click', () => { const p = $('invitePanel'); renderInvite(); p.hidden = !p.hidden; });
   window.addEventListener('popstate', () => { syncFromLocation().catch((e) => status(e.message)); });
 
   fetch('/api/coread-door', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((d) => {
     if (!d || !d.url) return;
     state.coreadUrl = d.url;
-    const a = $('goRead'); a.href = d.url; a.removeAttribute('aria-disabled');
+    const a = $('goRead'); renderShelf();
     a.title = d.via === 'lan' ? '从家里的局域网进入共读室' : '从公网入口进入共读室';
   }).catch(() => {});
 
@@ -518,7 +582,6 @@
     readHash();
     try {
       await loadShelf();
-      if (!state.bookId && state.books.length) state.bookId = (shelfBooks()[0] || {}).id || null;
       renderShelf();
       await loadBook(true);
       if (state.contextFocus != null && state.bookId) {
@@ -529,6 +592,6 @@
         restorePlace();
       }
     } catch (e) { status(e.message || '书房暂时连不上共读室'); render(); }
-    setInterval(() => { if (!document.hidden) loadBook(false).catch(() => {}); }, POLL_MS);
+    setInterval(() => { if (!document.hidden && state.bookId) loadBook(false).catch(() => {}); }, POLL_MS);
   })();
 })();

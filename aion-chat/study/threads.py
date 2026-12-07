@@ -8,6 +8,8 @@ AI_SPEAKERS = ("aion", "connor")
 
 
 def speaker_of(comment: dict, authorship: dict[int, str], lumi_prefix: str) -> str:
+    if comment.get("author_id") in ("user", "aion", "connor"):
+        return comment["author_id"]
     known = authorship.get(int(comment["id"]))
     if known:
         return known
@@ -38,7 +40,7 @@ def normalize(comments: list[dict], authorship: dict[int, str], lumi_prefix: str
             "sel_start_idx": c.get("sel_start_idx"),
             "sel_end_idx": c.get("sel_end_idx"),
             "sel_end_para_idx": c.get("sel_end_para_idx"),
-            "content": strip_prefix(c.get("content"), lumi_prefix) if speaker == "connor" else str(c.get("content") or ""),
+            "content": strip_prefix(c.get("content"), lumi_prefix) if speaker == "connor" and not c.get("author_id") else str(c.get("content") or ""),
             "reply_to": int(c["reply_to"]) if c.get("reply_to") is not None else None,
             "speaker": speaker,
             "visibility": c.get("visibility") or "private",

@@ -5,23 +5,39 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
+from urllib.parse import quote
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from local_http import require_local_request
 
 from . import config as study_config
 from . import passage, store, threads
 from .coread_client import CoreadError, client
 
 log = logging.getLogger("study")
-router = APIRouter()
 STATIC = Path(__file__).with_name("static")
 NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 _paragraphs: dict[tuple[int, int], str] = {}
 _tasks: set[asyncio.Task] = set()
+
+
+async def require_study_access(request: Request) -> None:
+    # 书房代理带 COREAD 所有者凭据：只接受经过小家入口校验的设备，或直接在本机访问。
+    verified = getattr(request.state, "home_verified_origin", None)
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403, "跨站请求已拒绝")
+    if verified is None:
+        await require_local_request(request)
+    elif request.method not in {"GET", "HEAD"} and request.headers.getlist("origin") != [verified]:
+        raise HTTPException(403, "跨站请求已拒绝")
+
+
+router = APIRouter(dependencies=[Depends(require_study_access)])
 
 
 class StudyAssets(StaticFiles):
@@ -38,8 +54,9 @@ class ReplyBody(BaseModel):
     invite_discussion: bool = False
 
 
-class MembersBody(BaseModel):
-    members: list[str]
+class ShelfAction(BaseModel):
+    action: str
+    target: str | None = None
 
 
 async def _owner(path: str, method: str = "GET", body=None):
@@ -70,21 +87,27 @@ async def study_page():
 
 @router.get("/api/study/shelf")
 async def shelf():
-    data = await _owner("/v1/books")
-    books = (data or {}).get("books") or []
-    records = await asyncio.to_thread(store.shelf_records, [b["id"] for b in books])
-    out = []
-    for b in books:
-        rec = records[int(b["id"])]
-        out.append({"id": b["id"], "title": b.get("title") or f"#{b['id']}",
-                    "last_opened_at": b.get("last_opened_at"), "comment_count": b.get("comment_count", 0),
-                    "owner": rec["owner"], "members": rec["members"], "source": rec["source"]})
-    return JSONResponse({"people": _people(), "books": out}, headers=NO_CACHE)
+    data = await _owner("/v1/shelves")
+    return JSONResponse({"people": _people(), **data}, headers=NO_CACHE)
 
 
-@router.post("/api/study/shelf/{book_id}/members")
-async def set_members(book_id: int, body: MembersBody):
-    return await asyncio.to_thread(store.set_members, book_id, body.members)
+@router.post("/api/study/shelf/{book_id}")
+async def shelf_action(book_id: int, body: ShelfAction):
+    return await _owner(f"/v1/shelves/{book_id}", "POST", body.model_dump(exclude_none=True))
+
+
+@router.get("/api/study/cover/{book_id}/{filename}")
+async def cover(book_id: int, filename: str):
+    if book_id < 1 or not re.fullmatch(r"[^/\\:%\x00-\x1f]{1,160}\.(?:png|jpe?g|gif|webp|bmp)", filename, re.IGNORECASE):
+        raise HTTPException(404)
+    path = f"/v1/book-images/{book_id}/{quote(filename, safe='')}?thumb=1"
+    try:
+        media, image = await asyncio.to_thread(client().owner, path, asset=True)
+    except CoreadError:
+        raise HTTPException(404) from None
+    if media.split(";")[0].lower() not in {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"} or len(image) > 8 * 1024 * 1024:
+        raise HTTPException(404)
+    return Response(image, media_type=media, headers={**NO_CACHE, "X-Content-Type-Options": "nosniff"})
 
 
 async def _book_state(book_id: int) -> dict:
@@ -113,9 +136,7 @@ async def _book_state(book_id: int) -> dict:
 @router.get("/api/study/books/{book_id}")
 async def book_view(book_id: int):
     state = await _book_state(book_id)
-    records = await asyncio.to_thread(store.shelf_records, [book_id])
     state.pop("_comments"); state.pop("_root_of")
-    state["shelf"] = records[int(book_id)]
     state["people"] = _people()
     return JSONResponse(state, headers=NO_CACHE)
 
@@ -200,7 +221,6 @@ async def reply(book_id: int, body: ReplyBody):
     if not (result or {}).get("ok"):
         raise HTTPException(400, "共读室没有收下这条回复")
     new_id = int(result["id"])
-    await asyncio.to_thread(store.record_author, new_id, book_id, "user")
     for speaker in targets:
         await asyncio.to_thread(store.set_mark, new_id, speaker, book_id, "pending")
     if targets:
@@ -218,19 +238,24 @@ async def _answer(book_id: int, comment_id: int, speakers: list[str]) -> None:
     for speaker in speakers:
         try:
             state = await _book_state(book_id)
-            # 任务可能排队；真正交给模型前按最新可见性重查，且只取当前回复链。
-            shared = [c for c in state["_comments"] if c["visibility"] == "shared"]
-            built = threads.build(shared)
-            root_id = built["root_of"].get(comment_id)
-            thread = next((t for t in built["threads"] if t["head_id"] == root_id), None)
-            target = next((c for c in shared if c["id"] == comment_id), None)
-            if not thread or not target:
-                await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "error", detail="批注已撤回或不再共读")
+            # 按受邀者自己的书架和已读范围读取，不自动揭开未读内容。
+            data = await asyncio.to_thread(
+                client().ai_tool, "get_thread", {"book_id": book_id, "comment_id": comment_id}, reader=speaker,
+            )
+            allowed = threads.normalize((data or {}).get("comments") or [], {}, "")
+            target = next((c for c in allowed if c["id"] == comment_id), None)
+            if not target:
+                await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "unread")
                 continue
-            msgs = thread["messages"]
-            quote = thread["quote"]
+            root = next((c for c in allowed if c["reply_to"] is None), None)
+            if not root:
+                continue
+            msgs = allowed
+            quote = root["selected_text"]
+            meta = await _owner(f"/v1/books/{book_id}/slice?start={root['paragraph_idx']}&count=1")
+            title = (meta.get("book") or {}).get("title", "")
             paragraph = await _paragraph(book_id, target["paragraph_idx"])
-            text, info = await compose(speaker, book_title=state["book"]["title"], paragraph=paragraph,
+            text, info = await compose(speaker, book_title=title, paragraph=paragraph,
                                        quote=quote or paragraph[:120], thread_msgs=msgs, names=names)
             if not text:
                 await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "read")
@@ -244,13 +269,12 @@ async def _answer(book_id: int, comment_id: int, speakers: list[str]) -> None:
 
 
 async def _write_ai(book_id: int, target: dict, speaker: str, text: str) -> int:
-    content = (study_config.lumi_prefix() + text) if speaker == "connor" else text
+    content = text
     args = {"book_id": int(book_id), "paragraph_idx": int(target["paragraph_idx"]),
             "content": content, "reply_to": int(target["id"])}
     # MCP 拒绝后不换成知的身份重试；作者和可见性由共读室检查。
-    result = await asyncio.to_thread(client().ai_tool, "add_comment", args)
+    result = await asyncio.to_thread(client().ai_tool, "add_comment", args, reader=speaker)
     new_id = int((result or {})["id"])
-    await asyncio.to_thread(store.record_author, new_id, book_id, speaker)
     return new_id
 
 

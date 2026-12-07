@@ -3,7 +3,7 @@ import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from study import routes, threads
 
@@ -94,24 +94,54 @@ def test_invitation_cannot_publish_a_private_ancestor_or_write_a_reply():
     answer.assert_not_called()
 
 
-def test_model_only_sees_shared_comments_in_requested_reply_tree():
+def test_model_reads_thread_as_invited_person_and_does_not_peek():
     raw = [
         c(1, 5, "human", "shared root", quote="句子"),
-        c(2, 5, "ai", "unrelated same paragraph"),
         c(3, 5, "human", "invitation", reply_to=1),
-        c(4, 5, "human", "private branch", reply_to=1, vis="private"),
-        c(5, 5, "ai", "nominally shared under a private ancestor", reply_to=4),
     ]
-    state = {"_comments": threads.normalize(raw, {}, ""), "book": {"title": "测试书"}}
-    with patch.object(routes, "_book_state", AsyncMock(return_value=state)), \
+    mcp = Mock(side_effect=[{"comments": raw}, {"comments": []}])
+    with patch.object(routes, "client", return_value=Mock(ai_tool=mcp)), \
+         patch.object(routes, "_owner", AsyncMock(return_value={"book": {"title": "测试书"}})), \
          patch.object(routes, "_paragraph", AsyncMock(return_value="原文")), \
          patch("study.ai_reply.compose", AsyncMock(return_value=("", {}))) as compose, \
          patch.object(routes.store, "set_mark", Mock()):
-        asyncio.run(routes._answer(1, 3, ["aion"]))
-        assert [m["id"] for m in compose.await_args.kwargs["thread_msgs"]] == [1, 3]
-        compose.reset_mock()
-        asyncio.run(routes._answer(1, 5, ["aion"]))
-        compose.assert_not_called()
+        asyncio.run(routes._answer(1, 3, ["aion", "connor"]))
+    assert [call.kwargs["reader"] for call in mcp.call_args_list] == ["aion", "connor"]
+    assert all(call.args[0] == "get_thread" for call in mcp.call_args_list)
+    assert compose.await_count == 1
+    assert [m["id"] for m in compose.await_args.kwargs["thread_msgs"]] == [1, 3]
+
+
+def test_study_proxy_requires_verified_home_or_loopback():
+    def request(method, client, host, origin=None, verified=None):
+        headers = [(b"host", host.encode())]
+        if origin:
+            headers.append((b"origin", origin.encode()))
+        return Request({"type": "http", "method": method, "scheme": "http",
+                        "client": (client, 12345), "headers": headers,
+                        "state": {"home_verified_origin": verified}})
+    with pytest.raises(HTTPException):
+        asyncio.run(routes.require_study_access(request("GET", "192.0.2.1", "example.test")))
+    with pytest.raises(HTTPException):
+        asyncio.run(routes.require_study_access(request("POST", "192.0.2.1", "example.test",
+                                                         "https://other.test", "https://example.test")))
+    asyncio.run(routes.require_study_access(request("GET", "127.0.0.1", "localhost:8080")))
+    asyncio.run(routes.require_study_access(request("POST", "192.0.2.1", "example.test",
+                                                     "https://example.test", "https://example.test")))
+
+
+def test_shelf_proxy_uses_coread_canonical_state():
+    with patch.object(routes, "_owner", AsyncMock(return_value={"shelves": {"user": []}, "viewer": "user"})) as owner:
+        asyncio.run(routes.shelf())
+        asyncio.run(routes.shelf_action(1, routes.ShelfAction(action="invite", target="connor")))
+    assert owner.await_args_list[0].args == ("/v1/shelves",)
+    assert owner.await_args_list[1].args == ("/v1/shelves/1", "POST", {"action": "invite", "target": "connor"})
+
+
+def test_author_id_overrides_old_prefix_and_local_label():
+    note = {"id": 4, "author_role": "ai", "author_id": "aion", "content": "【Lumi】正文"}
+    got = threads.normalize([note], {4: "connor"}, "【Lumi】")
+    assert got[0]["speaker"] == "aion" and got[0]["content"] == "【Lumi】正文"
 
 
 def test_addressing_rules():
