@@ -8598,7 +8598,7 @@ function consumeLaunchQueryParams(keys) {
       const raw = localStorage.getItem('aion_memory_forward_draft');
       if (!raw) return false;
       const parsed = JSON.parse(raw);
-      if (!parsed || parsed.target !== 'chatroom' || !parsed.text) return false;
+      if (!parsed || parsed.target !== 'chatroom' || !parsed.text || (parsed.view && parsed.view !== activeTab)) return false;
       if (parsed.created_at && Date.now() - Number(parsed.created_at) > 600000) {
         localStorage.removeItem('aion_memory_forward_draft');
         return false;

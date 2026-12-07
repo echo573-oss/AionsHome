@@ -6,13 +6,13 @@ import hashlib
 import json
 import logging
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from local_http import require_local_request
 
 from . import config as study_config
@@ -57,6 +57,89 @@ class ReplyBody(BaseModel):
 class ShelfAction(BaseModel):
     action: str
     target: str | None = None
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class ClipBody(BaseModel):
+    kind: str
+    source_url: str | None = Field(default=None, max_length=3000)
+    title: str | None = Field(default=None, max_length=200)
+    author: str | None = Field(default=None, max_length=120)
+    reason: str | None = Field(default=None, max_length=300)
+    content: str | None = Field(default=None, max_length=800000)
+
+
+class SaveClipBody(BaseModel):
+    token: str = Field(max_length=64)
+
+
+class ChatReferenceBody(BaseModel):
+    book_id: int
+    note_id: int | None = None
+    target: str
+
+
+@router.post("/api/study/chat-reference")
+async def chat_reference(body: ChatReferenceBody):
+    targets = {"aion": ("/chat", "chat", None, ("aion",)),
+               "connor": ("/chatroom?view=lumi", "chatroom", "connor_1v1", ("connor",)),
+               "group": ("/chatroom", "chatroom", "group", ("aion", "connor"))}
+    if body.target not in targets:
+        raise HTTPException(400, "请选择一个聊天去向")
+    location, draft_target, view, participants = targets[body.target]
+    data = await _owner(f"/v1/books/{body.book_id}")
+    book = data.get("book") or {}
+    selected = next((row for row in data.get("comments", [])
+                     if row.get("id") == body.note_id and row.get("visibility") == "shared"), None)
+    params = {"shelf": "user", "book": body.book_id}
+    allowed = bool(selected)
+    if selected:
+        for speaker in participants:
+            try:
+                result = await asyncio.to_thread(client().ai_tool, "get_thread",
+                                                 {"book_id": body.book_id, "comment_id": body.note_id}, reader=speaker)
+                if not any(row.get("id") == body.note_id for row in result.get("comments", [])):
+                    allowed = False
+                    break
+            except (CoreadError, AttributeError):
+                allowed = False
+                break
+    if allowed:
+        params.update(tab="discuss" if selected.get("reply_to") else "user", p=selected["paragraph_idx"])
+    # 聊天只保留动态引用。笔记以后被撤回，也不会有一份静态正文继续留在聊天里。
+    title = "".join(c for c in str(book.get("title") or "一本书")
+                    if c not in ("[", "]", chr(92), chr(10), chr(13)))[:160]
+    url = "/study#" + urlencode(params)
+    return JSONResponse({"location": location, "draft": {"target": draft_target, "view": view,
+                         "text": f"想聊聊《{title}》。[回到书页]({url})"},
+                         "book_only": bool(body.note_id and not allowed)}, headers=NO_CACHE)
+
+
+@router.get("/api/study/journal")
+async def journal(reader: str | None = None, limit: int = 40):
+    if reader is not None and reader not in study_config.SPEAKERS:
+        raise HTTPException(400, "没有这个人的阅读手记")
+    values = {"limit": max(1, min(60, limit))}
+    if reader:
+        values["reader"] = reader
+    data = await _owner("/v1/reading-journal?" + urlencode(values))
+    return JSONResponse(data, headers=NO_CACHE)
+
+
+@router.get("/api/study/discussion-invites")
+async def discussion_invites():
+    return JSONResponse(await _owner("/v1/discussion-invites"), headers=NO_CACHE)
+
+
+@router.post("/api/study/clip/preview")
+async def preview_clip(body: ClipBody):
+    return JSONResponse(await _owner("/v1/clips/preview", "POST", body.model_dump(exclude_none=True)), headers=NO_CACHE)
+
+
+@router.post("/api/study/clip")
+async def save_clip(body: SaveClipBody):
+    return JSONResponse(await _owner("/v1/clips", "POST", body.model_dump()), headers=NO_CACHE)
+
 
 
 async def _owner(path: str, method: str = "GET", body=None):
@@ -128,7 +211,8 @@ async def _book_state(book_id: int) -> dict:
     marks = await asyncio.to_thread(store.marks, book_id)
     version = hashlib.sha1(json.dumps([[c["id"], c["content"], c["visibility"]] for c in comments]
                                       + [[m["comment_id"], m["speaker"], m["status"]] for m in marks]).encode()).hexdigest()[:16]
-    return {"book": {"id": book.get("id", book_id), "title": book.get("title") or ""},
+    return {"book": {"id": book.get("id", book_id), "title": book.get("title") or "",
+                     "source": book.get("source")},
             "cards": built["cards"], "threads": built["threads"], "excerpts": excerpts,
             "marks": marks, "version": version, "_comments": comments, "_root_of": built["root_of"]}
 
@@ -245,7 +329,9 @@ async def _answer(book_id: int, comment_id: int, speakers: list[str]) -> None:
             allowed = threads.normalize((data or {}).get("comments") or [], {}, "")
             target = next((c for c in allowed if c["id"] == comment_id), None)
             if not target:
-                await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "unread")
+                await _owner("/v1/discussion-invites", "POST",
+                             {"book_id": book_id, "comment_id": comment_id, "target": speaker})
+                await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "invited")
                 continue
             root = next((c for c in allowed if c["reply_to"] is None), None)
             if not root:

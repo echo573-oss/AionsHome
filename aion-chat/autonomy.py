@@ -74,6 +74,7 @@ ACTION_DEFS = {
     "role_chat": "和另一个家庭成员单独聊聊",
     "billiards_play": "邀请另一位家庭成员打一局休闲台球（算法负责击球，可以边打边聊）",
     "home_dynamics": "查看近期家庭动态",
+    "study_visit": "去书房待一会儿，随意翻书架、读几段或看看有没有共读邀请",
     "memory_browse": "按需翻看一段旧记忆",
     "room_visit": "回到自己的独立房间：查看来访与留言提醒、按需翻看几篇自己或受邀的笔记、猜暗号或写新笔记",
     "river_browse": "翻看《河》里的章节，重温你们一起走过的故事，想起什么都可以，也可以什么都不做",
@@ -111,7 +112,7 @@ SEEKY_EVENT_PHRASES = {
 def get_idle_config() -> dict[str, Any]:
     actions = SETTINGS.get("idle_autonomy_actions")
     if not isinstance(actions, dict):
-        actions = {key: key != "album_browse" for key in ACTION_DEFS}
+        actions = {key: key not in {"album_browse", "study_visit"} for key in ACTION_DEFS}
     old_interval = max(5, int(SETTINGS.get("idle_autonomy_interval_minutes", 120) or 120))
     min_minutes = max(5, int(SETTINGS.get("idle_autonomy_interval_min_minutes", old_interval) or old_interval))
     max_minutes = max(5, int(SETTINGS.get("idle_autonomy_interval_max_minutes", old_interval) or old_interval))
@@ -126,7 +127,7 @@ def get_idle_config() -> dict[str, Any]:
         "interval_min_minutes": min_minutes,
         "interval_max_minutes": max_minutes,
         "next_delay_minutes": next_delay,
-        "actions": {key: bool(actions.get(key, key != "album_browse")) for key in ACTION_DEFS},
+        "actions": {key: bool(actions.get(key, key not in {"album_browse", "study_visit"})) for key in ACTION_DEFS},
     }
 
 
@@ -700,6 +701,10 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
 
     if "river_browse" in enabled and not await _has_readable_river_chapters():
         exclude("river_browse", river_unavailable)
+    if "study_visit" in enabled:
+        from study.autonomous import available
+        if not available():
+            exclude("study_visit", "还没接好共读室")
     if "album_browse" in enabled:
         if not await asyncio.to_thread(get_album_store().has_unseen_photos, actor):
             exclude("album_browse", "相册暂无未看照片")
@@ -963,6 +968,7 @@ async def _run_web_roam(actor: str) -> dict:
 
 async def _run_web_journey(actor: str, session_id: str):
     from autonomy_journey import run_web_journey
+    from study.autonomous import available as study_available, clip_link
     from image_gen import generate_image
 
     async def ask_json(prompt: str) -> dict:
@@ -991,6 +997,7 @@ async def _run_web_journey(actor: str, session_id: str):
         create_card=create_niche_card,
         save_message=save_message,
         generate_image=make_image,
+        clip_article=(lambda link, reason: clip_link(actor, link, reason)) if study_available() else None,
         actor_name=_actor_label(actor),
         user_name=_actor_label("user"),
     )
@@ -3149,6 +3156,9 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             result = await _run_album_browse(actor)
         elif action == "home_dynamics":
             result = await _run_home_dynamics(actor)
+        elif action == "study_visit":
+            from study.autonomous import visit
+            result = await visit(actor, lambda prompt: _ask_actor_json(actor, prompt, limit=12))
         elif action == "web_roam":
             result = await _run_web_journey(actor, session_id)
         elif action == "wish_pool":
@@ -3198,6 +3208,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         "role_chat": f"{actor_name}发起了一次双人私聊",
         "billiards_play": f"{actor_name}开了一局台球",
         "home_dynamics": f"{actor_name}查看了家庭动态",
+        "study_visit": f"{actor_name}去书房待了一会儿",
         "memory_browse": f"{actor_name}查看了记忆库",
         "diary_browse": f"{actor_name}翻看了旧日记",
         "room_visit": f"{actor_name}回自己房间待了一会儿",

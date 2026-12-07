@@ -17,6 +17,7 @@ ACTION_NAMES = {
     "role_chat": "和另一位家人单独聊聊",
     "billiards_play": "约台球",
     "home_dynamics": "看家庭动态",
+    "study_visit": "去书房",
     "memory_browse": "翻记忆库",
     "room_visit": "回房间",
     "diary_browse": "翻旧日记",

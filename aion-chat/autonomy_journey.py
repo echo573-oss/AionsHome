@@ -74,6 +74,7 @@ async def run_web_journey(
     generate_image: Callable[[str], Awaitable[str | None]],
     actor_name: str,
     user_name: str,
+    clip_article: Callable[[str,str], Awaitable[dict]] | None = None,
     max_rounds: int = MAX_ACTION_ROUNDS,
 ) -> JourneyResult:
     """Explore until the actor finishes or consumes the model-call budget."""
@@ -99,6 +100,9 @@ async def run_web_journey(
             "可额外输出 recent_thought 字符串；没有就省略，CONTINUE 时无需提供。"
             "这条想法只留给自己的记忆库，不是给用户看的汇报。"
             "照片和感想会私下收入你的壁龛；即使分享，也不要把照片发给用户。"
+            + ("如果确实想收藏读到的文章，可在 FINISH 加 clip_url（只能是已有搜索结果里的原链接）与 clip_reason。"
+               "不必收藏，也不用主动通知任何人。"
+               if clip_article else "")
         )
         data = await ask_json(prompt)
         decision = str((data or {}).get("decision") or "").strip().upper()
@@ -106,6 +110,15 @@ async def run_web_journey(
         if decision == "FINISH":
             if not observations:
                 return JourneyResult(False, "no_direction", trace, rounds=round_number)
+            clip_url = str(data.get("clip_url") or "").strip()
+            sources = _sources(observations)
+            if clip_article and any(item["url"] == clip_url for item in sources):
+                try:
+                    saved = await clip_article(clip_url, _clip(data.get("clip_reason"), 300))
+                    if saved.get("ok"):
+                        trace.append("把一篇文章放到了自己的书架")
+                except Exception:
+                    trace.append("原文无法完整剪藏，没有保存")
             reflection = _clip(data.get("reflection"), 6000)
             image_prompt = _clip(data.get("image_prompt"), 2000)
             photo_path = ""

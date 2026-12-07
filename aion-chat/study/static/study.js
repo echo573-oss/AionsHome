@@ -9,7 +9,7 @@
   const POLL_MS = 5000;
   const STEP = 5;
   const state = {
-    people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [], shelves: {}, shelfTab: 'user', removedBook: null,
+    people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [], shelves: {}, shelfTab: 'user', removedBook: null, journalFilter: 'all', journalEntries: [], journalKey: '', journalLoading: false,
     tab: 'user', bookId: null, view: null, version: '', coreadUrl: '',
     drafts: {}, targets: {}, sending: new Set(), openComposer: null, focusKey: null, flash: null,
     contextFocus: null, returnTo: {}, listScroll: 0,
@@ -130,18 +130,76 @@
   }
 
   /* ── shelf ──────────────────────────────────── */
+  const journalVerbs = {read:'读了',saved:'收藏了',invited:'邀请共读',finished:'读完了',annotation:'留下共读笔记',discussion:'参与了讨论'};
+  const safeLink = value => {
+    try { const url=new URL(value);return ['http:','https:'].includes(url.protocol) ? url.href : ''; }
+    catch { return ''; }
+  };
+  function journalHref(row) {
+    const q=new URLSearchParams({shelf: state.shelfTab, tab: row.kind==='discussion'?'discuss':row.reader, book:String(row.book_id)});
+    if(row.kind==='discussion' && row.root_id)q.set('thread','c'+row.root_id);
+    else if(row.comment_id)q.set('card',String(row.comment_id));
+    return '#'+q.toString();
+  }
+  function journalRows(entries) {
+    return entries.map(row=>`<li class="journal-line"><time>${esc(when(row.occurred_at))}</time>
+      <div><span class="journal-ink ${row.reader}">${esc(state.names[row.reader]||'')}</span> ${esc(journalVerbs[row.kind]||'记录了')}
+      ${row.target?` ${esc(state.names[row.target]||'')}`:''} <a href="${esc(journalHref(row))}" data-journal-link="${row.book_id}">《${esc(row.title)}》</a>
+      ${row.reason?`<p>${esc(row.reason)}</p>`:''}</div></li>`).join('');
+  }
+  let journalRequest=0;
+  async function loadJournal() {
+    const key=state.shelfTab==='journal'?state.journalFilter:state.shelfTab;
+    const whole=state.shelfTab==='journal';
+    const id=++journalRequest;
+    state.journalLoading=true;state.journalKey=key;state.journalEntries=[];
+    if(!state.bookId)paintJournal();
+    const q=new URLSearchParams({limit:whole?'45':'3'});
+    if(key!=='all')q.set('reader',key);
+    try {
+      const data=await api('/api/study/journal?'+q.toString());
+      if(id!==journalRequest)return;
+      state.journalEntries=data.entries||[];
+    }catch(e) {if(id===journalRequest)showShelfStatus(e.message);}
+    finally {
+      if(id===journalRequest){state.journalLoading=false;if(!state.bookId)paintJournal();}
+    }
+  }
+  function paintJournal(){
+    const whole=state.shelfTab==='journal';
+    const box=whole?$('shelfGrid'):$('footprints');
+    const key=whole?state.journalFilter:state.shelfTab;
+    const rows=key===state.journalKey?state.journalEntries:[];
+    if(!whole && !rows.length){box.replaceChildren();return;}
+    const filter=whole?`<nav class="journal-filter" aria-label="按人物查看">${['all',...PERSONAL].map(p=>
+      `<button type="button" class="ghost" data-journal-filter="${p}" aria-pressed="${p===key}">${esc(p==='all'?'三个人':state.names[p])}</button>`).join('')}</nav>`:'';
+    box.innerHTML=`<section class="journal-sheet"><h2>${whole?'阅读手记':'最近的阅读足迹'}</h2>${filter}
+      ${rows.length?`<ol class="journal-lines">${journalRows(rows)}</ol>`:
+        `<p class="shelf-empty">${state.journalLoading?'正在翻手记…':'还没有阅读记录。读过、收藏或参与共读后，会在这里留下记录。'}</p>`}</section>`;
+  }
+  async function loadInvites() {
+    try{
+      const data=await api('/api/study/discussion-invites'), box=$('discussionInvites');
+      const invites=(data.invites||[]).filter(row=>readingUrl({id:row.book_id}));
+      box.hidden=!invites.length;
+      box.innerHTML=invites.length?`<details><summary>有 ${invites.length} 条共读讨论邀请</summary>${invites.map(row=>
+        `<p>${esc(state.names[row.sender]||'共读者')}邀你聊《${esc(row.title)}》。<a href="${esc(readingUrl({id:row.book_id},row.root_id))}">打开原书</a></p>`).join('')}</details>`:'';
+    }catch{}
+  }
   const shelfBooks = () => state.shelves[state.shelfTab] || [];
   const onShelf = (b, who) => (b.members || []).includes(who);
-  const readingUrl = (book) => {
+  const readingUrl = (book, invite) => {
     if (!state.coreadUrl) return '';
     const url = new URL(state.coreadUrl);
     if (book) url.searchParams.set('book', String(book.id));
+    if (invite) url.searchParams.set('invite', String(invite));
     return url.href;
   };
   function bookCover(book) {
+    const style = book.source_kind==='article'?'clipping':book.source_kind==='text'?'manuscript':'';
     const cover = /\.(png|jpe?g|gif|webp|bmp)$/i.test(book.cover_image || '')
       ? `<img loading="lazy" alt="" src="/api/study/cover/${book.id}/${encodeURIComponent(book.cover_image)}">` : '';
-    return `<span class="book-cover"><span>${esc(book.title)}</span>${cover}</span>`;
+    return `<span class="book-cover ${style}"><span>${esc(book.title)}</span>${cover}</span>`;
   }
   function ribbons(book) {
     return `<span class="silk" aria-label="共读：${esc((book.members || []).map(p=>state.names[p]).join('、'))}">${(book.members || []).map(p=>`<i class="${p}" aria-hidden="true"></i>`).join('')}</span>`;
@@ -183,15 +241,16 @@
       return;
     }
     $('invitePanel').hidden = true;
+    $('footprints').replaceChildren();
     const current = list.filter(b=>b.last_read_at).sort((a,b)=>b.last_read_at.localeCompare(a.last_read_at))[0];
     $('shelfContinue').innerHTML = current ? `<article class="shelf-continue">${bookCover(current)}
       <div><p class="eyebrow">${state.shelfTab === 'user' ? '读到这里' : `${esc(state.names[state.shelfTab])}最近在读`}</p><h2>${esc(current.title)}</h2>
       ${state.shelfTab === 'user' && readingUrl(current) ? `<a class="continue-link" href="${esc(readingUrl(current))}">继续阅读 <span aria-hidden="true">→</span></a>` : ''}</div></article>` : '';
     if (state.shelfTab === 'journal') {
-      $('shelfGrid').innerHTML = '<div class="shelf-empty">阅读手记还没装订好，先去翻翻书架吧。</div>';
+      paintJournal();
       return;
     }
-    $('shelfGrid').innerHTML = `<header class="shelf-heading"><h2>藏书</h2><span>${list.length} 本</span></header>` +
+    $('shelfGrid').innerHTML = `<header class="shelf-heading"><h2>藏书</h2><span>${list.length} 本 ${state.shelfTab==='user'?'<button type="button" class="ghost" id="openClip">放到书架</button>':''}</span></header>` +
       (list.length ? `<div class="book-grid">${list.map(b=>`<article class="book-tile"><div class="book-visual">
         <button type="button" class="book-link" data-shelf-book="${b.id}" aria-label="查看《${esc(b.title)}》的笔记">
           ${bookCover(b)}${ribbons(b)}
@@ -200,6 +259,7 @@
           <div>${readingUrl(b) ? `<a href="${esc(readingUrl(b))}">打开阅读器</a>` : ''}
             <button type="button" data-shelf-action="${onShelf(b,'user') ? 'remove' : 'save'}" data-book-id="${b.id}">${onShelf(b,'user') ? '从我的书架移出' : '放到我的书架'}</button></div>
         </details></div><span class="book-title">${esc(b.title)}</span></article>`).join('')}</div>` : '<div class="shelf-empty">这里还没有藏书。去别人的书架上看看吧。</div>');
+    paintJournal();
   }
   function renderInvite() {
     const panel = $('invitePanel'), book = state.books.find(b=>b.id===state.bookId);
@@ -213,6 +273,7 @@
   function marksFor(id) { return (state.view.marks || []).filter((m) => m.comment_id === id && m.kind === 'reply'); }
   function markHtml(m) {
     const n = esc(state.names[m.speaker] || m.speaker);
+    if (m.status === 'invited') return `<span class="mark">已给${n}留下邀请</span>`;
     if (m.status === 'unread') return `<span class="mark">${esc(state.names[m.speaker])}还没读到这里</span>`;
     if (m.status === 'pending') return `<span class="mark pending">${n} 正在读…</span>`;
     if (m.status === 'read') return `<span class="mark">${n} 已读</span>`;
@@ -247,6 +308,24 @@
     </div>`;
   }
 
+  function carryMenu(id) {
+    return `<details class="carry-menu"><summary>带去聊天</summary><div>
+      ${[['aion',state.names.aion+'的私聊'],['connor',state.names.connor+'的私聊'],['group','三人群聊']].map(([key,label])=>
+        `<button type="button" data-carry-target="${key}" data-carry-note="${id}">${esc(label)}</button>`).join('')}
+    </div></details>`;
+  }
+  async function carryToChat(button) {
+    button.disabled=true;
+    try {
+      const data=await api('/api/study/chat-reference',{method:'POST',body:JSON.stringify({
+        book_id:state.bookId,note_id:Number(button.dataset.carryNote),target:button.dataset.carryTarget,
+      })});
+      if(!['/chat','/chatroom?view=lumi','/chatroom'].includes(data.location))throw new Error('找不到对应聊天');
+      localStorage.setItem('aion_memory_forward_draft',JSON.stringify({...data.draft,created_at:Date.now()}));
+      location.assign(data.location);
+    }catch(e){status(e.message);button.disabled=false;}
+  }
+
   function personalCard(c) {
     const key = 'card-' + c.id;
     let foot = '';
@@ -260,7 +339,7 @@
       ${quoteHtml(c, c.paragraph_idx, from)}
       <p class="text">${esc(c.content)}</p>
       ${marks ? `<div class="marks">${marks}</div>` : ''}
-      <div class="foot">${foot}</div>
+      <div class="foot">${foot}${carryMenu(c.id)}</div>
       ${state.openComposer === key ? composerHtml(key, c) : ''}
     </article>`;
   }
@@ -282,6 +361,7 @@
     return `<article class="card thread" id="t-${t.key}" data-thread-key="${t.key}">
       ${quoteHtml(t, t.paragraph_idx, { thread: t.key })}
       ${msgs}
+      <div class="foot">${carryMenu(target.id)}</div>
       ${composerHtml(key, target, t.private)}
     </article>`;
   }
@@ -469,6 +549,7 @@
     const items = [...(state.shelves.user || []), ...(state.shelves.aion || []), ...(state.shelves.connor || [])];
     state.books = [...new Map(items.slice().reverse().map(b=>[b.id,b])).values()];
     renderShelf();
+    void loadJournal();
   }
   async function loadBook(force) {
     if (!state.bookId) { state.view = null; if (!inContext()) render(); return; }
@@ -486,6 +567,10 @@
     if (!force && data.version === state.version) return;
     state.version = data.version;
     state.view = data;
+    const source=data.book?.source, meta=$('bookSource');
+    const original=safeLink(source?.source_url);
+    meta.hidden=!source;
+    meta.innerHTML=source?`${esc(source.author||'')}${source.author?' · ':''}${esc(state.names[source.added_by]||'')}收藏于${esc(when(source.added_at))}${original?` · <a href="${esc(original)}" target="_blank" rel="noopener noreferrer">原文链接</a>`:''}`:'';
     renderShelf();
     if (!inContext()) render();
   }
@@ -516,6 +601,49 @@
     }
   }
 
+  let clipToken=null;
+  function openClip(){
+    clipToken=null;$('clipForm').reset();$('clipForm').hidden=false;$('clipPreview').hidden=true;$('clipStatus').textContent='';
+    $('clipForm').elements.kind.dispatchEvent(new Event('change'));
+    $('clipDialog').showModal();
+  }
+  $('closeClip').addEventListener('click',()=>$('clipDialog').close());
+  $('clipForm').elements.kind.addEventListener('change',event=>{
+    const manual=event.target.value==='text';
+    $('clipTextLabel').hidden=!manual;
+    $('clipUrlLabel').firstChild.textContent=manual?'原网页链接（可不填）':'原网页链接';
+  });
+  $('clipForm').addEventListener('submit',async event=>{
+    event.preventDefault();
+    const form=event.currentTarget, button=form.querySelector('button[type=submit]'), fields=Object.fromEntries(new FormData(form));
+    if(button.disabled)return;
+    if(fields.kind!=='text')delete fields.content;
+    button.disabled=true;$('clipStatus').textContent='正在提取原文…';
+    try {
+      const data=await api('/api/study/clip/preview',{method:'POST',body:JSON.stringify(fields)});
+      clipToken=data.token;
+      $('clipForm').hidden=true;
+      $('clipPreview').hidden=false;
+      $('clipPreview').innerHTML=`<article><h3>${esc(data.title)}</h3>
+        <p>${esc([data.author,data.site].filter(Boolean).join(' · '))} · ${data.paragraphs} 段${data.images?` · ${data.images} 张已保存图片`:''}</p>
+        <div class="clip-excerpt">${esc(data.excerpt)}</div><p class="eyebrow">末段</p><div class="clip-excerpt clip-end">${esc(data.ending)}</div>
+        <p>${esc((data.warnings||[]).join('；'))}</p></article>
+        <button type="button" class="ghost" id="clipBack">返回修改</button> <button type="button" class="send" id="saveClip">确认上架</button>`;
+      $('clipStatus').textContent='请核对开头和末段；如果内容不全，返回改为粘贴完整正文。';
+      $('clipBack').onclick=()=>{clipToken=null;form.hidden=false;$('clipPreview').hidden=true;$('clipStatus').textContent='';};
+      $('saveClip').onclick=async(event)=>{
+        const save=event.currentTarget; if(!clipToken||save.disabled)return;
+        save.disabled=true;
+        try {
+          await api('/api/study/clip',{method:'POST',body:JSON.stringify({token:clipToken})});
+          clipToken=null;$('clipDialog').close();await loadShelf();showShelfStatus('已将正文和来源保存到书架。');
+        }catch(e){$('clipStatus').textContent=e.message;save.disabled=false;}
+      };
+    }catch(e){
+      $('clipStatus').textContent=e.message+'；也可以选择「粘贴长文」。';
+    }finally{button.disabled=false;}
+  });
+
   /* ── events ─────────────────────────────────── */
   document.addEventListener('input', (e) => {
     const key = e.target.dataset && e.target.dataset.draft;
@@ -524,16 +652,20 @@
   document.addEventListener('focusin', (e) => { if (e.target.dataset && e.target.dataset.draft) state.focusKey = e.target.dataset.draft; });
   document.addEventListener('focusout', (e) => { if (e.target.dataset && e.target.dataset.draft) setTimeout(() => { if (!document.activeElement || !document.activeElement.dataset.draft) state.focusKey = null; }, 0); });
   document.addEventListener('click', async (e) => {
-    const t = e.target.closest('button, [data-open], [data-goto-thread]');
+    const t = e.target.closest('button, [data-open], [data-goto-thread], [data-journal-link]');
     if (!t) return;
     if (t.id === 'ctxBack') { closeContext(); return; }
     if (t.id === 'ctxBefore') { extendContext('before'); return; }
     if (t.id === 'ctxAfter') { extendContext('after'); return; }
     if (t.dataset.gotoThread) { goToThread(t.dataset.gotoThread); return; }
+    if(t.dataset.carryTarget){await carryToChat(t);return;}
+    if(t.id==='openClip'){openClip();return;}
+    if(t.dataset.journalFilter){state.journalFilter=t.dataset.journalFilter;void loadJournal();return;}
+    if(t.dataset.journalLink){e.preventDefault();history.pushState({},'',t.href);await syncFromLocation();await loadBook(true);restorePlace();return;}
     if (t.dataset.libraryTab || t.id === 'backToShelf') {
       if(t.dataset.libraryTab) state.shelfTab=t.dataset.libraryTab;
       state.bookId=null; state.view=null; state.returnTo={}; state.contextFocus=null;state.version='';
-      showShelfStatus('');writeListHash();renderShelf();return;
+      showShelfStatus('');writeListHash();renderShelf();void loadJournal();return;
     }
     if (t.dataset.shelfBook) {
       state.bookId=Number(t.dataset.shelfBook);state.tab='user';state.returnTo={};
@@ -569,12 +701,13 @@
   });
   document.addEventListener('error', (e) => { if(e.target.matches?.('.book-cover img')) e.target.remove(); }, true);
   $('inviteBtn').addEventListener('click', () => { const p = $('invitePanel'); renderInvite(); p.hidden = !p.hidden; });
+  window.addEventListener('pageshow',e=>{if(e.persisted)void loadShelf().then(loadInvites).catch(()=>{});});
   window.addEventListener('popstate', () => { syncFromLocation().catch((e) => status(e.message)); });
 
   fetch('/api/coread-door', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((d) => {
     if (!d || !d.url) return;
     state.coreadUrl = d.url;
-    const a = $('goRead'); renderShelf();
+    const a = $('goRead'); renderShelf();void loadInvites();
     a.title = d.via === 'lan' ? '从家里的局域网进入共读室' : '从公网入口进入共读室';
   }).catch(() => {});
 

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#f3e6cf">
   <title>书房</title>
-  <link rel="stylesheet" href="/study-assets/study.css?v=20261207-73987a">
+  <link rel="stylesheet" href="/study-assets/study.css?v=20261207-f021d6">
 </head>
 <body>
   <nav class="masthead">
@@ -19,10 +19,12 @@
         <h1>书房</h1>
         <p class="lead">各自读书，也在页边碰面。</p>
       </header>
+      <div id="discussionInvites" class="study-invitations" hidden></div>
       <nav class="library-tabs" id="libraryTabs" aria-label="书房"></nav>
       <section id="library" aria-label="个人书架">
         <div id="shelfContinue"></div>
         <section id="shelfGrid"></section>
+        <section id="footprints"></section>
       </section>
       <p class="status" id="shelfStatus" role="status" hidden></p>
       <section id="bookDetail" hidden aria-label="书页边的笔记">
@@ -35,6 +37,7 @@
         <button class="ghost" id="inviteBtn" type="button">邀请共读</button>
       </section>
       <p class="shelf-note" id="shelfNote"></p>
+      <p class="shelf-note" id="bookSource" hidden></p>
       <div class="invite" id="invitePanel" hidden></div>
       <nav class="tabs" id="tabs" role="tablist"></nav>
       <section id="list" class="list" aria-live="polite"></section>
@@ -52,6 +55,19 @@
       <button class="ghost ctx-more" type="button" id="ctxAfter">再往后</button>
     </section>
   </main>
-  <script src="/study-assets/study.js?v=20261207-734bea"></script>
+  <dialog id="clipDialog" class="clip-dialog" aria-labelledby="clipTitle">
+    <header><h2 id="clipTitle">放到书架</h2><button type="button" class="ghost" id="closeClip">关闭</button></header>
+    <form id="clipForm">
+      <label>收进来的是<select name="kind"><option value="article">文章链接</option><option value="text">粘贴长文</option></select></label>
+      <label id="clipUrlLabel">原网页链接<input name="source_url" type="url" placeholder="https://…" maxlength="3000"></label>
+      <label>标题（可选）<input name="title" maxlength="200"></label>
+      <label>作者（可选）<input name="author" maxlength="120"></label>
+      <label id="clipTextLabel" hidden>完整正文<textarea name="content" rows="6" maxlength="800000"></textarea></label>
+      <label>留给阅读手记的收藏理由（可不填）<textarea name="reason" rows="2" maxlength="300"></textarea></label>
+      <button type="submit" class="send">预览正文</button>
+    </form>
+    <div id="clipPreview" hidden></div><p id="clipStatus" role="status"></p>
+  </dialog>
+  <script src="/study-assets/study.js?v=20261207-920694"></script>
 </body>
 </html>

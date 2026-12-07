@@ -144,6 +144,51 @@ def test_author_id_overrides_old_prefix_and_local_label():
     assert got[0]["speaker"] == "aion" and got[0]["content"] == "【Lumi】正文"
 
 
+def test_private_or_locked_note_is_not_copied_to_chat_draft():
+    raw = {"book": {"title": "测试书"}, "comments": [
+        {"id": 1, "paragraph_idx": 5, "visibility": "private", "content": "PRIVATE_DRAFT"},
+        {"id": 2, "paragraph_idx": 5, "visibility": "shared", "content": "LOCKED_FOR_LUMI"},
+    ]}
+    mcp = Mock(side_effect=[{"comments": [{"id": 2}]}, {"comments": []}])
+    with patch.object(routes, "_owner", AsyncMock(return_value=raw)), \
+         patch.object(routes, "client", return_value=Mock(ai_tool=mcp)):
+        private = asyncio.run(routes.chat_reference(routes.ChatReferenceBody(book_id=1, note_id=1, target="group")))
+        locked = asyncio.run(routes.chat_reference(routes.ChatReferenceBody(book_id=1, note_id=2, target="group")))
+    assert "PRIVATE_DRAFT" not in private.body.decode("utf-8")
+    assert "LOCKED_FOR_LUMI" not in locked.body.decode("utf-8")
+    assert "p=5" not in locked.body.decode("utf-8")
+    assert [call.kwargs["reader"] for call in mcp.call_args_list] == ["aion", "connor"]
+
+
+def test_idle_study_records_only_selected_original_fragments():
+    from study import autonomous
+    ask = AsyncMock(side_effect=[{"action": "read", "id": 3}, {"read": [1]}])
+    api = AsyncMock(side_effect=[
+        {"shelves": {"aion": [{"id": 3, "title": "样书"}]}}, {"invites": []},
+        [{"id": 3, "current_display_page": 1}], {"book": "样书", "fragments": [
+            {"paragraph_idx": 0, "start_offset": 0, "end_offset": 3, "content": "读过的"},
+            {"paragraph_idx": 1, "start_offset": 0, "end_offset": 3, "content": "未读段"},
+        ]},
+        {"ok": True}, {"ok": True},
+    ])
+    with patch.object(autonomous, "_tool", api):
+        assert asyncio.run(autonomous.visit("aion", ask))["read"] is True
+    assert api.await_args_list[-2].args == ("aion", "record_read_ranges",
+        {"book_id": 3, "ranges": [{"paragraph_idx": 0, "start_offset": 0, "end_offset": 3}]})
+    assert api.await_args_list[-1].args[1] == "update_progress"
+    assert not any(call.args[1] in {"peek_note", "add_comment"} for call in api.await_args_list)
+
+
+def test_idle_invite_has_no_automatic_peek_or_reply():
+    from study import autonomous
+    ask = AsyncMock(return_value={"action": "discuss", "id": 4, "peek": False})
+    api = AsyncMock(side_effect=[{"shelves": {"connor": []}},
+        {"invites": [{"id": 4, "title": "样书", "sender": "user", "unlocked": False}]}])
+    with patch.object(autonomous, "_tool", api):
+        asyncio.run(autonomous.visit("connor", ask))
+    assert [call.args[1] for call in api.await_args_list] == ["get_shelves", "discussion_invites"]
+
+
 def test_addressing_rules():
     assert threads.addressees("aion", "好呀", NAMES) == ["aion"]
     assert threads.addressees("aion", "@Lumi 你怎么看", NAMES) == ["aion", "connor"]
