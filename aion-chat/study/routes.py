@@ -35,7 +35,7 @@ class StudyAssets(StaticFiles):
 class ReplyBody(BaseModel):
     parent_id: int
     content: str
-    share: bool = False
+    invite_discussion: bool = False
 
 
 class MembersBody(BaseModel):
@@ -184,18 +184,17 @@ async def reply(book_id: int, body: ReplyBody):
     state = await _book_state(book_id)
     by_id = {c["id"]: c for c in state["_comments"]}
     parent = by_id.get(body.parent_id)
-    if not parent:
+    root_id = state["_root_of"].get(body.parent_id)
+    if not parent or root_id is None:
         raise HTTPException(404, "找不到这条批注")
-    root = by_id[state["_root_of"][parent["id"]]]
-    names = study_config.names()
-    targets = threads.addressees(parent["speaker"], content, names)
-    shared = root["visibility"] == "shared"
-    if targets and not shared:
-        if not body.share:
-            targets = []
-        else:
-            await _owner(f"/v1/books/comment/{root['id']}/visibility", "PATCH", {"visibility": "shared"})
-            shared = True
+    targets = []
+    if body.invite_discussion:
+        shared = threads.build([c for c in by_id.values() if c["visibility"] == "shared"])
+        if parent["id"] not in shared["root_of"]:
+            raise HTTPException(409, "这条批注没有共读分享，不能邀请讨论")
+        targets = threads.addressees(parent["speaker"], content, study_config.names())
+        if not targets:
+            raise HTTPException(400, "请用 @ 选一位想邀请的人")
     result = await _owner(f"/v1/books/{book_id}/comment", "POST",
                           {"paragraph_idx": parent["paragraph_idx"], "content": content, "reply_to": parent["id"]})
     if not (result or {}).get("ok"):
@@ -208,8 +207,7 @@ async def reply(book_id: int, body: ReplyBody):
         task = asyncio.create_task(_answer(book_id, new_id, targets))
         _tasks.add(task)
         task.add_done_callback(_tasks.discard)
-    return {"ok": True, "id": new_id, "addressed": targets,
-            "skipped_private": bool(threads.addressees(parent["speaker"], content, names)) and not targets}
+    return {"ok": True, "id": new_id, "addressed": targets}
 
 
 async def _answer(book_id: int, comment_id: int, speakers: list[str]) -> None:
@@ -220,22 +218,24 @@ async def _answer(book_id: int, comment_id: int, speakers: list[str]) -> None:
     for speaker in speakers:
         try:
             state = await _book_state(book_id)
-            by_id = {c["id"]: c for c in state["_comments"]}
-            target = by_id.get(comment_id)
-            if not target:
-                await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "error", detail="回复已被删除")
+            # 任务可能排队；真正交给模型前按最新可见性重查，且只取当前回复链。
+            shared = [c for c in state["_comments"] if c["visibility"] == "shared"]
+            built = threads.build(shared)
+            root_id = built["root_of"].get(comment_id)
+            thread = next((t for t in built["threads"] if t["head_id"] == root_id), None)
+            target = next((c for c in shared if c["id"] == comment_id), None)
+            if not thread or not target:
+                await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "error", detail="批注已撤回或不再共读")
                 continue
-            root_id = state["_root_of"][comment_id]
-            thread = next((t for t in state["threads"] if any(m["id"] == root_id for m in t["messages"])), None)
-            msgs = thread["messages"] if thread else [by_id[root_id], target]
-            quote = (thread or {}).get("quote") or by_id[root_id]["selected_text"]
+            msgs = thread["messages"]
+            quote = thread["quote"]
             paragraph = await _paragraph(book_id, target["paragraph_idx"])
             text, info = await compose(speaker, book_title=state["book"]["title"], paragraph=paragraph,
                                        quote=quote or paragraph[:120], thread_msgs=msgs, names=names)
             if not text:
                 await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "read")
                 continue
-            reply_id = await _write_ai(book_id, target, speaker, text, names)
+            reply_id = await _write_ai(book_id, target, speaker, text)
             await asyncio.to_thread(store.set_mark, comment_id, speaker, book_id, "replied", reply_id)
         except Exception as exc:  # keep the page alive; show a quiet error mark
             log.warning("[study] AI reply failed speaker=%s: %s", speaker, type(exc).__name__)
@@ -243,20 +243,13 @@ async def _answer(book_id: int, comment_id: int, speakers: list[str]) -> None:
                                     detail=str(exc)[:200] if isinstance(exc, (CoreadError, RuntimeError)) else type(exc).__name__)
 
 
-async def _write_ai(book_id: int, target: dict, speaker: str, text: str, names: dict) -> int:
+async def _write_ai(book_id: int, target: dict, speaker: str, text: str) -> int:
     content = (study_config.lumi_prefix() + text) if speaker == "connor" else text
     args = {"book_id": int(book_id), "paragraph_idx": int(target["paragraph_idx"]),
             "content": content, "reply_to": int(target["id"])}
-    try:
-        result = await asyncio.to_thread(client().ai_tool, "add_comment", args)
-        new_id = int((result or {})["id"])
-    except (CoreadError, KeyError, TypeError, ValueError) as exc:
-        # Fallback: write through the owner session, clearly labelled with the speaker.
-        log.warning("[study] MCP write failed, using owner fallback: %s", exc)
-        result = await _owner(f"/v1/books/{book_id}/comment", "POST", {
-            "paragraph_idx": args["paragraph_idx"], "reply_to": args["reply_to"],
-            "content": f"【{names[speaker]}】{text}"})
-        new_id = int(result["id"])
+    # MCP 拒绝后不换成知的身份重试；作者和可见性由共读室检查。
+    result = await asyncio.to_thread(client().ai_tool, "add_comment", args)
+    new_id = int((result or {})["id"])
     await asyncio.to_thread(store.record_author, new_id, book_id, speaker)
     return new_id
 

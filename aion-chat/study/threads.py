@@ -41,7 +41,7 @@ def normalize(comments: list[dict], authorship: dict[int, str], lumi_prefix: str
             "content": strip_prefix(c.get("content"), lumi_prefix) if speaker == "connor" else str(c.get("content") or ""),
             "reply_to": int(c["reply_to"]) if c.get("reply_to") is not None else None,
             "speaker": speaker,
-            "visibility": c.get("visibility") or "shared",
+            "visibility": c.get("visibility") or "private",
             "created_at": c.get("created_at") or "",
         })
     out.sort(key=lambda c: (c["created_at"], c["id"]))
@@ -49,50 +49,34 @@ def normalize(comments: list[dict], authorship: dict[int, str], lumi_prefix: str
 
 
 def build(comments: list[dict]) -> dict:
-    """Return personal cards per speaker and discussion threads.
-
-    A thread is either a top-level comment with at least one reply, or a
-    paragraph where two or more people left top-level annotations.
-    """
+    """个人批注各自保留；只有实际回复关系才组成讨论。"""
     by_id = {c["id"]: c for c in comments}
 
     def root_of(c):
         seen = set()
-        while c["reply_to"] is not None and c["reply_to"] in by_id and c["id"] not in seen:
+        while c["reply_to"] is not None:
+            if c["id"] in seen or c["reply_to"] not in by_id:
+                return None
             seen.add(c["id"])
             c = by_id[c["reply_to"]]
         return c["id"]
 
-    roots = [c for c in comments if c["reply_to"] is None or c["reply_to"] not in by_id]
+    root_ids = {c["id"]: root_of(c) for c in comments}
+    roots = [c for c in comments if c["reply_to"] is None]
     descendants: dict[int, list[dict]] = defaultdict(list)
     for c in comments:
-        r = root_of(c)
-        if r != c["id"]:
-            descendants[r].append(c)
-
-    para_roots: dict[int, list[dict]] = defaultdict(list)
-    for r in roots:
-        para_roots[r["paragraph_idx"]].append(r)
+        root_id = root_ids[c["id"]]
+        if root_id is not None and root_id != c["id"]:
+            descendants[root_id].append(c)
 
     threads, thread_of = [], {}
-    used = set()
-    for idx, group in para_roots.items():
-        if len({r["speaker"] for r in group}) >= 2:
-            key = f"p{idx}"
-            members = sorted(group, key=lambda r: (r["created_at"], r["id"]))
-            msgs = []
-            for r in members:
-                used.add(r["id"])
-                thread_of[r["id"]] = key
-                msgs.append(r)
-                msgs.extend(descendants.get(r["id"], []))
-            threads.append(_thread(key, idx, members[0], msgs))
-    for r in roots:
-        if r["id"] in used or not descendants.get(r["id"]):
+    for root in roots:
+        replies = descendants.get(root["id"])
+        if not replies:
             continue
-        key = f"c{r['id']}"
-        thread_of[r["id"]] = key
-        threads.append(_thread(key, r["paragraph_idx"], r, [r] + descendants[r["id"]]))
+        key = f"c{root['id']}"
+        thread_of[root["id"]] = key
+        threads.append(_thread(key, root["paragraph_idx"], root, [root, *replies]))
     threads.sort(key=lambda t: t["last_at"], reverse=True)
 
     cards = {s: [] for s in ("user",) + AI_SPEAKERS}
@@ -104,13 +88,13 @@ def build(comments: list[dict]) -> dict:
         })
     for lst in cards.values():
         lst.sort(key=lambda c: (c["paragraph_idx"], c["created_at"], c["id"]))
-    return {"cards": cards, "threads": threads, "root_of": {c["id"]: root_of(c) for c in comments}}
+    return {"cards": cards, "threads": threads, "root_of": {cid: root for cid, root in root_ids.items() if root is not None}}
 
 
 def _thread(key, idx, head, msgs):
     msgs = sorted(msgs, key=lambda m: (m["created_at"], m["id"]))
     quote = next((m["selected_text"] for m in msgs if m["reply_to"] is None and m["selected_text"]), "")
-    private = any(m["visibility"] != "shared" for m in msgs if m["reply_to"] is None)
+    private = head["visibility"] != "shared"
     return {"key": key, "paragraph_idx": idx, "quote": quote, "head_id": head["id"],
             "messages": msgs, "last_at": msgs[-1]["created_at"] if msgs else "", "private": private}
 

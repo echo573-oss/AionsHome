@@ -11,7 +11,7 @@
   const state = {
     people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [],
     tab: 'user', bookId: null, view: null, version: '', coreadUrl: '',
-    drafts: {}, targets: {}, openComposer: null, focusKey: null, flash: null,
+    drafts: {}, targets: {}, sending: new Set(), openComposer: null, focusKey: null, flash: null,
     contextFocus: null, returnTo: {}, listScroll: 0,
   };
   const ctx = { focus: null, start: 0, last: -1, total: 0, title: '', paragraphs: [], at_start: true, at_end: false, loading: false };
@@ -190,14 +190,17 @@
   }
   const privTag = (c) => (c.visibility && c.visibility !== 'shared' ? '<span class="tag">仅自己可见</span>' : '');
 
-  function composerHtml(key, target) {
-    const to = target ? state.names[target.speaker] : '';
-    const quietSelf = target && target.speaker === 'user';
-    const hint = quietSelf ? '回自己的批注不会发给别人；想让谁接话就 @岚 或 @Lumi' : `默认回给 ${esc(to)} · 想拉第三个人就 @${target.speaker === 'aion' ? esc(state.names.connor) : esc(state.names.aion)}`;
+  function composerHtml(key, target, isPrivate = target.visibility !== 'shared') {
+    const to = state.names[target.speaker] || target.speaker;
+    const busy = state.sending.has(key) ? ' disabled' : '';
+    const invite = !isPrivate && target.visibility === 'shared'
+      ? `<button class="ghost" type="button" data-send="${key}" data-target="${target.id}" data-discussion="1"${busy}>邀请讨论</button>` : '';
+    const hint = invite && target.speaker === 'user' ? '<p class="hint">想请谁来聊？在回复里 @ 那个人。</p>' : '';
     return `<div class="composer" data-key="${key}">
       <div class="to"><span>回复 ${esc(to)}：${esc((target.content || '').slice(0, 26))}${(target.content || '').length > 26 ? '…' : ''}</span></div>
       <textarea data-draft="${key}" placeholder="写在页边…">${esc(state.drafts[key] || '')}</textarea>
-      <div class="row"><span class="hint">${hint}</span><button class="send" type="button" data-send="${key}" data-target="${target.id}">发送</button></div>
+      ${hint}
+      <div class="row">${invite}<button class="send" type="button" data-send="${key}" data-target="${target.id}"${busy}>留下回复</button></div>
     </div>`;
   }
 
@@ -205,7 +208,6 @@
     const key = 'card-' + c.id;
     let foot = '';
     if (c.responses && c.thread) foot += `<button type="button" data-thread="${c.thread}">${c.responses} 条回应 ›</button>`;
-    else if (c.thread) foot += `<button type="button" data-thread="${c.thread}">同段有讨论 ›</button>`;
     else foot += `<button type="button" data-compose="${key}" data-target="${c.id}">回复</button>`;
     const marks = marksFor(c.id).map(markHtml).join('');
     const from = { card: String(c.id) };
@@ -237,7 +239,7 @@
     return `<article class="card thread" id="t-${t.key}" data-thread-key="${t.key}">
       ${quoteHtml(t, t.paragraph_idx, { thread: t.key })}
       ${msgs}
-      ${composerHtml(key, target)}
+      ${composerHtml(key, target, t.private)}
     </article>`;
   }
 
@@ -435,30 +437,30 @@
     if (!inContext()) render();
   }
 
-  async function send(key, targetId) {
+  async function send(key, targetId, inviteDiscussion) {
     const ta = document.querySelector(`textarea[data-draft="${key}"]`);
     const content = (ta ? ta.value : '').trim();
-    if (!content) return;
+    if (!content || state.sending.has(key) || !state.view) return;
     const all = [...Object.values(state.view.cards).flat(), ...state.view.threads.flatMap((t) => t.messages)];
     const target = all.find((c) => c.id === Number(targetId));
-    let share = false;
-    const mentionsAi = new RegExp(`[@＠]\\s*(${state.names.aion}|${state.names.connor}|岚|Lumi)`, 'i').test(content);
-    const addressed = target && (target.speaker !== 'user' || mentionsAi);
-    const thread = state.view.threads.find((t) => t.messages.some((m) => m.id === target.id));
-    const isPrivate = thread ? thread.private : target && target.visibility !== 'shared';
-    if (addressed && isPrivate) {
-      share = confirm('这一串现在只有你看得到。要分享给他们、让他们接话吗？\n（取消则只把回复写进书里）');
-    }
-    const btn = document.querySelector(`[data-send="${key}"]`);
-    if (btn) btn.disabled = true;
+    if (!target) { status('这条批注已经不在书页上了。'); return; }
+    state.sending.add(key);
+    const buttons = document.querySelectorAll(`[data-send="${key}"]`);
+    buttons.forEach((button) => { button.disabled = true; });
     try {
-      await api(`/api/study/books/${state.bookId}/reply`, { method: 'POST', body: JSON.stringify({ parent_id: target.id, content, share }) });
+      await api(`/api/study/books/${state.bookId}/reply`, {
+        method: 'POST', body: JSON.stringify({ parent_id: target.id, content, invite_discussion: inviteDiscussion }),
+      });
       delete state.drafts[key]; state.focusKey = null;
       if (key.startsWith('card-')) state.openComposer = null;
       delete state.targets[key];
       status('');
       await loadBook(true);
-    } catch (e) { status(e.message); if (btn) btn.disabled = false; }
+    } catch (e) { status(e.message); }
+    finally {
+      state.sending.delete(key);
+      document.querySelectorAll(`[data-send="${key}"]`).forEach((button) => { button.disabled = false; });
+    }
   }
 
   /* ── events ─────────────────────────────────── */
@@ -482,7 +484,7 @@
     if (t.dataset.thread) { state.tab = 'discuss'; state.flash = t.dataset.thread; state.returnTo = { thread: t.dataset.thread }; writeListHash(); renderShelf(); render(); restorePlace(); return; }
     if (t.dataset.compose) { state.openComposer = state.openComposer === t.dataset.compose ? null : t.dataset.compose; state.focusKey = t.dataset.compose; render(); return; }
     if (t.dataset.pick) { state.targets[t.dataset.pick] = Number(t.dataset.target); state.focusKey = t.dataset.pick; render(); return; }
-    if (t.dataset.send) { send(t.dataset.send, t.dataset.target); return; }
+    if (t.dataset.send) { send(t.dataset.send, t.dataset.target, t.dataset.discussion === '1'); return; }
     if (t.dataset.invite) {
       const book = state.books.find((b) => b.id === state.bookId);
       const members = [...new Set([...(book.members || []), t.dataset.invite])];

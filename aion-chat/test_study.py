@@ -1,5 +1,11 @@
 """Unit tests for the study room's pure thread/addressing logic."""
-from study import threads
+import asyncio
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from fastapi import HTTPException
+
+from study import routes, threads
 
 NAMES = {"user": "知", "aion": "岚", "connor": "Lumi"}
 
@@ -30,11 +36,82 @@ def test_reply_thread_and_personal_footer():
     assert out["root_of"][3] == 1
 
 
-def test_same_paragraph_two_people_is_a_thread():
-    out = build([c(1, 5, "human", "mine"), c(2, 5, "ai", "his"), c(3, 6, "human", "alone")])
-    assert [t["key"] for t in out["threads"]] == ["p5"]
-    assert {m["id"] for m in out["threads"][0]["messages"]} == {1, 2}
-    assert out["cards"]["user"][1]["thread"] is None
+def test_same_paragraph_does_not_group_separate_notes():
+    out = build([
+        c(1, 5, "human", "mine"), c(2, 5, "ai", "his", vis="private"),
+        c(3, 5, "human", "a real reply", reply_to=1),
+    ])
+    assert [t["key"] for t in out["threads"]] == ["c1"]
+    assert [m["id"] for m in out["threads"][0]["messages"]] == [1, 3]
+    assert out["cards"]["aion"][0]["thread"] is None
+
+
+def test_missing_parent_and_cycles_are_not_discussion_roots():
+    out = build([c(1, 5, "ai", "orphan", reply_to=99), c(2, 5, "ai", "cycle", reply_to=2)])
+    assert out["root_of"] == {}
+    assert out["threads"] == []
+    assert out["cards"]["aion"] == []
+
+
+def test_leave_reply_does_not_wake_anyone_even_with_mention():
+    root = c(1, 5, "ai", "his")
+    state = {"_comments": threads.normalize([root], {}, ""), "_root_of": {1: 1}}
+    with patch.object(routes, "_book_state", AsyncMock(return_value=state)), \
+         patch.object(routes, "_owner", AsyncMock(return_value={"ok": True, "id": 2})) as owner, \
+         patch.object(routes.store, "record_author", Mock()), \
+         patch.object(routes, "_answer", AsyncMock()) as answer:
+        result = asyncio.run(routes.reply(1, routes.ReplyBody(parent_id=1, content="@Lumi 想起这段")))
+    assert result["addressed"] == []
+    owner.assert_awaited_once_with("/v1/books/1/comment", "POST",
+                                   {"paragraph_idx": 5, "content": "@Lumi 想起这段", "reply_to": 1})
+    answer.assert_not_called()
+
+
+def test_invite_discussion_explicitly_schedules_only_addressed_people():
+    root = c(1, 5, "ai", "his")
+    state = {"_comments": threads.normalize([root], {}, ""), "_root_of": {1: 1}}
+    async def run():
+        result = await routes.reply(1, routes.ReplyBody(parent_id=1, content="你怎么看？", invite_discussion=True))
+        await asyncio.sleep(0)
+        return result
+    with patch.object(routes, "_book_state", AsyncMock(return_value=state)), \
+         patch.object(routes, "_owner", AsyncMock(return_value={"ok": True, "id": 2})), \
+         patch.object(routes.store, "record_author", Mock()), patch.object(routes.store, "set_mark", Mock()), \
+         patch.object(routes, "_answer", AsyncMock()) as answer:
+        assert asyncio.run(run())["addressed"] == ["aion"]
+    answer.assert_awaited_once_with(1, 2, ["aion"])
+
+
+def test_invitation_cannot_publish_a_private_ancestor_or_write_a_reply():
+    raw = [c(1, 5, "human", "private", vis="private"), c(2, 5, "human", "shared leaf", reply_to=1)]
+    state = {"_comments": threads.normalize(raw, {}, ""), "_root_of": {1: 1, 2: 1}}
+    with patch.object(routes, "_book_state", AsyncMock(return_value=state)), \
+         patch.object(routes, "_owner", AsyncMock()) as owner, patch.object(routes, "_answer", AsyncMock()) as answer:
+        with pytest.raises(HTTPException) as caught:
+            asyncio.run(routes.reply(1, routes.ReplyBody(parent_id=2, content="@岚 你怎么看？", invite_discussion=True)))
+    assert caught.value.status_code == 409
+    owner.assert_not_called()
+    answer.assert_not_called()
+
+
+def test_model_only_sees_shared_comments_in_requested_reply_tree():
+    raw = [
+        c(1, 5, "human", "shared root", quote="句子"),
+        c(2, 5, "ai", "unrelated same paragraph"),
+        c(3, 5, "human", "invitation", reply_to=1),
+        c(4, 5, "human", "private branch", reply_to=1, vis="private"),
+        c(5, 5, "ai", "nominally shared under a private ancestor", reply_to=4),
+    ]
+    state = {"_comments": threads.normalize(raw, {}, ""), "book": {"title": "测试书"}}
+    with patch.object(routes, "_book_state", AsyncMock(return_value=state)), \
+         patch.object(routes, "_paragraph", AsyncMock(return_value="原文")), \
+         patch("study.ai_reply.compose", AsyncMock(return_value=("", {}))) as compose, \
+         patch.object(routes.store, "set_mark", Mock()):
+        asyncio.run(routes._answer(1, 3, ["aion"]))
+        assert [m["id"] for m in compose.await_args.kwargs["thread_msgs"]] == [1, 3]
+        compose.reset_mock()
+        asyncio.run(routes._answer(1, 5, ["aion"]))
+        compose.assert_not_called()
 
 
 def test_addressing_rules():
