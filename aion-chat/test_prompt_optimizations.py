@@ -36,8 +36,9 @@ class PromptOptimizationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_expressive_voice_prompt_allows_chinese_and_english(self):
         self.assertIn("中文优先，英文可选", expressive_voice.PROMPT_ELEVENLABS)
-        self.assertIn("不重复说正文已有的内容", expressive_voice.PROMPT_ELEVENLABS)
-        self.assertIn("[sighs]", expressive_voice.PROMPT_ELEVENLABS)
+        self.assertIn("不重复正文已有内容", expressive_voice.PROMPT_ELEVENLABS)
+        self.assertIn("[轻叹]", expressive_voice.PROMPT_ELEVENLABS)
+        self.assertIn("在 [] 内使用中文", expressive_voice.PROMPT_ELEVENLABS)
         self.assertNotIn("优先用英语", expressive_voice.PROMPT_ELEVENLABS)
         self.assertNotIn("soft moan", expressive_voice.PROMPT_ELEVENLABS)
 
