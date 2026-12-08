@@ -316,3 +316,14 @@ def test_normalize_keeps_highlight_offsets():
     raw[0]["sel_end_para_idx"] = 0
     norm = threads.normalize(raw, {}, "【Lumi】")
     assert norm[0]["sel_start_idx"] == 2 and norm[0]["sel_end_idx"] == 4
+
+
+def test_study_reader_links_escape_the_home_iframe():
+    """COREAD denies iframe embedding; keep every reader entry on the existing popup path."""
+    import re
+
+    source = (routes.STATIC / "study.js").read_text(encoding="utf-8")
+    reader_href = r'href="\$\{esc\((?:readingUrl\([^"\r\n]+\)|href)\)\}"'
+    links = re.findall(r'<a\b[^>]*' + reader_href + r'[^>]*>', source)
+    assert len(links) == 4  # discussion invite, continue, book menu, clipping title
+    assert all('target="_blank"' in link and 'rel="noopener"' in link for link in links)

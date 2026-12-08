@@ -244,7 +244,7 @@
       const invites=(data.invites||[]).filter(row=>readingUrl({id:row.book_id}));
       box.hidden=!invites.length;
       box.innerHTML=invites.length?`<details><summary>有 ${invites.length} 条共读讨论邀请</summary>${invites.map(row=>
-        `<p>${esc(state.names[row.sender]||'共读者')}邀你聊《${esc(row.title)}》。<a href="${esc(readingUrl({id:row.book_id},row.root_id))}">打开原书</a></p>`).join('')}</details>`:'';
+        `<p>${esc(state.names[row.sender]||'共读者')}邀你聊《${esc(row.title)}》。<a href="${esc(readingUrl({id:row.book_id},row.root_id))}" target="_blank" rel="noopener">打开原书</a></p>`).join('')}</details>`:'';
     }catch{}
   }
   const shelfBooks = () => state.shelves[state.shelfTab] || [];
@@ -306,7 +306,7 @@
     const current = list.filter(b=>b.last_read_at && !b.finished_at).sort((a,b)=>b.last_read_at.localeCompare(a.last_read_at))[0];
     $('shelfContinue').innerHTML = current ? `<article class="shelf-continue">${bookCover(current)}
       <div><p class="eyebrow">${state.shelfTab === 'user' ? '读到这里' : `${esc(state.names[state.shelfTab])}最近在读`}</p><h2>${esc(current.title)}</h2>
-      ${state.shelfTab === 'user' && readingUrl(current) ? `<a class="continue-link" href="${esc(readingUrl(current))}">继续阅读 <span aria-hidden="true">→</span></a>` : ''}</div></article>` : '';
+      ${state.shelfTab === 'user' && readingUrl(current) ? `<a class="continue-link" href="${esc(readingUrl(current))}" target="_blank" rel="noopener">继续阅读 <span aria-hidden="true">→</span></a>` : ''}</div></article>` : '';
     if (state.shelfTab === 'journal') {
       paintJournal();
       return;
@@ -314,7 +314,7 @@
     const books=list.filter(b=>!b.source_kind||b.source_kind==='book');
     const articles=list.filter(b=>b.source_kind==='article'||b.source_kind==='text');
     const bookActions=b=>`<details class="book-menu"><summary aria-label="《${esc(b.title)}》更多操作">⋯</summary>
-        <div>${readingUrl(b) ? `<a href="${esc(readingUrl(b))}">打开阅读器</a>` : ''}
+        <div>${readingUrl(b) ? `<a href="${esc(readingUrl(b))}" target="_blank" rel="noopener">打开阅读器</a>` : ''}
           <button type="button" data-shelf-action="${onShelf(b,'user') ? 'remove' : 'save'}" data-book-id="${b.id}">${onShelf(b,'user') ? '从我的书架移出' : '放到我的书架'}</button></div>
       </details>`;
     $('shelfGrid').innerHTML = `<header class="shelf-heading"><h2>藏书</h2><span>${books.length} 本 ${state.shelfTab==='user'?'<button type="button" class="ghost" id="openClip">放到书架</button>':''}</span></header>` +
@@ -329,7 +329,7 @@
         const who=state.names[article.source_added_by]||'';
         const kind=article.source_kind==='article'?'网页剪藏':'手稿';
         return `<li><div class="clipping-info">
-          ${href?`<a class="clipping-title" href="${esc(href)}">${esc(article.title)}</a>`:`<strong>${esc(article.title)}</strong>`}
+          ${href?`<a class="clipping-title" href="${esc(href)}" target="_blank" rel="noopener">${esc(article.title)}</a>`:`<strong>${esc(article.title)}</strong>`}
           <p>${source?`<a href="${esc(source)}" rel="noopener noreferrer" target="_blank">${esc(article.source_site||'原网页')}</a>`:esc(kind)}
             ${article.source_author?' · '+esc(article.source_author):''}
             ${who?' · '+esc(who)+'上架':''} ${esc(when(article.source_added_at||article.added_at))}
