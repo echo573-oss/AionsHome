@@ -64,7 +64,7 @@ def build(comments: list[dict]) -> dict:
         return c["id"]
 
     root_ids = {c["id"]: root_of(c) for c in comments}
-    roots = [c for c in comments if c["reply_to"] is None]
+    roots = [c for c in comments if c["reply_to"] is None and c["content"].strip()]
     descendants: dict[int, list[dict]] = defaultdict(list)
     for c in comments:
         root_id = root_ids[c["id"]]

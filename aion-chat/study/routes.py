@@ -122,6 +122,15 @@ async def chat_reference_destination(token: str):
     return JSONResponse(result, headers=NO_CACHE)
 
 
+@router.get("/api/study/shelf-notes")
+async def shelf_notes(author: str, limit: int = 5, offset: int = 0):
+    if author not in study_config.SPEAKERS or not 1 <= limit <= 30 or not 0 <= offset <= 50000:
+        raise HTTPException(400, "页边便笺筛选无效")
+    # 书架显示谁与当前访问者的权限无关：继续使用当前人的 COREAD 会话。
+    query = urlencode({"author": author, "limit": limit, "offset": offset})
+    return JSONResponse(await _owner("/v1/shelf-notes?" + query), headers=NO_CACHE)
+
+
 @router.get("/api/study/journal")
 async def journal(reader: str | None = None, limit: int = 40):
     if reader is not None and reader not in study_config.SPEAKERS:

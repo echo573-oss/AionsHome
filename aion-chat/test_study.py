@@ -199,41 +199,57 @@ def test_reading_recall_uses_existing_relevant_thoughts_not_log_dump():
     assert [call.args[0] for call in feed.await_args_list] == ["aion", "connor"]
 
 
-def test_idle_study_records_only_selected_original_fragments():
+def test_shelf_notes_uses_viewer_session_and_filters_author_at_coread():
+    with patch.object(routes, "_owner", AsyncMock(return_value={"notes": [], "has_more": False})) as owner:
+        asyncio.run(routes.shelf_notes("connor", limit=5, offset=0))
+    owner.assert_awaited_once_with("/v1/shelf-notes?author=connor&limit=5&offset=0")
+
+
+def test_idle_study_can_chain_read_note_and_invite_with_own_tool_identity():
     from study import autonomous
-    ask = AsyncMock(side_effect=[{"action": "read", "id": 3}, {"read": [1]}])
+    ask = AsyncMock(side_effect=[
+        {"tool": "read_book", "args": {"book_id": 3}},
+        {"tool": "record_read_ranges", "args": {"book_id": 3, "ranges": [{"paragraph_idx": 0, "start_offset": 0, "end_offset": 3}]}},
+        {"tool": "add_comment", "args": {"book_id": 3, "paragraph_idx": 0, "content": "留在页边"}},
+        {"tool": "invite_discussion", "args": {"book_id": 3, "comment_id": 9, "target": "connor"}},
+        {"action": "done", "impression": "值得再翻一页。"},
+    ])
     api = AsyncMock(side_effect=[
-        {"shelves": {"aion": [{"id": 3, "title": "样书"}]}}, {"invites": []},
-        [{"id": 3, "current_display_page": 1}], {"book": "样书", "fragments": [
-            {"paragraph_idx": 0, "start_offset": 0, "end_offset": 3, "content": "读过的"},
-            {"paragraph_idx": 1, "start_offset": 0, "end_offset": 3, "content": "未读段"},
-        ]},
-        {"ok": True}, {"ok": True},
+        {"book": "样书", "fragments": [{"paragraph_idx": 0, "start_offset": 0, "end_offset": 3, "content": "甲📚"}]},
+        {"ok": True}, {"ok": True, "id": 9}, {"ok": True},
     ])
     with patch.object(autonomous, "_tool", api):
-        assert asyncio.run(autonomous.visit("aion", ask))["read"] is True
-    assert api.await_args_list[-2].args == ("aion", "record_read_ranges",
-        {"book_id": 3, "ranges": [{"paragraph_idx": 0, "start_offset": 0, "end_offset": 3}]})
-    assert api.await_args_list[-1].args[1] == "update_progress"
-    assert not any(call.args[1] in {"peek_note", "add_comment"} for call in api.await_args_list)
+        result = asyncio.run(autonomous.visit("aion", ask))
+    assert result["read"] and "样书" in result["recent_thought"]
+    assert [call.args[:2] for call in api.await_args_list] == [
+        ("aion", "read_book"), ("aion", "record_read_ranges"), ("aion", "add_comment"), ("aion", "invite_discussion"),
+    ]
 
 
-def test_idle_invite_has_no_automatic_peek_or_reply():
+def test_idle_can_leave_without_reading_or_peeking_and_never_marks_undelivered_ranges():
     from study import autonomous
-    ask = AsyncMock(return_value={"action": "discuss", "id": 4, "peek": False})
-    api = AsyncMock(side_effect=[{"shelves": {"connor": []}},
-        {"invites": [{"id": 4, "title": "样书", "sender": "user", "unlocked": False}]}])
+    api = AsyncMock(return_value={"ok": True})
+    forbidden = {"tool": "record_read_ranges", "args": {"book_id": 1, "ranges": [
+        {"paragraph_idx": 0, "start_offset": 0, "end_offset": 20}]}}
+    forged_peek = {"tool": "add_comment", "args": {"book_id": 1, "reply_to": 2, "revealed": True, "content": "不得隐式偷看"}}
+    ask = AsyncMock(side_effect=[forbidden, forged_peek, {"action": "done", "impression": "虚构记录"}])
     with patch.object(autonomous, "_tool", api):
-        asyncio.run(autonomous.visit("connor", ask))
-    assert [call.args[1] for call in api.await_args_list] == ["get_shelves", "discussion_invites"]
-    api.reset_mock(side_effect=True)
-    api.side_effect = [{"shelves": {"connor": []}},
-        {"invites": [{"id": 4, "title": "样书", "sender": "user", "unlocked": False}]}]
-    ask.return_value = {"action": "none", "id": 4, "peek": True}
-    with patch.object(autonomous, "_tool", api):
-        asyncio.run(autonomous.visit("connor", ask))
-    assert [call.args[1] for call in api.await_args_list] == ["get_shelves", "discussion_invites"]
+        result = asyncio.run(autonomous.visit("connor", ask))
+    assert not result["read"] and not result["recent_thought"]
+    api.assert_not_called()
 
+
+def test_idle_tool_rounds_are_bounded_and_private_material_is_not_reused_as_memory():
+    from study import autonomous
+    from system_logs import is_private_model_call
+    async def choose(_):
+        assert is_private_model_call()
+        return {"tool": "get_shelf_notes", "args": {"author": "connor"}}
+    calls = AsyncMock(return_value={"notes": [{"visibility": "private", "content": "私人便笺"}]})
+    with patch.object(autonomous, "_tool", calls):
+        result = asyncio.run(autonomous.visit("connor", choose))
+    assert not result["recent_thought"]
+    assert calls.await_count == autonomous._MAX_ROUNDS
 
 
 def test_addressing_rules():

@@ -9,7 +9,7 @@
   const POLL_MS = 5000;
   const STEP = 5;
   const state = {
-    people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [], shelves: {}, shelfTab: 'user', removedBook: null, journalFilter: 'all', journalEntries: [], journalKey: '', journalLoading: false,
+    people: [], names: { user: '知', aion: '岚', connor: 'Lumi' }, books: [], shelves: {}, shelfTab: 'user', removedBook: null, journalFilter: 'all', journalEntries: [], journalKey: '', journalLoading: false, noteFocus: null, shelfNoteState: null,
     tab: 'user', bookId: null, view: null, version: '', coreadUrl: '',
     drafts: {}, targets: {}, sending: new Set(), openComposer: null, focusKey: null, flash: null,
     contextFocus: null, returnTo: {}, listScroll: 0,
@@ -38,6 +38,7 @@
     const q = new URLSearchParams(location.hash.slice(1));
     if (q.get('tab')) state.tab = q.get('tab');
     state.shelfTab = PERSONAL.includes(q.get('shelf')) || q.get('shelf') === 'journal' ? q.get('shelf') : 'user';
+    state.noteFocus = Number(q.get("note")) || null;
     state.bookId = Number(q.get('book')) || null;
     state.flash = q.get('thread') || null;
     state.returnTo = {};
@@ -48,6 +49,7 @@
   function listHash() {
     const q = new URLSearchParams({ shelf: state.shelfTab, tab: state.tab });
     if (state.bookId) q.set('book', state.bookId);
+    if (state.noteFocus) q.set('note', state.noteFocus);
     if (state.returnTo.thread) q.set('thread', state.returnTo.thread);
     if (state.returnTo.card) q.set('card', state.returnTo.card);
     return '#' + q.toString();
@@ -55,6 +57,7 @@
   function contextHash(focus) {
     const q = new URLSearchParams({ shelf: state.shelfTab, tab: state.tab, p: String(focus) });
     if (state.bookId) q.set('book', state.bookId);
+    if (state.noteFocus) q.set('note', state.noteFocus);
     if (state.returnTo.thread) q.set('thread', state.returnTo.thread);
     if (state.returnTo.card) q.set('card', state.returnTo.card);
     return '#' + q.toString();
@@ -159,33 +162,81 @@
   }
   let journalRequest=0;
   async function loadJournal() {
-    const key=state.shelfTab==='journal'?state.journalFilter:state.shelfTab;
-    const whole=state.shelfTab==='journal';
+    if(state.shelfTab!=='journal')return;
+    const key=state.journalFilter;
     const id=++journalRequest;
     state.journalLoading=true;state.journalKey=key;state.journalEntries=[];
     if(!state.bookId)paintJournal();
-    const q=new URLSearchParams({limit:whole?'45':'3'});
+    const q=new URLSearchParams({limit:'45'});
     if(key!=='all')q.set('reader',key);
-    try {
+    try{
       const data=await api('/api/study/journal?'+q.toString());
-      if(id!==journalRequest)return;
-      state.journalEntries=data.entries||[];
-    }catch(e) {if(id===journalRequest)showShelfStatus(e.message);}
-    finally {
-      if(id===journalRequest){state.journalLoading=false;if(!state.bookId)paintJournal();}
-    }
+      if(id===journalRequest)state.journalEntries=data.entries||[];
+    }catch(e){if(id===journalRequest)showShelfStatus(e.message);}
+    finally{if(id===journalRequest){state.journalLoading=false;if(!state.bookId&&state.shelfTab==='journal')paintJournal();}}
   }
   function paintJournal(){
-    const whole=state.shelfTab==='journal';
-    const box=whole?$('shelfGrid'):$('footprints');
-    const key=whole?state.journalFilter:state.shelfTab;
+    const box=$('shelfGrid'),key=state.journalFilter;
     const rows=key===state.journalKey?state.journalEntries:[];
-    if(!whole && !rows.length){box.replaceChildren();return;}
-    const filter=whole?`<nav class="journal-filter" aria-label="按人物查看">${['all',...PERSONAL].map(p=>
-      `<button type="button" class="ghost" data-journal-filter="${p}" aria-pressed="${p===key}">${esc(p==='all'?'三个人':state.names[p])}</button>`).join('')}</nav>`:'';
-    box.innerHTML=`<section class="journal-sheet"><h2>${whole?'阅读手记':'最近的阅读足迹'}</h2>${filter}
+    const filter=`<nav class="journal-filter" aria-label="按人物查看">${['all',...PERSONAL].map(p=>
+      `<button type="button" class="ghost" data-journal-filter="${p}" aria-pressed="${p===key}">${esc(p==='all'?'三个人':state.names[p])}</button>`).join('')}</nav>`;
+    box.innerHTML=`<section class="journal-sheet"><h2>阅读手记</h2>${filter}
       ${rows.length?`<ol class="journal-lines">${journalRows(rows)}</ol>`:
         `<p class="shelf-empty">${state.journalLoading?'正在翻手记…':'还没有阅读记录。读过、收藏或参与共读后，会在这里留下记录。'}</p>`}</section>`;
+  }
+
+  let notesRequest=0;
+  let notesQuiet=false;
+  async function loadShelfNotes({more=false,all=false,quiet=false}={}){
+    if(!PERSONAL.includes(state.shelfTab)||state.bookId)return;
+    const author=state.shelfTab;
+    const prior=state.shelfNoteState?.author===author?state.shelfNoteState:null;
+    if(quiet&&(prior?.loading||notesQuiet))return;
+    const id=++notesRequest;
+    const previous=more&&prior?prior.rows:[];
+    const expanded=all||more||(quiet&&!!prior?.all);
+    const wanted=expanded?(quiet?Math.max(20,prior?.rows.length||0):20):5;
+    if(quiet)notesQuiet=true;
+    if(!quiet){
+      state.shelfNoteState={author,rows:previous,loading:true,all:expanded,hasMore:false};
+      paintShelfNotes();
+    }
+    try{
+      const rows=[...previous];
+      let remaining=wanted,hasMore=true;
+      while(remaining>0&&hasMore&&id===notesRequest){
+        const limit=Math.min(30,remaining);
+        const q=new URLSearchParams({author,limit:String(limit),offset:String(rows.length)});
+        const data=await api('/api/study/shelf-notes?'+q);
+        const batch=data.notes||[];
+        rows.push(...batch);
+        remaining-=batch.length;
+        hasMore=batch.length>0&&!!data.has_more;
+      }
+      if(id!==notesRequest||state.shelfTab!==author)return;
+      if(quiet&&prior&&!prior.error&&JSON.stringify(prior.rows)===JSON.stringify(rows)&&prior.hasMore===hasMore)return;
+      state.shelfNoteState={author,rows,loading:false,all:expanded,hasMore};
+    }catch{
+      if(id!==notesRequest||state.shelfTab!==author)return;
+      state.shelfNoteState={author,rows:[],error:true,all:expanded,hasMore:false};
+    }finally{if(quiet)notesQuiet=false;}
+    if(!state.bookId)paintShelfNotes();
+  }
+  function paintShelfNotes(){
+    const box=$('shelfNotes'), data=state.shelfNoteState?.author===state.shelfTab?state.shelfNoteState:null;
+    const links=(data?.rows||[]).map(note=>{
+      const q=new URLSearchParams({shelf:state.shelfTab,tab:state.shelfTab,book:String(note.book_id),
+        p:String(note.paragraph_idx),note:String(note.id)});
+      const text=String(note.content||''), cut=Array.from(text);
+      const body=cut.length>115?`<details class="margin-more"><summary>${esc(cut.slice(0,115).join(''))}… <span>展开</span></summary>
+        <div>${esc(text)}</div></details>`:`<p>${esc(text)}</p>`;
+      return `<li>${body}<footer><a href="#${esc(q.toString())}" data-journal-link="${note.book_id}">《${esc(note.title)}》 · 回到页边</a>
+        <time>${esc(when(note.created_at))}</time></footer></li>`;
+    }).join('');
+    box.innerHTML=`<section class="margin-sheet"><header><h2>页边便笺</h2>
+      ${data?.rows.length?`<button type="button" class="ghost" data-shelf-notes="${data.all?'recent':'all'}">${data.all?'只看最近':'查看全部'}</button>`:''}</header>
+      ${links?`<ol class="margin-notes">${links}</ol>`:`<p class="paper-empty">${data?.error?'暂时读不到便笺。':!data||data.loading?'正在翻便笺…':'还没有可见的页边便笺。'}</p>`}
+      ${data?.all&&data.hasMore?'<button type="button" class="ghost" data-shelf-notes="more">继续翻看</button>':''}</section>`;
   }
   async function loadInvites() {
     try{
@@ -251,7 +302,7 @@
       return;
     }
     $('invitePanel').hidden = true;
-    $('footprints').replaceChildren();
+    $('clippings').replaceChildren();$('shelfNotes').replaceChildren();
     const current = list.filter(b=>b.last_read_at && !b.finished_at).sort((a,b)=>b.last_read_at.localeCompare(a.last_read_at))[0];
     $('shelfContinue').innerHTML = current ? `<article class="shelf-continue">${bookCover(current)}
       <div><p class="eyebrow">${state.shelfTab === 'user' ? '读到这里' : `${esc(state.names[state.shelfTab])}最近在读`}</p><h2>${esc(current.title)}</h2>
@@ -260,16 +311,33 @@
       paintJournal();
       return;
     }
-    $('shelfGrid').innerHTML = `<header class="shelf-heading"><h2>藏书</h2><span>${list.length} 本 ${state.shelfTab==='user'?'<button type="button" class="ghost" id="openClip">放到书架</button>':''}</span></header>` +
-      (list.length ? `<div class="book-grid">${list.map(b=>`<article class="book-tile"><div class="book-visual">
+    const books=list.filter(b=>!b.source_kind||b.source_kind==='book');
+    const articles=list.filter(b=>b.source_kind==='article'||b.source_kind==='text');
+    const bookActions=b=>`<details class="book-menu"><summary aria-label="《${esc(b.title)}》更多操作">⋯</summary>
+        <div>${readingUrl(b) ? `<a href="${esc(readingUrl(b))}">打开阅读器</a>` : ''}
+          <button type="button" data-shelf-action="${onShelf(b,'user') ? 'remove' : 'save'}" data-book-id="${b.id}">${onShelf(b,'user') ? '从我的书架移出' : '放到我的书架'}</button></div>
+      </details>`;
+    $('shelfGrid').innerHTML = `<header class="shelf-heading"><h2>藏书</h2><span>${books.length} 本 ${state.shelfTab==='user'?'<button type="button" class="ghost" id="openClip">放到书架</button>':''}</span></header>` +
+      (books.length ? `<div class="book-grid">${books.map(b=>`<article class="book-tile"><div class="book-visual">
         <button type="button" class="book-link" data-shelf-book="${b.id}" aria-label="查看《${esc(b.title)}》的笔记">
           ${bookCover(b)}${ribbons(b)}
-        </button>
-        <details class="book-menu"><summary aria-label="《${esc(b.title)}》更多操作">⋯</summary>
-          <div>${readingUrl(b) ? `<a href="${esc(readingUrl(b))}">打开阅读器</a>` : ''}
-            <button type="button" data-shelf-action="${onShelf(b,'user') ? 'remove' : 'save'}" data-book-id="${b.id}">${onShelf(b,'user') ? '从我的书架移出' : '放到我的书架'}</button></div>
-        </details></div><span class="book-title">${esc(b.title)}</span>${b.finished_at?'<span class="eyebrow">已读完</span>':''}</article>`).join('')}</div>` : '<div class="shelf-empty">这里还没有藏书。去别人的书架上看看吧。</div>');
-    paintJournal();
+        </button>${bookActions(b)}</div><span class="book-title">${esc(b.title)}</span>${b.finished_at?'<span class="eyebrow">已读完</span>':''}</article>`).join('')}</div>`
+       : '<p class="paper-empty">这里还没有电子书。</p>');
+    $('clippings').innerHTML=`<section class="clipping-section"><header class="shelf-heading"><h2>长文与剪藏</h2><span>${articles.length} 篇</span></header>
+      ${articles.length?`<ul class="clipping-list">${articles.map(article=>{
+        const source=safeLink(article.source_url), href=readingUrl(article), people=(article.members||[]).map(p=>state.names[p]).join('、');
+        const who=state.names[article.source_added_by]||'';
+        const kind=article.source_kind==='article'?'网页剪藏':'手稿';
+        return `<li><div class="clipping-info">
+          ${href?`<a class="clipping-title" href="${esc(href)}">${esc(article.title)}</a>`:`<strong>${esc(article.title)}</strong>`}
+          <p>${source?`<a href="${esc(source)}" rel="noopener noreferrer" target="_blank">${esc(article.source_site||'原网页')}</a>`:esc(kind)}
+            ${article.source_author?' · '+esc(article.source_author):''}
+            ${who?' · '+esc(who)+'上架':''} ${esc(when(article.source_added_at||article.added_at))}
+            ${(article.members||[]).length>1?' · '+esc(people)+'共读':''}</p></div>
+          <button class="ghost" type="button" data-shelf-book="${article.id}">批注</button>
+          ${bookActions(article)}</li>`;
+      }).join('')}</ul>`:'<p class="paper-empty">还没有长文或剪藏。</p>'}</section>`;
+    paintShelfNotes();
   }
   function renderInvite() {
     const panel = $('invitePanel'), book = state.books.find(b=>b.id===state.bookId);
@@ -452,7 +520,7 @@
       const notes = (p.notes || []).map((n) => {
         const q = n.selected_text ? `<p class="q">「${esc(n.selected_text)}」</p>` : '';
         const more = n.responses ? `<span class="tag">${n.responses} 条回应</span>` : '';
-        return `<div class="ctx-note">${whoHtml(n, (n.visibility !== 'shared' ? privTag(n) : '') + more)}${q}<p class="text">${esc(n.content)}</p></div>`;
+        return `<div class="ctx-note${state.noteFocus===n.id?' is-selected':''}" id="ctx-note-${n.id}">${whoHtml(n, (n.visibility !== 'shared' ? privTag(n) : '') + more)}${q}<p class="text">${esc(n.content)}</p></div>`;
       }).join('');
       const go = p.thread ? `<div class="ctx-actions"><button type="button" class="linkish" data-goto-thread="${esc(p.thread)}">去讨论 ›</button></div>` : '';
       return `<article class="ctx-para${p.idx === ctx.focus ? ' is-focus' : ''}" data-idx="${p.idx}" id="ctx-p-${p.idx}">
@@ -559,7 +627,7 @@
     const items = [...(state.shelves.user || []), ...(state.shelves.aion || []), ...(state.shelves.connor || [])];
     state.books = [...new Map(items.slice().reverse().map(b=>[b.id,b])).values()];
     renderShelf();
-    void loadJournal();
+    if(state.shelfTab==='journal')void loadJournal();else void loadShelfNotes();
   }
   async function loadBook(force) {
     if (!state.bookId) { state.view = null; if (!inContext()) render(); return; }
@@ -670,15 +738,16 @@
     if (t.dataset.gotoThread) { goToThread(t.dataset.gotoThread); return; }
     if(t.dataset.carryTarget){await carryToChat(t);return;}
     if(t.id==='openClip'){openClip();return;}
+    if(t.dataset.shelfNotes){void loadShelfNotes({all:t.dataset.shelfNotes==='all',more:t.dataset.shelfNotes==='more'});return;}
     if(t.dataset.journalFilter){state.journalFilter=t.dataset.journalFilter;void loadJournal();return;}
     if(t.dataset.journalLink){e.preventDefault();history.pushState({},'',t.href);await syncFromLocation();await loadBook(true);restorePlace();return;}
     if (t.dataset.libraryTab || t.id === 'backToShelf') {
       if(t.dataset.libraryTab) state.shelfTab=t.dataset.libraryTab;
-      state.bookId=null; state.view=null; state.returnTo={}; state.contextFocus=null;state.version='';
-      showShelfStatus('');writeListHash();renderShelf();void loadJournal();return;
+      state.bookId=null; state.noteFocus=null; state.view=null; state.returnTo={}; state.contextFocus=null;state.version='';
+      showShelfStatus('');writeListHash();renderShelf();if(state.shelfTab==='journal')void loadJournal();else void loadShelfNotes();return;
     }
     if (t.dataset.shelfBook) {
-      state.bookId=Number(t.dataset.shelfBook);state.tab='user';state.returnTo={};
+      state.bookId=Number(t.dataset.shelfBook);state.noteFocus=null;state.tab='user';state.returnTo={};
       $('invitePanel').hidden=true;writeListHash();renderShelf();
       await loadBook(true).catch(e=>status(e.message));return;
     }
@@ -736,6 +805,10 @@
         restorePlace();
       }
     } catch (e) { status(e.message || '书房暂时连不上共读室'); render(); }
-    setInterval(() => { if (!document.hidden && state.bookId) loadBook(false).catch(() => {}); }, POLL_MS);
+    setInterval(() => {
+      if(document.hidden)return;
+      if(state.bookId)loadBook(false).catch(()=>{});
+      else if(state.shelfTab!=='journal')void loadShelfNotes({quiet:true});
+    }, POLL_MS);
   })();
 })();

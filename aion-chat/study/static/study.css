@@ -195,3 +195,28 @@ html[data-theme="dark"] { --shelf-paper:#232821; --shelf-ink:#e6ebdf; --moss:#a6
 .carry-menu > div {position:absolute;right:0;top:100%;display:grid;min-width:130px;padding:6px 8px;z-index:6;
   background:var(--shelf-paper);border:1px solid var(--shelf-rule);border-radius:9px;box-shadow:var(--shadow);}
 .carry-menu button {min-height:44px;text-align:left;white-space:nowrap;}
+.clipping-section {margin-top:26px;}
+.clipping-list,.margin-notes {list-style:none;padding:0;margin:0;}
+.clipping-list li {display:flex;align-items:center;gap:6px;min-width:0;padding:9px 0;border-bottom:1px solid var(--shelf-rule);}
+.clipping-info {flex:1;min-width:0;overflow-wrap:anywhere;}
+.clipping-info p {margin:2px 0;color:var(--shelf-muted);font-size:12px;line-height:1.65;}
+.clipping-title {display:inline-flex;align-items:center;min-height:32px;color:var(--shelf-ink);font-weight:650;line-height:1.45;}
+.clipping-list .ghost {min-height:44px;padding:0 8px;white-space:nowrap;font-size:12px;}
+.clipping-list .book-menu {position:relative;inset:auto;}
+.clipping-list .book-menu summary {background:transparent;}
+.margin-sheet {margin-top:26px;padding-top:10px;border-top:1px dashed var(--shelf-rule);color:var(--shelf-ink);}
+.margin-sheet header {display:flex;align-items:center;justify-content:space-between;min-height:44px;gap:10px;}
+.margin-sheet h2 {font-size:17px; margin:0;}
+.margin-sheet button {min-height:44px;}
+.margin-notes li {padding:7px 0;border-bottom:1px solid var(--shelf-rule);font-size:14px;line-height:1.7;overflow-wrap:anywhere;}
+.margin-notes p,.margin-more div {white-space:pre-wrap;margin:3px 0;}
+.margin-more summary {cursor:pointer;min-height:44px;padding:5px 0;}
+.margin-more summary span {color:var(--moss);font-size:12px;}
+.margin-more[open] summary {font-size:0;min-height:36px;}
+.margin-more[open] summary span {display:none;}
+.margin-more[open] summary::after {content:'收起';font-size:12px;color:var(--moss);}
+.margin-notes footer {display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--shelf-muted);}
+.margin-notes footer a {min-height:44px;display:inline-flex;align-items:center;color:var(--moss);}
+.margin-notes footer time {white-space:nowrap;}
+.paper-empty {padding:5px 0;margin:5px 0 12px;font-size:13px;color:var(--shelf-muted);}
+.ctx-note.is-selected {outline:1px solid var(--moss);outline-offset:2px;}
