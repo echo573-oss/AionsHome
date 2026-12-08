@@ -226,6 +226,14 @@ def test_idle_invite_has_no_automatic_peek_or_reply():
     with patch.object(autonomous, "_tool", api):
         asyncio.run(autonomous.visit("connor", ask))
     assert [call.args[1] for call in api.await_args_list] == ["get_shelves", "discussion_invites"]
+    api.reset_mock(side_effect=True)
+    api.side_effect = [{"shelves": {"connor": []}},
+        {"invites": [{"id": 4, "title": "样书", "sender": "user", "unlocked": False}]}]
+    ask.return_value = {"action": "none", "id": 4, "peek": True}
+    with patch.object(autonomous, "_tool", api):
+        asyncio.run(autonomous.visit("connor", ask))
+    assert [call.args[1] for call in api.await_args_list] == ["get_shelves", "discussion_invites"]
+
 
 
 def test_addressing_rules():

@@ -43,7 +43,8 @@ async def visit(actor: str, ask_json) -> dict:
     invites = [{key: row[key] for key in ("id", "title", "sender", "unlocked")} for row in inbox]
     first = await ask_json(
         "[去书房待一会儿]\n你可以只是翻书架、读一点书，或看看邀请。"
-        "是否偷看由你自己决定，不必写成果或通知别人。只返回 JSON。\n"
+        "想打开某条邀请，就用 discuss 并填邀请的 id；还没解锁且愿意提前看时，再填 peek=true。"
+        "none 表示不打开任何邀请，即使对它好奇也可以留到下次。不要为了完成任务写成果或通知别人。只返回 JSON。\n"
         + json.dumps({"书架": picks, "没有正文的邀请": invites}, ensure_ascii=False)
         + '\n格式：{"action":"none/read/discuss","id":0,"peek":false}'
     ) or {}
