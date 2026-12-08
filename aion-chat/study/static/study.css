@@ -104,7 +104,7 @@ select { width: 100%; font: inherit; color: var(--ink); background: var(--paper)
 .ctx-more:disabled { opacity: .55; cursor: default; color: var(--muted); }
 .ctx-paras { display: flex; flex-direction: column; gap: 10px; }
 .ctx-para { background: var(--paper); border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px 12px;
-  line-height: 1.85; font-size: 15.5px; white-space: pre-wrap; word-break: break-word; }
+  line-height: 1.85; font-size: 15.5px; word-break: break-word; }
 .ctx-para.is-focus { border-color: var(--gold-soft); box-shadow: var(--shadow); background: #fffdf6;
   border-left: 3px solid var(--gold); }
 body[data-theme="dark"] .ctx-para.is-focus { background: #2a2118; }

@@ -288,7 +288,7 @@ async def build_context_segments(
             return ""
         try:
             from recent_thoughts import take_recent_thoughts_for_chat
-            return await take_recent_thoughts_for_chat(who, limit=5)
+            return await take_recent_thoughts_for_chat(who, limit=5, query=profile_query)
         except (aiosqlite.Error, OSError):
             return ""
 

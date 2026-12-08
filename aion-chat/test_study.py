@@ -144,20 +144,59 @@ def test_author_id_overrides_old_prefix_and_local_label():
     assert got[0]["speaker"] == "aion" and got[0]["content"] == "【Lumi】正文"
 
 
-def test_private_or_locked_note_is_not_copied_to_chat_draft():
-    raw = {"book": {"title": "测试书"}, "comments": [
-        {"id": 1, "paragraph_idx": 5, "visibility": "private", "content": "PRIVATE_DRAFT"},
-        {"id": 2, "paragraph_idx": 5, "visibility": "shared", "content": "LOCKED_FOR_LUMI"},
-    ]}
-    mcp = Mock(side_effect=[{"comments": [{"id": 2}]}, {"comments": []}])
-    with patch.object(routes, "_owner", AsyncMock(return_value=raw)), \
-         patch.object(routes, "client", return_value=Mock(ai_tool=mcp)):
+def test_study_context_uses_current_audience_and_is_never_in_stored_prompt():
+    from study import chat_context
+    from system_logs import is_private_model_call
+    ref = "a" * 32
+    text = f"[回到书页](/study#shelf=user&book=3&ref={ref})"
+    record = {"book_id": 3, "note_id": 5, "library_generation": "library-A"}
+    mcp = Mock(side_effect=[
+        {"available": False},
+        {"available": True, "title": "样书", "original": "已读原文", "selected_id": 5,
+         "notes": [{"id": 5, "content": "只给实际收件人", "display_name": "岚"}]},
+        {"available": False},
+    ])
+    prompts = [{"role": "user", "content": text}]
+    meta = {}
+    seen = []
+    async def provider(messages):
+        seen.append((messages, is_private_model_call(), meta.get("_ephemeral_session")))
+        yield "ok"
+    async def roundtrip():
+        for people in [("aion", "connor"), ("aion",), ("aion",)]:
+            assert [x async for x in chat_context.stream_with_study_reference(prompts, text, people, meta, provider)] == ["ok"]
+    with patch.object(chat_context.store, "chat_reference", return_value=record), \
+         patch.object(chat_context, "client", return_value=Mock(owner=mcp)):
+        asyncio.run(roundtrip())
+    assert [row.args[2]["readers"] for row in mcp.call_args_list] == [["aion", "connor"], ["aion"], ["aion"]]
+    assert seen[0] == seen[2] == (prompts, False, None)
+    assert seen[1][0][0]["_ctx"] == "external" and seen[1][1:] == (True, True)
+    assert "只给实际收件人" in seen[1][0][0]["content"]
+    assert len(prompts) == 1 and not meta
+
+
+def test_private_note_is_not_encoded_into_draft_and_shared_note_is_only_opaque():
+    title = {"book": {"title": "测试书"}}
+    allowed = {"available": True, "generation": "library-A", "notes": [{"content": "LOCKED_FOR_LUMI"}]}
+    with patch.object(routes, "_owner", AsyncMock(side_effect=[title, {"available": False}, title, allowed])), \
+         patch.object(routes.store, "save_chat_reference", Mock(return_value="a" * 32)) as save:
         private = asyncio.run(routes.chat_reference(routes.ChatReferenceBody(book_id=1, note_id=1, target="group")))
-        locked = asyncio.run(routes.chat_reference(routes.ChatReferenceBody(book_id=1, note_id=2, target="group")))
-    assert "PRIVATE_DRAFT" not in private.body.decode("utf-8")
-    assert "LOCKED_FOR_LUMI" not in locked.body.decode("utf-8")
-    assert "p=5" not in locked.body.decode("utf-8")
-    assert [call.kwargs["reader"] for call in mcp.call_args_list] == ["aion", "connor"]
+        shared = asyncio.run(routes.chat_reference(routes.ChatReferenceBody(book_id=1, note_id=2, target="group")))
+    assert "ref=" not in private.body.decode("utf-8")
+    assert "LOCKED_FOR_LUMI" not in shared.body.decode("utf-8")
+    assert "ref=" in shared.body.decode("utf-8")
+    save.assert_called_once_with(1, 2, "library-A")
+
+
+def test_reading_recall_uses_existing_relevant_thoughts_not_log_dump():
+    import recent_thoughts
+    rows = [{"source_action": "study_visit", "content": "读《雾中信》时：留白很好。", "created_at": 1},
+            {"source_action": "study_visit", "content": "读《山石》时：平静。", "created_at": 2}]
+    with patch.object(recent_thoughts, "list_active_recent_thoughts", AsyncMock(return_value=rows)) as feed:
+        cold = asyncio.run(recent_thoughts.take_recent_thoughts_for_chat("aion", query="今天午餐吃什么"))
+        warm = asyncio.run(recent_thoughts.take_recent_thoughts_for_chat("connor", query="聊聊雾中信"))
+    assert not cold and "留白很好" in warm and "山石" not in warm
+    assert [call.args[0] for call in feed.await_args_list] == ["aion", "connor"]
 
 
 def test_idle_study_records_only_selected_original_fragments():

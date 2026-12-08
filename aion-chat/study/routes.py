@@ -86,33 +86,40 @@ async def chat_reference(body: ChatReferenceBody):
                "group": ("/chatroom", "chatroom", "group", ("aion", "connor"))}
     if body.target not in targets:
         raise HTTPException(400, "请选择一个聊天去向")
-    location, draft_target, view, participants = targets[body.target]
-    data = await _owner(f"/v1/books/{body.book_id}")
+    location, draft_target, view, _participants = targets[body.target]
+    data = await _owner(f"/v1/books/{body.book_id}/slice?start=0&count=1")
     book = data.get("book") or {}
-    selected = next((row for row in data.get("comments", [])
-                     if row.get("id") == body.note_id and row.get("visibility") == "shared"), None)
     params = {"shelf": "user", "book": body.book_id}
-    allowed = bool(selected)
-    if selected:
-        for speaker in participants:
-            try:
-                result = await asyncio.to_thread(client().ai_tool, "get_thread",
-                                                 {"book_id": body.book_id, "comment_id": body.note_id}, reader=speaker)
-                if not any(row.get("id") == body.note_id for row in result.get("comments", [])):
-                    allowed = False
-                    break
-            except (CoreadError, AttributeError):
-                allowed = False
-                break
-    if allowed:
-        params.update(tab="discuss" if selected.get("reply_to") else "user", p=selected["paragraph_idx"])
-    # 聊天只保留动态引用。笔记以后被撤回，也不会有一份静态正文继续留在聊天里。
+    # 草稿只写不可猜的引用，不把草稿阶段的权限当成发送时的权限。
+    if body.note_id:
+        source = await _owner(f"/v1/books/{body.book_id}/study-reference", "POST",
+                              {"note_id": body.note_id, "readers": []})
+        if source.get("available") and source.get("generation"):
+            params["ref"] = await asyncio.to_thread(
+                store.save_chat_reference, body.book_id, body.note_id, source["generation"],
+            )
     title = "".join(c for c in str(book.get("title") or "一本书")
                     if c not in ("[", "]", chr(92), chr(10), chr(13)))[:160]
     url = "/study#" + urlencode(params)
     return JSONResponse({"location": location, "draft": {"target": draft_target, "view": view,
                          "text": f"想聊聊《{title}》。[回到书页]({url})"},
-                         "book_only": bool(body.note_id and not allowed)}, headers=NO_CACHE)
+                         "book_only": bool(body.note_id and "ref" not in params)}, headers=NO_CACHE)
+
+
+@router.get("/api/study/chat-reference/{token}")
+async def chat_reference_destination(token: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise HTTPException(404)
+    link = await asyncio.to_thread(store.chat_reference, token)
+    if not link:
+        raise HTTPException(404)
+    book_id = link["book_id"]
+    source = await _owner(f"/v1/books/{book_id}/study-reference", "POST",
+                          {"note_id": link["note_id"], "readers": [], "generation": link["library_generation"]})
+    result = {"book_id": book_id}
+    if source.get("available"):
+        result["paragraph_idx"] = source["paragraph_idx"]
+    return JSONResponse(result, headers=NO_CACHE)
 
 
 @router.get("/api/study/journal")

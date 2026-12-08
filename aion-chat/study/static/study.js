@@ -74,6 +74,15 @@
     $('context').hidden = false;
   }
 
+  async function attachReferencePosition() {
+    const token = new URLSearchParams(location.hash.slice(1)).get('ref');
+    if (!token || !/^[a-f0-9]{32}$/.test(token) || !state.bookId) return;
+    try {
+      const row = await api('/api/study/chat-reference/' + token);
+      if (row.book_id === state.bookId && Number.isSafeInteger(row.paragraph_idx)) state.contextFocus = row.paragraph_idx;
+    } catch {}
+  }
+
   function restorePlace() {
     const thread = state.returnTo.thread || state.flash;
     const card = state.returnTo.card;
@@ -94,6 +103,7 @@
     const wasContext = inContext();
     const prevFocus = ctx.focus;
     readHash();
+    await attachReferencePosition();
     renderShelf();
     if (state.contextFocus != null && state.bookId) {
       showContextShell();
@@ -242,7 +252,7 @@
     }
     $('invitePanel').hidden = true;
     $('footprints').replaceChildren();
-    const current = list.filter(b=>b.last_read_at).sort((a,b)=>b.last_read_at.localeCompare(a.last_read_at))[0];
+    const current = list.filter(b=>b.last_read_at && !b.finished_at).sort((a,b)=>b.last_read_at.localeCompare(a.last_read_at))[0];
     $('shelfContinue').innerHTML = current ? `<article class="shelf-continue">${bookCover(current)}
       <div><p class="eyebrow">${state.shelfTab === 'user' ? '读到这里' : `${esc(state.names[state.shelfTab])}最近在读`}</p><h2>${esc(current.title)}</h2>
       ${state.shelfTab === 'user' && readingUrl(current) ? `<a class="continue-link" href="${esc(readingUrl(current))}">继续阅读 <span aria-hidden="true">→</span></a>` : ''}</div></article>` : '';
@@ -258,7 +268,7 @@
         <details class="book-menu"><summary aria-label="《${esc(b.title)}》更多操作">⋯</summary>
           <div>${readingUrl(b) ? `<a href="${esc(readingUrl(b))}">打开阅读器</a>` : ''}
             <button type="button" data-shelf-action="${onShelf(b,'user') ? 'remove' : 'save'}" data-book-id="${b.id}">${onShelf(b,'user') ? '从我的书架移出' : '放到我的书架'}</button></div>
-        </details></div><span class="book-title">${esc(b.title)}</span></article>`).join('')}</div>` : '<div class="shelf-empty">这里还没有藏书。去别人的书架上看看吧。</div>');
+        </details></div><span class="book-title">${esc(b.title)}</span>${b.finished_at?'<span class="eyebrow">已读完</span>':''}</article>`).join('')}</div>` : '<div class="shelf-empty">这里还没有藏书。去别人的书架上看看吧。</div>');
     paintJournal();
   }
   function renderInvite() {
@@ -715,6 +725,7 @@
     readHash();
     try {
       await loadShelf();
+      await attachReferencePosition();
       renderShelf();
       await loadBook(true);
       if (state.contextFocus != null && state.bookId) {

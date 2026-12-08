@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import secrets
 import threading
 import time
 
@@ -33,6 +34,12 @@ CREATE TABLE IF NOT EXISTS authorship(
   book_id INTEGER NOT NULL,
   speaker TEXT NOT NULL,
   created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_references(
+  token TEXT PRIMARY KEY,
+  book_id INTEGER NOT NULL,
+  note_id INTEGER NOT NULL,
+  library_generation TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS marks(
   comment_id INTEGER NOT NULL,
@@ -128,3 +135,15 @@ def marks(book_id: int) -> list[dict]:
         return [dict(r) for r in db.execute(
             "SELECT comment_id, speaker, kind, status, reply_id, detail, updated_at FROM marks WHERE book_id=?",
             (int(book_id),))]
+
+def save_chat_reference(book_id: int, note_id: int, generation: str) -> str:
+    token = secrets.token_hex(16)
+    with _connect() as db:
+        db.execute("INSERT INTO chat_references VALUES (?,?,?,?)", (token, book_id, note_id, generation))
+    return token
+
+
+def chat_reference(token: str) -> dict | None:
+    with _connect() as db:
+        row = db.execute("SELECT * FROM chat_references WHERE token=?", (token,)).fetchone()
+    return dict(row) if row else None

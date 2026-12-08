@@ -5017,12 +5017,16 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     async def content_stream():
         nonlocal has_reply
         from window_toc import stream_with_fresh_toc
+        from study.chat_context import chatroom_audience, stream_with_study_reference
 
         usage_meta.pop("provider_error", None)
         _mark_first_text = model_started()
         async for chunk in kitchen_stream(connor_messages,
                 lambda prompts: stream_with_fresh_toc(
-                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: _stream_connor_model(ready, connor_model_key, usage_meta),
+                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: stream_with_study_reference(
+                        ready, query_text, chatroom_audience(room["type"]), usage_meta,
+                        lambda materials: _stream_connor_model(materials, connor_model_key, usage_meta),
+                    ),
                 ),
                 actor='connor', scope='chatroom', parent_id=room_id, query=query_text, queue=_q, state=kitchen_state):
             if usage_meta.get("provider_error"):
@@ -5287,12 +5291,17 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
         )
     async def content_stream():
         from window_toc import stream_with_fresh_toc
+        from study.chat_context import chatroom_audience, stream_with_study_reference
 
         usage_meta.pop("provider_error", None)
         _mark_first_text = model_started()
+        study_audience = chatroom_audience(await _get_room_type(room_id)) if "/study#shelf=user&book=" in query_text and not ambient_context else ()
         async for chunk in kitchen_stream(aion_history,
                 lambda prompts: stream_with_fresh_toc(
-                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: stream_ai(ready, model_key, usage_meta),
+                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: stream_with_study_reference(
+                        ready, query_text, study_audience, usage_meta,
+                        lambda materials: stream_ai(materials, model_key, usage_meta),
+                    ),
                 ),
                 actor='aion', scope='chatroom', parent_id=room_id, query=query_text, queue=_q, state=kitchen_state):
             if usage_meta.get("provider_error"):
@@ -5479,12 +5488,17 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     )
     async def content_stream():
         from window_toc import stream_with_fresh_toc
+        from study.chat_context import chatroom_audience, stream_with_study_reference
 
         usage_meta.pop("provider_error", None)
         _mark_first_text = model_started()
+        study_audience = chatroom_audience(await _get_room_type(room_id)) if "/study#shelf=user&book=" in query_text and not ambient_context else ()
         async for chunk in kitchen_stream(connor_history,
                 lambda prompts: stream_with_fresh_toc(
-                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: _stream_connor_model(ready, connor_model_key, usage_meta),
+                    prompts, toc_meta, _refresh_room_toc_before_model, lambda ready: stream_with_study_reference(
+                        ready, query_text, study_audience, usage_meta,
+                        lambda materials: _stream_connor_model(materials, connor_model_key, usage_meta),
+                    ),
                 ),
                 actor='connor', scope='chatroom', parent_id=room_id, query=query_text, queue=_q, state=kitchen_state):
             if usage_meta.get("provider_error"):

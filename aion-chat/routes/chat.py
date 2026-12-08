@@ -2168,6 +2168,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
 
             async def content_stream():
                 from window_toc import stream_with_fresh_toc
+                from study.chat_context import stream_with_study_reference
 
                 async def refresh(dispatch, *, toc_meta):
                     await _refresh_private_toc_before_model(
@@ -2179,7 +2180,10 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 async for chunk in kitchen_stream(history,
                         lambda prompts: stream_with_fresh_toc(
                             prompts, toc_meta, refresh,
-                            lambda ready: stream_ai(ready, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                            lambda ready: stream_with_study_reference(
+                                ready, body.content, ("aion",), usage_meta,
+                                lambda materials: stream_ai(materials, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                            ),
                         ),
                         actor='aion', scope='private', parent_id=conv_id, query=body.content, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):
@@ -2953,6 +2957,7 @@ async def send_message(conv_id: str, body: MsgCreate):
 
             async def content_stream():
                 from window_toc import stream_with_fresh_toc
+                from study.chat_context import stream_with_study_reference
 
                 async def refresh(dispatch, *, toc_meta):
                     await _refresh_private_toc_before_model(
@@ -2964,7 +2969,10 @@ async def send_message(conv_id: str, body: MsgCreate):
                 async for chunk in kitchen_stream(history,
                         lambda prompts: stream_with_fresh_toc(
                             prompts, toc_meta, refresh,
-                            lambda ready: stream_ai(ready, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                            lambda ready: stream_with_study_reference(
+                                ready, body.content, ("aion",), usage_meta,
+                                lambda materials: stream_ai(materials, model_key, usage_meta, temperature=getattr(body, "temperature", None), max_tokens=body.max_tokens, cancel_event=cancel_event),
+                            ),
                         ),
                         actor='aion', scope='private', parent_id=conv_id, query=body.content, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):
@@ -5109,6 +5117,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
 
             async def content_stream():
                 from window_toc import stream_with_fresh_toc
+                from study.chat_context import stream_with_study_reference
 
                 async def refresh(dispatch, *, toc_meta):
                     await _refresh_private_toc_before_model(
@@ -5120,7 +5129,10 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 async for chunk in kitchen_stream(history,
                         lambda prompts: stream_with_fresh_toc(
                             prompts, toc_meta, refresh,
-                            lambda ready: stream_ai(ready, model_key, usage_meta, temperature, max_tokens=max_tokens, cancel_event=cancel_event),
+                            lambda ready: stream_with_study_reference(
+                                ready, (trigger_user.get("content") or "") if trigger_user_id else "", ("aion",), usage_meta,
+                                lambda materials: stream_ai(materials, model_key, usage_meta, temperature, max_tokens=max_tokens, cancel_event=cancel_event),
+                            ),
                         ),
                         actor='aion', scope='private', parent_id=conv_id, query=lounge_request_text, queue=_q, state=kitchen_state):
                     if chunk.startswith(CLI_STATUS_PREFIX):

@@ -12,6 +12,8 @@ shared live between the memory library and each actor's room mapping panel.
 
 from __future__ import annotations
 
+import re
+
 import json
 import time
 import uuid
@@ -43,6 +45,7 @@ PROMOTE_TARGETS = {"memory_card", "private_note"}
 
 _ACTION_LABELS = {
     "web_roam": "上网冲浪",
+    "study_visit": "书房阅读",
     "album_browse": "翻看相册",
     "river_browse": "重读《河》",
     "memory_browse": "翻看记忆",
@@ -353,11 +356,29 @@ async def archive_recent_thought(actor: str, thought_id: str) -> bool:
     return changed
 
 
-async def take_recent_thoughts_for_chat(actor: str = "aion", limit: int = 5) -> str:
+def _study_thought_matches(content: str, query: str) -> bool:
+    title = re.search(r"读《([^》]+)》", content or "")
+    query = (query or "").casefold()
+    return bool((title and title[1].casefold() in query) or
+                re.search(r"书房|共读|最近读|读了什么|读过什么", query))
+
+
+async def take_recent_thoughts_for_chat(actor: str = "aion", limit: int = 5, *, query: str = "") -> str:
     """Return active short-term thoughts as gentle conversational state (default injected)."""
     if actor not in ACTORS:
         return ""
-    rows = await list_active_recent_thoughts(actor, limit=max(1, min(5, int(limit or 5))))
+    maximum = max(1, min(5, int(limit or 5)))
+    candidates = await list_active_recent_thoughts(actor, limit=12)
+    rows = []
+    added_reading = False
+    for row in candidates:
+        if row.get("source_action") == "study_visit":
+            if added_reading or not _study_thought_matches(row.get("content", ""), query):
+                continue
+            added_reading = True
+        rows.append(row)
+        if len(rows) >= maximum:
+            break
     if not rows:
         return ""
     lines = []

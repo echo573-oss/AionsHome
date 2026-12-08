@@ -2071,13 +2071,13 @@ async def _maybe_save_autonomous_thought(
     if action == "room_visit" and not (isinstance(result, dict) and result.get("allow_recent_thought")):
         return None
     native = result.get("recent_thought") if isinstance(result, dict) else getattr(result, "recent_thought", "")
-    thought = str(proposed or native or "").strip()[:380]
+    thought = str((native if action == "study_visit" else proposed or native) or "").strip()[:380]
     if not thought:
         return None
     from recent_thoughts import save_recent_thought
 
     source_id = (
-        result.get("read_diary_id") or result.get("read_river_id")
+        result.get("read_diary_id") or result.get("read_river_id") or result.get("read_book_id")
         if isinstance(result, dict) else None
     )
     source_ref = str(source_id or session_id)
