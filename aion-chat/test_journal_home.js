@@ -277,7 +277,8 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
     }));
     assert.equal(shape.hot.length, 11);
     assert.equal(shape.dots, 0, '未读不画红点');
-    assert.equal(shape.works, 0, '默认不挂作品');
+    const active = await frame.locator('body').evaluate(() => Boolean(window.JOURNAL_ARTWORK));
+    assert.equal(shape.works, Number(active), '有作品时只挂一层，清空即恢复空白');
     assert.equal(shape.preview, false, '正式页不带预览件');
     for (const h of shape.hot) assert.ok(h.w >= 43.9 && h.h >= 43.9, `${h.id} 触控下限不足`);
 
