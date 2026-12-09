@@ -60,6 +60,18 @@ class AutonomyStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(saved["board_check"])
         self.assertTrue(saved["board_visit"])
 
+    async def test_study_visit_is_opt_in_and_persists_for_each_actor(self):
+        # 老配置缺少书房开关，不应因升级而自动打开。
+        await self.db.execute("UPDATE autonomy_actor_configs SET actions_json='{}'")
+        await self.db.commit()
+        for actor, other in (("aion", "connor"), ("connor", "aion")):
+            self.assertFalse((await autonomy_state.get_actor_config(actor, db=self.db))["actions"]["study_visit"])
+            await autonomy_state.update_actor_config(actor, actions={"study_visit": True}, db=self.db)
+            self.assertTrue((await autonomy_state.get_actor_config(actor, db=self.db))["actions"]["study_visit"])
+            self.assertFalse((await autonomy_state.get_actor_config(other, db=self.db))["actions"]["study_visit"])
+            await autonomy_state.update_actor_config(actor, actions={"study_visit": False}, db=self.db)
+            self.assertFalse((await autonomy_state.get_actor_config(actor, db=self.db))["actions"]["study_visit"])
+
     async def test_relationship_date_starts_unset_and_persists_per_actor(self):
         aion = await autonomy_state.get_actor_config("aion", db=self.db)
         connor = await autonomy_state.get_actor_config("connor", db=self.db)
