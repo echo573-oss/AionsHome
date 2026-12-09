@@ -174,7 +174,7 @@ test('主页样式：手机默认书页、电脑默认旧主页，手动选择�
     await page.goto('http://style.test/');
     await page.waitForURL(/\/static\/journal\.html/, { timeout: 15000 });
     await page.locator('.hot').first().waitFor();
-    assert.equal(await page.locator('.hot').count(), 11, '手机没选过时默认书页');
+    assert.equal(await page.locator('.hot').count(), 12, '手机没选过时默认书页');
     await page.close();
 
     page = await open('', APP_UA);
@@ -192,7 +192,7 @@ test('主页样式：手机默认书页、电脑默认旧主页，手动选择�
     await page.goto('http://style.test/');
     await page.waitForURL(/\/static\/journal\.html/, { timeout: 15000 });
     await page.locator('.hot').first().waitFor();
-    assert.equal(await page.locator('.hot').count(), 11, '电脑手动选手账后也换书页');
+    assert.equal(await page.locator('.hot').count(), 12, '电脑手动选手账后也换书页');
     await page.close();
 
     page = await open('journal', undefined);
@@ -275,7 +275,7 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
       works: document.querySelectorAll('iframe.work').length,
       preview: !!document.querySelector('#check-zones, #entry-name'),
     }));
-    assert.equal(shape.hot.length, 11);
+    assert.equal(shape.hot.length, 12);
     assert.equal(shape.dots, 0, '未读不画红点');
     const active = await frame.locator('body').evaluate(() => Boolean(window.JOURNAL_ARTWORK));
     assert.equal(shape.works, Number(active), '有作品时只挂一层，清空即恢复空白');
@@ -311,6 +311,9 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
       await flap.evaluate(() => window.dispatchEvent(new Event('focus')));
       await flap.waitFor({ state: count ? 'visible' : 'hidden' });
     }
+
+    await frame.locator('#go-paper-flight-study').click();
+    assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/study']);
 
     await frame.locator('#go-river').click();
     assert.deepEqual((await calls()).at(-1), ['from', '/static/journal.html', '/river']);

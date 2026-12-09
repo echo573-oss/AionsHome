@@ -110,6 +110,11 @@
     f.style.webkitMaskSize = '100% 100%';
     f.src = 'journal-creative/' + art;
     paper.insertBefore(f, zones);
+    if (art === 'works/paper-flight/index.html') {
+      buildHotspots({ space: plan.space, targets: [
+        { id: 'paper-flight-study', name: '书房', route: '/study', rect: [307, 434, 498, 510] },
+      ] });
+    }
   }
 
   /* ── 未读名称与信封纸角 ── */
