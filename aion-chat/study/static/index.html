@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#f3e6cf">
   <title>书房</title>
-  <link rel="stylesheet" href="/study-assets/study.css?v=20261208-ea7829">
+  <link rel="stylesheet" href="/study-assets/study.css?v=20261212-369900">
 </head>
 <body>
   <nav class="masthead">
@@ -16,6 +16,7 @@
   <main class="room">
     <div id="browse">
       <header class="room-head">
+        <button class="ghost review-door" id="openReview">回查与前情</button>
         <h1>书房</h1>
         <p class="lead">各自读书，也在页边碰面。</p>
       </header>
@@ -56,6 +57,28 @@
       <button class="ghost ctx-more" type="button" id="ctxAfter">再往后</button>
     </section>
   </main>
+  <dialog id="studyReview" class="clip-dialog" aria-labelledby="reviewTitle">
+    <header><h2 id="reviewTitle">回查我的书房</h2><button class="ghost" id="closeReview">关闭</button></header>
+    <form id="reviewSearch">
+      <label>按书名、人物、原话或来源查找<input name="query" required maxlength="120" type="search" autocomplete="off"></label>
+      <button class="send">查找</button>
+    </form>
+    <p role="status" id="reviewStatus"></p>
+    <div id="studyHits"></div>
+    <details id="recapOptions"><summary>书房前情整理</summary>
+      <form id="recapForm">
+        <label>整理方式<select name="mode"><option value="auto">自动整理</option><option value="demand">按需整理</option><option value="off">关闭</option></select></label>
+        <label>服务商与模型<select name="model"></select></label>
+        <label>推理强度<select name="effort"><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
+        <label>每次原文字数<input name="chars" type="number" min="1000" max="12000" required></label>
+        <label>输出预算（Token）<input name="output" type="number" min="512" max="8000" required></label>
+        <label>最多同时整理几本书<input name="concurrency" type="number" min="1" max="3" required></label>
+        <p>仅处理阅读器「回顾前情」里允许整理的书。未选模型不发送原文。推理与输出上限以所选线路支持为准，CLI 仅提示输出预算。</p>
+        <button class="send">保存设置</button>
+        <p id="recapStatus" role="status"></p>
+      </form>
+    </details>
+  </dialog>
   <dialog id="clipDialog" class="clip-dialog" aria-labelledby="clipTitle">
     <header><h2 id="clipTitle">放到书架</h2><button type="button" class="ghost" id="closeClip">关闭</button></header>
     <form id="clipForm">
@@ -69,6 +92,6 @@
     </form>
     <div id="clipPreview" hidden></div><p id="clipStatus" role="status"></p>
   </dialog>
-  <script src="/study-assets/study.js?v=20261208-defe59"></script>
+  <script src="/study-assets/study.js?v=20261212-106a57"></script>
 </body>
 </html>

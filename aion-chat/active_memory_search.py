@@ -46,6 +46,7 @@ class MemorySearchRequest:
     include_detail: bool = False
     history: bool = False
     source_id: str = ""
+    study: bool = False
 
 
 @dataclass
@@ -84,7 +85,7 @@ def extract_memory_search_requests(
         date_text = ""
         range_text = ""
         include_detail = False
-        history = False
+        history = study = False
         source_id = ""
         for option in parts[1:]:
             option = re.sub(r"\s*[=＝]\s*", "=", option)
@@ -93,6 +94,8 @@ def extract_memory_search_requests(
                 mode = lowered  # type: ignore[assignment]
             elif lowered == "detail":
                 include_detail = True
+            elif lowered == "study":
+                study = True
             elif lowered == "history":
                 history = True
             elif lowered.startswith("open="):
@@ -101,7 +104,7 @@ def extract_memory_search_requests(
                 date_text = option.split("=", 1)[1].strip()
             elif lowered.startswith("range="):
                 range_text = option.split("=", 1)[1].strip()
-        requests.append(MemorySearchRequest(query, mode, date_text, range_text, include_detail, history, source_id))
+        requests.append(MemorySearchRequest(query, mode, date_text, range_text, include_detail, history, source_id, study))
         used_chars += len(query)
     clean = _COMMAND_RE.sub("", text or "")
     return clean, requests
@@ -371,20 +374,37 @@ def _with_optional_actor_cols(sql: str, cols: set[str]) -> str:
     return sql.replace(" FROM ", f", {', '.join(extra)} FROM ", 1)
 
 
+async def _study_results(actor, request, audience):
+    from study.coread_client import client
+    if callable(audience):
+        audience = await audience()
+    if not audience or actor not in audience:
+        return []
+    payload = {"audience": list(audience), "query": request.query, "limit": 6}
+    if request.source_id:
+        payload["source"] = request.source_id
+    data = await asyncio.to_thread(client().owner, "/v1/reading/search_study", "POST", payload)
+    return [MemorySearchResult(row["source"], actor, f'《{row["title"]}》{row["content"]}', 0, 1,
+                               ["共读书房"], True, sources=[row["content"]] if request.source_id else [],
+                               raw={"history": True, "study": True}) for row in data.get("hits", [])]
+
+
 async def search_actor_memories(
     actor: Literal["aion", "connor"],
     requests: Sequence[MemorySearchRequest],
-    now: datetime | None = None,
+    now: datetime | None = None, *, study_audience=None,
 ) -> list[MemorySearchResult]:
     if actor not in {"aion", "connor"}:
         raise ValueError("unsupported memory actor")
     limited = list(requests[:MAX_REQUESTS])
     if not limited:
         return []
-    if any(request.history or request.source_id for request in limited):
+    if any(request.study or request.history or request.source_id for request in limited):
         combined = []
         for request in limited:
-            if request.source_id:
+            if request.study or request.source_id.startswith("cr:"):
+                combined.extend(await _study_results(actor, request, study_audience))
+            elif request.source_id:
                 combined.extend(await open_memory_source(actor, request.source_id, request.query))
             elif request.history:
                 combined.extend(await search_chat_history(actor, [request], now=now))
@@ -920,7 +940,7 @@ MEMORY_FOLLOWUP_INSTRUCTION = (
 )
 
 
-async def continue_memory_search(actor: str, messages: list[dict], generate, original_question: str) -> str:
+async def continue_memory_search(actor: str, messages: list[dict], generate, original_question: str, *, study_audience=None) -> str:
     """One initial search is done by the route; allow at most three further evidence rounds."""
     seen = set()
     for attempt in range(4):
@@ -937,7 +957,8 @@ async def continue_memory_search(actor: str, messages: list[dict], generate, ori
             context = '这些条件已经查过，没有新的证据。请换关键词或直接说明尚未找到。'
         else:
             try:
-                results = await asyncio.wait_for(search_actor_memories(actor, fresh), timeout=30)
+                lookup = search_actor_memories(actor, fresh, study_audience=study_audience) if study_audience else search_actor_memories(actor, fresh)
+                results = await asyncio.wait_for(lookup, timeout=30)
                 context = format_memory_search_context(results, original_question)
             except Exception as exc:
                 context = f'本轮搜索失败（{type(exc).__name__}）；之前已返回的证据仍可用，不要补造细节。'

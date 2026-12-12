@@ -2077,7 +2077,7 @@ async def _maybe_save_autonomous_thought(
     from recent_thoughts import save_recent_thought
 
     source_id = (
-        result.get("read_diary_id") or result.get("read_river_id") or result.get("read_book_id")
+        result.get("study_source") or result.get("read_diary_id") or result.get("read_river_id") or result.get("read_book_id")
         if isinstance(result, dict) else None
     )
     source_ref = str(source_id or session_id)
@@ -3112,7 +3112,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     actor_name = wake_record["actor_name"]
     selected = await _select_action(actor, manual=manual, idle_minutes=idle_minutes)
     action = selected["action"]
-    private_action = action in {"role_chat", "seeky_interaction"}
+    private_action = action in {"role_chat", "seeky_interaction", "study_visit"}
     reason = "" if private_action else str(selected.get("reason") or "")
     wake_record["candidates"] = {
         "available": [{"action": k, "label": ACTION_DEFS.get(k, k)}
@@ -3158,7 +3158,12 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             result = await _run_home_dynamics(actor)
         elif action == "study_visit":
             from study.autonomous import visit
-            result = await visit(actor, lambda prompt: _ask_actor_json(actor, prompt, limit=12))
+            prefix = await _actor_context(actor, limit=6)
+
+            async def ask_study(prompt):
+                return _json_extract(await _call_actor(actor, [*prefix, {"role": "user", "content": prompt}]))
+
+            result = await visit(actor, ask_study)
         elif action == "web_roam":
             result = await _run_web_journey(actor, session_id)
         elif action == "wish_pool":

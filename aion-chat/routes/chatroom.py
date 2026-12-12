@@ -2368,9 +2368,13 @@ async def _chatroom_memory_search(
     started_at = time.time()
     search_error: str | None = None
     actor = _memory_actor_for_speaker(sender)
+    async def study_audience():
+        from study.chat_context import chatroom_audience
+        return chatroom_audience(await _get_room_type(room_id))
+
     try:
         results = await asyncio.wait_for(
-            search_actor_memories(actor, requests), timeout=30.0
+            search_actor_memories(actor, requests, study_audience=study_audience), timeout=30.0
         )
         memory_context = format_memory_search_context(results, original_question)
     except Exception as exc:
@@ -2386,7 +2390,7 @@ async def _chatroom_memory_search(
             source_log_id,
             call_id,
             status="error" if search_error else "success",
-            result=None if search_error else memory_context,
+            result=None if search_error else ("书房原件仅在本轮查阅" if any(r.raw.get("study") for r in results) else memory_context),
             error=search_error,
             started_at=started_at,
             finished_at=finished_at,
@@ -2418,6 +2422,7 @@ async def _chatroom_memory_search(
         "_parent_log_id": source_log_id,
         "_turn_id": turn_id,
         "_room_log": {"room_id": room_id, "actor": sender},
+        "_ephemeral_session": True,
     }
     async def generate_search_reply(search_messages):
         nonlocal full_text
@@ -2434,7 +2439,7 @@ async def _chatroom_memory_search(
 
     with room_log_context(room_id):
         try:
-            full_text = await continue_memory_search(actor, messages, generate_search_reply, original_question)
+            full_text = await continue_memory_search(actor, messages, generate_search_reply, original_question, study_audience=study_audience)
         except Exception as exc:
             resolution = resolve_stream_failure(full_text, exc, "记忆搜索完成但回复生成失败")
             full_text = resolution.visible_text

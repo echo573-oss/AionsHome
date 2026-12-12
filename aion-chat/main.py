@@ -548,6 +548,8 @@ async def lifespan(app: FastAPI):
         shutdown.register_task("digest_task", asyncio.create_task(_auto_digest_loop()))
         shutdown.register_task("cr_digest_task", asyncio.create_task(_connor_1v1_auto_digest_loop()))
         shutdown.register_task("compression_task", asyncio.create_task(auto_calendar_compression_loop()))
+        from study.recaps import recap_loop
+        shutdown.register_task("study_recap", asyncio.create_task(recap_loop()))
         shutdown.register_task("toc_idle_task", asyncio.create_task(window_toc.idle_loop()))
         shutdown.register_task("persona_evolution_task", asyncio.create_task(main_ai_persona_evolution_loop()))
         shutdown.register_task("connor_persona_evolution_task", asyncio.create_task(connor_persona_evolution_loop()))

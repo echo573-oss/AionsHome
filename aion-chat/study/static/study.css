@@ -220,3 +220,10 @@ html[data-theme="dark"] { --shelf-paper:#232821; --shelf-ink:#e6ebdf; --moss:#a6
 .margin-notes footer time {white-space:nowrap;}
 .paper-empty {padding:5px 0;margin:5px 0 12px;font-size:13px;color:var(--shelf-muted);}
 .ctx-note.is-selected {outline:1px solid var(--moss);outline-offset:2px;}
+
+.review-door {float:right;min-height:44px}
+#studyReview summary {cursor:pointer;line-height:44px;border-top:1px solid var(--line)}
+#studyReview input,#studyReview select {font-size:16px;min-height:44px;box-sizing:border-box}
+#studyHits article {padding:12px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+#studyHits p {white-space:pre-wrap;line-height:1.7}
+#studyReview form p,#studyHits small {color:var(--muted);line-height:1.55}
