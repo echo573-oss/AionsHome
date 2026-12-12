@@ -184,6 +184,8 @@ def get_key(provider: str) -> str:
         return SETTINGS.get("aipro_key", "")
     if provider == "minimax":
         return SETTINGS.get("minimax_tts_key", "")
+    if provider == "fish":
+        return SETTINGS.get("fish_tts_key", "")
     return SETTINGS.get("siliconflow_key", "")
 
 def get_sentinel_config() -> dict:
@@ -579,6 +581,7 @@ BUILTIN_MODELS = {
 for label, model_id in (
     ("Claude Opus 5.5", "claude-opus-5.5"),
     ("Kimi K3", "kimi-k3"),
+    ("GPT-5.6 Sol", "gpt-5.6-sol"),
 ):
     BUILTIN_MODELS[f"Kiro ACP · {label}"] = {"provider": "kiro_acp", "model": model_id, "vision": True, "audio": False}
 

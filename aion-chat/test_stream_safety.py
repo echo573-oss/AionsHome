@@ -1,6 +1,8 @@
 import asyncio
 import unittest
 
+import httpx
+
 from stream_safety import (
     CHAT_STREAM_POLICY,
     THEATER_STREAM_POLICY,
@@ -8,6 +10,7 @@ from stream_safety import (
     StreamSafetyPolicy,
     StreamSafetyGuard,
     consume_safe_stream,
+    describe_stream_error,
 )
 
 
@@ -183,7 +186,26 @@ class ConsumeSafeStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stop_reason, "transport")
         self.assertIn("已经确认安全的正文", "".join(commits))
         self.assertNotIn("隔离区的尾巴", "".join(commits))
-        self.assertEqual(result.diagnostic_error, "provider connection closed")
+        self.assertEqual(result.diagnostic_error, "RuntimeError: provider connection closed")
+
+    async def test_message_less_transport_failure_still_names_the_exception(self):
+        class _SilentTimeoutChunks(_AsyncChunks):
+            async def __anext__(self):
+                raise httpx.ReadTimeout("")
+
+        result = await consume_safe_stream(
+            _SilentTimeoutChunks(["正文"]),
+            CHAT_STREAM_POLICY,
+            lambda _chunk: None,
+        )
+
+        self.assertEqual(result.stop_reason, "transport")
+        self.assertEqual(result.diagnostic_error, "ReadTimeout（无详细信息）")
+
+    def test_describe_stream_error_keeps_message_and_falls_back_to_type_name(self):
+        self.assertEqual(describe_stream_error(httpx.ReadTimeout("等了 600 秒")), "ReadTimeout: 等了 600 秒")
+        self.assertEqual(describe_stream_error(httpx.ReadTimeout("")), "ReadTimeout（无详细信息）")
+        self.assertEqual(describe_stream_error(RuntimeError("   ")), "RuntimeError（无详细信息）")
 
 
 if __name__ == "__main__":

@@ -55,6 +55,14 @@ _STOP_NOTICES = {
     "total_timeout": "回复生成超时，已自动停止生成。",
     "transport": "回复连接中断，已自动停止生成。",
 }
+
+
+def describe_stream_error(error: BaseException) -> str:
+    """异常没有可读消息时补上类型名，避免日志里只剩一个空冒号。"""
+    text = str(error).strip()
+    name = type(error).__name__
+    return f"{name}: {text}" if text else f"{name}（无详细信息）"
+
 _DISALLOWED_CONTROL = re.compile(
     "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f]"
 )
@@ -245,7 +253,7 @@ async def consume_safe_stream(
             guard._stop(reason)
             break
         except Exception as error:
-            diagnostic_error = str(error)
+            diagnostic_error = describe_stream_error(error)
             guard._stop("transport")
             break
 

@@ -450,5 +450,59 @@ class ChatProviderStreamEventTests(unittest.TestCase):
         )
 
 
+class GeminiProviderTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    """Gemini/Vertex 线路的超时必须可读，且读超时不得抢在应用层空闲保护之前。"""
+
+    async def _collect(self, provider, error):
+        import ai_providers
+
+        class Response(FakeStreamResponse):
+            async def aiter_lines(self):
+                raise error
+                yield ''  # pragma: no cover - 只为让它成为异步生成器
+
+        seen_kwargs = []
+
+        def factory(*args, **kwargs):
+            seen_kwargs.append(kwargs)
+            return FakeAsyncClient(Response())
+
+        target = getattr(ai_providers, 'call_' + provider).__wrapped__
+        meta = {}
+        with (
+            patch('ai_providers._vertex_endpoint', return_value=(
+                'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-argon:streamGenerateContent?alt=sse',
+                {},
+            )),
+            patch('ai_providers.get_key', return_value='test-key'),
+            patch('ai_providers.httpx.AsyncClient', new=factory),
+        ):
+            with self.assertRaises(type(error)) as ctx:
+                [chunk async for chunk in target([{'role': 'user', 'content': 'hi'}], 'gemini-4-argon', meta)]
+        return meta, ctx.exception, seen_kwargs[0]
+
+    async def test_read_timeout_reports_waiting_limit_instead_of_empty_message(self):
+        for provider in ('gemini', 'vertex'):
+            with self.subTest(provider=provider):
+                meta, error, client_kwargs = await self._collect(provider, httpx.ReadTimeout(''))
+
+                self.assertEqual(meta['provider_timeout'], 600.0)
+                self.assertIn('600', str(error))
+                self.assertIn('没有返回数据', str(error))
+                self.assertIsInstance(error, httpx.ReadTimeout)
+                # 读超时必须晚于 stream_safety 的空闲保护（聊天 300s / 剧场 600s）。
+                self.assertEqual(client_kwargs['timeout'].read, 600.0)
+                self.assertGreaterEqual(client_kwargs['timeout'].read, 600.0)
+
+    async def test_connect_timeout_keeps_its_own_type_and_names_the_cause(self):
+        for provider in ('gemini', 'vertex'):
+            with self.subTest(provider=provider):
+                meta, error, _ = await self._collect(provider, httpx.ConnectTimeout(''))
+
+                self.assertIsInstance(error, httpx.ConnectTimeout)
+                self.assertIn('连接超时', str(error))
+                self.assertEqual(meta['provider_timeout'], 600.0)
+
+
 if __name__ == "__main__":
     unittest.main()

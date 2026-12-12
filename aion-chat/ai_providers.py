@@ -83,6 +83,9 @@ _ANTIGRAVITY_DEFAULT_PRINT_TIMEOUT = "10m"
 # upstream can stay idle for 5m before retrying; a 5m app cutoff races it.
 _ANTIGRAVITY_CHAT_IDLE_TIMEOUT = 660.0
 _ANTIGRAVITY_PRINT_TIMEOUT_RE = re.compile(r"\d+(?:ms|s|m|h)?")
+# 思考模型在首个正文分片前可能长时间静默：HTTP 读超时必须晚于应用层的空闲保护
+# （stream_safety 聊天 300s / 剧场 600s），否则线路会抢在保护之前抛出没有消息的 ReadTimeout。
+_GEMINI_STREAM_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=120.0, pool=60.0)
 MODEL_RAW_RESPONSE_DIR = DATA_DIR / "model_raw_responses"
 MODEL_RAW_RESPONSE_RETENTION_SECONDS = 3 * 24 * 60 * 60
 THINK_TAG_OPEN = "<think>"
@@ -698,11 +701,25 @@ GEMINI_SAFETY_SETTINGS = [
 ]
 
 # ── Gemini ────────────────────────────────────────
+def _raise_gemini_timeout(error: httpx.TimeoutException, meta: dict | None, label: str):
+    """httpx 超时本身不带可读消息，这里换成看得懂的说明并记下实际等待上限。"""
+    if meta is not None:
+        meta["provider_timeout"] = _GEMINI_STREAM_TIMEOUT.read
+    if isinstance(error, httpx.ConnectTimeout):
+        detail = f"{label} 连接超时（{_GEMINI_STREAM_TIMEOUT.connect:.0f} 秒内没连上），请检查网络或代理"
+        raise httpx.ConnectTimeout(detail) from error
+    detail = f"{label} 超过 {int(_GEMINI_STREAM_TIMEOUT.read)} 秒没有返回数据，已停止生成"
+    raise httpx.ReadTimeout(detail) from error
+
+
 @logged_ai_call("gemini")
 async def call_gemini(messages: list, model: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None, include_audio: bool = False):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={get_key('gemini')}"
-    async for chunk in _stream_gemini(messages, url, {}, meta, temperature, max_tokens, include_audio):
-        yield chunk
+    try:
+        async for chunk in _stream_gemini(messages, url, {}, meta, temperature, max_tokens, include_audio):
+            yield chunk
+    except httpx.TimeoutException as error:
+        _raise_gemini_timeout(error, meta, "Gemini")
 
 
 def _vertex_credentials():
@@ -736,8 +753,11 @@ async def call_vertex(messages: list, model: str, meta: dict | None = None, temp
         yield f"[Gemini错误] Vertex 认证失败（{type(error).__name__}），请检查本机凭证和到 Google 的网络连接。"
         return
     eff = reasoning_effort if reasoning_effort is not None else (meta.get("reasoning_effort") if meta else None)
-    async for chunk in _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio, reasoning_effort=eff):
-        yield chunk
+    try:
+        async for chunk in _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio, reasoning_effort=eff):
+            yield chunk
+    except httpx.TimeoutException as error:
+        _raise_gemini_timeout(error, meta, "Vertex")
 
 
 async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio, reasoning_effort: str | None = None):
@@ -799,7 +819,7 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         ([{"role": "system", "parts": system_parts}] if system_parts else []) + contents,
         payload=payload,
     )
-    async with acquire_http_client(httpx, timeout=120) as client:
+    async with acquire_http_client(httpx, timeout=_GEMINI_STREAM_TIMEOUT) as client:
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             own_stream(resp)
             if resp.status_code != 200:

@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException
 from config import BASE_DIR, DB_PATH
 from routes.task_status import router as task_status_router
 from memory_observability import begin_recall_dispatch, finish_recall
+from stream_safety import describe_stream_error
 from system_logs_archive import (
     archive_snapshot_guard,
     clear_archive_logs,
@@ -1532,7 +1533,7 @@ def logged_ai_call(provider, *, model=None):
                         status, error = "cancelled", "调用已中断"
                     raise
                 except Exception as exc:
-                    status, error = "error", f"{type(exc).__name__}: {exc}"
+                    status, error = "error", describe_stream_error(exc)
                     raise
                 finally:
                     try:
@@ -1563,7 +1564,7 @@ def logged_ai_call(provider, *, model=None):
                 status, error = "cancelled", "调用已中断"
                 raise
             except Exception as exc:
-                status, error = "error", f"{type(exc).__name__}: {exc}"
+                status, error = "error", describe_stream_error(exc)
                 raise
             finally:
                 _active_call.reset(token)

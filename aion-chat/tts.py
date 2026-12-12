@@ -8,6 +8,7 @@
 from generation_control import current_generation, spawn_generation_task
 
 import re, asyncio, logging, time
+import urllib.request
 from collections import deque
 from pathlib import Path
 import httpx
@@ -69,6 +70,10 @@ EDGE_VOICES = [
 ]
 
 MINIMAX_VOICE_PREFIX = "minimax:"
+FISH_VOICE_PREFIX = "fish:"
+# Fish Audio 朗读线路：音色用 reference_id（声音模型 ID），模型走请求头。
+FISH_TTS_MODELS = {"s3-pro-free", "s3-pro"}
+FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 MINIMAX_TTS_MODELS = {
     "speech-2.8-hd",
     "speech-2.8-turbo",
@@ -85,6 +90,12 @@ def minimax_tts_model() -> str:
     """当前配置的 MiniMax 语音模型；非法值回落到 speech-2.8-hd。"""
     model = str(SETTINGS.get("minimax_tts_model") or "speech-2.8-hd").strip()
     return model if model in MINIMAX_TTS_MODELS else "speech-2.8-hd"
+
+
+def fish_tts_model() -> str:
+    """当前配置的 Fish Audio 语音模型；非法值回落到 s3-pro-free。"""
+    model = str(SETTINGS.get("fish_tts_model") or "s3-pro-free").strip()
+    return model if model in FISH_TTS_MODELS else "s3-pro-free"
 MINIMAX_VOICES_URL = "https://api.minimax.cn/v1/get_voice"
 # 官方预置音色清单变化很慢，缓存一小时，避免每次打开设置页都打接口。
 MINIMAX_SYSTEM_VOICES_TTL = 3600
@@ -377,6 +388,8 @@ async def _request_tts_audio(text: str, voice: str, *, seq: int | None = None) -
         return await _request_edge_tts_audio(text, voice[5:])
     if voice.startswith(MINIMAX_VOICE_PREFIX):
         return await _request_minimax_tts_audio(text, voice[len(MINIMAX_VOICE_PREFIX):], seq=seq)
+    if voice.startswith(FISH_VOICE_PREFIX):
+        return await _request_fish_tts_audio(text, voice[len(FISH_VOICE_PREFIX):], seq=seq)
 
     key = get_key("siliconflow")
     if not key:
@@ -475,6 +488,51 @@ async def _request_minimax_tts_audio(text: str, voice_id: str, *, seq: int | Non
                 log.warning("MiniMax TTS 返回解析失败: seq=%s error=%s", seq, exc)
         else:
             log.warning("MiniMax TTS HTTP 错误: status=%d seq=%s attempt=%d", resp.status_code, seq, attempt + 1)
+
+        if resp.status_code < 500 and resp.status_code != 429:
+            break
+        await asyncio.sleep(0.5 * (attempt + 1))
+    return None
+
+
+async def _request_fish_tts_audio(text: str, reference_id: str, *, seq: int | None = None) -> bytes | None:
+    """Synthesize one MP3 segment through Fish Audio; the model is picked by a request header."""
+    key = get_key("fish")
+    if not key:
+        log.warning("TTS: 无 Fish Audio Key，跳过合成 seq=%s", seq)
+        return None
+    if not reference_id:
+        log.warning("TTS: Fish Audio 音色 ID 为空 seq=%s", seq)
+        return None
+
+    model = fish_tts_model()
+    payload = {"text": text, "reference_id": reference_id, "format": "mp3"}
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "model": model,
+    }
+    # 海外接口：跟随系统代理（Clash 等装在系统设置里，不一定有环境变量）。
+    proxy = urllib.request.getproxies().get("https") or None
+
+    for attempt in range(3):
+        try:
+            async with acquire_http_client(httpx, timeout=90, proxy=proxy) as client:
+                resp = await client.post(FISH_TTS_URL, headers=headers, json=payload)
+        except httpx.HTTPError as exc:
+            log.warning("Fish Audio TTS 连接失败: seq=%s attempt=%d error=%s", seq, attempt + 1, exc)
+            await asyncio.sleep(0.5 * (attempt + 1))
+            continue
+
+        if resp.status_code == 200:
+            audio = resp.content
+            content_type = resp.headers.get("content-type", "")
+            if audio and content_type.startswith(("audio/", "application/octet-stream")):
+                return audio
+            log.warning("Fish Audio TTS 未返回音频: seq=%s content_type=%s bytes=%d",
+                        seq, content_type, len(audio or b""))
+        else:
+            log.warning("Fish Audio TTS HTTP 错误: status=%d seq=%s attempt=%d", resp.status_code, seq, attempt + 1)
 
         if resp.status_code < 500 and resp.status_code != 429:
             break

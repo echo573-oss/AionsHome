@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import AsyncIterable, Awaitable, Callable
 
-from stream_safety import StreamActivity, StreamSafetyResult
+from stream_safety import StreamActivity, StreamSafetyResult, describe_stream_error
 from expressive_voice_markup import BRACKETS, LEGACY_OPEN
 
 
@@ -504,7 +504,7 @@ async def consume_safe_live_stream(
             guard._stop("idle_timeout")
             break
         except Exception as error:
-            diagnostic_error = str(error)
+            diagnostic_error = describe_stream_error(error)
             guard._stop("transport")
             break
 

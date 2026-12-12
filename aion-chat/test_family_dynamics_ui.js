@@ -133,4 +133,47 @@ require('node:test').test('测试唤醒优先显示实际结果，并在结束�
   }
 });
 
+require('node:test').test('家庭动态时间线按新→旧排列，刷新后回到顶部', async () => {
+  const code = family.match(/async function loadTimeline[^\n]*/)[0];
+  const items = [
+    { timestamp: 300, title: '最新' },
+    { timestamp: 200, title: '中间' },
+    { timestamp: 100, title: '最旧' },
+  ];
+  const run = async options => {
+    const rendered = [];
+    const els = {
+      timelineList: { innerHTML: '旧内容' },
+      timelinePane: { scrollTop: 480 },
+      timelineHours: { value: '24' },
+    };
+    const context = {
+      $: id => els[id],
+      api: async (method, url) => {
+        assert.equal(method, 'GET');
+        assert.equal(url, '/api/timeline?hours=24&limit=500');
+        return { items };
+      },
+      renderTimelineEvent: item => { rendered.push(item.title); return item.title; },
+      timelineRequestId: 0,
+      timelineLoading: false,
+      timelineItems: [],
+    };
+    vm.runInNewContext(code, context);
+    await context.loadTimeline(options);
+    return { rendered, els, context };
+  };
+
+  const first = await run();
+  assert.deepEqual(first.rendered, ['最新', '中间', '最旧']);
+  assert.equal(first.els.timelineList.innerHTML, '最新中间最旧');
+  assert.equal(first.els.timelinePane.scrollTop, 0);
+  assert.equal(first.context.timelineLoading, false);
+
+  const quiet = await run({ quiet: true });
+  assert.deepEqual(quiet.rendered, ['最新', '中间', '最旧']);
+  assert.equal(quiet.els.timelineList.innerHTML, '最新中间最旧');
+  assert.equal(quiet.els.timelinePane.scrollTop, 0);
+});
+
 console.log('family dynamics UI contract passed');

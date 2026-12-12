@@ -88,7 +88,7 @@ class TTSProviderTests(unittest.IsolatedAsyncioTestCase):
             "minimax_connor_voice_id": "ConnorClone001",
             "edge_tts_favorites": ["edge:zh-CN-XiaoxiaoNeural"],
         }
-        keys = {"minimax": "plan-key", "siliconflow": ""}
+        keys = {"minimax": "plan-key", "siliconflow": "", "fish": ""}
         with patch.object(settings, "SETTINGS", configured), \
              patch.object(settings, "get_key", side_effect=lambda provider: keys[provider]), \
              patch("chatroom.get_chatroom_names", return_value=("用户", "配置中的AI", "配置中的伙伴")):
@@ -230,6 +230,73 @@ class TTSProviderTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(settings, "SETTINGS", {}), patch.object(settings, "save_settings"):
             with self.assertRaises(settings.HTTPException):
                 await settings.update_settings(settings.SettingsUpdate(minimax_aion_voice_id="<script>"))
+
+
+    async def test_fish_voice_uses_its_own_key_and_model_header(self):
+        keys = {"fish": "fish-key", "siliconflow": "silicon-key"}
+        with patch("tts.get_key", side_effect=lambda provider: keys[provider]), \
+             patch.object(tts, "SETTINGS", {"fish_tts_model": "s3-pro"}, create=True), \
+             patch.object(tts.httpx, "AsyncClient") as client:
+            post = client.return_value.__aenter__.return_value.post
+            post.return_value.status_code = 200
+            post.return_value.content = b"fish-mp3"
+            post.return_value.headers = {"content-type": "audio/mpeg"}
+            result = await tts._request_tts_audio("你好。", "fish:7f92f8afb8ec43bf81429cc1c9199cb1")
+
+        self.assertEqual(result, b"fish-mp3")
+        self.assertEqual(post.call_args.args[0], "https://api.fish.audio/v1/tts")
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer fish-key")
+        self.assertEqual(post.call_args.kwargs["headers"]["model"], "s3-pro")
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["reference_id"], "7f92f8afb8ec43bf81429cc1c9199cb1")
+        self.assertEqual(body["format"], "mp3")
+
+    async def test_fish_voice_skips_without_key_or_voice(self):
+        with patch("tts.get_key", return_value=""):
+            self.assertIsNone(await tts._request_tts_audio("你好。", "fish:abc"))
+        with patch("tts.get_key", return_value="fish-key"):
+            self.assertIsNone(await tts._request_tts_audio("你好。", "fish:"))
+
+    async def test_fish_catalog_lists_configured_voices(self):
+        configured = {
+            "fish_aion_voice_id": "7f92f8afb8ec43bf81429cc1c9199cb1",
+            "fish_connor_voice_id": "fbe02f8306fc4d3d915e9871722a39d5",
+        }
+        keys = {"fish": "fish-key", "minimax": "", "siliconflow": "", "elevenlabs": ""}
+        with patch.object(settings, "SETTINGS", configured), \
+             patch.object(settings, "get_key", side_effect=lambda provider: keys[provider]), \
+             patch("chatroom.get_chatroom_names", return_value=("用户", "配置中的AI", "配置中的伙伴")):
+            result = await settings.tts_voice_list()
+
+        self.assertEqual(
+            [voice["uri"] for voice in result["voices"]],
+            ["fish:7f92f8afb8ec43bf81429cc1c9199cb1", "fish:fbe02f8306fc4d3d915e9871722a39d5"],
+        )
+        self.assertEqual(result["voices"][0]["customName"], "配置中的AI · Fish Audio")
+        self.assertEqual(result["voices"][0]["provider"], "fish")
+
+    async def test_fish_settings_save_and_reject_bad_values(self):
+        configured = {"siliconflow_key": "keep-silicon"}
+        update = settings.SettingsUpdate(
+            fish_tts_key="fish-key",
+            fish_tts_model="s3-pro-free",
+            fish_aion_voice_id="7f92f8afb8ec43bf81429cc1c9199cb1",
+            fish_connor_voice_id="fbe02f8306fc4d3d915e9871722a39d5",
+        )
+        with patch.object(settings, "SETTINGS", configured), patch.object(settings, "save_settings"):
+            result = await settings.update_settings(update)
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(configured["siliconflow_key"], "keep-silicon")
+        self.assertEqual(configured["fish_tts_key"], "fish-key")
+        self.assertEqual(configured["fish_tts_model"], "s3-pro-free")
+        self.assertEqual(configured["fish_aion_voice_id"], "7f92f8afb8ec43bf81429cc1c9199cb1")
+
+        with patch.object(settings, "SETTINGS", {}), patch.object(settings, "save_settings"):
+            with self.assertRaises(settings.HTTPException):
+                await settings.update_settings(settings.SettingsUpdate(fish_tts_model="speech-2.8-hd"))
+            with self.assertRaises(settings.HTTPException):
+                await settings.update_settings(settings.SettingsUpdate(fish_aion_voice_id="<script>"))
 
 
 if __name__ == "__main__":

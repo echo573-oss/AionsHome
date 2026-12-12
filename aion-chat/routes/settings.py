@@ -16,7 +16,7 @@ import httpx
 import expressive_voice
 
 from config import SETTINGS, save_settings, get_key, get_sentinel_config, load_worldbook, save_worldbook, load_chat_status, TTS_CACHE_DIR, TTS_CACHE_MAX_BYTES, THEATER_TTS_CACHE_DIR, normalize_custom_model_routes, normalize_model_transport_modes, normalize_sentinel_route, normalize_codex_verbosity, refresh_custom_models, iter_visible_models, resolve_model_transport_mode, model_supports_safe_live, get_siwc_base_url
-from tts import cleanup_tts_cache_dir, _request_tts_audio, list_minimax_system_voices, EDGE_VOICES, MINIMAX_TTS_MODELS, MINIMAX_VOICE_PREFIX
+from tts import cleanup_tts_cache_dir, _request_tts_audio, list_minimax_system_voices, EDGE_VOICES, MINIMAX_TTS_MODELS, MINIMAX_VOICE_PREFIX, FISH_TTS_MODELS, FISH_VOICE_PREFIX
 from config import EXPRESSIVE_VOICE_DIR
 from ws import manager
 import elevenlabs_tts
@@ -106,6 +106,10 @@ class SettingsUpdate(BaseModel):
     minimax_tts_model: Optional[str] = None
     minimax_aion_voice_id: Optional[str] = None
     minimax_connor_voice_id: Optional[str] = None
+    fish_tts_key: Optional[str] = None
+    fish_tts_model: Optional[str] = None
+    fish_aion_voice_id: Optional[str] = None
+    fish_connor_voice_id: Optional[str] = None
     expressive_voice_provider: Optional[str] = None
     gemini_free_key: Optional[str] = None
     aipro_key: Optional[str] = None
@@ -240,6 +244,10 @@ async def get_settings():
         "minimax_tts_model": SETTINGS.get("minimax_tts_model", "speech-2.8-hd"),
         "minimax_aion_voice_id": SETTINGS.get("minimax_aion_voice_id", ""),
         "minimax_connor_voice_id": SETTINGS.get("minimax_connor_voice_id", ""),
+        "fish_tts_key": SETTINGS.get("fish_tts_key", ""),
+        "fish_tts_model": SETTINGS.get("fish_tts_model", "s3-pro-free"),
+        "fish_aion_voice_id": SETTINGS.get("fish_aion_voice_id", ""),
+        "fish_connor_voice_id": SETTINGS.get("fish_connor_voice_id", ""),
         "minimax_aion_name": minimax_aion_name,
         "minimax_connor_name": minimax_connor_name,
         "expressive_voice_provider": SETTINGS.get("expressive_voice_provider", "elevenlabs"),
@@ -274,6 +282,7 @@ async def get_settings():
         "vertex_key_masked": mask(SETTINGS.get("vertex_key", "")),
         "siliconflow_key_masked": mask(SETTINGS.get("siliconflow_key", "")),
         "minimax_tts_key_masked": mask(SETTINGS.get("minimax_tts_key", "")),
+        "fish_tts_key_masked": mask(SETTINGS.get("fish_tts_key", "")),
         "gemini_free_key_masked": mask(SETTINGS.get("gemini_free_key", "")),
         "aipro_key_masked": mask(SETTINGS.get("aipro_key", "")),
         "tavily_api_key_masked": mask(SETTINGS.get("tavily_api_key", "")),
@@ -366,6 +375,20 @@ async def update_settings(body: SettingsUpdate):
         SETTINGS["minimax_aion_voice_id"] = body.minimax_aion_voice_id.strip()
     if body.minimax_connor_voice_id is not None:
         SETTINGS["minimax_connor_voice_id"] = body.minimax_connor_voice_id.strip()
+    if body.fish_tts_model is not None and body.fish_tts_model not in FISH_TTS_MODELS:
+        raise HTTPException(status_code=400, detail="Fish Audio 语音模型无效")
+    # Fish Audio 的 reference_id 是 32 位十六进制的声音模型 ID。
+    for field, label in (
+        ("fish_aion_voice_id", "第一个 Fish Audio 音色 ID"),
+        ("fish_connor_voice_id", "第二个 Fish Audio 音色 ID"),
+    ):
+        value = getattr(body, field)
+        if value is not None and value.strip() and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value.strip()):
+            raise HTTPException(status_code=400, detail=f"{label}格式不正确")
+    for field in ("fish_tts_key", "fish_tts_model", "fish_aion_voice_id", "fish_connor_voice_id"):
+        value = getattr(body, field)
+        if value is not None:
+            SETTINGS[field] = value.strip()
     if body.gemini_free_key is not None:
         SETTINGS["gemini_free_key"] = body.gemini_free_key
     if body.aipro_key is not None:
@@ -829,7 +852,13 @@ async def tts_ensure(body: TTSEnsureRequest):
             status_code=400,
             media_type="application/json",
         )
-    if not voice.startswith(("edge:", MINIMAX_VOICE_PREFIX, "elevenlabs:")) and not get_key("siliconflow"):
+    if voice.startswith(FISH_VOICE_PREFIX) and not get_key("fish"):
+        return Response(
+            content=json.dumps({"ok": False, "error": "未配置 Fish Audio API Key"}),
+            status_code=400,
+            media_type="application/json",
+        )
+    if not voice.startswith(("edge:", MINIMAX_VOICE_PREFIX, FISH_VOICE_PREFIX, "elevenlabs:")) and not get_key("siliconflow"):
         return Response(
             content=json.dumps({"ok": False, "error": "未配置硅基流动 API Key"}),
             status_code=400,
@@ -863,7 +892,9 @@ async def tts_synthesize(body: TTSRequest):
         raise HTTPException(400, "未配置 ElevenLabs API Key")
     if body.voice.startswith(MINIMAX_VOICE_PREFIX) and not get_key("minimax"):
         return Response(content=json.dumps({"error": "未配置 MiniMax 订阅 Key"}), status_code=400, media_type="application/json")
-    if not body.voice.startswith(("edge:", MINIMAX_VOICE_PREFIX, "elevenlabs:")) and not get_key("siliconflow"):
+    if body.voice.startswith(FISH_VOICE_PREFIX) and not get_key("fish"):
+        return Response(content=json.dumps({"error": "未配置 Fish Audio API Key"}), status_code=400, media_type="application/json")
+    if not body.voice.startswith(("edge:", MINIMAX_VOICE_PREFIX, FISH_VOICE_PREFIX, "elevenlabs:")) and not get_key("siliconflow"):
         return Response(content=json.dumps({"error": "未配置硅基流动 API Key"}), status_code=400, media_type="application/json")
     if not body.text.strip():
         return Response(content=json.dumps({"error": "文本不能为空"}), status_code=400, media_type="application/json")
@@ -966,13 +997,13 @@ async def tts_voice_list():
             uri = elevenlabs_tts.VOICE_PREFIX + voice_id
             eleven_voices.append(catalog.get(uri) or {"uri": uri, "customName": voice_id, "provider": "elevenlabs"})
     edge_voices = [v for v in EDGE_VOICES if v["uri"] in SETTINGS.get("edge_tts_favorites", [])]
+    try:
+        from chatroom import get_chatroom_names
+        _user_name, aion_name, connor_name = get_chatroom_names()
+    except Exception:
+        aion_name, connor_name = "AI", "第二AI"
     minimax_voices = []
     if get_key("minimax"):
-        try:
-            from chatroom import get_chatroom_names
-            _user_name, aion_name, connor_name = get_chatroom_names()
-        except Exception:
-            aion_name, connor_name = "AI", "第二AI"
         for voice_id, name in (
             (str(SETTINGS.get("minimax_aion_voice_id") or "").strip(), aion_name),
             (str(SETTINGS.get("minimax_connor_voice_id") or "").strip(), connor_name),
@@ -983,9 +1014,22 @@ async def tts_voice_list():
                     "customName": f"{name} · 克隆音色",
                     "provider": "minimax",
                 })
+    fish_voices = []
+    if get_key("fish"):
+        for voice_id, name in (
+            (str(SETTINGS.get("fish_aion_voice_id") or "").strip(), aion_name),
+            (str(SETTINGS.get("fish_connor_voice_id") or "").strip(), connor_name),
+        ):
+            if voice_id:
+                fish_voices.append({
+                    "uri": f"{FISH_VOICE_PREFIX}{voice_id}",
+                    "customName": f"{name} · Fish Audio",
+                    "provider": "fish",
+                })
+    paid_voices = minimax_voices + fish_voices + eleven_voices + edge_voices
     key = get_key("siliconflow")
     if not key:
-        return {"voices": minimax_voices + eleven_voices + edge_voices, "error": eleven_error}
+        return {"voices": paid_voices, "error": eleven_error}
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(
@@ -993,12 +1037,12 @@ async def tts_voice_list():
                 headers={"Authorization": f"Bearer {key}"}
             )
         if resp.status_code != 200:
-            return {"voices": minimax_voices + eleven_voices + edge_voices, "error": "硅基流动音色暂时不可用。" + eleven_error}
+            return {"voices": paid_voices, "error": "硅基流动音色暂时不可用。" + eleven_error}
         data = resp.json()
         voices = data.get("result") or data.get("voices") or data.get("data") or []
-        return {"voices": [{**v, "provider": "siliconflow"} for v in voices] + minimax_voices + eleven_voices + edge_voices, "error": eleven_error}
+        return {"voices": [{**v, "provider": "siliconflow"} for v in voices] + paid_voices, "error": eleven_error}
     except Exception as e:
-        return {"voices": minimax_voices + eleven_voices + edge_voices, "error": "硅基流动音色暂时不可用。" + eleven_error}
+        return {"voices": paid_voices, "error": "硅基流动音色暂时不可用。" + eleven_error}
 
 
 @router.get("/api/tts/elevenlabs-voices")

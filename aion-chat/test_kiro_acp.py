@@ -430,14 +430,14 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
                 sentinel.assert_not_awaited()
                 self.assertEqual(len(spawned), 1)
 
-    async def test_picker_catalog_only_exposes_the_two_kiro_models(self):
+    async def test_picker_catalog_only_exposes_the_kiro_models(self):
         from routes import settings
 
         with patch.object(settings, "ANTIGRAVITY_MODELS", {}), \
                 patch.object(settings, "_refresh_antigravity_models", new_callable=AsyncMock):
             rows = await settings.list_models()
         self.assertEqual({row["key"] for row in rows if row["provider"] == "kiro_acp"}, {
-            "Kiro ACP · Claude Opus 5.5", "Kiro ACP · Kimi K3",
+            "Kiro ACP · Claude Opus 5.5", "Kiro ACP · Kimi K3", "Kiro ACP · GPT-5.6 Sol",
         })
         for row in rows:
             if row["provider"] == "kiro_acp":

@@ -711,6 +711,23 @@ body[data-theme="light"] .transport-mode-btn.is-active {
     <details class="settings-card">
       <summary>
         <div class="summary-title">
+          <strong>🐟 Fish Audio 语音</strong>
+          <span>只用于普通朗读；音色填 Fish Audio 的声音模型 ID（reference_id）</span>
+        </div>
+        <span class="summary-chevron">›</span>
+      </summary>
+      <div class="card-body settings-grid">
+        <div class="field full"><label class="form-label" for="fishTtsKeyInput">Fish Audio API Key</label><input class="form-input mono-input" type="password" id="fishTtsKeyInput" placeholder="粘贴 Fish Audio API Key" autocomplete="off"></div>
+        <div class="field"><label class="form-label" for="fishTtsModelInput">语音模型</label><select class="form-input" id="fishTtsModelInput"><option value="s3-pro-free">S3 Pro 免费版（s3-pro-free）</option><option value="s3-pro">S3 Pro（s3-pro）</option></select></div>
+        <div class="field"><label class="form-label" id="fishAionVoiceLabel" for="fishAionVoiceInput">AI 的音色</label><input class="form-input mono-input" type="text" id="fishAionVoiceInput" placeholder="粘贴 reference_id" autocomplete="off"></div>
+        <div class="field"><label class="form-label" id="fishConnorVoiceLabel" for="fishConnorVoiceInput">第二 AI 的音色</label><input class="form-input mono-input" type="text" id="fishConnorVoiceInput" placeholder="粘贴 reference_id" autocomplete="off"></div>
+        <div class="field full"><p class="hint" id="fishStatus" role="status">保存后，Fish Audio 会作为一条新的朗读线路出现在音色列表里，在聊天或小剧场里选中即可。免费模型没有延迟和稳定性保证。</p></div>
+      </div>
+    </details>
+
+    <details class="settings-card">
+      <summary>
+        <div class="summary-title">
           <strong>🎙 ElevenLabs 语音</strong>
           <span>普通朗读和主动语音共用账号，模型可以分开选</span>
         </div>
@@ -1133,7 +1150,7 @@ body[data-theme="light"] .transport-mode-btn.is-active {
 <script src="/static/image-anchors.js?v=20261127-4488a7"></script>
 <script src="/static/tts-loudness-settings.js?v=20260920-4094e9"></script>
 <script src="/static/message-notifications.js?v=20261129-758673"></script>
-<script src="/static/lumi-default-model-settings.js?v=20261203-00f0df"></script>
+<script src="/static/lumi-default-model-settings.js?v=20261205-00f0df"></script>
 <script>
 window.AionMessageNotifications?.mountSoundSettings(document.getElementById('messageSoundSettings'));
 </script>
@@ -1513,6 +1530,12 @@ async function siwcContinueWithChatGPT() {
   updateAsrProviderUi(false);
   $("sfKeyInput").value = s.siliconflow_key || "";
   $("minimaxTtsKeyInput").value = s.minimax_tts_key || "";
+  $("fishTtsKeyInput").value = s.fish_tts_key || "";
+  $("fishTtsModelInput").value = s.fish_tts_model || "s3-pro-free";
+  $("fishAionVoiceInput").value = s.fish_aion_voice_id || "";
+  $("fishConnorVoiceInput").value = s.fish_connor_voice_id || "";
+  $("fishAionVoiceLabel").textContent = (s.minimax_aion_name || "AI") + " 的音色";
+  $("fishConnorVoiceLabel").textContent = (s.minimax_connor_name || "第二 AI") + " 的音色";
   $("elevenKey").value = s.elevenlabs_tts_key || "";
   applyElevenModel($("elevenModel"), s.elevenlabs_tts_model);
   applyElevenModel($("elevenExpressiveModel"), s.elevenlabs_expressive_model || s.elevenlabs_tts_model);
@@ -1763,6 +1786,10 @@ async function saveSettings() {
     siliconflow_key: $("sfKeyInput").value.trim(),
     siwc_base_url: $("siwcBaseUrlInput").value.trim() || "http://127.0.0.1:18765",
     minimax_tts_key: $("minimaxTtsKeyInput").value.trim(),
+    fish_tts_key: $("fishTtsKeyInput").value.trim(),
+    fish_tts_model: $("fishTtsModelInput").value,
+    fish_aion_voice_id: $("fishAionVoiceInput").value.trim(),
+    fish_connor_voice_id: $("fishConnorVoiceInput").value.trim(),
     ...elevenSettings(),
     minimax_tts_model: $("minimaxTtsModelInput").value,
     minimax_aion_voice_id: minimaxVoiceValue("aion"),
