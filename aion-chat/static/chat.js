@@ -146,6 +146,7 @@ async function init() {
     const selected = conversations.find(c => c.id === currentConvId)?.model || $("modelSelect").value;
     renderModelSelect();
     if (selected) $("modelSelect").value = selected;
+    renderModelEffort();
   }).catch(e => console.warn('加载模型列表失败:', e));
   const settings = api("GET", "/api/worldbook").then(result => { worldBook = result || {}; });
   const conversationList = api("GET", "/api/conversations");
@@ -192,15 +193,7 @@ async function init() {
   }
   // 恢复温度设置
   const savedTemp = localStorage.getItem('aion_temperature');
-  const savedSiwcEffort = localStorage.getItem('aion_siwc_reasoning_effort');
-  const effortSelect = document.getElementById('siwcEffortSelect');
-  if (effortSelect) {
-    if (savedSiwcEffort && ['low', 'medium', 'high', 'xhigh'].includes(savedSiwcEffort)) {
-      effortSelect.value = savedSiwcEffort;
-    } else {
-      effortSelect.value = 'medium';
-    }
-  }
+  renderModelEffort();
   const savedCodexVerbosity = localStorage.getItem('aion_codex_verbosity');
   const verbositySelect = document.getElementById('codexVerbositySelect');
   if (verbositySelect) {
@@ -519,10 +512,34 @@ async function refreshCodexVerbosityFromServer() {
   }
 }
 
+function renderModelEffort() {
+  const el = document.getElementById('siwcEffortSelect');
+  if (!el) return;
+  const row = models.find(m => m.key === $("modelSelect").value);
+  const native = row?.provider === '302.ai';
+  el.querySelector('[value="max"]').hidden = !native;
+  el.value = native ? row.ai302_effort || 'high' : localStorage.getItem('aion_siwc_reasoning_effort') || 'medium';
+  if (!el.value || (!native && el.value === 'max')) el.value = 'medium';
+}
+
 async function syncSiwcEffort() {
   const el = document.getElementById("siwcEffortSelect");
   if (!el) return;
   const v = el.value || "medium";
+  const row = models.find(m => m.key === $("modelSelect").value);
+  if (row?.provider === '302.ai') {
+    el.disabled = true;
+    try {
+      await api("PUT", "/api/settings", { ai302_effort: v });
+      row.ai302_effort = v;
+    } catch {
+      showToast("推理强度保存失败");
+    } finally {
+      el.disabled = false;
+      renderModelEffort();
+    }
+    return;
+  }
   localStorage.setItem("aion_siwc_reasoning_effort", v);
   try {
     await api("PUT", "/api/settings/siwc_reasoning_effort", { reasoning_effort: v });
@@ -1939,6 +1956,7 @@ function handleSync(msg) {
     if (c) { Object.assign(c, data); renderConvList(); }
     if (data.id === currentConvId && data.title) $("chatTitle").textContent = data.title;
     if (data.id === currentConvId && data.model && $("modelSelect")) $("modelSelect").value = data.model;
+    renderModelEffort();
     if (data.id === currentConvId && typeof data.include_group_messages === "boolean" && $("includeGroupToggle")) {
       $("includeGroupToggle").checked = data.include_group_messages;
     }
@@ -4158,6 +4176,7 @@ async function selectConv(id) {
   if (conv) {
     $("chatTitle").textContent = conv.title;
     $("modelSelect").value = conv.model;
+    renderModelEffort();
     if ($("includeGroupToggle")) $("includeGroupToggle").checked = conv.include_group_messages !== false;
   }
   // Fetch annotations alongside messages, but don't hold the message view
@@ -4214,6 +4233,7 @@ async function refreshCurrentConversationFromServer(options = {}) {
     if (conv && currentConvId === convId) {
       $("chatTitle").textContent = conv.title;
       if ($("modelSelect")) $("modelSelect").value = conv.model;
+      renderModelEffort();
     }
     }).catch(e => console.warn('[chat] refresh conversations failed:', e));
   } catch (e) {
@@ -4378,6 +4398,7 @@ async function delConv(id) {
 }
 
 async function changeModel() {
+  renderModelEffort();
   const model = $("modelSelect").value;
   if (model) localStorage.setItem("aion_preferred_model", model);
   if (!currentConvId) return;

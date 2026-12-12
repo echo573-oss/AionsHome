@@ -77,6 +77,7 @@ async def list_models(refresh: bool = False):
     rows = [
         {
             "key": k,
+            **({"ai302_effort": SETTINGS.get("ai302_effort", "high")} if v["provider"] == "302.ai" else {}),
             "provider": v["provider"],
             "custom": v.get("provider") == "custom_openai",
             "route_name": v.get("route_name", ""),
@@ -275,7 +276,6 @@ async def get_settings():
         "luckin_default_shop_keyword": SETTINGS.get("luckin_default_shop_keyword", ""),
         "custom_model_routes": normalize_custom_model_routes(SETTINGS.get("custom_model_routes")),
         "model_transport_modes": normalize_model_transport_modes(SETTINGS.get("model_transport_modes")),
-        "ai302_effort": SETTINGS.get("ai302_effort", "high"),
         "siwc_base_url": get_siwc_base_url(),
         "siwc_usage_url": "https://chatgpt.com/settings/usage",
         "siwc_reasoning_effort": (SETTINGS.get("siwc_reasoning_effort") or "medium"),

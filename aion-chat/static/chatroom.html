@@ -237,11 +237,11 @@
         <div class="settings-inline-row settings-model-row">
         <div class="field" id="fieldAionModel">
           <label>AI 模型线路</label>
-          <select id="setAionModel"></select>
+          <select id="setAionModel" onchange="crModelEffort()"></select>
         </div>
         <div class="field" id="fieldConnorModel">
           <label>第二AI 模型线路</label>
-          <select id="setConnorModel"></select>
+          <select id="setConnorModel" onchange="crModelEffort()"></select>
         </div>
         </div>
         <div class="settings-inline-row">
@@ -252,6 +252,16 @@
               <option value="medium" selected>中</option>
               <option value="high">高</option>
               <option value="xhigh">更高</option>
+            </select>
+          </div>
+          <div class="field" id="fieldAi302Effort" style="display:none">
+            <label for="setAi302Effort">302.AI 推理强度</label>
+            <select id="setAi302Effort">
+              <option value="low">低</option>
+              <option value="medium" selected>中</option>
+              <option value="high">高</option>
+              <option value="xhigh">更高</option>
+              <option value="max">最高</option>
             </select>
           </div>
           <div class="field" id="fieldCodexVerbosity">
@@ -619,7 +629,7 @@
 <script src="/static/recall-verdict.js?v=20261128-a1da63"></script>
 <script src="/static/xhs-share-card.js?v=20261203-0dbef4"></script>
 <script src="/static/chat-marginalia.js?v=20261205-fd0070"></script>
-<script src="/static/chatroom.js?v=20261212-b33df5"></script>
+<script src="/static/chatroom.js?v=20261212-1f3309"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'chatroom', scope_id:currentRoom?.id || ''}));</script>
