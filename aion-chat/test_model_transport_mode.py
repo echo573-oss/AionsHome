@@ -10,19 +10,22 @@ from routes import settings as settings_routes
 
 
 class ModelTransportModeTest(unittest.TestCase):
-    def test_codex_6_1_sol_is_visible_with_safe_live_transport(self):
+    def test_codex_6_3_astra_is_visible_with_safe_live_transport(self):
         self.assertEqual(
-            config.BUILTIN_MODELS["Codex-6.1-Sol"],
+            config.BUILTIN_MODELS["Codex-6.3-Astra"],
             {
                 "provider": "codex_cli",
-                "model": "gpt-6.1-sol",
+                "model": "gpt-6.3-astra",
                 "vision": True,
                 "transport_mode": "safe_live",
             },
         )
-        self.assertIn("Codex-6.1-Sol", dict(config.iter_visible_models()))
+        visible = dict(config.iter_visible_models())
+        self.assertIn("Codex-6.3-Astra", visible)
+        self.assertNotIn("Codex-6.1-Sol", visible)
+        self.assertNotIn("Codex-Astra", visible)
         with patch("config.SETTINGS", {}):
-            self.assertEqual(resolve_model_transport_mode("Codex-6.1-Sol"), "safe_live")
+            self.assertEqual(resolve_model_transport_mode("Codex-6.3-Astra"), "safe_live")
 
     def test_renamed_codex_sol_is_registered_as_a_safe_live_codex_pipeline(self):
         self.assertEqual(

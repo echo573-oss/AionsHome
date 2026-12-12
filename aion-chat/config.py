@@ -566,9 +566,8 @@ BUILTIN_MODELS = {
     "官4-Argon":  {"provider": "gemini", "model": "gemini-4-argon", "vision": True, "audio": True},
     # "官Gem3.1pro":  {"provider": "gemini", "model": "gemini-3.1-pro-preview", "vision": True, "audio": True},
     # "Codex-5.5":            {"provider": "codex_cli",  "model": "gpt-5.5", "vision": True},
-    # "Codex-Astra":    {"provider": "codex_cli",  "model": "gpt-6-astra", "vision": True, "transport_mode": "safe_live"},
     "Codex-5.6-Sol":      {"provider": "codex_cli",  "model": "gpt-5.6-sol", "vision": True, "transport_mode": "safe_live"},
-    "Codex-6.1-Sol":   {"provider": "codex_cli",  "model": "gpt-6.1-sol", "vision": True, "transport_mode": "safe_live"},
+    "Codex-6.3-Astra":   {"provider": "codex_cli",  "model": "gpt-6.3-astra", "vision": True, "transport_mode": "safe_live"},
     "Codex-6.1-Terra": {"provider": "codex_cli", "model": "gpt-6.1-terra","vision": True, "transport_mode": "safe_live",},
     # ChatGPT plan usage via local SIWC sidecar (D:\\AionsHome-siwc-sidecar, :18765)
     "ChatGPT-6.1-Sol": {"provider": "siwc", "model": "gpt-6.1-sol", "vision": False},
