@@ -47,6 +47,7 @@ class MemorySearchRequest:
     history: bool = False
     source_id: str = ""
     study: bool = False
+    own_study: bool = False
 
 
 @dataclass
@@ -85,7 +86,7 @@ def extract_memory_search_requests(
         date_text = ""
         range_text = ""
         include_detail = False
-        history = study = False
+        history = study = own_study = False
         source_id = ""
         for option in parts[1:]:
             option = re.sub(r"\s*[=＝]\s*", "=", option)
@@ -94,6 +95,8 @@ def extract_memory_search_requests(
                 mode = lowered  # type: ignore[assignment]
             elif lowered == "detail":
                 include_detail = True
+            elif lowered == "own_study":
+                study = own_study = True
             elif lowered == "study":
                 study = True
             elif lowered == "history":
@@ -104,7 +107,7 @@ def extract_memory_search_requests(
                 date_text = option.split("=", 1)[1].strip()
             elif lowered.startswith("range="):
                 range_text = option.split("=", 1)[1].strip()
-        requests.append(MemorySearchRequest(query, mode, date_text, range_text, include_detail, history, source_id, study))
+        requests.append(MemorySearchRequest(query, mode, date_text, range_text, include_detail, history, source_id, study, own_study))
         used_chars += len(query)
     clean = _COMMAND_RE.sub("", text or "")
     return clean, requests
@@ -380,6 +383,13 @@ async def _study_results(actor, request, audience):
         audience = await audience()
     if not audience or actor not in audience:
         return []
+    if request.own_study:
+        from study.chat_context import private_reflection
+        thought = await private_reflection(actor, request.query, request.source_id, chat=True)
+        if not thought:
+            return []
+        return [MemorySearchResult("本人表达", actor, thought, 0, 1, ["本人选择表达的想法，不是原文"],
+                                   True, raw={"history": True, "study": True})]
     payload = {"audience": list(audience), "query": request.query, "limit": 6}
     if request.source_id:
         payload["source"] = request.source_id

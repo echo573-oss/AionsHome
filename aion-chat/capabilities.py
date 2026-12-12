@@ -859,6 +859,7 @@ async def build_capability_prompt_items(
     if _active("memory_search"):
         abilities.append(
             "[MEMORY_SEARCH:查询|选项] — 问到具体过往经历、某天发生的事或最近/最早一次，且当前预加载记忆不足时，主动搜索完整记忆库（普通闲聊或已有依据不要搜）。"
+            "仅想自己回想阅读脉络、私人批注或停点，用 [MEMORY_SEARCH:关键词|own_study]，私下决定是否表达。"
             "想回查共同读过的书页、前情或讨论用 [MEMORY_SEARCH:关键词|study]，按回执 open=cr:… 查原件。"
             "每轮最多 5 条互补关键词，例如：[MEMORY_SEARCH:生日|relevant] [MEMORY_SEARCH:上次旅行|latest]。"
             "选项可省略（默认 relevant），还可用 latest、earliest、date=昨天/前天/日期（如 去年/上个月/2025-04）、range=起..止、detail；"

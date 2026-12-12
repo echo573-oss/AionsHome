@@ -38,7 +38,7 @@ _TOOLS = {
     "open_book": "{book_id}；本人书签、短前情、当前私人脉络",
     "continue_reading": "{book_id,paragraph_idx?,paragraph_offset?,chars?}；默认从书签取3000字，可用 next 续取，不登记",
     "confirm_reading": "{book_id,through:true 或 stop:[段号,UTF16偏移] 或 ranges,move?}；明确确认最近所取的全部或截至某处，move=false 不动书签",
-    "review_book": "{book_id,offset?,request?}；前情列表，可主动申请整理",
+    "review_book": "{book_id,offset?,request?,deep?}；默认快速，deep=true 主动申请或查看深度回顾；request=true 补齐篇章",
     "recap": "{book_id,recap_id,action:history/correct/regenerate,detail?,brief?,evidence?}；只修正范围内事实，附连续原文短引",
     "thread": "{book_id,action:get/history/save/restore/delete/share,base?,version?,content?,paragraph_idx?,reply_to?}；个人自由文本，保存、恢复和摘分享用当前版本号 base",
     "search_study": "{query?,book_id?,source?,offset?}；检索本人书房，source 回查原件",
