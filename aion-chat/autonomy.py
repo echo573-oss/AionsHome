@@ -1757,6 +1757,7 @@ async def _run_room_visit(actor: str) -> dict:
         if invited_diary_notes else ""
     )
     step2_parts.append(
+        "可另加 study_query 字符串，私下回想自己的阅读脉络、批注或停点，不会发送到房间动态。"
         "现在你可以按心意执行 0 到多项动作（也可以全留空，单纯看一看就走；严禁把私人页/未解锁暗号页内容泄露到普通聊天、动态或长期想法映射区）：\n"
         "1. unlock_attempts: 尝试回答待解锁暗号页 [{\"room_owner\":\"user|aion|connor\",\"note_id\":\"...\",\"passphrase\":\"...\"}]\n"
         "2. comments: 在允许留言的笔记下留言或回复 [{\"room_owner\":\"...\",\"note_id\":\"...\",\"content\":\"...\",\"reply_to_comment_id\":null}]\n"
@@ -1772,6 +1773,9 @@ async def _run_room_visit(actor: str) -> dict:
     )
 
     decision = await _ask_actor_json(actor, "\n\n".join(step2_parts), limit=20)
+    if isinstance(decision.get("study_query"), str) and decision["study_query"].strip():
+        from study.chat_context import private_reflection
+        await private_reflection(actor, decision.pop("study_query")[:80])
     unlocked: list[str] = []
     commented: list[str] = []
     written: list[str] = []

@@ -110,3 +110,35 @@ def test_failed_helper_releases_job_without_trying_another_provider():
             asyncio.run(recaps.process_one(cfg))
     failure.assert_awaited_once()
     assert owner.call_args.args[2] == {"lease": "once", "edition": "abc", "failed": True}
+
+
+def test_private_study_only_selected_expression_leaves_isolated_actor():
+    from active_memory_search import extract_memory_search_requests, search_actor_memories
+    _, requests = extract_memory_search_requests("[MEMORY_SEARCH:窗|own_study]")
+    reader = Mock()
+    reader.ai_tool.return_value = {"hits": [{"content": "无人知晓的私人脉络", "source": "cr:x"}]}
+
+    async def reflect(actor, messages):
+        assert is_private_model_call() and actor == "connor"
+        assert "无人知晓" in str(messages)
+        return '{"share":true,"words":"我想出去走走。"}'
+
+    with patch("study.chat_context.client", return_value=reader), \
+            patch("autonomy._actor_context", AsyncMock(return_value=[])), patch("autonomy._call_actor", reflect):
+        assert not asyncio.run(search_actor_memories("connor", requests, study_audience=("aion",)))
+        rows = asyncio.run(search_actor_memories("connor", requests, study_audience=("connor",)))
+        assert rows[0].content == "我想出去走走。" and "无人知晓" not in str(rows)
+        reader.ai_tool.assert_called_once_with("search_study", {"personal": True, "query": "窗", "limit": 6}, reader="connor")
+        reader.owner.assert_not_called()
+        with patch("autonomy._call_actor", AsyncMock(return_value='{"words":"不分享"}')):
+            assert not asyncio.run(search_actor_memories("connor", requests, study_audience=("connor",)))
+
+
+def test_deep_review_includes_all_chapters_and_no_extra_fields():
+    rows = [dict(start=[n], end=[n], detail="甲" * 3500, brief=str(n), evidence="甲", private="不要传") for n in range(10)]
+    generate = AsyncMock(return_value={"content": "综合前情"})
+    with patch.object(recaps, "_generate", generate):
+        assert asyncio.run(recaps.synthesize(recaps.RecapConfig(), rows)) == {"content": "综合前情"}
+    batches = [c.args[2]["接续篇章"] for c in generate.await_args_list]
+    assert len(batches) > 1 and [r["brief"] for batch in batches for r in batch] == list(map(str, range(10)))
+    assert "不要传" not in str(batches)
