@@ -265,8 +265,18 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
       return route.fulfill({ status: 404, body: '' });
     });
 
+    // 作品页可以访问，但独立图片请求全部失败时，原图仍必须能解码。
+    await page.route('**/paper-flight/assets/**', route => route.abort());
     await page.goto('http://journal.test/shell');
     const frame = page.frameLocator('#f');
+    const art = frame.frameLocator('iframe.work').locator('body > div');
+    assert.deepEqual(await art.evaluate(async el => {
+      const url = getComputedStyle(el).backgroundImage.slice(5, -2);
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      return [url.startsWith('data:image/png;base64,'), img.naturalWidth, img.naturalHeight];
+    }), [true, 560, 464]);
     await frame.locator('.hot').first().waitFor();
     const calls = () => page.evaluate(() => window.calls);
     const shape = await frame.locator('body').evaluate(() => ({
@@ -363,6 +373,7 @@ test('书页在父壳里按稳定 ID 走真实导航，目录覆盖完整清单�
 
     await frame.locator('#journalDirectoryClose').click();
     assert.equal(await frame.locator('#journalDirectory').isVisible(), false);
+
   } finally {
     await browser.close();
   }

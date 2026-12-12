@@ -108,7 +108,7 @@
     f.style.webkitMaskImage = stencil;
     f.style.maskSize = '100% 100%';
     f.style.webkitMaskSize = '100% 100%';
-    f.src = 'journal-creative/' + art;
+    f.src = 'journal-creative/' + art + (art === 'works/paper-flight/index.html' ? '?v=20261211-f2e886' : '');
     paper.insertBefore(f, zones);
     if (art === 'works/paper-flight/index.html') {
       buildHotspots({ space: plan.space, targets: [

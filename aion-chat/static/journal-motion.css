@@ -1,0 +1,71 @@
+/* 手账主页动效层（开发版）：五枚书签的按压反馈。
+   原则：只在按压时叠一层淡墨与压暗，不改母图、不动热区、不用混合模式。
+   关闭动效（系统「减少动态效果」或 ?motion=0）时，本层整体不挂载，页面与静态版完全一致。
+   芦苇摆动与河面光影都已按验收意见撤掉，本层不再包含任何环境动效。 */
+
+/* ── 书签按压反馈：只加在五枚书签上，不做位移与缩放，所以没有弹跳感 ── */
+.hot .press {
+  position: absolute;
+  inset: 0;
+  border-radius: 22% 0 0 22%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .24s ease-out;
+}
+.hot.is-pressed .press { opacity: 1; transition: opacity .07s ease-out; }
+
+/* 压纸感：靠纸一侧先暗下去，像被指腹按进纸里 */
+.hot .press::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(ellipse 62% 40% at 6% 50%, rgba(66, 52, 38, .18) 0%, rgba(66, 52, 38, .08) 48%, rgba(66, 52, 38, 0) 100%),
+    radial-gradient(ellipse 72% 46% at 30% 50%, rgba(66, 52, 38, .05) 0%, rgba(66, 52, 38, 0) 100%);
+}
+/* 符号墨迹：按压时略微显出来 */
+.hot .press::after {
+  content: "";
+  position: absolute;
+  left: var(--mark-x, 43%);
+  top: var(--mark-y, 45%);
+  width: 46%;
+  height: 34%;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(ellipse at 50% 50%, rgba(var(--ink, 52, 40, 30), .22) 0%, rgba(var(--ink, 52, 40, 30), .09) 55%, rgba(var(--ink, 52, 40, 30), 0) 80%);
+}
+
+/* ── 减少动态效果：按压只保留无过渡的轻微压暗 ── */
+@media (prefers-reduced-motion: reduce) {
+  .hot .press { transition: none; }
+}
+
+/* ── 开发版开关（仅 journal-dev.html 用，?bar=0 可隐藏） ── */
+.devbar {
+  position: fixed;
+  left: 8px;
+  top: calc(8px + env(safe-area-inset-top));
+  z-index: 9;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(40, 34, 28, .62);
+  color: #f6f1e6;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+.devbar[hidden] { display: none; }
+.devbar a { color: inherit; text-decoration: underline; }
+
+/* 私人页手机试样：墨迹右缘接住母图左侧的线尾。 */
+.pen-tail-proof {
+  position: absolute;
+  left: 25.29343%;
+  top: 41.33939%;
+  width: 3.69719%;
+  height: 1.58451%;
+  pointer-events: none;
+}
+.pen-tail-proof[hidden] { display: none; }
