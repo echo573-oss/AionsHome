@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 
+from autonomy_state import ACTION_IDS
 from routes import autonomy as routes
 
 
@@ -15,6 +16,8 @@ class AutonomyRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rest", actions)
         self.assertIn("river_browse", actions)
         self.assertEqual(["aion"], actions["river_browse"]["actors"])
+        # 页面列出的选项必须都能被独立计时配置读写。
+        self.assertEqual(set(ACTION_IDS), set(actions))
 
     async def test_unknown_actor_is_rejected(self):
         with self.assertRaises(HTTPException) as raised:
