@@ -3750,6 +3750,11 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
         elif cfg["provider"] == "aipro":
             async for chunk in call_aipro(normalized, cfg["model"], call_meta, temperature, max_tokens):
                 yield chunk
+        elif cfg["provider"] == "302.ai":
+            from anthropic_messages import call_302
+            async with aclosing(call_302(normalized, cfg, call_meta, max_tokens, cancel_event, request_timeout)) as source:
+                async for chunk in source:
+                    yield chunk
         elif cfg["provider"] == "custom_openai":
             async for chunk in call_custom_openai(normalized, cfg, call_meta, temperature, max_tokens, request_timeout=request_timeout):
                 yield chunk

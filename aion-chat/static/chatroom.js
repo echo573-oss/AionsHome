@@ -2186,6 +2186,7 @@ function _crFormatKiroCredits(value) {
 }
 
 function crBuildTokenHtml(u, entry) {
+  if (u?.protocol === 'anthropic_messages') return esc(SysLogFilter.anthropicUsage(u));
   const credits = _crExtractKiroCredits(entry);
   const creditHtml = credits !== null
     ? `💳 <span class="tok-label">积分:</span><span class="tok-value">${_crFormatKiroCredits(credits)}</span>`
@@ -2244,6 +2245,7 @@ function crBuildTokenHtml(u, entry) {
 }
 
 function crBuildTokenDetailHtml(u) {
+  if (u?.protocol === 'anthropic_messages') return '<pre>' + esc(SysLogFilter.anthropicUsage(u, true)) + '</pre>';
   if (!u || !u.raw) return '';
   let html = '<h4>🔤 Token 用量详情（服务器原始数据）</h4><div class="cr-syslog-token-raw">';
   for (const [k, v] of Object.entries(u.raw)) {

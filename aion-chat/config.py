@@ -172,6 +172,8 @@ def normalize_codex_verbosity(value, default: str = "high") -> str:
     return verbosity if verbosity in CODEX_VERBOSITY_LEVELS else fallback
 
 def get_key(provider: str) -> str:
+    if provider == "302.ai":
+        return (os.getenv("AIONSHOME_302_API_KEY") or "").strip()
     if provider == "elevenlabs":
         return SETTINGS.get("elevenlabs_tts_key", "")
     if provider == "gemini":
@@ -576,6 +578,12 @@ BUILTIN_MODELS = {
     # "Codex-Luna":     {"provider": "codex_cli",  "model": "gpt-5.6-luna", "vision": True},
     # "AGY（默认）": {"provider": "antigravity_cli", "model": "", "vision": False, "audio": False},
     
+    "Claude Fable 5.2": {
+        "provider": "302.ai", "model": "sale/claude-fable-5-2", "vision": True,
+        "adaptive": True, "cache": True, "max_tokens": 8192,
+        "usd_per_million": {"input_tokens": 6.8, "output_tokens": 34,
+                            "cache_creation_input_tokens": 8.5, "cache_read_input_tokens": 0.17},
+    },
 }
 
 for label, model_id in (

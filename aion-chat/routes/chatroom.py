@@ -2855,7 +2855,8 @@ async def _maybe_inject_room_mcp_context(
         with room_log_context(room_id):
             return await inject_mcp_context(
                 history, query_text, model_key, actor=actor,
-                model_stream=connor_choice_stream if actor == "connor" else None,
+                model_stream=connor_choice_stream if actor == "connor" and
+                MODELS.get(model_key, {}).get("provider") != "302.ai" else None,
                 scope_type="chatroom", scope_id=room_id,
             )
     except asyncio.CancelledError:

@@ -3012,6 +3012,7 @@ function _formatKiroCredits(value) {
 }
 
 function _buildTokenHtml(u, entry) {
+  if (u?.protocol === 'anthropic_messages') return escHtml(SysLogFilter.anthropicUsage(u));
   const credits = _extractKiroCredits(entry);
   const creditHtml = credits !== null
     ? `💳 <span class="tok-label">积分:</span><span class="tok-value">${_formatKiroCredits(credits)}</span>`
@@ -3077,6 +3078,7 @@ function _buildTokenHtml(u, entry) {
 }
 
 function _buildTokenDetailHtml(u) {
+  if (u?.protocol === 'anthropic_messages') return '<pre>' + escHtml(SysLogFilter.anthropicUsage(u, true)) + '</pre>';
   if (!u || !u.raw) return '';
   const raw = u.raw;
   let html = '<h4>🔤 Token 用量详情（服务器原始数据）</h4><div class="syslog-token-raw">';

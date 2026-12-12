@@ -1279,3 +1279,13 @@ test('private, room, and archive logs display kiro_credits when tokens are absen
   assert.match(elements.sysLogArchivePane.innerHTML, /💳 0\.197 积分/);
   assert.match(elements.sysLogArchivePane.innerHTML, /🔤 100 tok · 💳 0\.25 积分/);
 });
+
+test('302.AI 分开显示预估费用、读写和未知值', () => {
+  const { anthropicUsage } = require('./static/syslog-filter.js');
+  assert.match(anthropicUsage({}), /预估 未知/);
+  const detail = anthropicUsage({estimated_usd: 0.0003791, cache_creation_input_tokens: 20,
+    cache_read_input_tokens: 30}, true);
+  assert.match(detail, /0[.]0003791/);
+  assert.match(detail, /写入 20 · 读取 30/);
+  assert.match(detail, /推理 未知/);
+});

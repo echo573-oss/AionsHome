@@ -258,7 +258,22 @@
     return `当前筛选「${getFilterText(activeFilter)}」下暂无日志`;
   }
 
+  function anthropicUsage(u, detail = false) {
+    const n = v => Number.isFinite(v) ? String(v) : '未知';
+    const cost = Number.isFinite(u.estimated_usd) ? '$' + u.estimated_usd.toFixed(7) : '未知';
+    const summary = `🔤 输入 ${n(u.prompt_tokens)} · 输出 ${n(u.output_tokens)} · 预估 ${cost}`;
+    if (!detail) return summary;
+    const info = [
+      summary, `普通输入 ${n(u.input_tokens)} · 缓存写入 ${n(u.cache_creation_input_tokens)} · 读取 ${n(u.cache_read_input_tokens)}`,
+      `推理 ${n(u.reasoning_tokens)} · 首个可见增量 ${n(u.first_token_ms)} ms · 正文 ${n(u.first_text_ms)} ms · 总计 ${n(u.elapsed_ms)} ms`,
+      `302.AI / Anthropic Messages · ${u.request_model} → ${u.response_model || '未知'}`,
+      '上下文字符数（非 Token）：' + JSON.stringify(u.context_chars || {}),
+    ];
+    return info.join('\n');
+  }
+
   const api = {
+    anthropicUsage,
     CATEGORY_IDS,
     FILTERS,
     normalizeFilter,

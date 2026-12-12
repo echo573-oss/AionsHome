@@ -89,6 +89,7 @@ async def list_models(refresh: bool = False):
 
 # ── 设置 ──────────────────────────────────────────
 class SettingsUpdate(BaseModel):
+    ai302_effort: Optional[Literal["low", "medium", "high", "xhigh", "max"]] = None
     siwc_base_url: Optional[str] = None
     asr_provider: Optional[str] = None
     asr_base_url: Optional[str] = None
@@ -274,6 +275,7 @@ async def get_settings():
         "luckin_default_shop_keyword": SETTINGS.get("luckin_default_shop_keyword", ""),
         "custom_model_routes": normalize_custom_model_routes(SETTINGS.get("custom_model_routes")),
         "model_transport_modes": normalize_model_transport_modes(SETTINGS.get("model_transport_modes")),
+        "ai302_effort": SETTINGS.get("ai302_effort", "high"),
         "siwc_base_url": get_siwc_base_url(),
         "siwc_usage_url": "https://chatgpt.com/settings/usage",
         "siwc_reasoning_effort": (SETTINGS.get("siwc_reasoning_effort") or "medium"),
@@ -365,6 +367,8 @@ async def update_settings(body: SettingsUpdate):
         refresh_custom_models()
     if body.siliconflow_key is not None:
         SETTINGS["siliconflow_key"] = body.siliconflow_key
+    if body.ai302_effort is not None:
+        SETTINGS["ai302_effort"] = body.ai302_effort
     if body.siwc_base_url is not None:
         SETTINGS["siwc_base_url"] = (body.siwc_base_url or "").strip() or "http://127.0.0.1:18765"
     if body.minimax_tts_key is not None:
