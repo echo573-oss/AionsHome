@@ -16,7 +16,7 @@ test('聊天选模时显示 302 五档，切回 SIWC 不覆盖原强度', async 
       await page.goto('http://effort.test/');
       await page.addScriptTag({content: `
         const $ = id => document.getElementById(id), currentConvId = null;
-        const models = [{key:'A',provider:'siwc'}, {key:'B',provider:'302.ai',ai302_effort:'high'}];
+        const models = [{key:'A',provider:'siwc'}, {key:'B',provider:'302.ai',ai302_effort:'high',fable_cache:'5m'}];
         const chatroomModels = models;
         const api = async (...args) => { window.saved = args; };
         for (const id of ['modelSelect','setAionModel','setConnorModel'])
@@ -30,10 +30,15 @@ test('聊天选模时显示 302 五档，切回 SIWC 不覆盖原强度', async 
       assert.equal(await page.inputValue('#siwcEffortSelect'),'high');
       await page.selectOption('#siwcEffortSelect','max');
       assert.deepEqual(await page.evaluate(() => window.saved), ['PUT','/api/settings',{ai302_effort:'max'}]);
+      assert.equal(await page.inputValue('#fableCache'), '5m');
+      await page.selectOption('#fableCache','mixed');
+      assert.deepEqual(await page.evaluate(() => window.saved), ['PUT','/api/settings',{fable_cache:'mixed'}]);
       await page.selectOption('#modelSelect','A');
+      assert.ok(await page.isHidden('#fableCache'));
       assert.equal(await page.inputValue('#siwcEffortSelect'),'low');
       await page.selectOption('#setConnorModel','B');
       assert.equal(await page.inputValue('#setAi302Effort'),'max');
+      assert.equal(await page.inputValue('#setFableCache'),'mixed');
       assert.ok(await page.isVisible('#setReasoningEffort'));
       await page.selectOption('#setAionModel','B');
       assert.ok(await page.isHidden('#setReasoningEffort'));

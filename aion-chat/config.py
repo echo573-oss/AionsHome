@@ -580,9 +580,10 @@ BUILTIN_MODELS = {
     
     "Claude Fable 5.2": {
         "provider": "302.ai", "model": "sale/claude-fable-5-2", "vision": True,
-        "adaptive": True, "cache": True, "max_tokens": 8192,
+        "adaptive": True, "cache_modes": ("5m", "1h", "mixed"), "max_tokens": 8192,
         "usd_per_million": {"input_tokens": 6.8, "output_tokens": 34,
-                            "cache_creation_input_tokens": 8.5, "cache_read_input_tokens": 0.17},
+                            "cache_creation_input_tokens": 8.5, "ephemeral_1h_input_tokens": 13.6,
+                            "cache_read_input_tokens": 0.17},
     },
 }
 

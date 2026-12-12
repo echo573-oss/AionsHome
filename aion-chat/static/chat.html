@@ -250,6 +250,14 @@
         <option value="xhigh">更高</option>
         <option value="max" hidden>最高</option>
       </select>
+      <div id="fableCacheField" hidden>
+        <label for="fableCache">提示缓存</label>
+        <select id="fableCache" onchange="syncSiwcEffort(this)" style="width:100%;margin-bottom:10px">
+              <option value="5m">5 分钟</option>
+              <option value="1h">1 小时</option>
+              <option value="mixed">混合 · 人格 1 小时，历史 5 分钟</option>
+        </select>
+      </div>
       <label id="codexVerbosityLabel" for="codexVerbositySelect">回复详略</label>
       <select id="codexVerbositySelect" onchange="syncCodexVerbosity()" style="width:100%;margin-bottom:10px">
         <option value="low">简洁</option>
@@ -594,7 +602,7 @@ window.AionSubPageNavigation = (() => {
 <link rel="stylesheet" href="/static/kitchen-cards.css?v=20261106-f8a426">
 <script src="/static/kitchen-cards.js?v=20261106-75cf44"></script>
 <script src="/static/music-presence.js?v=20261111-fdf6b2"></script>
-<script src="/static/syslog-filter.js?v=20261212-aa0c5f"></script>
+<script src="/static/syslog-filter.js?v=20261212-c8613a"></script>
 <script src="/static/syslog-archive.js?v=20261201-05bc56"></script>
 <script src="/static/window-toc.js?v=20261203-0ee759"></script>
 <link rel="stylesheet" href="/static/offline-chat.css?v=20261120-06adf4">
@@ -605,7 +613,7 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/recall-verdict.js?v=20261128-a1da63"></script>
 <script src="/static/xhs-share-card.js?v=20261203-0dbef4"></script>
 <script src="/static/chat-marginalia.js?v=20261205-fd0070"></script>
-<script src="/static/chat.js?v=20261212-1ba1af"></script>
+<script src="/static/chat.js?v=20261212-87674a"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'private', scope_id:window.getCurrentConversationId?.() || ''}));</script>

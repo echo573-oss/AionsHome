@@ -38,6 +38,7 @@ class MessagesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["messages"][-1]["content"][0]["text"], USER["content"])
             events = [
                 dict(type="message_start", message=dict(model="claude-fable-5-2", usage=dict(
+                    cache_creation=dict(ephemeral_5m_input_tokens=20, ephemeral_1h_input_tokens=0),
                     input_tokens=10, cache_creation_input_tokens=20, cache_read_input_tokens=30, output_tokens=1))),
                 dict(type="content_block_delta", delta=dict(type="thinking_delta", thinking="想一想")),
                 dict(type="content_block_delta", delta=dict(type="text_delta", text="蓝莓")),
@@ -74,6 +75,53 @@ class MessagesTests(unittest.IsolatedAsyncioTestCase):
         block = api.build_request([image], CFG, {}, 20)["messages"][0]["content"][0]
         self.assertEqual(block["source"]["media_type"], "image/png")
 
+    def test_cache_modes(self):
+        history = [dict(role="system", content="小灯", _ctx="persona"),
+                   dict(role="system", content="规则", _ctx="rules"),
+                   dict(role="system", content="工具", _ctx="ability"),
+                   USER, dict(role="assistant", content="蓝莓"), USER,
+                   dict(role="user", content="天气", _ctx="runtime")]
+        with patch.dict(api.SETTINGS, fable_cache="mixed"):
+            meta = {}
+            body = api.build_request(history, CFG, meta, 100)
+            self.assertNotIn("cache_control", body)
+            self.assertEqual(meta["cache_breakpoints"], ["1h", "5m"])
+            self.assertEqual(body["system"][1]["cache_control"]["ttl"], "1h")
+            self.assertNotIn("cache_control", body["system"][2])
+            tail = body["messages"][-1]["content"]
+            self.assertEqual(tail[0]["cache_control"]["ttl"], "5m")
+            self.assertNotIn("cache_control", tail[1])
+            api.build_request([USER], CFG, meta, 100)
+            self.assertEqual(meta["cache_breakpoints"], ["5m"])
+        for ttl in ("5m", "1h"):
+            with patch.dict(api.SETTINGS, fable_cache=ttl):
+                self.assertEqual(api.build_request(history, CFG, {}, 100)["cache_control"]["ttl"], ttl)
+        with self.assertRaises(ValueError):
+            api.build_request(history, CFG, {}, 0)
+        with patch.dict(api.SETTINGS, fable_cache="off"), self.assertRaises(ValueError):
+            api.build_request(history, CFG, {}, 10)
+
+    def test_302_billing(self):
+        usage = dict(input_tokens=4, output_tokens=4, cache_creation_input_tokens=2638,
+                     cache_read_input_tokens=0, output_tokens_details={"thinking_tokens": 0},
+                     cache_creation=dict(ephemeral_5m_input_tokens=1810, ephemeral_1h_input_tokens=828))
+        meta = {}
+        api.record_usage(meta, usage, CFG, True)
+        self.assertEqual(meta["estimated_usd"], .026809)
+        self.assertEqual(meta["cache_hit_pct"], 0)
+        usage.pop("cache_creation")
+        api.record_usage(meta, usage, CFG, True)
+        self.assertIsNone(meta["estimated_usd"])
+        usage.update(cache_creation_input_tokens=0, cache_read_input_tokens=2038)
+        api.record_usage(meta, usage, CFG, True)
+        self.assertEqual(meta["estimated_usd"], .00050966)
+        self.assertEqual(meta["cache_hit_pct"], 99.8)
+        usage.update(input_tokens=42, output_tokens=296, cache_read_input_tokens=0,
+                     output_tokens_details={"thinking_tokens": 289})
+        api.record_usage(meta, usage, CFG, True)
+        self.assertEqual(meta["reasoning_tokens"], 289)
+        self.assertEqual(meta["estimated_usd"], .0103496)
+
     async def test_cancel_while_waiting(self):
         started, closed, cancel = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -104,6 +152,9 @@ class MessagesTests(unittest.IsolatedAsyncioTestCase):
             row = next(r for r in await settings.list_models() if r["key"] == MODEL)
         self.assertEqual(row["provider"], "302.ai")
         self.assertNotIn("api_key", row)
+        self.assertEqual(row["fable_cache"], "5m")
+        with self.assertRaises(ValueError):
+            settings.SettingsUpdate(fable_cache="keepalive")
         with self.assertRaises(ValueError):
             settings.SettingsUpdate(ai302_effort="invalid")
         self.assertEqual(settings.SettingsUpdate(ai302_effort="max").ai302_effort, "max")

@@ -5651,6 +5651,10 @@ function crModelEffort(reset = false) {
   const mixed = native && rows.some(m => m?.provider === 'siwc');
   document.getElementById('fieldReasoningEffort').style.display = native && !mixed ? 'none' : '';
   field.style.display = native ? '' : 'none';
+  const cache = document.getElementById('setFableCache');
+  const fable = rows.find(m => m?.fable_cache);
+  document.getElementById('fieldFableCache').style.display = fable ? '' : 'none';
+  if (reset || !cache.dataset.initial) cache.value = cache.dataset.initial = fable?.fable_cache || '';
   const el = document.getElementById('setAi302Effort');
   if (reset || !el.dataset.initial) el.value = el.dataset.initial = native?.ai302_effort || '';
   if (native && !el.value) el.value = el.dataset.initial = 'high';
@@ -6049,8 +6053,12 @@ async function saveSettings() {
   const nextReasoningEffort = document.getElementById('fieldReasoningEffort')?.style.display === 'none'
     ? '' : document.getElementById('setReasoningEffort')?.value || '';
   const effort = document.getElementById('setAi302Effort');
-  const next302 = document.getElementById('fieldAi302Effort')?.style.display !== 'none' && effort?.value !== effort?.dataset.initial
-    ? effort.value : '';
+  const cache = document.getElementById('setFableCache');
+  const next302 = {};
+  if (effort && document.getElementById('fieldAi302Effort').style.display !== 'none' && effort.value !== effort.dataset.initial)
+    next302.ai302_effort = effort.value;
+  if (cache && document.getElementById('fieldFableCache').style.display !== 'none' && cache.value !== cache.dataset.initial)
+    next302.fable_cache = cache.value;
   const nextCodexVerbosity = document.getElementById('setCodexVerbosity')?.value || '';
   const ambient = crAmbientReadInputs();
   const payload = {
@@ -6087,13 +6095,16 @@ async function saveSettings() {
 
     chatroomModel = result.config?.aion_model || nextAionModel;
     chatroomConnorModel = result.config?.connor_model || nextConnorModel;
-    if (next302) {
+    if (Object.keys(next302).length) {
       const response = await fetch('/api/settings', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ai302_effort: next302 }),
+        body: JSON.stringify(next302),
       });
-      if (!response.ok) throw new Error('302.AI 推理强度未保存');
-      for (const row of chatroomModels) if (row.provider === '302.ai') row.ai302_effort = next302;
+      if (!response.ok) throw new Error('302.AI 模型选项未保存');
+      for (const row of chatroomModels) {
+        if (row.provider === '302.ai' && next302.ai302_effort) row.ai302_effort = next302.ai302_effort;
+        if (row.fable_cache && next302.fable_cache) row.fable_cache = next302.fable_cache;
+      }
     }
     if (nextReasoningEffort && ['low', 'medium', 'high', 'xhigh'].includes(nextReasoningEffort)) {
       localStorage.setItem('aion_siwc_reasoning_effort', nextReasoningEffort);

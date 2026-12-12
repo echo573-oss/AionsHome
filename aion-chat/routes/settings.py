@@ -78,6 +78,7 @@ async def list_models(refresh: bool = False):
         {
             "key": k,
             **({"ai302_effort": SETTINGS.get("ai302_effort", "high")} if v["provider"] == "302.ai" else {}),
+            **({"fable_cache": SETTINGS.get("fable_cache", "5m")} if v.get("cache_modes") else {}),
             "provider": v["provider"],
             "custom": v.get("provider") == "custom_openai",
             "route_name": v.get("route_name", ""),
@@ -90,6 +91,7 @@ async def list_models(refresh: bool = False):
 
 # ── 设置 ──────────────────────────────────────────
 class SettingsUpdate(BaseModel):
+    fable_cache: Optional[Literal["5m", "1h", "mixed"]] = None
     ai302_effort: Optional[Literal["low", "medium", "high", "xhigh", "max"]] = None
     siwc_base_url: Optional[str] = None
     asr_provider: Optional[str] = None
@@ -367,6 +369,8 @@ async def update_settings(body: SettingsUpdate):
         refresh_custom_models()
     if body.siliconflow_key is not None:
         SETTINGS["siliconflow_key"] = body.siliconflow_key
+    if body.fable_cache is not None:
+        SETTINGS["fable_cache"] = body.fable_cache
     if body.ai302_effort is not None:
         SETTINGS["ai302_effort"] = body.ai302_effort
     if body.siwc_base_url is not None:

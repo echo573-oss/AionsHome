@@ -517,23 +517,25 @@ function renderModelEffort() {
   if (!el) return;
   const row = models.find(m => m.key === $("modelSelect").value);
   const native = row?.provider === '302.ai';
+  $('fableCacheField').hidden = !row?.fable_cache;
+  if (row?.fable_cache) $('fableCache').value = row.fable_cache;
   el.querySelector('[value="max"]').hidden = !native;
   el.value = native ? row.ai302_effort || 'high' : localStorage.getItem('aion_siwc_reasoning_effort') || 'medium';
   if (!el.value || (!native && el.value === 'max')) el.value = 'medium';
 }
 
-async function syncSiwcEffort() {
-  const el = document.getElementById("siwcEffortSelect");
+async function syncSiwcEffort(el = document.getElementById("siwcEffortSelect")) {
   if (!el) return;
   const v = el.value || "medium";
   const row = models.find(m => m.key === $("modelSelect").value);
   if (row?.provider === '302.ai') {
     el.disabled = true;
     try {
-      await api("PUT", "/api/settings", { ai302_effort: v });
-      row.ai302_effort = v;
+      const key = el.id === 'fableCache' ? 'fable_cache' : 'ai302_effort';
+      await api("PUT", "/api/settings", { [key]: v });
+      row[key] = v;
     } catch {
-      showToast("推理强度保存失败");
+      showToast("模型选项保存失败");
     } finally {
       el.disabled = false;
       renderModelEffort();

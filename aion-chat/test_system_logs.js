@@ -1283,9 +1283,10 @@ test('private, room, and archive logs display kiro_credits when tokens are absen
 test('302.AI 分开显示预估费用、读写和未知值', () => {
   const { anthropicUsage } = require('./static/syslog-filter.js');
   assert.match(anthropicUsage({}), /预估 未知/);
-  const detail = anthropicUsage({estimated_usd: 0.0003791, cache_creation_input_tokens: 20,
+  const detail = anthropicUsage({estimated_usd: 0.0003791, cache_creation_input_tokens: 20, cache_write_5m: 10, cache_write_1h: 10, cache_hit_pct: 50,
     cache_read_input_tokens: 30}, true);
   assert.match(detail, /0[.]0003791/);
   assert.match(detail, /写入 20 · 读取 30/);
+  assert.match(detail, /5 分钟写入 10 · 1 小时写入 10 · 命中率 50%/);
   assert.match(detail, /推理 未知/);
 });

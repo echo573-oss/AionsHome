@@ -7,6 +7,7 @@ from contextlib import aclosing
 import httpx
 
 from config import SETTINGS, get_key
+from context_blocks import CTX_PERSONA, CTX_RULES
 from http_pool import acquire_http_client
 from stream_safety import StreamActivity
 from system_logs import logged_ai_call, record_generation_params, record_runtime_info
@@ -20,8 +21,17 @@ def build_request(messages, cfg, meta, max_tokens):
     if cfg.get("adaptive"):
         body["thinking"] = {"type": "adaptive", "display": "summarized"}
         body["output_config"] = {"effort": SETTINGS.get("ai302_effort", "high")}
-    if cfg.get("cache"):
-        body["cache_control"] = {"type": "ephemeral"}
+    if max_tokens == 0:
+        raise ValueError("302.AI 的零输出请求仍会生成正文，未发送")
+    mode = SETTINGS.get("fable_cache", "5m") if cfg.get("cache_modes") else None
+    if mode is not None:
+        if mode not in cfg["cache_modes"]:
+            raise ValueError("不支持的缓存策略")
+        meta["cache_mode"] = mode
+        if mode != "mixed":
+            body["cache_control"] = {"type": "ephemeral", "ttl": mode}
+    stable_prefix = True
+    stable_end = history_end = None
     if meta.get("_native_tools"):
         body["tools"] = meta["_native_tools"]
     turns = body["messages"] = []
@@ -40,7 +50,7 @@ def build_request(messages, cfg, meta, max_tokens):
                     continue
                 group = src.get("_ctx") or role
                 sizes[group] = sizes.get(group, 0) + len(part["text"])
-                blocks.append(part)
+                blocks.append(dict(part))
             elif part["type"] == "image_url" and role == "user":
                 header, data = part["image_url"]["url"].split(",", 1)
                 if header not in ("data:image/jpeg;base64", "data:image/png;base64",
@@ -51,6 +61,13 @@ def build_request(messages, cfg, meta, max_tokens):
                 raise ValueError("不支持的消息块")
         if not blocks:
             continue
+        if mode == "mixed":
+            # 只标记连续的固定前缀，不把后面的工具、召回或状态算作人格。
+            stable_prefix = stable_prefix and role == "system" and src.get("_ctx") in (CTX_PERSONA, CTX_RULES)
+            if stable_prefix:
+                stable_end = blocks[-1]
+            if role in ("user", "assistant") and not src.get("_ctx") and not src.get("_native_mcp"):
+                history_end = blocks[-1]
         if src.get("_native_mcp"):
             receipts.append((src["_native_mcp"], blocks))
         elif role == "system" and not turns:
@@ -75,20 +92,42 @@ def build_request(messages, cfg, meta, max_tokens):
     for tool, blocks in receipts:
         turns.append(dict(role="assistant", content=[tool]))
         turns.append(dict(role="user", content=[dict(type="tool_result", tool_use_id=tool["id"], content=blocks)]))
+    if mode == "mixed":
+        meta["cache_breakpoints"] = []
+        for block, ttl in ((stable_end, "1h"), (history_end, "5m")):
+            if block is not None:
+                block["cache_control"] = {"type": "ephemeral", "ttl": ttl}
+                meta["cache_breakpoints"].append(ttl)
     return body
 
 
 def record_usage(meta, usage, cfg, complete):
     fields = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-    meta.update({k: usage.get(k) for k in (*fields, "reasoning_tokens")})
+    meta.update({k: usage.get(k) for k in fields})
+    details = usage.get("output_tokens_details") or {}
+    writes = usage.get("cache_creation") or {}
+    short = writes.get("ephemeral_5m_input_tokens")
+    long = writes.get("ephemeral_1h_input_tokens")
     meta.update(completion_tokens=usage.get("output_tokens"), cached_input_tokens=usage.get(fields[3]),
+                reasoning_tokens=details.get("thinking_tokens", usage.get("reasoning_tokens")),
+                cache_write_5m=short, cache_write_1h=long, cache_hit_pct=None,
                 estimated_usd=None, complete=complete)
-    if all(type(meta[k]) is int and meta[k] >= 0 for k in fields):
-        meta["prompt_tokens"] = sum(meta[k] for k in fields if k != "output_tokens")
-        meta["total_tokens"] = meta["prompt_tokens"] + meta["output_tokens"]
-        prices = SETTINGS.get("ai302_prices", {}).get(cfg["model"], cfg.get("usd_per_million"))
-        if complete and prices and all(isinstance(prices.get(k), (int, float)) for k in fields):
-            meta["estimated_usd"] = sum(meta[k] * prices[k] for k in fields) / 1e6
+    if not all(type(meta[k]) is int and meta[k] >= 0 for k in fields):
+        return
+    total = meta["input_tokens"] + meta["cache_creation_input_tokens"] + meta["cache_read_input_tokens"]
+    meta.update(prompt_tokens=total, total_tokens=total + meta["output_tokens"],
+                cache_hit_pct=round(meta["cache_read_input_tokens"] * 100 / total, 2) if total else None)
+    if not complete:
+        return
+    units = {k: meta[k] for k in fields}
+    if units["cache_creation_input_tokens"] or short or long:
+        if not all(type(v) is int and v >= 0 for v in (short, long)) or short + long != units["cache_creation_input_tokens"]:
+            return
+        units["cache_creation_input_tokens"] = short
+        units["ephemeral_1h_input_tokens"] = long
+    prices = SETTINGS.get("ai302_prices", {}).get(cfg["model"], cfg.get("usd_per_million"))
+    if prices and all(isinstance(prices.get(k), (int, float)) for k, v in units.items() if v):
+        meta["estimated_usd"] = round(sum(v * prices[k] for k, v in units.items() if v) / 1e6, 10)
 
 
 async def _events(body, key, timeout):
@@ -97,7 +136,7 @@ async def _events(body, key, timeout):
         async with client.stream("POST", URL, headers=headers, json=body) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
-                if line.startswith("data:"):
+                if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
                     yield json.loads(line[5:])
 
 

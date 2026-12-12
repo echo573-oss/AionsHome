@@ -265,6 +265,10 @@
     if (!detail) return summary;
     const info = [
       summary, `普通输入 ${n(u.input_tokens)} · 缓存写入 ${n(u.cache_creation_input_tokens)} · 读取 ${n(u.cache_read_input_tokens)}`,
+      `缓存：${({'5m':'5 分钟','1h':'1 小时',mixed:'混合'})[u.cache_mode] || '未知'}` +
+        (u.cache_breakpoints ? ' · 请求断点 ' + (u.cache_breakpoints.join(' / ') || '无') : ''),
+      `5 分钟写入 ${n(u.cache_write_5m)} · 1 小时写入 ${n(u.cache_write_1h)} · 命中率 ${Number.isFinite(u.cache_hit_pct) ? u.cache_hit_pct + '%' : '未知'}`,
+      '费用仅计本次请求 · 独立保活未启用',
       `推理 ${n(u.reasoning_tokens)} · 首个可见增量 ${n(u.first_token_ms)} ms · 正文 ${n(u.first_text_ms)} ms · 总计 ${n(u.elapsed_ms)} ms`,
       `302.AI / Anthropic Messages · ${u.request_model} → ${u.response_model || '未知'}`,
       '上下文字符数（非 Token）：' + JSON.stringify(u.context_chars || {}),
