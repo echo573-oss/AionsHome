@@ -685,6 +685,70 @@
     $('clipForm').elements.kind.dispatchEvent(new Event('change'));
     $('clipDialog').showModal();
   }
+  const review = $('studyReview'), recapForm = $('recapForm');
+  $('openReview').onclick = async () => {
+    review.showModal();
+    $('recapOptions').open = false;
+    $('recapStatus').textContent = '';
+    const submit = recapForm.querySelector('button');
+    submit.disabled = true;
+    try {
+      const {config, models} = await api('/api/study/recaps');
+      const select = recapForm.elements.namedItem('model');
+      select.replaceChildren(new Option('未选择', ''));
+      for (const [key, provider] of Object.entries(models)) select.add(new Option(provider + ' · ' + key, key));
+      if (config.model && !models[config.model]) select.add(new Option('已不可用 · ' + config.model, config.model));
+      for (const [key, value] of Object.entries(config)) recapForm.elements.namedItem(key).value = value;
+      submit.disabled = false;
+    } catch (err) { $('recapStatus').textContent = err.message; }
+  };
+  $('closeReview').onclick = () => review.close();
+  review.onclose = () => {
+    $('studyHits').replaceChildren(); $('reviewSearch').reset(); $('reviewStatus').textContent = '';
+  };
+  recapForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const submit = recapForm.querySelector('button');
+    submit.disabled = true;
+    try {
+      await api('/api/study/recaps',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(recapForm)))});
+      $('recapStatus').textContent = '已保存。已有前情会保留。';
+      $('recapStatus').scrollIntoView({block:'nearest'});
+    } catch(err) { $('recapStatus').textContent = err.message; }
+    finally { submit.disabled = false; }
+  };
+  async function recall(query) {
+    const button = $('reviewSearch').querySelector('button');
+    button.disabled = true;
+    $('reviewStatus').textContent = '查找中…';
+    $('studyHits').replaceChildren();
+    try {
+      const payload = query.startsWith('cr:') ? {source:query} : {query};
+      const {hits} = await api('/api/study/search',{method:'POST',body:JSON.stringify(payload)});
+      if (!review.open) return;
+      $('reviewStatus').textContent = hits.length ? '以知的身份查阅' : '没有找到仍可查阅的记录。';
+      const names = {bookmark:'书签',stop:'停点',thread:'私人脉络',journal:'手记',comment:'页边',recap:'前情',text:'原文'};
+      for (const hit of hits) {
+        const box = document.createElement('article');
+        const link = document.createElement('a');
+        link.target='_blank';link.rel='noopener';link.href=readingUrl({id:hit.book_id});
+        link.textContent='《'+hit.title+'》 · '+names[hit.source.split(':')[2]]+' ↗';
+        const p=document.createElement('p');
+        p.textContent=hit.content;
+        box.append(link,p);
+        const original=document.createElement('button');
+        original.className='ghost'; original.textContent='查看原件';
+        if (!payload.source) { original.onclick=()=>recall(hit.source);box.append(original); }
+        else {
+          const ref=document.createElement('small');
+          ref.textContent='来源引用 · '+hit.source;box.append(ref);
+        }
+        $('studyHits').append(box);
+      }
+    } catch(err) { $('reviewStatus').textContent=err.message; }
+    finally { button.disabled=false; }
+  }
+  $('reviewSearch').onsubmit = e => {e.preventDefault();void recall(e.target.elements.query.value.trim());};
   $('closeClip').addEventListener('click',()=>$('clipDialog').close());
   $('clipForm').elements.kind.addEventListener('change',event=>{
     const manual=event.target.value==='text';

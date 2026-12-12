@@ -505,10 +505,15 @@ async def create_long_term_thought_card(
     keywords: str = "",
     importance: float = 0.8,
     source_ref: str = "",
+    study_source: str = "",
 ) -> dict | None:
     """Create a long-term thought card directly in `memories` or `chatroom_memories`."""
     if actor not in ACTORS:
         return None
+    # 只记可重新鉴权的引用，不带原文。保留 thought_promote 的来源键供现有幂等恢复使用。
+    evidence = "岚的长期想法卡片" if actor == "aion" else "Lumi 的长期想法卡片"
+    if re.fullmatch(r"cr:[a-f0-9]{32}:(?:bookmark|stop|thread|journal|comment|recap|text):[0-9.]+", study_source or ""):
+        evidence += " · " + study_source
     body = _normalize_card_content(content)
     if len(body) < 4:
         return None
@@ -537,7 +542,7 @@ async def create_long_term_thought_card(
             insert_vals = [
                 card_id, body, LAN_THOUGHT_TYPE, now, origin,
                 emb_blob, kw or "[]", imp, now, now, 0, "[]",
-                "岚的长期想法卡片", "summary", "active", "[]",
+                evidence, "summary", "active", "[]",
             ]
             if "embedding_model" in cols:
                 insert_cols.append("embedding_model")
@@ -582,7 +587,7 @@ async def create_long_term_thought_card(
         insert_vals = [
             card_id, room_id, "connor", body, kw, imp, now, emb_blob,
             now, now, 0, "[]", LUMI_THOUGHT_KIND,
-            "Lumi 的长期想法卡片", "summary", "active", "[]",
+            evidence, "summary", "active", "[]",
         ]
         if "embedding_model" in cols:
             insert_cols.append("embedding_model")
@@ -1028,6 +1033,7 @@ async def promote_recent_thought(
                 final_content,
                 keywords=keywords,
                 source_ref=f"thought_promote:{thought_id}",
+                study_source=row["source_ref"] if row["source_action"] == "study_visit" else "",
             )
             if created_obj:
                 ref_id = created_obj["id"]

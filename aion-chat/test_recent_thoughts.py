@@ -203,6 +203,19 @@ class LanThoughtMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["done"], 1)
         self.assertEqual([t_upd["id"]], [x["id"] for x in await recent_thoughts.list_active_recent_thoughts("aion")])
 
+    async def test_study_promotion_retains_reference_without_copying_source(self):
+        ref = "cr:" + "a" * 32 + ":text:4.8.20"
+        for actor, table in [("aion", "memories"), ("connor", "chatroom_memories")]:
+            thought = await recent_thoughts.save_recent_thought(
+                actor, "我想去看看旧渡口的树。", source_action="study_visit", source_ref=ref)
+            await recent_thoughts.promote_recent_thought(actor, thought["id"], target="memory_card", broadcast=False)
+            async with aiosqlite.connect(self.db_path) as db:
+                item = await (await db.execute(
+                    f"SELECT content, evidence_summary FROM {table} WHERE evidence_summary LIKE ?", ("%" + ref,)
+                )).fetchone()
+            self.assertEqual(item[0], "我想去看看旧渡口的树。")
+            self.assertTrue(item[1].endswith(ref))
+
     async def test_long_term_cards_crud_vector_recall_and_stage3_exclusion_for_both_actors(self):
         a_card = await recent_thoughts.create_long_term_thought_card(
             "aion", "记忆应当保留理解变化的过程，而不仅是当时的结论。", keywords="记忆,理解",

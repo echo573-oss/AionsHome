@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from local_http import require_local_request
 
 from . import config as study_config
-from . import passage, store, threads
+from . import passage, store, threads, recaps
 from .coread_client import CoreadError, client
 
 log = logging.getLogger("study")
@@ -182,6 +182,33 @@ def _people():
 @router.get("/study")
 async def study_page():
     return FileResponse(STATIC / "index.html", headers=NO_CACHE)
+
+
+@router.get("/api/study/recaps")
+async def recap_settings():
+    return JSONResponse({"config": recaps.current().model_dump(), "models": recaps.options()}, headers=NO_CACHE)
+
+
+@router.post("/api/study/recaps")
+async def save_recaps(body: recaps.RecapConfig):
+    from config import SETTINGS, save_settings
+    if body.mode != "off" and body.model not in recaps.options():
+        raise HTTPException(400, "请先选一条可用的整理线路")
+    value = body.model_dump()
+    save_settings({**SETTINGS, recaps.KEY: value})
+    SETTINGS[recaps.KEY] = value
+    return {"ok": True}
+
+
+class StudyQuery(BaseModel):
+    query: str = Field("", max_length=120)
+    source: str | None = Field(None, max_length=140)
+
+
+@router.post("/api/study/search")
+async def search_study(body: StudyQuery):
+    result = await _owner("/v1/reading/search_study", "POST", body.model_dump(exclude_none=True))
+    return JSONResponse(result, headers=NO_CACHE)
 
 
 @router.get("/api/study/shelf")
