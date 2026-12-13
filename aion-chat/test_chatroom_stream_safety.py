@@ -173,6 +173,7 @@ class ChatroomStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
                     "build_aion_group_context": AsyncMock(return_value=([], {})),
                     "build_connor_group_context": AsyncMock(return_value=([], {})),
                     "build_connor_1v1_context": AsyncMock(return_value=([], {})),
+                    "_get_room_type": AsyncMock(return_value="group"),
                     "stream_ai": stream, "_stream_connor_model": stream,
                     "resolve_model_transport_mode": lambda _: "legacy",
                     "TTSStreamer": make_streamer, "_save_msg": save,
@@ -193,7 +194,7 @@ class ChatroomStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
                         "room", [], 30, "hello", queue, tts_enabled=True, tts_voice="voice")
                 else:
                     coroutine = chatroom_routes._generate_connor_reply(
-                        "room", {}, [], queue, 30, tts_enabled=True, tts_connor_voice="voice")
+                        "room", {"type": "connor_1v1"}, [], queue, 30, tts_enabled=True, tts_connor_voice="voice")
                 task = asyncio.create_task(coroutine)
                 events = []
                 try:

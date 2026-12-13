@@ -81,7 +81,8 @@ class UndefinedRoomUsageTests(unittest.TestCase):
             free = _free_names(node, inherited)
             if "room" in free:
                 offenders.append(node.name)
-            assigned = set()
+            # 外层形参也是闭包可以捕获的局部绑定。
+            assigned = {a.arg for a in node.args.args + node.args.kwonlyargs}
             for child in ast.walk(node):
                 if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
                     assigned.add(child.id)
