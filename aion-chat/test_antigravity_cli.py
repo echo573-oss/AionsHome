@@ -1058,7 +1058,8 @@ class AntigravityPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await agy.close_antigravity_sessions()
 
-    async def test_persistent_worker_reuses_process_and_computes_delta_usage(self):
+    @patch.object(agy, 'update_runtime_info')
+    async def test_persistent_worker_reuses_process_and_computes_delta_usage(self, runtime):
         spawned = []
 
         async def spawn(*_args, **_kwargs):
@@ -1095,6 +1096,7 @@ class AntigravityPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(u1['cache_read_tokens'], 0)
         self.assertEqual(u2['input_tokens'], 1000)   # 200 uncached + 800 cached
         self.assertEqual(u2['cache_read_tokens'], 800)
+        self.assertEqual(runtime.call_args.args[0]['environment']['previous_input_tokens'], 1000)
         self.assertEqual(u2['output_tokens'], 10)
         self.assertEqual(u2['total_tokens'], 1010)
 

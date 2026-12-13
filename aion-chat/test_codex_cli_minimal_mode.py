@@ -27,6 +27,11 @@ def _config_overrides(command):
 
 
 class CodexCliMinimalModeTests(unittest.TestCase):
+    def test_hot_turn_limit_has_positive_override_and_safe_fallback(self):
+        for raw, expected in [("1", 1), ("40", 40), ("0", 24), ("-1", 24), ("bad", 24), ("", 24)]:
+            with patch.dict(os.environ, {"TEST_TURNS": raw}):
+                self.assertEqual(ai_providers._hot_turn_limit("TEST_TURNS", 24), expected)
+
     def test_many_skills_stay_disabled_without_exceeding_windows_command_limit(self):
         skill_files = tuple(
             str(Path(f"C:/profiles/plugins/cache/example-plugin-{index}/skills/example/SKILL.md").resolve())
@@ -874,6 +879,9 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             self.assertTrue(r2)
             self.assertEqual(s2["cache_miss_reason"], "")
             self.assertIn("谢谢", delta2)
+            limit = ai_providers._CODEX_THREAD_MAX_INCREMENTAL_TURNS
+            self.assertEqual(ai_providers._build_session_runtime_environment(True, s2)["thread_turn_limit"], limit)
+            self.assertTrue(res2({**active, "turn_count": limit - 1})[2])
 
             # instructions_changed / turn_limit / overlap_miss / reply_mismatch
             res_inst = ai_providers._build_codex_thread_resolver(
@@ -1195,6 +1203,9 @@ class CodexRuntimeConfigTests(unittest.TestCase):
             )
             delta2, _, r2, s2 = res2({**s1, "last_reply_text": "好呀。"})
             self.assertTrue(r2)
+            limit = ai_providers._AGY_SESSION_MAX_INCREMENTAL_TURNS
+            self.assertEqual(s2["thread_turn_limit"], limit)
+            self.assertEqual(res2({**s1, "turn_count": limit})[3]["cache_miss_reason"], "turn_limit")
             # 设备微抖动被去重、重复记忆被跳过并补位、声明外壳省略，同时保留来源原文与新记忆
             self.assertEqual(set(s2["deduped_slots"]), {"device_context", "recalled_memories"})
             self.assertEqual(s2["deduped_recalled_count"], 2)

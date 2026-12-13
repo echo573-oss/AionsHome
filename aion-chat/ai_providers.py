@@ -2322,7 +2322,17 @@ def _apply_codex_usage_meta(meta: dict | None, usage: dict | None) -> None:
     meta["raw"] = raw
 
 
-_CODEX_THREAD_MAX_INCREMENTAL_TURNS = 20
+# 含首轮的实验参数，不是架构红线或 Token 容量；按聊天体验和系统日志调整。
+def _hot_turn_limit(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+_CODEX_THREAD_MAX_INCREMENTAL_TURNS = _hot_turn_limit("AIONSHOME_CODEX_MAX_TURNS", 32)
+_AGY_SESSION_MAX_INCREMENTAL_TURNS = _hot_turn_limit("AIONSHOME_AGY_MAX_TURNS", 24)
 _CODEX_HISTORY_PREFIX_RE = re.compile(r"^\s*历史消息\s*-\s*[^：\n]+：\s*")
 _CODEX_META_FOOTER_RE = re.compile(r"\n?<meta>[\s\S]*?</meta>\s*$")
 _CODEX_PROTOCOL_TAG_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*(?::[^\]]*)?\]")
@@ -2404,9 +2414,6 @@ def _should_use_persistent_cli_session(meta: dict | None) -> bool:
 
 def _channel_chars(msgs: list[dict]) -> int:
     return sum(len(str(m.get("content") or "")) for m in (msgs or ()))
-
-
-_AGY_SESSION_MAX_INCREMENTAL_TURNS = 16
 
 
 def _is_session_context_dedup_enabled() -> bool:
@@ -2752,7 +2759,7 @@ def _build_session_runtime_environment(reused: bool, next_meta: dict | None) -> 
         "carried_memories": list(meta_dict.get("carried_memories") or ()),
         "sent_recalled_memories": list(meta_dict.get("sent_recalled_memories") or ()),
     }
-    for int_key in ("full_prompt_chars", "sent_prompt_chars", "prompt_saved_chars"):
+    for int_key in ("thread_turn_limit", "full_prompt_chars", "sent_prompt_chars", "prompt_saved_chars"):
         if int_key in meta_dict and meta_dict[int_key] is not None:
             env_updates[int_key] = int(meta_dict[int_key])
     section_chars = meta_dict.get("context_section_chars")
@@ -2952,6 +2959,7 @@ def _build_cli_session_resolver(
                                     "instructions_sig": instructions_sig,
                                     "conv_fps": conv_fps,
                                     "turn_count": next_turn,
+                                    "thread_turn_limit": max_incremental_turns,
                                     "slow_context_hashes": next_hashes,
                                     "seen_notice_channels": next_seen_notices,
                                     "session_recalled_memories": next_recalled_records,
@@ -3002,6 +3010,7 @@ def _build_cli_session_resolver(
             "instructions_sig": instructions_sig,
             "conv_fps": conv_fps,
             "turn_count": 1,
+            "thread_turn_limit": max_incremental_turns,
             "slow_context_hashes": fresh_slow_hashes,
             "seen_notice_channels": initial_seen_notices,
             "session_recalled_memories": merge_session_recalled_memories(None, initial_new_items),

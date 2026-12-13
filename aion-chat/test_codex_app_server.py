@@ -2,10 +2,12 @@ import asyncio
 import json
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from codex_app_server import (
     CodexAppServerError,
     _CodexSessionPool,
+    _stream_turn_events,
     build_codex_app_server_command,
     close_codex_sessions,
     stream_codex_app_server,
@@ -300,10 +302,15 @@ class _MultiTurnStdin:
                 return
             reply = f"回复{tnum}:{tid}"
             self._emit({"method": "item/agentMessage/delta", "params": {"delta": reply}})
+            if tnum == 2:
+                self._emit({"method": "item/completed", "params": {
+                    "threadId": tid, "turnId": "turn_2", "item": {"type": "contextCompaction"},
+                }})
             self._emit({
                 "method": "thread/tokenUsage/updated",
                 "params": {
                     "tokenUsage": {
+                        "modelContextWindow": 258400,
                         "total": {"inputTokens": tnum * 100, "cachedInputTokens": (tnum - 1) * 90, "outputTokens": tnum * 10},
                         "last": {"inputTokens": 100, "cachedInputTokens": 90 if tnum > 1 else 0, "outputTokens": 10},
                     }
@@ -340,10 +347,29 @@ class _QueueReader:
 
 
 class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_total_and_late_events_are_not_context_measurements(self):
+        state = {"threadId": "current", "turnId": "new"}
+        events = [
+            {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+                "total": {"inputTokens": 900000}, "modelContextWindow": None,
+            }}},
+            {"method": "thread/compacted", "params": {"threadId": "old"}},
+            {"method": "thread/tokenUsage/updated", "params": {
+                "turnId": "old", "tokenUsage": {"last": {"inputTokens": 150}},
+            }},
+            {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+        ]
+        async for _ in _stream_turn_events(None, pending=events, turn_out=state):
+            pass
+        self.assertIsNone(state["last_input"])
+        self.assertIsNone(state["window"])
+        self.assertNotIn("compacted", state)
+
     async def asyncTearDown(self):
         await close_codex_sessions()
 
-    async def test_persistent_session_reuses_process_and_thread_and_prefers_last_usage(self):
+    @patch("codex_app_server.update_runtime_info")
+    async def test_persistent_session_reuses_process_and_thread_and_prefers_last_usage(self, runtime):
         spawned: list[_MultiTurnProcess] = []
 
         async def spawn(*_args, **_kwargs):
@@ -385,6 +411,11 @@ class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
         usage2 = [e.usage for e in turn2 if e.kind == "usage"][-1]
         self.assertEqual(usage2["inputTokens"], 100)
         self.assertEqual(usage2["cachedInputTokens"], 90)
+        env = runtime.call_args.args[0]["environment"]
+        self.assertEqual(env["previous_input_tokens"], 100)
+        self.assertEqual(env["codex_last_input_tokens"], 100)
+        self.assertEqual(env["codex_model_context_window"], 258400)
+        self.assertTrue(env["codex_compaction_observed"])
 
     async def test_changed_command_replaces_worker_and_closes_old_process(self):
         spawned: list[_MultiTurnProcess] = []

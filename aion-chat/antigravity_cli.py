@@ -1049,6 +1049,7 @@ class _AgySessionWorker:
         from generation_control import own_stream
 
         async with self._get_lock(), _requests.hold(priority):
+            previous_input = (self.session_meta or {}).get("last_input")
             was_reused_retry = False
             for attempt in range(2):
                 now = time.monotonic()
@@ -1187,6 +1188,9 @@ class _AgySessionWorker:
                                 self.conversation_id = str(turn_state.get('conversation_id') or self.conversation_id)
                                 self.last_used_at = time.monotonic()
                                 updated_meta = dict(next_meta or {})
+                                # 累计用量的差值只用于跨轮对照，不代表模型剩余容量。
+                                updated_meta['last_input'] = delta_usage.get('input_tokens') if 'input_tokens' in raw_usage else None
+                                update_runtime_info({'environment': {'previous_input_tokens': previous_input}})
                                 updated_meta['last_reply_text'] = str(turn_state.get('final_text') or '')
                                 self.session_meta = updated_meta
                                 turn_cleanup.finished = True

@@ -13,6 +13,14 @@ AionsHome 是一个运行在自己电脑上的 AI 伴侣小家。你可以和两
 
 称呼和人设从「世界书」开始，第二位伴侣在「聊天室」配置。「工具与能力」里可以为角色开启想用的功能。[完整部署教程](../给朋友的部署教程.md)
 
+### 调整 CLI 连续聊天轮数
+
+启动小家前可设置环境变量 `AIONSHOME_AGY_MAX_TURNS`（AGY 与 AGY ACP，默认 24）和 `AIONSHOME_CODEX_MAX_TURNS`（默认 32），重启小家与 QQ 生效。只接受正整数，其他值用默认值。含完整发送的首轮，设为 1 即每轮重新发送；恢复原实验值填 16 和 20。Kiro 仍为 16 轮。空闲约 30 分钟、权限撤销、历史接不上或人格指令改变时仍会提前重建。
+
+在系统日志的单次请求详情 → 运行环境，对照 `thread_turn` / `thread_turn_limit`、`session_reuse`、`cache_miss_reason`，再看输入与缓存读取 Token；复用会话不等于命中模型缓存。AGY 原线路与 Codex 同一工作进程有上一轮记录时，`previous_input_tokens` 可与本轮输入对照，包括因轮数或空闲而重建时。
+
+Codex 的 `codex_last_input_tokens` 是最近一次请求的输入，`codex_model_context_window` 是该次上报的窗口，缺失时不拿累计用量代替。`codex_compaction_observed` 只表示收到了压缩事件，未收到不代表没有压缩。AGY 原线路按累计用量差值观察，不能从输入下降断定压缩。以上指标只用于观察，不触发重建。
+
 ### 试用 AGY ACP
 
 官方 AGY 目录里可用的 Gemini 4 Argon、Hydrogen、Neon、Carbon，也可以在聊天里选择对应的 `AGY ACP · 实验` 线路。默认模型不变。实验线路沿用 AGY 的推理档位和「AGY 会话缓存复用」开关；有返回思考片段时，回完可点 💭 查看。图片由所选模型直接看，可在下一条消息追问；语音消息只把转写交给模型，不传原声。视频仍请用原线路。

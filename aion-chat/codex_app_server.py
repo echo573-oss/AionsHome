@@ -420,8 +420,25 @@ async def _stream_turn_events(
                 yield CodexAppServerEvent("reasoning_delta", text=delta)
             continue
 
+        compacted = method == "thread/compacted" or (
+            method == "item/completed" and (params.get("item") or {}).get("type") == "contextCompaction"
+        )
+        if turn_out is not None and (compacted or method == "thread/tokenUsage/updated"):
+            if any(params.get(k) and turn_out.get(k) and params[k] != turn_out[k]
+                   for k in ("threadId", "turnId")):
+                continue
+            if compacted:
+                turn_out["compacted"] = True
+
         if method == "thread/tokenUsage/updated":
             token_usage = params.get("tokenUsage") or {}
+            if turn_out is not None:
+                # last 是最近一次请求，不是压缩后的驻留量；total 是累计量，不能补作占用。
+                last = token_usage.get("last")
+                tokens = last.get("inputTokens") if isinstance(last, dict) else None
+                window = token_usage.get("modelContextWindow")
+                turn_out["last_input"] = tokens if type(tokens) is int and tokens >= 0 else None
+                turn_out["window"] = window if type(window) is int and window > 0 else None
             usage = token_usage.get("last") or token_usage.get("total") or token_usage
             if isinstance(usage, dict):
                 yield CodexAppServerEvent("usage", usage=usage)
@@ -678,6 +695,7 @@ class _CodexSessionWorker:
         idle_ttl_seconds: float = _DEFAULT_THREAD_IDLE_TTL_SECONDS,
     ) -> AsyncIterator[CodexAppServerEvent]:
         async with self._get_lock():
+            previous_input = (self.thread_meta or {}).get("last_input")
             was_reused_retry = False
             for attempt in range(2):
                 now = time.monotonic()
@@ -807,6 +825,7 @@ class _CodexSessionWorker:
                         pending,
                     )
                     turn_id = str((turn_result.get("turn") or {}).get("id") or "")
+                    turn_out.update(threadId=self.thread_id, turnId=turn_id)
                     if not turn_id:
                         raise CodexAppServerError("turn/start returned no turn id")
 
@@ -834,6 +853,13 @@ class _CodexSessionWorker:
                     if turn_out["completed"]:
                         self.last_used_at = time.monotonic()
                         saved_meta = dict(next_meta or {})
+                        saved_meta["last_input"] = turn_out.get("last_input")
+                        update_runtime_info({"environment": {
+                            "previous_input_tokens": previous_input,
+                            "codex_last_input_tokens": turn_out.get("last_input"),
+                            "codex_model_context_window": turn_out.get("window"),
+                            "codex_compaction_observed": bool(turn_out.get("compacted")),
+                        }})
                         saved_meta["last_reply_text"] = turn_out["final_text"]
                         saved_meta["turn_count"] = int(saved_meta.get("turn_count") or 1)
                         self.thread_meta = saved_meta
