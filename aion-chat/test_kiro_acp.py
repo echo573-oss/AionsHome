@@ -270,6 +270,8 @@ class KiroAcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("下一条", sent[1])
         records = [call.args[0]["environment"] for call in log.call_args_list if "environment" in call.args[0]]
         self.assertTrue(any(item.get("session_reuse") and item["prompt_saved_chars"] > 0 for item in records))
+        self.assertEqual(next(item["thread_turn_limit"] for item in records if item.get("session_reuse")),
+                         ai_providers._KIRO_SESSION_MAX_INCREMENTAL_TURNS)
         self.assertTrue(any("acp_first_text_ms" in item for item in records))
 
     async def test_logs_kiro_ready_and_first_body_as_separate_timings(self):

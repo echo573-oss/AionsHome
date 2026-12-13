@@ -19,7 +19,7 @@ Codex 主聊天（私聊和聊天室）默认请求 872,000 Token 窗口，不�
 
 调轮数的目标是在原生压缩前换新会话。当前按轮数、空闲及既有失效条件重建，不能保证长文或多图输入不会提前触发压缩。若观察到压缩，先对照此前轮次和输入量，再决定是否下调轮数或增加容量判断。
 
-启动小家前可设置环境变量 `AIONSHOME_AGY_MAX_TURNS`（AGY 与 AGY ACP，默认 24）和 `AIONSHOME_CODEX_MAX_TURNS`（默认 32），重启小家与 QQ 生效。只接受正整数，其他值用默认值。含完整发送的首轮，设为 1 即每轮重新发送；恢复原实验值填 16 和 20。Kiro 仍为 16 轮。空闲约 30 分钟、权限撤销、历史接不上或人格指令改变时仍会提前重建。
+AGY（含 ACP）、Kiro ACP 和 Codex 热会话默认均为 32 轮，含完整发送的首轮。可分别用环境变量 `AIONSHOME_AGY_MAX_TURNS`、`AIONSHOME_KIRO_MAX_TURNS`、`AIONSHOME_CODEX_MAX_TURNS` 调整，重启小家与 QQ 生效。只接受正整数，其他值用默认值；设为 1 即每轮重新发送。空闲约 30 分钟、权限撤销、历史接不上或人格指令改变时仍会提前重建。
 
 在系统日志的单次请求详情 → 运行环境，对照 `thread_turn` / `thread_turn_limit`、`session_reuse`、`cache_miss_reason`，再看输入与缓存读取 Token；复用会话不等于命中模型缓存。AGY 原线路与 Codex 同一工作进程有上一轮记录时，`previous_input_tokens` 可与本轮输入对照，包括因轮数或空闲而重建时。
 

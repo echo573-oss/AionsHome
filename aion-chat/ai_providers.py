@@ -1896,7 +1896,7 @@ async def _stream_kiro_acp(messages, image_paths, model, meta, *, timeout, senti
         if scope:
             resolver = _build_cli_session_resolver(
                 messages, capability_name="kiro_session_cache",
-                max_incremental_turns=kiro_acp.MAX_INCREMENTAL_TURNS,
+                max_incremental_turns=_KIRO_SESSION_MAX_INCREMENTAL_TURNS,
                 full_prompt=prompt, full_image_paths=image_paths,
                 sig_extra={"provider": "kiro_acp", "model": model, "effort": effort},
             )
@@ -2333,7 +2333,8 @@ def _apply_codex_usage_meta(meta: dict | None, usage: dict | None) -> None:
 
 
 # 含首轮的实验参数，不是架构红线或 Token 容量；按聊天体验和系统日志调整。
-def _hot_turn_limit(name: str, default: int) -> int:
+def _hot_turn_limit(name: str) -> int:
+    default = 32
     try:
         value = int(os.environ.get(name, ""))
     except ValueError:
@@ -2341,8 +2342,9 @@ def _hot_turn_limit(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
-_CODEX_THREAD_MAX_INCREMENTAL_TURNS = _hot_turn_limit("AIONSHOME_CODEX_MAX_TURNS", 32)
-_AGY_SESSION_MAX_INCREMENTAL_TURNS = _hot_turn_limit("AIONSHOME_AGY_MAX_TURNS", 24)
+_CODEX_THREAD_MAX_INCREMENTAL_TURNS = _hot_turn_limit("AIONSHOME_CODEX_MAX_TURNS")
+_AGY_SESSION_MAX_INCREMENTAL_TURNS = _hot_turn_limit("AIONSHOME_AGY_MAX_TURNS")
+_KIRO_SESSION_MAX_INCREMENTAL_TURNS = _hot_turn_limit("AIONSHOME_KIRO_MAX_TURNS")
 _CODEX_HISTORY_PREFIX_RE = re.compile(r"^\s*历史消息\s*-\s*[^：\n]+：\s*")
 _CODEX_META_FOOTER_RE = re.compile(r"\n?<meta>[\s\S]*?</meta>\s*$")
 _CODEX_PROTOCOL_TAG_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_]*(?::[^\]]*)?\]")

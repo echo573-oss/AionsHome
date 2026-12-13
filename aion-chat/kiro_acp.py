@@ -20,7 +20,6 @@ from generation_control import terminate_process_tree
 _MODE = "aionshome-chat"
 _MAX_IDLE = 4
 _IDLE_SECONDS = 30 * 60
-MAX_INCREMENTAL_TURNS = 16
 _MAX_TURN_IMAGE_BYTES = 20 * 1024 * 1024
 _IMAGE_REJECTION = re.compile(
     r"\b(?:does not support (?:images?|vision)|(?:image input|image content|images?) (?:is |are )?not supported"
