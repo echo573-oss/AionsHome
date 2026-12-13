@@ -5,6 +5,7 @@ AI 模型调用：硅基流动 / Gemini 流式 + 多模态消息构建
 import json, base64, hashlib, mimetypes, asyncio, shutil, subprocess, os, re, time, uuid
 import logging
 import native_working_memory
+import vertex_cache_diagnostics
 from functools import lru_cache
 from contextlib import aclosing, nullcontext
 from pathlib import Path
@@ -830,6 +831,14 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
             }}})
             yield "[Gemini错误] 会话、记忆或权限已改变，请重新发送。"
             return
+        diagnostics = None
+        if provider_name == "vertex" and not is_private_model_call():
+            try:
+                diagnostics = vertex_cache_diagnostics.start(meta, model_id, messages, system_parts, contents)
+                update_runtime_info({"environment": {"vertex_cache_diagnostics": diagnostics}})
+            except Exception:
+                diagnostics = None
+                log.warning("Vertex 缓存诊断不可用，继续正常请求")
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             own_stream(resp)
             if resp.status_code != 200:
@@ -861,6 +870,13 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
                             meta["completion_tokens"] = u.get("candidatesTokenCount", 0)
                             meta["total_tokens"] = u.get("totalTokenCount", 0)
                             meta["raw"] = u  # 保留原始 usageMetadata 数据
+                        if diagnostics is not None and isinstance(chunk.get("usageMetadata"), dict):
+                            try:
+                                vertex_cache_diagnostics.observe(diagnostics, chunk["usageMetadata"])
+                                update_runtime_info({"environment": {"vertex_cache_diagnostics": diagnostics}})
+                            except Exception:
+                                diagnostics = None
+                                log.warning("Vertex 用量诊断不可用，继续正常回复")
                         candidate = (chunk.get("candidates") or [{}])[0]
                         normal_stop_seen = normal_stop_seen or candidate.get("finishReason") == "STOP"
                         parts = candidate.get("content", {}).get("parts", [])

@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import config
+import vertex_cache_diagnostics as diag
 from ai_providers import StreamActivity, call_vertex, stream_ai
 from routes.settings import SettingsUpdate, get_settings, update_settings
 
@@ -57,6 +58,90 @@ class VertexExpressTests(unittest.IsolatedAsyncioTestCase):
         else:
             config.SETTINGS["siwc_reasoning_effort"] = self._orig_effort
         config.refresh_custom_models()
+
+    async def test_cache_diagnostics_compare_sse_without_changing_usage_or_request(self):
+        lines = [
+            'data: {"usageMetadata":{"cachedContentTokenCount":7000,"promptTokenCount":9500}}',
+            'data: {"candidates":[{"content":{"parts":[{"text":"答复"}]}}]}',
+            'data: {"usageMetadata":{"cachedContentTokenCount":8200}}',
+            'data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9500,"totalTokenCount":9520}}',
+        ]
+        client = _FakeAsyncClient(_FakeStreamResponse(lines))
+        meta = {"_conv_id": "test-vertex"}
+        with (patch.dict(diag._previous, clear=True),
+              patch("ai_providers._vertex_endpoint", return_value=(
+                  "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-argon:streamGenerateContent", {})),
+              patch("ai_providers.httpx.AsyncClient", return_value=client),
+              patch("system_logs._publish") as publish):
+            output = [c async for c in call_vertex([{"role": "user", "content": "测试"}], "gemini-4-argon", meta)]
+        self.assertEqual(output, ["答复"])
+        self.assertEqual(meta["raw"], {"promptTokenCount": 9500, "totalTokenCount": 9520})
+        self.assertNotIn("diagnostics", str(client.calls[0][1]["json"]))
+        self.assertNotIn("cachedContent", client.calls[0][1]["json"])
+        info = publish.call_args.args[0]["runtime_info"]["environment"]["vertex_cache_diagnostics"]
+        self.assertEqual(info["usage_chunk_count"], 3)
+        self.assertTrue(info["cached_field_seen"])
+        self.assertEqual(info["first_cached_tokens"], 7000)
+        self.assertEqual(info["max_cached_tokens"], 8200)
+        self.assertIsNone(info["final_cached_tokens"])
+        self.assertTrue(info["cached_field_disappeared"])
+
+    def test_cache_diagnostics_missing_zero_and_late_count(self):
+        info = diag.start({}, "model", [], [], [])
+        diag.observe(info, {"promptTokenCount": 9300})
+        self.assertFalse(info["cached_field_seen"])
+        self.assertIsNone(info["max_cached_tokens"])
+        diag.observe(info, {"cachedContentTokenCount": 0})
+        self.assertTrue(info["cached_field_seen"])
+        self.assertIsNone(info["first_cached_tokens"])
+        self.assertEqual(info["final_cached_tokens"], 0)
+        self.assertEqual(info["max_cached_tokens"], 0)
+        diag.observe(info, {"cachedContentTokenCount": 4096})
+        self.assertEqual(info["max_cached_tokens"], 4096)
+        self.assertFalse(info["cached_field_disappeared"])
+
+    def test_prefix_diagnostics_use_rendered_parts_and_isolate_scopes(self):
+        self.enterContext(patch.dict(diag._previous, clear=True))
+        clock = self.enterContext(patch.object(diag, "monotonic", return_value=1))
+        scope = {"_room_log": {"room_id": "same", "actor": "aion"}}
+
+        def dispatch(meta, system="固定", first="旧消息", media=False):
+            messages = [{"role": "system", "content": system}] + [
+                {"role": "user", "_timeline_sender": "user", "content": t}
+                for t in (first, "未输出的私密内容", "<latest_message>新消息")]
+            contents = [{"role": "user", "parts": [{"text": m["content"]}]} for m in messages[1:]]
+            if media:
+                contents[1]["parts"].append({"inline_data": {"data": "私密媒体"}})
+            return diag.start(meta, "model", messages, [{"text": system}], contents)
+
+        self.assertNotIn("request_gap_seconds", dispatch(scope))
+        self.assertNotIn("request_gap_seconds", dispatch({"_room_log": {"room_id": "same", "actor": "connor"}}))
+        self.assertNotIn("request_gap_seconds", dispatch({"_conv_id": "same"}))
+        self.assertNotIn("request_gap_seconds", dispatch({**scope, "_parent_log_id": "tool"}, "工具"))
+        self.assertNotIn("request_gap_seconds", dispatch({**scope, "_parent_log_id": None}, "工具"))
+        self.assertNotIn("request_gap_seconds", dispatch({"_conv_id": "same", "_round_index": 1}))
+        clock.return_value = 5.75
+        info = dispatch(scope, media=True)
+        self.assertEqual(info["request_gap_seconds"], 4.75)
+        self.assertTrue(info["system_unchanged"])
+        self.assertFalse(info["history_start_changed"])
+        self.assertEqual(info["stable_history_count"], 1)
+        self.assertEqual(info["common_prefix_chars"], len("固定旧消息"))
+        self.assertNotIn("私密", repr((info, diag._previous)))
+        changed = dispatch(scope, first="窗口滑动")
+        self.assertTrue(changed["history_start_changed"])
+        self.assertEqual(changed["common_prefix_chars"], 2)
+        self.assertEqual(dispatch(scope, system="换人设")["common_prefix_chars"], 0)
+
+    async def test_cache_diagnostics_failure_never_swallows_reply(self):
+        client = _FakeAsyncClient(_FakeStreamResponse([
+            'data: {"usageMetadata":{"totalTokenCount":11},"candidates":[{"content":{"parts":[{"text":"没丢"}]},"finishReason":"STOP"}]}'
+        ]))
+        with (patch("ai_providers._vertex_endpoint", return_value=("https://aiplatform.googleapis.com/test", {})),
+              patch("ai_providers.httpx.AsyncClient", return_value=client),
+              patch.object(diag, "observe", side_effect=ValueError)):
+            chunks = [c async for c in call_vertex.__wrapped__([{"role": "user", "content": "测试"}], "model", {})]
+        self.assertEqual(chunks, ["没丢"])
 
     def test_refresh_custom_models_registers_only_argon_for_express_key(self):
         missing_path = Path("D:/Temp/__nonexistent_vertex_credentials__.json")

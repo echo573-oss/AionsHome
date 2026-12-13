@@ -21,6 +21,12 @@ AionsHome 是一个运行在自己电脑上的 AI 伴侣小家。你可以和两
 
 系统日志 → 单次请求详情 → 运行环境 → `working_memory`：`count` 是附加旧项数，`entries` 是经过日志脱敏的内容，`chars` 是整块附加字符数（不是模型 Token）。`removed` 分别记录本轮已有（current）、重复（duplicate）、容量不足（budget）、失效或不可见（unavailable / visibility）、历史或上下文变化（history_changed / context_changed）、无法复核或无法安全放置（unverified / layout）。只有本次请求实际发送的材料才可用于后续续接，正常回复落库后生效。删除或撤销不会追溯擦除已发出的请求、以前的日志或对话中的复述。
 
+### 查看 Vertex 缓存诊断
+
+系统日志 → 单次请求详情 → 运行环境 → `vertex_cache_diagnostics`。仅观察，不调整请求、缓存策略或计费。先看 `usage_chunk_count`（实际读到的用量分片数）和 `cached_field_seen`（是否出现缓存字段）。`first_cached_tokens`、`max_cached_tokens`、`final_cached_tokens` 分别是首个用量分片、全程最大值、最后一个已读用量分片的缓存数。空值不是明确的 0。若 `cached_field_disappeared` 为真，说明至少一次先有字段、随后缺失；最大值为正而末值为空时尤其值得核对。不能把最大值直接当成账单。
+
+主聊额外按同模型、同私聊或同房间角色比较前一次派发（非上次成功回复）。`system_chars` 为系统文字字符数；有上次记录时，`request_gap_seconds` 为派发间隔，`system_unchanged` 看系统指令是否一致，`history_start_changed` 看历史起点是否改变（无可比历史时为空），`stable_history_count` 为从头连续相同的历史条数。`common_prefix_chars` 只累计协议中完整相同的文本块，遇到差异或媒体即止，不是服务端缓存 Token 数。仅在内存保留长度与摘要，重启后重新对照。
+
 ### 调整 CLI 连续聊天轮数
 
 Codex 主聊天（私聊和聊天室）默认请求 872,000 Token 窗口，不覆盖原生压缩阈值。环境变量 `AIONSHOME_CODEX_CONTEXT_WINDOW` 可指定 1～872000 的整数，设为 0 或值无效时使用模型默认窗口，重启生效。桌面 Codex、绘图和后台调用不受此设置影响。以日志上报窗口为准，不把配置值当作实际容量。
