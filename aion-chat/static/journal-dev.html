@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>书页之间 · 主页（动效开发版）</title>
+<link rel="stylesheet" href="/static/journal.css?v=20261205-a340f1">
+<link rel="stylesheet" href="/static/journal-motion.css?v=20261212-c5fd1d">
+</head>
+<body>
+<main class="viewport" aria-label="小家主页">
+  <div class="paper">
+    <img class="base" src="journal-assets/journal-blank.png" alt="" draggable="false">
+    <img class="pen-tail-proof" src="journal-assets/pen-tail-heart.png?v=20261205-acb545" alt="" draggable="false">
+    <nav class="zones" aria-label="书页入口"></nav>
+  </div>
+</main>
+
+<div class="fallback" id="journalFallback" hidden>
+  <p>书页暂时打不开，可以先回到原来的主页。</p>
+  <button type="button" id="journalFallbackHome">回到原来的主页</button>
+</div>
+
+<section class="directory" id="journalDirectory" aria-labelledby="journalDirectoryTitle" hidden>
+  <header class="directory-head">
+    <h2 id="journalDirectoryTitle">目录</h2>
+    <button type="button" id="journalDirectoryClose">返回书页</button>
+  </header>
+  <div class="dir-tools">
+    <button type="button" id="journalSearchToggle">搜索聊天记录</button>
+    <button type="button" id="journalOldHome">回到原来的主页</button>
+  </div>
+  <form class="dir-search" id="journalSearchForm" hidden>
+    <label class="visually-hidden" for="journalSearchInput">搜索聊天记录</label>
+    <input id="journalSearchInput" type="search" placeholder="会搜索群聊和两边私聊" autocomplete="off">
+    <p class="dir-meta" id="journalSearchMeta" role="status"></p>
+    <div class="dir-results" id="journalSearchResults"></div>
+  </form>
+  <div class="dir-list" id="journalDirectoryList"></div>
+</section>
+
+<div class="devbar" id="devbar" hidden></div>
+
+<script src="/static/home-apps.js?v=20261205-b467e5"></script>
+<script src="/static/skin-loader.js?v=20261114-83815b"></script>
+<script src="/static/message-notifications.js?v=20261129-758673"></script>
+<script src="journal-creative/active.js"></script>
+<script src="/static/journal.js?v=20261212-5debcc"></script>
+<script src="/static/journal-motion.js?v=20261212-b781c8"></script>
+</body>
+</html>
