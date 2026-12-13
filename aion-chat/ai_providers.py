@@ -2163,6 +2163,8 @@ def _build_codex_chat_command(
     reasoning_effort: str | None = None,
     verbosity: str | None = None,
     reasoning_summary: str | None = None,
+    *,
+    main_chat: bool = False,
 ) -> list[str]:
     effort_val = _normalize_codex_reasoning_effort(
         reasoning_effort if reasoning_effort is not None else SETTINGS.get("siwc_reasoning_effort")
@@ -2202,6 +2204,14 @@ def _build_codex_chat_command(
         "include_collaboration_mode_instructions=false",
         "include_environment_context=false",
     ]
+    if main_chat:
+        # 只扩大主聊天窗口，原生压缩阈值交给 Codex；0 恢复模型默认窗口。
+        try:
+            window = int(os.environ.get("AIONSHOME_CODEX_CONTEXT_WINDOW", "872000"))
+        except ValueError:
+            window = 0
+        if 0 < window <= 872000:
+            overrides.append(f"model_context_window={window}")
     return build_codex_app_server_command(node, script, overrides)
 
 
@@ -3115,6 +3125,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
     reasoning_summary_val = _codex_reasoning_summary()
     workspace = _codex_chat_workspace()
 
+    main_chat = _should_use_persistent_cli_session(meta)
     cmd = _build_codex_chat_command(
         node,
         get_codex_script(),
@@ -3124,6 +3135,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         reasoning_effort=effort,
         verbosity=verbosity_norm,
         reasoning_summary=reasoning_summary_val,
+        main_chat=main_chat,
     )
     cli_version = await get_cli_version("codex_cli", [node, get_codex_script(), "--version"])
     record_runtime_info(
@@ -3161,7 +3173,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     verbosity=verbosity_norm,
                     reasoning_summary=reasoning_summary_val,
                 )
-                if _should_use_persistent_cli_session(meta)
+                if main_chat
                 else None
             )
             stream_kwargs: dict = {

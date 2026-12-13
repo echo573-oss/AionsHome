@@ -27,6 +27,23 @@ def _config_overrides(command):
 
 
 class CodexCliMinimalModeTests(unittest.TestCase):
+    def test_context_window_only_overrides_main_chat_and_leaves_compaction_native(self):
+        key = "AIONSHOME_CODEX_CONTEXT_WINDOW"
+        for raw, expected in [(None, 872000), ("500000", 500000), ("0", None),
+                              ("bad", None), ("-1", None), ("872001", None)]:
+            with self.subTest(raw=raw), patch.dict(os.environ):
+                if raw is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = raw
+                for main in (True, False):
+                    cmd = ai_providers._build_codex_chat_command(
+                        "node", "codex.js", "workspace", "gpt-5.6-sol", main_chat=main,
+                    )
+                    parsed = tomllib.loads("\n".join(_config_overrides(cmd)))
+                    self.assertEqual(parsed.get("model_context_window"), expected if main else None)
+                    self.assertNotIn("model_auto_compact_token_limit", parsed)
+
     def test_hot_turn_limit_has_positive_override_and_safe_fallback(self):
         for raw, expected in [("1", 1), ("40", 40), ("0", 24), ("-1", 24), ("bad", 24), ("", 24)]:
             with patch.dict(os.environ, {"TEST_TURNS": raw}):
@@ -371,6 +388,7 @@ class CodexCliMinimalModeAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_stream(_command, **kwargs):
             captured["cwd"] = kwargs.get("cwd")
+            captured["overrides"] = _config_overrides(_command)
             yield CodexAppServerEvent("text_delta", text="ok")
             yield CodexAppServerEvent("completed")
 
@@ -379,6 +397,7 @@ class CodexCliMinimalModeAsyncTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(ai_providers, "_CODEX_SCRIPT", "codex.js"),
                 patch.object(ai_providers, "_CODEX_WORKSPACE", str(isolated)),
+                patch.dict(os.environ, {"AIONSHOME_CODEX_CONTEXT_WINDOW": "872000"}),
                 patch.object(ai_providers, "_CODEX_COMPANION_INSTRUCTIONS_FILE", Path(__file__)),
                 patch.object(ai_providers, "stream_codex_app_server", fake_stream),
                 patch.object(ai_providers, "_build_codex_chat_environment", return_value={}),
@@ -388,10 +407,12 @@ class CodexCliMinimalModeAsyncTests(unittest.IsolatedAsyncioTestCase):
                     async for chunk in ai_providers.call_codex_cli(
                         [{"role": "user", "content": "hello"}],
                         "gpt-5.6-sol",
+                        meta={"_conv_id": "test_window"},
                     )
                 ]
 
             self.assertEqual(chunks, ["ok"])
+            self.assertIn("model_context_window=872000", captured["overrides"])
             self.assertEqual(captured["cwd"], str(isolated))
             self.assertTrue(isolated.is_dir())
 
