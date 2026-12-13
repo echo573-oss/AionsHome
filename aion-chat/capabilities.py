@@ -65,6 +65,11 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         default_enabled=True,
     ),
     CapabilityDef(
+        "native_working_memory", "会话工作记忆", "context",
+        "让 Vertex Argon 在同一段聊天中继续看到先前想起的往事，不新写长期记忆。需要开启「上下文缓存优化排布」。关闭即清空临时引用。",
+        default_enabled=True,
+    ),
+    CapabilityDef(
         "agy_session_cache", "AGY 会话缓存复用", "context",
         "AGY CLI 连续对话复用同一个会话进程并只发送增量消息（历史上发过图片也不影响后续纯文字轮次继续复用），提升前缀缓存命中率；仅本轮带图、后台任务与心树走单次干净进程。关闭后立即退回每轮重建进程。",
         default_enabled=True,
@@ -426,6 +431,9 @@ def set_capability_enabled(key: str, enabled: bool) -> dict:
         settings[key] = bool(enabled)
         SETTINGS[CAPABILITY_SETTINGS_KEY] = settings
     save_settings(SETTINGS)
+    if not enabled:
+        import native_working_memory
+        native_working_memory.clear()
     if key == "ankni":
         from ankni_ai import invalidate_permission
         invalidate_permission()

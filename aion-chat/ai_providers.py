@@ -4,6 +4,7 @@ AI 模型调用：硅基流动 / Gemini 流式 + 多模态消息构建
 
 import json, base64, hashlib, mimetypes, asyncio, shutil, subprocess, os, re, time, uuid
 import logging
+import native_working_memory
 from functools import lru_cache
 from contextlib import aclosing, nullcontext
 from pathlib import Path
@@ -766,6 +767,9 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
     provider_name = "vertex" if "aiplatform.googleapis.com" in url else "gemini"
     model_match = re.search(r"/models/([^/:?]+)", url)
     model_id = model_match.group(1) if model_match else "unknown"
+    working = {}
+    if provider_name == "vertex":
+        messages, working = await native_working_memory.prepare(messages, meta)
     contents = await asyncio.to_thread(build_gemini_contents, messages, include_audio=include_audio)
     payload = {"contents": contents, "safetySettings": GEMINI_SAFETY_SETTINGS}
     system_parts = [
@@ -795,7 +799,7 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         model_id=model_id,
         endpoint=url,
         api_interface="vertex_streamGenerateContent" if provider_name == "vertex" else "gemini_streamGenerateContent",
-        environment={"include_audio": bool(include_audio)},
+        environment={"include_audio": bool(include_audio), **working},
     )
     actual_sent = {k: v for k, v in gen_config.items() if k != "thinkingConfig"}
     actual_sent["stream"] = True
@@ -820,6 +824,12 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
         payload=payload,
     )
     async with acquire_http_client(httpx, timeout=_GEMINI_STREAM_TIMEOUT) as client:
+        if working and not await native_working_memory.still_current(meta, working["working_memory"]["entries"]):
+            update_runtime_info({"environment": {"working_memory": {
+                "count": 0, "chars": 0, "entries": [], "removed": {"changed_before_send": 1},
+            }}})
+            yield "[Gemini错误] 会话、记忆或权限已改变，请重新发送。"
+            return
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             own_stream(resp)
             if resp.status_code != 200:
@@ -865,6 +875,8 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
                             else:
                                 yield text
                         if normal_stop_seen and isinstance(chunk.get("usageMetadata"), dict) and chunk["usageMetadata"]:
+                            if working:
+                                native_working_memory.completed(meta)
                             return
                     except Exception as exc:
                         # 单个分片解析失败不该中断整条流，但必须留下痕迹：

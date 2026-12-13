@@ -712,7 +712,8 @@ def refresh_custom_models() -> None:
     MODELS.update(BUILTIN_MODELS)
     if get_key("vertex") or VERTEX_CREDENTIALS_PATH.is_file():
         for label, model_id in VERTEX_MODELS:
-            MODELS[label] = {"provider": "vertex", "model": model_id, "vision": True, "audio": True}
+            MODELS[label] = {"provider": "vertex", "model": model_id, "vision": True, "audio": True,
+                             "working_memory": model_id == "gemini-4-argon"}
     MODELS.update(ANTIGRAVITY_MODELS)
     for route in normalize_custom_model_routes(SETTINGS.get("custom_model_routes")):
         for item in route.get("models", []):

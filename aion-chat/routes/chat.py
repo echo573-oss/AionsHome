@@ -19,6 +19,7 @@ from config import DEFAULT_MODEL, MODELS, load_worldbook, SETTINGS, UPLOADS_DIR,
 from database import get_db
 from ws import manager
 from memory_observability import RecallTrace
+import native_working_memory
 from system_logs import (
     append_tool_executions,
     collect_turn_tools,
@@ -1585,6 +1586,8 @@ async def update_conversation(conv_id: str, body: ConvUpdate):
         payload["model"] = model
     if body.include_group_messages is not None:
         payload["include_group_messages"] = bool(body.include_group_messages)
+    if body.include_group_messages is not None or model is not None:
+        native_working_memory.clear("private", conv_id)
     await manager.broadcast({"type": "conv_updated", "data": {"id": conv_id, **payload}})
     await export_conversation(conv_id)
     return {"ok": True}
@@ -1660,6 +1663,7 @@ async def delete_conversation(conv_id: str):
         await window_toc.delete_scope_in_tx(db, "private", conv_id)
         await db.commit()
 
+    native_working_memory.clear("private", conv_id)
     window_toc.cancel_scope_runtime("private", conv_id)
 
     # 5. 广播被删除的记忆事件
@@ -1765,6 +1769,7 @@ async def delete_message(msg_id: str):
             )
             await db.commit()
     if conv_id:
+        native_working_memory.clear("private", conv_id)
         await manager.broadcast({"type": "msg_deleted", "data": {"id": msg_id, "conv_id": conv_id}})
         for mid in deleted_mem_ids:
             await manager.broadcast({"type": "memory_deleted", "data": {"id": mid}})
@@ -1802,6 +1807,7 @@ async def update_message(msg_id: str, body: MsgUpdate):
             db, "private", d["conv_id"], edited_msg_ids=[msg_id]
         )
         await db.commit()
+    native_working_memory.clear("private", d["conv_id"])
     await manager.broadcast({"type": "msg_updated", "data": d})
     if toc_changed:
         await window_toc.notify_toc_updated("private", d["conv_id"])
@@ -2129,6 +2135,8 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
     usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
+    native_working_memory.begin(usage_meta, model_key, merged, recalled, surfaced,
+                                whisper=body.whisper_mode, reset=True)
     if recall_trace is not None:
         usage_meta["_recall_trace"] = recall_trace
 
@@ -2440,6 +2448,8 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 )
                 await db2.commit()
 
+            if not has_error and not cancel_event.is_set():
+                native_working_memory.commit(usage_meta, full_text)
             ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now2, "attachments": reply_atts, "reasoning_content": usage_meta.get("reasoning_content", "").strip()}
             await manager.broadcast({"type": "msg_created", "data": ai_msg})
             saved_memories.extend(await _remember_song_turn(body.content, full_text, conv_id, msg_id, ai_msg_id))
@@ -2913,6 +2923,8 @@ async def send_message(conv_id: str, body: MsgCreate):
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
     usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
+    native_working_memory.begin(usage_meta, model_key, merged if not body.fast_mode else [], recalled, surfaced,
+                                whisper=body.whisper_mode)
     if recall_trace is not None:
         usage_meta["_recall_trace"] = recall_trace
 
@@ -3281,6 +3293,8 @@ async def send_message(conv_id: str, body: MsgCreate):
                 )
                 await db2.commit()
 
+            if not has_error and not cancel_event.is_set():
+                native_working_memory.commit(usage_meta, full_text)
             ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now2, "attachments": reply_atts, "reasoning_content": usage_meta.get("reasoning_content", "").strip()}
             await manager.broadcast({"type": "msg_created", "data": ai_msg})
             saved_memories.extend(await _remember_song_turn(body.content, full_text, conv_id, msg_id, ai_msg_id))
@@ -5080,6 +5094,8 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
     ai_msg_id = f"msg_{int(time.time()*1000)}"
     turn_id = f"turn_{ai_msg_id}"
     usage_meta: dict = {"_msg_id": ai_msg_id, "_turn_id": turn_id, "_conv_id": conv_id}
+    native_working_memory.begin(usage_meta, model_key, merged if not fast_mode else [], recalled, surfaced,
+                                whisper=whisper_mode, reset=True)
     if recall_trace is not None:
         usage_meta["_recall_trace"] = recall_trace
 
@@ -5395,6 +5411,8 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 )
                 await db2.commit()
 
+            if not has_error and not cancel_event.is_set():
+                native_working_memory.commit(usage_meta, full_text)
             ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now2, "attachments": reply_atts, "reasoning_content": usage_meta.get("reasoning_content", "").strip()}
             await manager.broadcast({"type": "msg_created", "data": ai_msg})
             saved_memories.extend(await _remember_song_turn(lounge_request_text, full_text, conv_id, trigger_user_id, ai_msg_id))

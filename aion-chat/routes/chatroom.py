@@ -20,6 +20,7 @@ from config import DEFAULT_MODEL, DATA_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR,
 from database import get_db
 from ws import manager
 from memory_observability import RecallTrace
+import native_working_memory
 from system_logs import (
     append_tool_executions,
     collect_turn_tools,
@@ -3836,6 +3837,8 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         save_chatroom_config(cfg)
         await db.commit()
 
+    if any(v is not None for v in (body.include_cross_messages, body.aion_model, body.connor_model)):
+        native_working_memory.clear("room", room_id)
     # The HTTP save result no longer waits for every WebSocket client.
     spawn_generation_task(manager.broadcast(attach_sync_seq(sync_event, seq)))
     spawn_generation_task(manager.broadcast({"type": "chatroom_room_updated", "data": {
@@ -3913,6 +3916,7 @@ async def update_room(room_id: str, body: RoomUpdate):
         payload["context_minutes"] = context_limit
     if body.include_cross_messages is not None:
         payload["include_cross_messages"] = bool(body.include_cross_messages)
+        native_working_memory.clear("room", room_id)
     await manager.broadcast({"type": "chatroom_room_updated", "data": payload})
     return {"ok": True}
 
@@ -3938,6 +3942,7 @@ async def delete_room(room_id: str):
         await db.execute("DELETE FROM chatroom_digest_anchors WHERE room_id=?", (room_id,))
         await window_toc.delete_scope_in_tx(db, "chatroom", room_id)
         await db.commit()
+    native_working_memory.clear("room", room_id)
     window_toc.cancel_scope_runtime("chatroom", room_id)
     try:
         import post_sentinel
@@ -4073,6 +4078,7 @@ async def delete_message(msg_id: str):
             )
             await db.commit()
     if row:
+        native_working_memory.clear("room", row["room_id"])
         await broadcast_synced(manager, {"type": "chatroom_msg_deleted", "data": {"id": msg_id, "room_id": row["room_id"]}})
         try:
             import post_sentinel
@@ -4109,6 +4115,7 @@ async def update_message(msg_id: str, body: MsgUpdate):
             db, "chatroom", data["room_id"], edited_msg_ids=[msg_id]
         )
         await db.commit()
+    native_working_memory.clear("room", data["room_id"])
     await broadcast_synced(manager, {"type": "chatroom_msg_updated", "data": data})
     if toc_changed:
         await window_toc.notify_toc_updated("chatroom", data["room_id"])
@@ -4807,6 +4814,7 @@ async def edit_resend_chatroom_message(msg_id: str, body: MsgEditResend):
         )
         await db.commit()
 
+    native_working_memory.clear("room", room_id)
     updated = dict(orig)
     updated["content"] = body.content
     updated["created_at"] = resent_at
@@ -4903,6 +4911,7 @@ async def regenerate_chatroom_message(msg_id: str, body: MsgRegenerate):
             )
         await db.commit()
 
+    native_working_memory.clear("room", room_id)
     for lm in later_msgs:
         await broadcast_synced(manager, {"type": "chatroom_msg_deleted", "data": {"id": lm["id"], "room_id": room_id}})
     if toc_changed:
@@ -4998,6 +5007,8 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
+    native_working_memory.begin_room(usage_meta, _resolve_connor_model(connor_model_key),
+                                     toc_meta, whisper_mode)
     await add_shared_post(connor_messages, query_text, room_messages=msgs, meta=usage_meta)
     if recall_trace is not None:
         usage_meta["_recall_trace"] = recall_trace
@@ -5142,6 +5153,8 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
         auto_tts=not safety_notice and tts_from_model and not (tts_enabled and tts_connor_voice and clean_text),
         reasoning_content=usage_meta.get("reasoning_content", "").strip(),
     )
+    if not has_error and msg:
+        native_working_memory.commit(usage_meta, msg.get("content"))
     await _q.put({"type": "connor_done", "message": msg})
     # 保持 SSE 开放到音频发完，也保留群聊语音的先后顺序。
     if tts_flush_task:
@@ -5276,6 +5289,8 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": aion_msg_id, "actor": "aion"}, "_turn_id": turn_id}
+    native_working_memory.begin_room(usage_meta, model_key,
+                                     toc_meta if not ambient_context else {}, whisper_mode)
     if not ambient_context:
         await add_shared_post(aion_history, query_text, room_messages=msgs, meta=usage_meta)
     transport_mode = resolve_model_transport_mode(model_key)
@@ -5412,6 +5427,8 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
         auto_tts=not PRIVATE_WHISPER_CMD_PATTERN.search(full_text) and not safety_notice and tts_from_model and not (tts_enabled and tts_voice and clean_text),
         reasoning_content=usage_meta.get("reasoning_content", "").strip(),
     )
+    if not has_error and aion_msg:
+        native_working_memory.commit(usage_meta, aion_msg.get("content"))
     await _q.put({"type": "aion_done", "message": aion_msg})
     # 保持 SSE 开放到音频发完，也保留群聊语音的先后顺序。
     if tts_flush_task:
@@ -5467,6 +5484,8 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     error_text = None
     tts_from_model = True
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
+    native_working_memory.begin_room(usage_meta, _resolve_connor_model(connor_model_key),
+                                     toc_meta if not ambient_context else {}, whisper_mode)
     if not ambient_context:
         await add_shared_post(connor_history, query_text, room_messages=msgs, meta=usage_meta)
     if recall_trace is not None:
@@ -5618,6 +5637,8 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
         auto_tts=not PRIVATE_WHISPER_CMD_PATTERN.search(full_text) and not safety_notice and tts_from_model and not (tts_enabled and tts_voice and clean_text),
         reasoning_content=usage_meta.get("reasoning_content", "").strip(),
     )
+    if not has_error and connor_msg:
+        native_working_memory.commit(usage_meta, connor_msg.get("content"))
     await _q.put({"type": "connor_done", "message": connor_msg})
     # 保持 SSE 开放到音频发完，也保留群聊语音的先后顺序。
     if tts_flush_task:
