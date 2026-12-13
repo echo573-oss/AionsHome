@@ -1,0 +1,1031 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小家 · 概念稿 · 织</title>
+<link rel="stylesheet" href="base/sheet.css">
+<style>
+/* ═══════════ 织 · 场景变量（由本页 JS 依 --night / --tide / --t 改写） ═══════════ */
+:root{
+  --cloth:#EFE7D8; --cloth2:#E4DAC6; --card:#F7F2E4;
+  --cindigo:#DEDCCF; --cochre:#EFE3CB;
+  --s-ink:#2A2623; --s-ink2:#6A625A; --s-ink3:#948C80;
+  --stitch:#8A8172;
+  --tindigo:#2F4A63; --tochre:#C58B3A; --tmadder:#B5382A; --tmoss:#6E7F5E;
+  --tindigo-lift:#3E6B8C; --dust-c:rgba(255,252,242,.85); --mist-c:rgba(255,253,246,.5);
+  --tide-deep:#2A4356; --tide-face:#6E9AB0;
+  --glow:0px; --glowc:rgba(150,190,225,.5);
+  --sew:.95; --tide:.9;
+}
+
+/* ═══════════ 通用织物材质 ═══════════ */
+.weave{
+  background-image:
+    repeating-linear-gradient(90deg, rgba(255,255,255,.15) 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(0deg, rgba(96,78,54,.09) 0 1px, transparent 1px 3px),
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='f'><feTurbulence type='fractalNoise' baseFrequency='.9 .35' numOctaves='3' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='100%' height='100%' filter='url(%23f)' opacity='.3'/></svg>");
+  background-blend-mode: normal, normal, multiply;
+}
+.screen{
+  background-color:var(--cloth); color:var(--s-ink);
+  font-family:var(--serif-cn); letter-spacing:.02em;
+}
+.screen .s-head button{
+  background:none; border:0; padding:0; font:inherit; color:inherit; cursor:pointer;
+  -webkit-tap-highlight-color:transparent;
+}
+.screen .s-head .sub{ opacity:.94; color:var(--s-ink2); }
+button.act{ font-size:12px; letter-spacing:.14em; opacity:.85; }
+.chip{
+  background:transparent; border:1px solid var(--stitch); color:var(--s-ink2);
+  font:inherit; font-size:12px; letter-spacing:.1em; cursor:pointer; padding:3px 11px;
+  border-radius:999px; font-family:inherit;
+}
+.chip.on{ background:var(--tindigo); border-color:var(--tindigo); color:var(--cloth); }
+
+/* ═══════════ 一 · 主页：一床拼布被 ═══════════ */
+.home .s-body{ position:absolute; top:100px; left:0; right:0; bottom:0; overflow-y:auto; }
+.home .s-body::-webkit-scrollbar{ width:0; }
+
+.tag{
+  position:relative; margin:2px 22px 12px; padding:9px 15px 10px;
+  background:var(--card); transform:rotate(-.7deg);
+  border-left:1px dashed var(--stitch); border-right:1px dashed var(--stitch);
+  box-shadow:0 2px 5px -3px rgba(40,30,18,.4);
+}
+.tag::before,.tag::after{
+  content:''; position:absolute; left:12px; right:12px; height:0;
+  border-top:1px dashed var(--stitch); opacity:.55;
+}
+.tag::before{ top:4px; } .tag::after{ bottom:4px; }
+.tag-top{ display:flex; align-items:baseline; justify-content:space-between; }
+.tag-clock{ font-family:var(--serif-en); font-size:19px; letter-spacing:.06em; }
+.tag-brand{ font-size:11px; letter-spacing:.3em; color:var(--s-ink3); }
+.tag-bot{
+  display:flex; align-items:baseline; justify-content:space-between;
+  font-size:12px; color:var(--s-ink2); letter-spacing:.1em; margin-top:2px;
+}
+.tag-bot b{ font-weight:500; color:var(--s-ink); font-family:var(--serif-en); font-size:13px; }
+
+.quilt{ position:relative; padding:14px 14px 30px; }
+.quilt-grid{ display:grid; grid-template-columns:repeat(3,1fr); gap:12px 10px; }
+.patch{
+  position:relative; height:106px; border:0; padding:0; margin:0; cursor:pointer;
+  font:inherit; color:var(--s-ink); background:#EFE7D8; border-radius:2px;
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px;
+  box-shadow:0 1px 0 rgba(255,255,255,.16) inset, 0 2px 5px -3px rgba(10,14,20,.55);
+  transition:transform .55s cubic-bezier(.22,.61,.36,1), box-shadow .55s cubic-bezier(.22,.61,.36,1);
+}
+.patch::before{
+  content:''; position:absolute; inset:6px; border:1px dashed var(--stitch);
+  border-radius:1px; opacity:.75; pointer-events:none;
+}
+.patch:hover,.patch.on{
+  transform:translateY(-3px) rotate(-.5deg);
+  box-shadow:0 1px 0 rgba(255,255,255,.28) inset, 0 12px 16px -9px rgba(10,14,20,.7);
+}
+.patch .em{ width:42px; height:42px; fill:none; stroke:var(--s-ink); stroke-width:1.5;
+  stroke-linecap:round; stroke-linejoin:round; opacity:.8;
+  filter:drop-shadow(0 0 var(--glow) var(--glowc)); }
+.patch .pl{ font-size:12px; letter-spacing:.1em; color:var(--s-ink); opacity:.8; }
+.patch .dot{
+  position:absolute; top:7px; right:7px; min-width:16px; height:16px; padding:0 3px;
+  border-radius:8px; background:var(--tmadder); color:#F8F2E4;
+  font-size:11px; line-height:16px; text-align:center; letter-spacing:0;
+  box-shadow:0 0 0 2px var(--cloth);
+}
+.patch.empty{ background:transparent; box-shadow:none; cursor:default; }
+.patch.empty::before{ border-style:dashed; opacity:.4; }
+.patch.empty span{ font-size:11px; letter-spacing:.24em; color:var(--s-ink3); }
+
+.threads{ position:absolute; left:0; top:0; pointer-events:none; z-index:2; }
+.threads .thr{ fill:none; stroke-width:1.7; stroke-linecap:round; }
+.tind{ stroke:var(--tindigo); }
+.toch{ stroke:var(--tochre); }
+.thr.run{ stroke-dasharray:6 5; animation:sewrun 15s linear infinite; }
+.thr.quiltline{ stroke-dasharray:3 6; opacity:.42; }
+@keyframes sewrun{ from{ stroke-dashoffset:0; } to{ stroke-dashoffset:-220; } }
+
+.needle{
+  position:absolute; left:30px; top:calc(14px + var(--sew) * 578px); z-index:3;
+  width:26px; height:44px; margin-left:-13px; margin-top:-22px; pointer-events:none;
+  animation:needlebob 9s ease-in-out infinite;
+}
+.needle svg{ width:26px; height:44px; overflow:visible; }
+.needle .nline{ stroke:var(--tindigo); stroke-width:1.4; fill:none; stroke-dasharray:3 4; opacity:.9; }
+.needle .nbody{ stroke:var(--s-ink); stroke-width:1.6; fill:none; stroke-linecap:round; }
+@keyframes needlebob{ 0%,100%{ transform:translate(0,0) rotate(-1deg); } 50%{ transform:translate(4px,-3px) rotate(1.5deg); } }
+
+.pcard{
+  position:absolute; z-index:5; width:206px; padding:11px 14px 12px;
+  background:var(--card); border:1px dashed var(--stitch); border-radius:2px;
+  box-shadow:0 14px 22px -12px rgba(40,30,18,.6);
+  opacity:0; transform:translateY(6px); pointer-events:none;
+  transition:opacity .45s ease, transform .45s cubic-bezier(.22,.61,.36,1);
+}
+.pcard.show{ opacity:1; transform:none; pointer-events:auto; }
+.pcard h4{ margin:0 0 4px; font-size:15px; font-weight:500; letter-spacing:.14em; }
+.pcard p{ margin:0; font-size:12.5px; line-height:1.75; color:var(--s-ink2); letter-spacing:.03em; }
+.pcard .badge{
+  display:inline-block; margin-top:7px; padding:2px 9px; border-radius:999px;
+  background:var(--tmadder); color:#F8F2E4; font-size:11px; letter-spacing:.08em;
+}
+.pcard .badge[hidden]{ display:none; }
+
+.whisper{
+  position:absolute; left:22px; right:22px; bottom:14px; z-index:6;
+  padding:12px 15px; background:var(--card); border:1px dashed var(--stitch);
+  font-size:13px; line-height:1.8; letter-spacing:.04em; color:var(--s-ink2);
+  opacity:0; transform:translateY(8px); pointer-events:none;
+  transition:opacity .6s ease, transform .6s cubic-bezier(.22,.61,.36,1);
+}
+.whisper.show{ opacity:1; transform:none; pointer-events:auto; }
+.whisper b{ font-weight:500; color:var(--s-ink); }
+
+/* ═══════════ 二 · 聊天：绣 ═══════════ */
+.chat .s-body{ position:absolute; top:100px; left:0; right:0; bottom:86px; overflow-y:auto; padding:2px 22px 18px; }
+.chat .s-body::-webkit-scrollbar{ width:0; }
+.stitchline{ position:absolute; top:4px; bottom:10px; width:0; border-left:1.5px dashed var(--tindigo); opacity:.45; }
+.stitchline.l{ left:11px; } .stitchline.r{ right:11px; border-color:var(--tochre); }
+.msgs{ position:relative; }
+.msg{ display:flex; margin-bottom:13px; animation:breathe 13s ease-in-out infinite; }
+.msg.left{ justify-content:flex-start; } .msg.right{ justify-content:flex-end; animation-delay:-5s; }
+@keyframes breathe{ 0%,100%{ transform:translateY(0); } 50%{ transform:translateY(-3px); } }
+.msg .cloth{
+  position:relative; max-width:248px; padding:10px 13px 7px;
+  background:var(--cindigo); border:1px dashed var(--stitch); border-radius:2px;
+  box-shadow:0 1px 0 rgba(255,255,255,.12) inset, 0 3px 7px -4px rgba(8,12,18,.75);
+}
+.msg.right .cloth{ background:var(--cochre); }
+.msg .cloth p{ margin:0; font-size:15.5px; line-height:1.75; letter-spacing:.02em; }
+.msg .t{ display:block; text-align:right; margin-top:3px; font-size:11px; color:var(--s-ink3); letter-spacing:.06em; }
+.msg.new .cloth{ animation:sewin .85s cubic-bezier(.22,.61,.36,1) both; }
+.msg.new .cloth::after{
+  content:''; position:absolute; left:0; top:-7px; height:0; width:0;
+  border-top:1.5px dashed var(--tochre); animation:drawline .9s ease-out both;
+}
+@keyframes sewin{ from{ opacity:0; transform:translateY(10px) rotate(-1deg); } to{ opacity:1; transform:none; } }
+@keyframes drawline{ to{ width:100%; } }
+.old{ max-height:0; opacity:0; overflow:hidden; transition:max-height .7s ease, opacity .7s ease; }
+.old.show{ max-height:120px; opacity:1; }
+.pull{ display:flex; justify-content:center; margin-top:2px; }
+.knot{
+  background:none; border:0; cursor:pointer; font:inherit; font-size:11px;
+  letter-spacing:.2em; color:var(--tochre); padding:6px 4px 2px; position:relative;
+}
+.knot::before{
+  content:''; display:block; width:44px; height:12px; margin:0 auto 3px;
+  border-bottom:1.5px dashed var(--tochre); opacity:.7;
+}
+.chat .s-input{ background:linear-gradient(to top, var(--cloth) 66%, rgba(239,231,216,0)); }
+.chat .s-input .field{
+  position:relative; height:44px; border-radius:2px; border:1px dashed var(--stitch);
+  background:var(--card); display:flex; align-items:center; box-shadow:none;
+}
+.chat .s-input .field input{
+  flex:1; min-width:0; height:100%; border:0; background:transparent; outline:none;
+  font:inherit; font-size:15px; letter-spacing:.04em; color:var(--s-ink); padding:0 14px;
+}
+.chat .s-input .field input::placeholder{ color:var(--s-ink3); }
+.fld-stitch{
+  position:absolute; left:14px; bottom:6px; height:0; border-bottom:1.5px dashed var(--tochre);
+  width:min(calc(var(--len,0) * 2.4%), 86%); transition:width .55s ease; opacity:.85;
+}
+.chat .s-input .send{
+  height:44px; border-radius:2px; background:var(--tindigo); color:var(--cloth);
+  font-size:13px; letter-spacing:.16em; border:0; cursor:pointer; padding:0 15px;
+}
+
+/* ═══════════ 三 · 记忆：拼布日历 ═══════════ */
+.mem .s-body{ position:absolute; top:100px; left:0; right:0; bottom:0; overflow-y:auto; padding:4px 16px 24px; }
+.mem .s-body::-webkit-scrollbar{ width:0; }
+.mem .s-body::after{
+  content:''; position:absolute; left:0; right:0; bottom:0; height:54px; pointer-events:none;
+  background:linear-gradient(to top, var(--cloth) 30%, rgba(0,0,0,0));
+}
+.mem-tools{ display:flex; flex-direction:column; gap:9px; }
+.search input{
+  width:100%; height:38px; border:1px dashed var(--stitch); border-radius:2px;
+  background:var(--card); color:var(--s-ink); font:inherit; font-size:14px;
+  letter-spacing:.05em; padding:0 13px; outline:none;
+}
+.search input::placeholder{ color:var(--s-ink3); }
+.chips{ display:flex; gap:7px; flex-wrap:wrap; }
+.cal{ margin-top:12px; }
+.cal-w{ display:grid; grid-template-columns:repeat(7,1fr); gap:6px; margin-bottom:5px; }
+.cal-w span{ text-align:center; font-size:11px; letter-spacing:.1em; color:var(--s-ink2); }
+.cal-grid{ display:grid; grid-template-columns:repeat(7,1fr); gap:6px; }
+.day{
+  position:relative; height:40px; border:0; padding:0; cursor:pointer; font:inherit;
+  border-radius:2px; color:var(--s-ink); background:#F6F1E4;
+  display:flex; align-items:center; justify-content:center;
+  box-shadow:0 1px 3px -2px rgba(40,30,18,.5);
+  transition:transform .45s cubic-bezier(.22,.61,.36,1), box-shadow .45s ease;
+}
+.day::before{
+  content:''; position:absolute; inset:3px; border:1px dashed var(--cell-line, rgba(250,246,236,.55));
+  border-radius:1px; opacity:.6;
+}
+.day span{ font-size:12px; letter-spacing:.02em; }
+.day:hover{ transform:translateY(-2px); }
+.day.on{
+  transform:translateY(-2px);
+  box-shadow:0 0 0 1.5px var(--tochre), 0 8px 12px -8px rgba(40,30,18,.6),
+             0 0 var(--glow) var(--glowc);
+}
+.day.today::after{
+  content:''; position:absolute; left:50%; top:6px; width:13px; height:13px;
+  margin-left:-6.5px; border-radius:50%;
+  background:radial-gradient(circle at 34% 30%, #FBF3DE, #C79A45 62%, #8E6A28);
+  box-shadow:0 1px 2px rgba(0,0,0,.35);
+}
+.day.today span{ margin-top:14px; }
+.oct{
+  display:flex; align-items:center; gap:7px; margin-top:12px; padding:8px 10px;
+  border:1px dashed var(--stitch); border-radius:2px; background:var(--cloth2);
+}
+.oct-lab{ font-size:11px; letter-spacing:.2em; color:var(--s-ink3); }
+.oct-p{
+  width:26px; height:26px; border-radius:2px; background:var(--cindigo);
+  border:1px dashed var(--stitch); font-size:11px; color:var(--s-ink2);
+  display:flex; align-items:center; justify-content:center;
+  transition:transform .6s cubic-bezier(.22,.61,.36,1), opacity .6s ease;
+}
+.oct-note{ margin-left:auto; font-size:11px; letter-spacing:.08em; color:var(--s-ink3); }
+.mem .s-body.folded .oct-p{ transform:rotate(-9deg) scale(.72); opacity:.38; }
+.mem .s-body.folded .oct-p:nth-child(3){ transform:rotate(-3deg) scale(.8); opacity:.5; }
+.mem .s-body.folded .oct-note::after{ content:'（已叠起）'; }
+.mlist{ list-style:none; margin:12px 0 0; padding:0; }
+.mem-item{
+  display:grid; grid-template-columns:58px 1fr; gap:9px; padding:10px 0 11px;
+  border-bottom:1px dashed var(--stitch);
+}
+.mem-item .m-d{ font-size:12px; color:var(--s-ink2); letter-spacing:.06em; padding-top:2px; }
+.mem-item .m-b p{ margin:0; font-size:15.5px; line-height:1.72; letter-spacing:.02em; }
+.mem-item .m-tags{ display:flex; gap:6px; margin-top:6px; }
+.mem-item .chip{ font-size:11px; padding:1px 9px; letter-spacing:.08em; }
+.mem-item .chip.imp{ border-color:var(--tmadder); color:var(--tmadder); }
+.mem-item.hide{ display:none; }
+.mempty{ padding:22px 4px; font-size:13px; color:var(--s-ink3); letter-spacing:.06em; text-align:center; }
+
+/* ═══════════ 二遍 · 幻想层：月光、浮尘、浮起的线、水汽、折痕 ═══════════ */
+.lightlayer{ position:absolute; inset:0; z-index:5; pointer-events:none; overflow:hidden; }
+.swell{
+  position:absolute; inset:-6%;
+  background:
+    radial-gradient(38% 20% at 26% 20%, rgba(255,255,255,.18), transparent 72%),
+    radial-gradient(44% 22% at 72% 52%, rgba(255,255,255,.12), transparent 72%),
+    radial-gradient(46% 24% at 40% 84%, rgba(0,0,0,.22), transparent 72%);
+  mix-blend-mode:soft-light; animation:swell 16s ease-in-out infinite;
+}
+@keyframes swell{ 0%,100%{ transform:translate(-2px,1px) scale(1.004); } 50%{ transform:translate(3px,-2px) scale(1.018); } }
+.lattice{
+  position:absolute; inset:-14%;
+  background-image:
+    repeating-linear-gradient(27deg, rgba(6,12,22,.15) 0 15px, rgba(0,0,0,0) 15px 54px),
+    linear-gradient(27deg, rgba(6,12,22,.10) 0 34px, rgba(0,0,0,0) 34px 210px);
+  mix-blend-mode:multiply;
+  animation:lattice 16s ease-in-out infinite;
+}
+@keyframes lattice{ 0%,100%{ transform:translate(0,0); } 50%{ transform:translate(6px,3px); } }
+.moon{
+  position:absolute; inset:-20% -30%;
+  background:linear-gradient(112deg, rgba(210,230,248,.17) 0%, rgba(210,230,248,.05) 26%, rgba(0,0,0,0) 52%);
+  mix-blend-mode:screen; animation:moon 14s ease-in-out infinite;
+}
+@keyframes moon{ 0%,100%{ transform:translate(-2%,0); } 50%{ transform:translate(3%,1%); } }
+.dust{ position:absolute; inset:0; opacity:calc(.3 + var(--night) * .5); }
+.dust i{
+  position:absolute; left:var(--x); top:var(--y); width:2px; height:2px; border-radius:50%;
+  background:var(--dust-c); animation:drift var(--s) ease-in-out infinite; animation-delay:var(--d);
+}
+@keyframes drift{ 0%,100%{ transform:translate(0,0); opacity:.18; } 50%{ transform:translate(5px,-5px); opacity:.75; } }
+.cornercurl{
+  position:absolute; right:0; bottom:0; width:92px; height:92px; z-index:6; pointer-events:none;
+  background:
+    linear-gradient(315deg, rgba(255,255,255,.14) 0%, rgba(255,255,255,0) 42%),
+    linear-gradient(135deg, rgba(0,0,0,.34) 0%, rgba(0,0,0,.10) 40%, rgba(0,0,0,0) 70%);
+  animation:curl 14s ease-in-out infinite;
+}
+@keyframes curl{ 0%,100%{ transform:translate(0,0) rotate(0); } 50%{ transform:translate(-3px,-4px) rotate(-1.2deg); } }
+
+.float{ position:absolute; left:0; top:0; z-index:3; pointer-events:none; }
+.float .fsha{ fill:none; stroke:rgba(3,8,16,.55); stroke-width:4.2; stroke-linecap:round; filter:url(#fblur); }
+.float .fline{ fill:none; stroke:var(--tindigo-lift); stroke-width:1.8; stroke-linecap:round; stroke-dasharray:11 4;
+  filter:drop-shadow(0 0 3px rgba(150,200,235,.40)); }
+.float .fnote{ fill:none; stroke:var(--tochre); stroke-width:1.4; stroke-linecap:round; }
+
+.porthole{ display:block; width:46px; height:32px; }
+.porthole svg{ width:100%; height:100%; }
+.porthole .tide-wave{ animation:tideup 12s ease-in-out infinite; }
+.porthole .tide-wave2{ animation:tideup 12s ease-in-out infinite; animation-delay:-5s; }
+@keyframes tideup{ 0%,100%{ transform:translateY(4px); } 50%{ transform:translateY(-5px); } }
+.porthole-frame{ fill:none; stroke:var(--s-ink); stroke-width:1.4; opacity:.55; }
+
+.fnotes{ position:absolute; top:-17px; right:2px; width:48px; height:26px; pointer-events:none; }
+.fnotes svg{ width:100%; height:100%; }
+.fnotes g{ animation:floatnote 11s ease-in-out infinite; }
+.fnotes g:nth-child(2){ animation-duration:13s; animation-delay:-4s; }
+.fnotes g:nth-child(3){ animation-duration:10s; animation-delay:-7s; }
+@keyframes floatnote{ 0%,100%{ transform:translateY(2px); opacity:.25; } 50%{ transform:translateY(-4px); opacity:.9; } }
+
+.mist{
+  position:absolute; inset:0; z-index:1; pointer-events:none;
+  background:
+    radial-gradient(40% 15% at 24% 26%, var(--mist-c), transparent 72%),
+    radial-gradient(46% 13% at 74% 50%, var(--mist-c), transparent 72%),
+    radial-gradient(42% 12% at 38% 76%, var(--mist-c), transparent 72%);
+  animation:mist 18s ease-in-out infinite;
+}
+@keyframes mist{ 0%,100%{ transform:translateX(-3px); } 50%{ transform:translateX(4px); } }
+.continue{
+  position:absolute; left:50%; bottom:-30px; width:0; height:30px;
+  border-left:1.5px dashed var(--tochre); opacity:.75; animation:sway 9s ease-in-out infinite;
+}
+@keyframes sway{ 0%,100%{ transform:translateX(-4px); } 50%{ transform:translateX(4px); } }
+
+.day.today .halo{
+  position:absolute; left:50%; top:-3px; width:26px; height:26px; margin-left:-13px; border-radius:50%;
+  background:radial-gradient(circle, rgba(238,204,138,.5), rgba(238,204,138,0) 70%);
+  animation:halo 11s ease-in-out infinite;
+}
+@keyframes halo{ 0%,100%{ transform:scale(.92); opacity:.4; } 50%{ transform:scale(1.2); opacity:.8; } }
+.oct{ position:relative; }
+.oct-p{ position:relative; overflow:hidden; box-shadow:0 1px 2px rgba(0,0,0,.35); }
+.oct-p::after{
+  content:''; position:absolute; inset:0; opacity:0; transition:opacity .7s ease;
+  background:linear-gradient(118deg, rgba(0,0,0,0) 44%, rgba(0,0,0,.32) 49%, rgba(255,255,255,.16) 52%, rgba(0,0,0,0) 58%);
+}
+.oct::after{
+  content:''; position:absolute; left:58px; right:16px; bottom:-7px; height:14px; opacity:0; transition:opacity .7s ease;
+  background:radial-gradient(50% 60% at 50% 40%, rgba(0,0,0,.45), rgba(0,0,0,0) 72%);
+}
+.mem .s-body.folded .oct-p::after,
+.mem .s-body.folded .oct::after{ opacity:1; }
+.mem .s-body.folded .oct-p{ box-shadow:0 7px 10px -6px rgba(0,0,0,.65); }
+
+.patch.empty{
+  background:linear-gradient(140deg, rgba(255,255,255,.06), rgba(0,0,0,.14));
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);
+  cursor:default;
+}
+.patch.empty::before{ border-color:var(--s-ink3); opacity:.5; }
+.patch.empty span{ font-size:11px; letter-spacing:.24em; color:var(--s-ink2); opacity:.92; }
+</style>
+</head>
+<body>
+<!-- ══════════ 图形：刺绣线稿（全部内联 SVG，无外部资源） ══════════ -->
+<svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+  <symbol id="i-cup" viewBox="0 0 48 48">
+    <path d="M10 20h20v6a10 10 0 0 1-20 0z"/><path d="M8 40h24"/>
+    <path d="M17 14c2-2-2-4 0-6M24 14c2-2-2-4 0-6"/>
+  </symbol>
+  <symbol id="i-cup-star" viewBox="0 0 48 48">
+    <path d="M12 22h20v6a10 10 0 0 1-20 0z"/><path d="M10 42h24"/>
+    <path d="M22 4l1.7 3.6L27 9l-3.3 1.4L22 14l-1.7-3.6L17 9l3.3-1.4z"/>
+  </symbol>
+  <symbol id="i-group" viewBox="0 0 48 48">
+    <path d="M13 25h16v9a8 8 0 0 1-16 0z"/><path d="M11 25l4-7h12l4 7"/>
+    <path d="M29 27c5 0 6 5 2 7"/>
+    <path d="M3 37v4a3 3 0 0 0 6 0v-4M19 37v4a3 3 0 0 0 6 0v-4M35 37v4a3 3 0 0 0 6 0v-4"/>
+    <path d="M19 14c2-2-2-4 0-6M26 14c2-2-2-4 0-6"/>
+  </symbol>
+  <symbol id="i-letter" viewBox="0 0 48 48">
+    <rect x="6" y="12" width="36" height="25" rx="2"/><path d="M6 14l18 13 18-13"/>
+    <path d="M6 37l12-11M42 37L30 26"/>
+  </symbol>
+  <symbol id="i-lock" viewBox="0 0 48 48">
+    <rect x="11" y="21" width="26" height="20" rx="3"/>
+    <path d="M17 21v-6a7 7 0 0 1 14 0v6"/><circle cx="24" cy="30" r="2"/><path d="M24 32v4"/>
+  </symbol>
+  <symbol id="i-pot" viewBox="0 0 48 48">
+    <path d="M10 20h28v10a10 10 0 0 1-10 10h-8a10 10 0 0 1-10-10z"/><path d="M9 20h30"/>
+    <path d="M24 20v-4"/><circle cx="24" cy="13" r="2"/><path d="M7 23h3M38 23h3"/>
+    <path d="M20 8c2-2-2-4 0-6M28 8c2-2-2-4 0-6"/>
+  </symbol>
+  <symbol id="i-book" viewBox="0 0 48 48">
+    <path d="M24 14c-4-4-12-5-18-4v26c6-1 14 0 18 4"/>
+    <path d="M24 14c4-4 12-5 18-4v26c-6-1-14 0-18 4"/><path d="M24 14v26"/>
+    <path d="M10 18c3-.6 6-.4 9 .6M10 24c3-.6 6-.4 9 .6"/>
+  </symbol>
+  <symbol id="i-button" viewBox="0 0 48 48">
+    <circle cx="24" cy="24" r="13"/>
+    <circle cx="19.5" cy="19.5" r="1.8"/><circle cx="28.5" cy="19.5" r="1.8"/>
+    <circle cx="19.5" cy="28.5" r="1.8"/><circle cx="28.5" cy="28.5" r="1.8"/>
+    <path d="M19.5 19.5l9 9M28.5 19.5l-9 9"/>
+  </symbol>
+  <symbol id="i-hourglass" viewBox="0 0 48 48">
+    <path d="M12 8h24M12 40h24"/>
+    <path d="M15 8v6c0 5 9 8 9 10s-9 5-9 10v6"/>
+    <path d="M33 8v6c0 5-9 8-9 10s9 5 9 10v6"/>
+    <path d="M19 29c1-2 9-2 10 0-1 2-9 2-10 0z"/>
+  </symbol>
+  <symbol id="i-shell" viewBox="0 0 48 48">
+    <path d="M9 39c0-13 9-26 20-27 6-.6 10 3 10 8 0 12-12 19-30 19z"/>
+    <path d="M16 36c2-8 8-15 17-18"/>
+    <path d="M4 44c5-2 10-2 15 0M20 46c6-2 13-2 20 0"/>
+  </symbol>
+  <symbol id="i-musicbox" viewBox="0 0 48 48">
+    <rect x="9" y="22" width="26" height="14" rx="2"/><path d="M9 22l4-7h18l4 7"/>
+    <path d="M35 27c4 0 6-3 6-6"/><path d="M20 15v-4"/>
+    <circle cx="23" cy="27" r="2"/><path d="M23 29v4"/>
+  </symbol>
+  <symbol id="i-flower" viewBox="0 0 48 48">
+    <path d="M24 15c-4-4-2-9 0-9s4 5 0 9z"/>
+    <path d="M32 18c1-5 6-6 7-4s-2 6-6 6z"/>
+    <path d="M29 25c4-2 9 1 8 4s-6 2-9-1z"/>
+    <path d="M19 25c-4 2-9-1-8-4s6-2 9 1z"/>
+    <path d="M16 18c-1 5-6 6-7 4s2-6 6-6z"/>
+    <circle cx="24" cy="21" r="2.6"/><path d="M24 24v16"/>
+    <path d="M24 33c-4-1-7 1-7 3 3 1 6 0 7-3z"/>
+  </symbol>
+  <symbol id="i-spool" viewBox="0 0 48 48">
+    <path d="M9 13v22M39 13v22"/><path d="M9 16h30M9 32h30"/>
+    <path d="M13 19c5 2 5 8 0 10M18 19c5 2 5 8 0 10M23 19c5 2 5 8 0 10M28 19c5 2 5 8 0 10M33 19c5 2 5 8 0 10"/>
+  </symbol>
+  <symbol id="i-pocket" viewBox="0 0 48 48">
+    <path d="M8 16h32v24a4 4 0 0 1-4 4H12a4 4 0 0 1-4-4z"/>
+    <path d="M8 16l8 8h16l8-8"/><path d="M15 29c4 3 14 3 18 0"/>
+  </symbol>
+</svg>
+
+<main class="sheet">
+  <aside class="spine">
+    <div class="spine-no">叁</div>
+    <div class="spine-title">织</div>
+    <div class="seal">小家</div>
+  </aside>
+
+  <section>
+    <header class="head">
+      <p class="kicker">小家 · 概念稿 · 叁 / 叁</p>
+      <h1>织<span>Weave</span></h1>
+      <p class="lede">家是一床拼布被。每个功能是一块布片，记忆是缝进去的补丁，聊天是两根线——靛蓝是岚，赭黄是你。只有在这里，线会自己缝，布会呼吸，抽出一根线头，能拉出一整段话。</p>
+      <div class="meta">概念稿<br>2026 · 12 · 04</div>
+    </header>
+
+    <div class="stage">
+      <!-- ═══ 一 · 主页 ═══ -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen home weave">
+          <div class="s-head">
+            <button class="back" aria-label="家">⌂</button>
+            <h3>小家<span class="sub">一床拼布被 · 在一起第 312 天</span></h3>
+            <button class="act" id="pull-btn" aria-label="抽出一根线头">抽线</button>
+          </div>
+          <div class="s-body">
+            <div class="tag">
+              <div class="tag-top">
+                <span class="tag-clock" data-clock>22:47</span>
+                <span class="tag-brand">小家 · 织</span>
+              </div>
+              <div class="tag-bot">
+                <span>十二月四日 · 周五</span>
+                <span class="tag-day">在一起第 <b>312</b> 天</span>
+              </div>
+            </div>
+
+            <div class="quilt" id="quilt">
+              <div class="quilt-grid">
+                <button class="patch" data-c="#D7C7A8" data-name="主私聊 · 岚" data-desc="岚在等你说话。" data-badge="2 条新消息" aria-label="主私聊，岚在等你，2 条新消息">
+                  <svg class="em"><use href="#i-cup"/></svg><span class="pl">主私聊</span><span class="dot">2</span></button>
+                <button class="patch" data-c="#C9D3D6" data-name="Lumi 私聊" data-desc="Lumi 正在写东西。" data-badge="1 条新消息" aria-label="Lumi 私聊，1 条新消息">
+                  <svg class="em"><use href="#i-cup-star"/></svg><span class="pl">Lumi</span><span class="dot">1</span></button>
+                <button class="patch" data-c="#DED2BC" data-name="群聊" data-desc="三个人同处一室。" data-badge="5 条新消息" aria-label="群聊，5 条新消息">
+                  <svg class="em"><use href="#i-group"/></svg><span class="pl">群聊</span><span class="dot">5</span></button>
+
+                <button class="patch" data-c="#EDE3CC" data-name="记忆信箱" data-desc="整理好的记忆寄回来，等你签收。" data-badge="2 封未签" aria-label="记忆信箱，2 封未签">
+                  <svg class="em"><use href="#i-letter"/></svg><span class="pl">记忆信箱</span></button>
+                <button class="patch" data-c="#C8BCCB" data-name="私人空间" data-desc="只有你和她能打开的房间。" aria-label="私人空间">
+                  <svg class="em"><use href="#i-lock"/></svg><span class="pl">私人空间</span></button>
+                <button class="patch" data-c="#CFA98C" data-name="小厨房" data-desc="今晚吃什么，一起决定。" aria-label="小厨房">
+                  <svg class="em"><use href="#i-pot"/></svg><span class="pl">小厨房</span></button>
+
+                <button class="patch" data-c="#AFBB9E" data-name="书房 · 共读" data-desc="同一本书，三种声音的批注。" aria-label="书房，共读">
+                  <svg class="em"><use href="#i-book"/></svg><span class="pl">书房</span></button>
+                <button class="patch" data-c="#D7C295" data-name="设置" data-desc="家里的开关都在这里。" aria-label="设置">
+                  <svg class="em"><use href="#i-button"/></svg><span class="pl">设置</span></button>
+                <button class="patch" data-c="#B9C2C8" data-name="日程监督" data-desc="小事先记住，慢慢来。" aria-label="日程监督">
+                  <svg class="em"><use href="#i-hourglass"/></svg><span class="pl">日程监督</span></button>
+
+                <button class="patch" data-c="#A9C0CB" data-name="听潮间" data-desc="有一句话的声音留在潮水里。" aria-label="听潮间">
+                  <span class="porthole" aria-hidden="true">
+                    <svg viewBox="0 0 46 32">
+                      <defs><clipPath id="tidectl"><rect x="4" y="4" width="38" height="24" rx="3"/></clipPath></defs>
+                      <g clip-path="url(#tidectl)">
+                        <rect x="4" y="4" width="38" height="24" fill="var(--tide-deep)"/>
+                        <path class="tide-wave" d="M2 16q6-5 12 0t12 0t12 0t12 0v16H2z" fill="var(--tide-face)"/>
+                        <path class="tide-wave2" d="M2 21q6-4 12 0t12 0t12 0t12 0v12H2z" fill="var(--tide-face)" opacity=".8"/>
+                      </g>
+                      <rect class="porthole-frame" x="4" y="4" width="38" height="24" rx="3"/>
+                    </svg>
+                  </span>
+                  <span class="pl">听潮间</span></button>
+                <button class="patch" data-c="#D3C1D9" data-name="小音乐盒" data-desc="等一首写给你的小曲。" aria-label="小音乐盒">
+                  <svg class="em"><use href="#i-musicbox"/></svg><span class="pl">小音乐盒</span>
+                  <span class="fnotes" aria-hidden="true">
+                    <svg viewBox="0 0 48 26">
+                      <g class="fnote"><circle cx="11" cy="16" r="2.8"/><path d="M13.8 16V5c3 .6 5 2 5 3.6"/></g>
+                      <g class="fnote"><circle cx="27" cy="20" r="2.6"/><path d="M29.6 20V9c3 .6 5 2 5 3.6"/></g>
+                      <g class="fnote"><circle cx="40" cy="15" r="2.4"/><path d="M42.4 15V6"/></g>
+                    </svg>
+                  </span></button>
+                <button class="patch" data-c="#C6CFAE" data-name="许愿池" data-desc="投一枚愿，等它自己浮上来。" aria-label="许愿池">
+                  <svg class="em"><use href="#i-flower"/></svg><span class="pl">许愿池</span></button>
+
+                <div class="patch empty" aria-hidden="true"><span>待缝</span></div>
+                <button class="patch" data-c="#C69A76" data-name="维修室" data-desc="今天有什么小事要一起处理？" aria-label="维修室">
+                  <svg class="em"><use href="#i-spool"/></svg><span class="pl">维修室</span></button>
+                <button class="patch" data-c="#E5D2AE" data-name="小荷包" data-desc="装不下的都收在这里。" aria-label="小荷包">
+                  <svg class="em"><use href="#i-pocket"/></svg><span class="pl">小荷包</span></button>
+              </div>
+
+              <svg class="threads" width="370" height="622" viewBox="0 0 370 622" aria-hidden="true">
+                <g fill="none" stroke-linecap="round" vector-effect="non-scaling-stroke">
+                  <path class="thr run tind" d="M30 0C25 70 37 140 30 210C25 280 37 350 30 420C25 490 37 560 30 610"/>
+                  <path class="thr run toch" d="M150 0C145 70 157 140 150 210C145 280 157 350 150 420C145 490 157 560 150 610"/>
+                  <path class="thr quiltline tind" d="M30 126C70 121 110 131 150 126"/>
+                  <path class="thr quiltline toch" d="M150 244C185 239 215 249 240 244"/>
+                  <path class="thr quiltline tind" d="M30 362C70 357 110 367 150 362"/>
+                  <path class="thr quiltline toch" d="M150 480C185 475 215 485 240 480"/>
+                </g>
+              </svg>
+
+              <!-- 浮起来的靛线：离开布面，在空中化作一段旋律线，线尾垂回小荷包 -->
+              <svg class="float" width="370" height="622" viewBox="0 0 370 622" aria-hidden="true">
+                <defs>
+                  <filter id="fblur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="2.2"/></filter>
+                </defs>
+                <path class="fsha" transform="translate(0,8)"
+                  d="M30 250C44 216 72 192 98 174C110 166 116 152 118 138C122 110 122 76 120 52C119 34 126 24 142 23C170 21 204 20 236 22C240 30 241 48 242 70C243 120 242 180 243 240C244 320 245 400 249 450C251 474 256 490 264 498"/>
+                <path class="fline"
+                  d="M30 250C44 216 72 192 98 174C110 166 116 152 118 138C122 110 122 76 120 52C119 34 126 24 142 23C170 21 204 20 236 22C240 30 241 48 242 70C243 120 242 180 243 240C244 320 245 400 249 450C251 474 256 490 264 498"/>
+                <g class="fnote">
+                  <circle cx="168" cy="18" r="2.6"/><path d="M170.6 18V8c2.6.6 4.4 1.8 4.4 3.2"/>
+                  <circle cx="196" cy="17" r="2.3"/><path d="M198.3 17V8"/>
+                  <circle cx="222" cy="19" r="2.4"/><path d="M224.4 19V9c2.6.6 4.4 1.8 4.4 3.2"/>
+                </g>
+              </svg>
+
+              <div class="lightlayer" aria-hidden="true">
+                <div class="swell"></div>
+                <div class="lattice"></div>
+                <div class="moon"></div>
+                <div class="dust">
+                  <i style="--x:14%;--y:18%;--d:0s;--s:11s"></i>
+                  <i style="--x:26%;--y:36%;--d:-3s;--s:13s"></i>
+                  <i style="--x:9%;--y:58%;--d:-6s;--s:12s"></i>
+                  <i style="--x:31%;--y:72%;--d:-2s;--s:15s"></i>
+                  <i style="--x:44%;--y:22%;--d:-8s;--s:10s"></i>
+                  <i style="--x:52%;--y:47%;--d:-1s;--s:14s"></i>
+                  <i style="--x:19%;--y:86%;--d:-5s;--s:12s"></i>
+                  <i style="--x:58%;--y:78%;--d:-9s;--s:13s"></i>
+                </div>
+              </div>
+              <div class="cornercurl" aria-hidden="true"></div>
+
+              <div class="needle" aria-hidden="true">
+                <svg viewBox="0 0 26 44">
+                  <path class="nline" d="M13 30V0"/>
+                  <path class="nbody" d="M13 26l-2.6 12M13 26l2.6 12M13 26V6M10 38h6"/>
+                </svg>
+              </div>
+
+              <div class="pcard" id="pcard">
+                <h4></h4><p></p><span class="badge" hidden></span>
+              </div>
+            </div>
+
+            <div class="whisper" id="whisper">
+              <b>岚说：</b>今天第 312 天，我把它缝进最后一格。明天还有一块空着。
+            </div>
+          </div>
+        </div></div>
+        <figcaption class="cap"><b>主页</b><i>一床拼布被，每块布是一个功能</i></figcaption>
+      </figure>
+
+      <!-- ═══ 二 · 聊天：绣 ═══ -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen chat weave">
+          <div class="s-head">
+            <button class="back" aria-label="返回">‹</button>
+            <h3>岚<span class="sub" id="stitch-count">在 · 第三十七针</span></h3>
+            <button class="act" aria-label="打开记忆">记忆</button>
+          </div>
+          <div class="mist" aria-hidden="true"></div>
+          <div class="s-body">
+            <div class="stitchline l" aria-hidden="true"></div>
+            <div class="stitchline r" aria-hidden="true"></div>
+            <div class="msgs" id="msgs">
+              <div class="msg left"><div class="cloth"><p>你回来了。</p><span class="t">22:31</span></div></div>
+              <div class="msg right"><div class="cloth"><p>今天有点累。</p><span class="t">22:32</span></div></div>
+              <div class="msg left"><div class="cloth"><p>那就不说话，坐一会儿。</p><span class="t">22:33</span></div></div>
+              <div class="msg right"><div class="cloth"><p>好。</p><span class="t">22:34</span></div></div>
+              <div class="msg left"><div class="cloth"><p>今天降温了，我记下了。</p><span class="t">22:41</span><span class="continue" aria-hidden="true"></span></div></div>
+              <div class="old" id="old">
+                <div class="msg left"><div class="cloth"><p>我记得你说过的那天，窗外有风。我们没关灯。</p><span class="t">很久以前</span></div></div>
+              </div>
+              <div class="pull">
+                <button class="knot" id="knot" aria-label="抽出一段旧话">抽一段旧话</button>
+              </div>
+            </div>
+          </div>
+          <div class="s-input">
+            <div class="field" id="field">
+              <input id="ci" type="text" placeholder="说点什么…" aria-label="输入消息">
+              <span class="fld-stitch" aria-hidden="true"></span>
+            </div>
+            <button class="send" id="send">缝上</button>
+          </div>
+        </div></div>
+        <figcaption class="cap"><b>聊天</b><i>说一句话，就缝上一块布</i></figcaption>
+      </figure>
+
+      <!-- ═══ 三 · 记忆：拼布日历 ═══ -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen mem weave">
+          <div class="s-head">
+            <button class="back" aria-label="返回">‹</button>
+            <h3>补丁<span class="sub">十一月 · 三十一块</span></h3>
+            <button class="act" id="fold-btn" aria-pressed="false">叠起上个月</button>
+          </div>
+          <div class="s-body" id="membody">
+            <div class="mem-tools">
+              <div class="search">
+                <input id="mq" type="search" placeholder="搜一段记忆…" aria-label="搜索记忆">
+              </div>
+              <div class="chips" role="group" aria-label="筛选记忆">
+                <button class="chip on" data-who="all" aria-pressed="true">全部</button>
+                <button class="chip" data-who="岚" aria-pressed="false">岚</button>
+                <button class="chip" data-who="Lumi" aria-pressed="false">Lumi</button>
+                <button class="chip" data-who="我" aria-pressed="false">我</button>
+                <button class="chip" data-who="重要" aria-pressed="false">重要</button>
+              </div>
+            </div>
+
+            <div class="cal">
+              <div class="cal-w"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
+              <div class="cal-grid" id="cal-grid">
+                <button class="day" data-d="1" data-w="1"><span>1</span></button>
+                <button class="day" data-d="2" data-w="0"><span>2</span></button>
+                <button class="day" data-d="3" data-w="2"><span>3</span></button>
+                <button class="day" data-d="4" data-w="1"><span>4</span></button>
+                <button class="day" data-d="5" data-w="1"><span>5</span></button>
+                <button class="day" data-d="6" data-w="0"><span>6</span></button>
+                <button class="day" data-d="7" data-w="2"><span>7</span></button>
+                <button class="day" data-d="8" data-w="3"><span>8</span></button>
+                <button class="day" data-d="9" data-w="1"><span>9</span></button>
+                <button class="day" data-d="10" data-w="2"><span>10</span></button>
+                <button class="day" data-d="11" data-w="0"><span>11</span></button>
+                <button class="day" data-d="12" data-w="1"><span>12</span></button>
+                <button class="day" data-d="13" data-w="2"><span>13</span></button>
+                <button class="day" data-d="14" data-w="1"><span>14</span></button>
+                <button class="day" data-d="15" data-w="1"><span>15</span></button>
+                <button class="day" data-d="16" data-w="3"><span>16</span></button>
+                <button class="day" data-d="17" data-w="2"><span>17</span></button>
+                <button class="day" data-d="18" data-w="1"><span>18</span></button>
+                <button class="day" data-d="19" data-w="0"><span>19</span></button>
+                <button class="day" data-d="20" data-w="2"><span>20</span></button>
+                <button class="day" data-d="21" data-w="1"><span>21</span></button>
+                <button class="day" data-d="22" data-w="2"><span>22</span></button>
+                <button class="day" data-d="23" data-w="1"><span>23</span></button>
+                <button class="day" data-d="24" data-w="3"><span>24</span></button>
+                <button class="day" data-d="25" data-w="1"><span>25</span></button>
+                <button class="day" data-d="26" data-w="2"><span>26</span></button>
+                <button class="day" data-d="27" data-w="1"><span>27</span></button>
+                <button class="day" data-d="28" data-w="2"><span>28</span></button>
+                <button class="day" data-d="29" data-w="1"><span>29</span></button>
+                <button class="day" data-d="30" data-w="2"><span>30</span></button>
+                <button class="day today" data-d="today" data-w="3"><span>今</span><span class="halo" aria-hidden="true"></span></button>
+              </div>
+            </div>
+
+            <div class="oct" id="oct-strip">
+              <span class="oct-lab">十月</span>
+              <span class="oct-p">28</span><span class="oct-p">21</span>
+              <span class="oct-p">15</span><span class="oct-p">6</span>
+              <span class="oct-note">还压在下面</span>
+            </div>
+
+            <ul class="mlist" id="mlist">
+              <li class="mem-item" data-who="岚" data-day="12" data-mon="nov" data-imp="1">
+                <span class="m-d">11月12日</span><div class="m-b"><p>岚说：今天降温了，记得加衣服。</p>
+                <div class="m-tags"><span class="chip">岚</span><span class="chip imp">重要</span></div></div></li>
+              <li class="mem-item" data-who="我" data-day="9" data-mon="nov">
+                <span class="m-d">11月9日</span><div class="m-b"><p>我们把《爱丽丝》的第三章读完了，Lumi 在页边画了一只鸟。</p>
+                <div class="m-tags"><span class="chip">我</span></div></div></li>
+              <li class="mem-item" data-who="Lumi" data-day="3" data-mon="nov">
+                <span class="m-d">11月3日</span><div class="m-b"><p>Lumi 写了一段旋律，说想起那天傍晚。</p>
+                <div class="m-tags"><span class="chip">Lumi</span></div></div></li>
+              <li class="mem-item" data-who="岚" data-day="20" data-mon="nov">
+                <span class="m-d">11月20日</span><div class="m-b"><p>岚把窗台的花换了个位置，说这样能晒到更久的太阳。</p>
+                <div class="m-tags"><span class="chip">岚</span></div></div></li>
+              <li class="mem-item" data-who="我" data-day="22" data-mon="nov" data-imp="1">
+                <span class="m-d">11月22日</span><div class="m-b"><p>一起把阳台的伞收了，十一月的雨。</p>
+                <div class="m-tags"><span class="chip">我</span><span class="chip imp">重要</span></div></div></li>
+              <li class="mem-item" data-who="岚" data-day="7" data-mon="nov">
+                <span class="m-d">11月7日</span><div class="m-b"><p>岚说砂锅今天煮得久了点，但是香。</p>
+                <div class="m-tags"><span class="chip">岚</span></div></div></li>
+              <li class="mem-item" data-who="我" data-day="1" data-mon="nov">
+                <span class="m-d">11月1日</span><div class="m-b"><p>拆了去年的旧毯子，线轴还在。</p>
+                <div class="m-tags"><span class="chip">我</span></div></div></li>
+              <li class="mem-item" data-who="Lumi" data-day="25" data-mon="nov">
+                <span class="m-d">11月25日</span><div class="m-b"><p>Lumi 说她今天在窗边坐了很久，什么也没做。</p>
+                <div class="m-tags"><span class="chip">Lumi</span></div></div></li>
+              <li class="mem-item" data-who="岚" data-day="28" data-mon="nov" data-imp="1">
+                <span class="m-d">11月28日</span><div class="m-b"><p>岚提醒我周三有约，小事先记住。</p>
+                <div class="m-tags"><span class="chip">岚</span><span class="chip imp">重要</span></div></div></li>
+              <li class="mem-item" data-who="我" data-day="17" data-mon="nov">
+                <span class="m-d">11月17日</span><div class="m-b"><p>维修室的针脚补好了，顺手把外套的线头收了。</p>
+                <div class="m-tags"><span class="chip">我</span></div></div></li>
+              <li class="mem-item" data-who="岚" data-day="30" data-mon="nov">
+                <span class="m-d">11月30日</span><div class="m-b"><p>夜里降温，岚把客厅的毯子铺开了。</p>
+                <div class="m-tags"><span class="chip">岚</span></div></div></li>
+              <li class="mem-item" data-who="岚" data-day="today" data-mon="dec">
+                <span class="m-d">12月4日</span><div class="m-b"><p>岚记下了一件小事：窗台的水养活了。</p>
+                <div class="m-tags"><span class="chip">岚</span></div></div></li>
+              <li class="mem-item" data-who="我" data-day="today" data-mon="dec">
+                <span class="m-d">12月4日</span><div class="m-b"><p>我说今天想早点回来。</p>
+                <div class="m-tags"><span class="chip">我</span></div></div></li>
+              <li class="mem-item" data-who="我" data-day="28" data-mon="oct">
+                <span class="m-d">10月28日</span><div class="m-b"><p>我说想去看海。</p>
+                <div class="m-tags"><span class="chip">我</span></div></div></li>
+              <li class="mem-item" data-who="我" data-day="21" data-mon="oct">
+                <span class="m-d">10月21日</span><div class="m-b"><p>冰箱里还有番茄和两个鸡蛋。</p>
+                <div class="m-tags"><span class="chip">我</span></div></div></li>
+              <li class="mem-item" data-who="岚" data-day="15" data-mon="oct" data-imp="1">
+                <span class="m-d">10月15日</span><div class="m-b"><p>岚把第一首写给我的小曲录下来了。</p>
+                <div class="m-tags"><span class="chip">岚</span><span class="chip imp">重要</span></div></div></li>
+              <li class="mem-item" data-who="Lumi" data-day="6" data-mon="oct">
+                <span class="m-d">10月6日</span><div class="m-b"><p>在共读里为一句话吵了一架，谁也没赢。</p>
+                <div class="m-tags"><span class="chip">Lumi</span></div></div></li>
+            </ul>
+          </div>
+        </div></div>
+        <figcaption class="cap"><b>记忆</b><i>一块补丁，就是一天</i></figcaption>
+      </figure>
+    </div>
+
+    <div class="timebar">
+      <span>拖动时间</span>
+      <input id="hour" type="range" min="0" max="24" step="0.05" value="22.78" aria-label="时间">
+      <output id="hour-out">22:47</output>
+      <span class="hint">默认跟随真实时间</span>
+    </div>
+
+    <div class="notes">
+      <div class="note"><h4>器物</h4><p>主私聊是一只茶盏，Lumi 是另一只；群聊是一壶三盏；记忆信箱是一封信；私人空间是一把小锁；小厨房是一只砂锅；书房是一本摊开的书；设置是一枚纽扣；日程是一只沙漏；听潮间是一枚海螺；小音乐盒是一只八音盒；许愿池是一枝花；维修室是一只线轴；小荷包是一只口袋。</p></div>
+      <div class="note"><h4>仪式</h4><p>点一块布，它就翘起来一点，告诉你那里有什么。说一句话，就在末尾缝上一块新布。选一天，那天就亮起来。把上个月叠起来，旧的记忆就淡下去。</p></div>
+      <div class="note"><h4>动效</h4><p>布面在呼吸，针沿缝线一针一针走，线头会自己垂到口袋边。夜里布被染成靛蓝，线迹开始发亮；抽出一根线头，能拉出一整段说过的话。</p></div>
+    </div>
+
+    <footer class="foot">
+      <em>Every day is a patch, sewn in.</em>
+      <span>AionsHome · 概念稿 · 非最终实现</span>
+    </footer>
+  </section>
+</main>
+
+<script src="base/sheet.js"></script>
+<script>
+/* ═══════════ 织 · 场景与交互 ═══════════ */
+(function () {
+  'use strict';
+  var root = document.documentElement;
+
+  function nv(name, dflt) {
+    var v = parseFloat(getComputedStyle(root).getPropertyValue(name));
+    return isNaN(v) ? dflt : v;
+  }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function hex(h) {
+    h = h.replace('#', '');
+    return [parseInt(h.substr(0, 2), 16), parseInt(h.substr(2, 2), 16), parseInt(h.substr(4, 2), 16)];
+  }
+  function mix(a, b, t) {
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  }
+  function css(a) {
+    return 'rgb(' + Math.round(a[0]) + ',' + Math.round(a[1]) + ',' + Math.round(a[2]) + ')';
+  }
+  function rgba(a, al) {
+    return 'rgba(' + Math.round(a[0]) + ',' + Math.round(a[1]) + ',' + Math.round(a[2]) + ',' + al + ')';
+  }
+  function cn(n) {
+    var d = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    if (n < 10) return d[n];
+    if (n < 20) return '十' + (n % 10 ? d[n % 10] : '');
+    return d[Math.floor(n / 10)] + '十' + (n % 10 ? d[n % 10] : '');
+  }
+
+  /* 白天 = 暖亚麻；夜里 = 靛蓝染 */
+  var D = {
+    cloth: [239, 231, 216], cloth2: [228, 218, 198], card: [247, 242, 228],
+    cindigo: [222, 220, 207], cochre: [239, 227, 203],
+    ink: [42, 38, 35], ink2: [106, 98, 90], ink3: [148, 140, 128],
+    stitch: [138, 129, 114],
+    indigo: [47, 74, 99], ochre: [197, 139, 58], madder: [181, 56, 42], moss: [110, 127, 94]
+  };
+  var N = {
+    cloth: [30, 40, 52], cloth2: [23, 31, 41], card: [44, 56, 70],
+    cindigo: [40, 55, 72], cochre: [74, 62, 42],
+    ink: [237, 231, 216], ink2: [200, 194, 180], ink3: [142, 138, 128],
+    stitch: [142, 174, 200],
+    indigo: [128, 172, 206], ochre: [228, 186, 122], madder: [205, 116, 100], moss: [152, 176, 132]
+  };
+
+  function scene() {
+    var n = clamp(nv('--night', 0), 0, 1);
+    var t = nv('--t', 12);
+    var s = root.style;
+    function pick(k) { return mix(D[k], N[k], n); }
+    s.setProperty('--cloth', css(pick('cloth')));
+    s.setProperty('--cloth2', css(pick('cloth2')));
+    s.setProperty('--card', css(pick('card')));
+    s.setProperty('--cindigo', css(pick('cindigo')));
+    s.setProperty('--cochre', css(pick('cochre')));
+    s.setProperty('--s-ink', css(pick('ink')));
+    s.setProperty('--s-ink2', css(pick('ink2')));
+    s.setProperty('--s-ink3', css(pick('ink3')));
+    s.setProperty('--stitch', css(pick('stitch')));
+    s.setProperty('--tindigo', css(pick('indigo')));
+    s.setProperty('--tochre', css(pick('ochre')));
+    s.setProperty('--tmadder', css(pick('madder')));
+    s.setProperty('--tmoss', css(pick('moss')));
+    s.setProperty('--glow', (n * 2.4).toFixed(2) + 'px');
+    s.setProperty('--glowc', rgba(mix([150, 190, 225], [200, 220, 240], n), .35 + .35 * n));
+    s.setProperty('--sew', (clamp(t, 0, 24) / 24).toFixed(3));
+    s.setProperty('--dust-c', rgba(mix([255, 252, 242], [214, 232, 248], n), .85));
+    s.setProperty('--mist-c', rgba(mix([255, 253, 246], [204, 224, 240], n), n > .5 ? .21 : .5));
+    s.setProperty('--tide-deep', css(mix([42, 67, 86], [12, 28, 40], n)));
+    s.setProperty('--tide-face', css(mix([110, 154, 176], [78, 134, 166], n)));
+    s.setProperty('--tindigo-lift', css(mix([62, 107, 140], [168, 203, 230], n)));
+
+    document.querySelectorAll('.patch[data-c]').forEach(function (p) {
+      p.style.backgroundColor = css(mix(hex(p.dataset.c), N.cloth, n * .58));
+    });
+    document.querySelectorAll('.day[data-w]').forEach(function (d) {
+      var w = parseFloat(d.dataset.w);
+      var col = n > .5
+        ? mix(N.cloth, [158, 194, 220], Math.min(1, w * .42))
+        : mix([246, 241, 228], [47, 74, 99], Math.min(1, w * .3));
+      var lum = (0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2]) / 255;
+      d.style.backgroundColor = css(col);
+      d.style.color = lum > .45 ? '#2A2623' : '#F4EFE2';
+      d.style.setProperty('--cell-line', lum > .45 ? 'rgba(42,38,35,.30)' : 'rgba(250,246,236,.55)');
+    });
+    var sc = document.getElementById('stitch-count');
+    if (sc) sc.textContent = '在 · 第' + cn(Math.round(t * 1.6) + 1) + '针';
+  }
+
+  /* ── 主页：点布片 → 翘起 + 小卡片 ── */
+  var quilt = document.getElementById('quilt');
+  var pcard = document.getElementById('pcard');
+  var patches = document.querySelectorAll('#quilt .patch:not(.empty)');
+  patches.forEach(function (p) {
+    p.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var wasOn = p.classList.contains('on');
+      patches.forEach(function (x) { x.classList.remove('on'); });
+      if (wasOn) { pcard.classList.remove('show'); return; }
+      p.classList.add('on');
+      pcard.querySelector('h4').textContent = p.dataset.name;
+      pcard.querySelector('p').textContent = p.dataset.desc;
+      var badge = pcard.querySelector('.badge');
+      if (p.dataset.badge) { badge.textContent = p.dataset.badge; badge.hidden = false; }
+      else { badge.hidden = true; }
+      pcard.classList.add('show');
+      var cw = pcard.offsetWidth, ch = pcard.offsetHeight;
+      var qw = quilt.clientWidth;
+      var left = clamp(p.offsetLeft + p.offsetWidth / 2 - cw / 2, 4, qw - cw - 4);
+      var top = p.offsetTop - ch - 10;
+      if (top < 2) top = p.offsetTop + p.offsetHeight + 10;
+      pcard.style.left = left + 'px';
+      pcard.style.top = top + 'px';
+    });
+  });
+  document.querySelector('.home .s-body').addEventListener('click', function () {
+    patches.forEach(function (x) { x.classList.remove('on'); });
+    pcard.classList.remove('show');
+  });
+
+  /* ── 主页：抽一根线头 ── */
+  var whisper = document.getElementById('whisper');
+  function pull() { whisper.classList.toggle('show'); }
+  document.getElementById('pull-btn').addEventListener('click', pull);
+  var knotHome = document.querySelector('.quilt .thread-knot');
+  if (knotHome) knotHome.addEventListener('click', pull);
+
+  /* ── 聊天：输入与发送 ── */
+  var input = document.getElementById('ci');
+  var field = document.getElementById('field');
+  var msgs = document.getElementById('msgs');
+  function clockText() {
+    var h = nv('--t', 12);
+    var hh = Math.floor(h), mm = Math.floor((h - hh) * 60);
+    return (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+  input.addEventListener('input', function () {
+    field.style.setProperty('--len', String(input.value.length));
+  });
+  function send() {
+    var txt = input.value.trim();
+    if (!txt) return;
+    var el = document.createElement('div');
+    el.className = 'msg right new';
+    var cloth = document.createElement('div');
+    cloth.className = 'cloth';
+    var p = document.createElement('p');
+    p.textContent = txt;
+    var t = document.createElement('span');
+    t.className = 't';
+    t.textContent = clockText();
+    cloth.appendChild(p); cloth.appendChild(t); el.appendChild(cloth);
+    msgs.insertBefore(el, document.getElementById('old'));
+    input.value = '';
+    field.style.setProperty('--len', '0');
+    msgs.scrollTop = msgs.scrollHeight;
+  }
+  document.getElementById('send').addEventListener('click', send);
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); send(); }
+  });
+  document.getElementById('knot').addEventListener('click', function () {
+    document.getElementById('old').classList.toggle('show');
+  });
+
+  /* ── 记忆：日期 / 搜索 / 筛选 / 叠起上月 ── */
+  var body = document.getElementById('membody');
+  var items = Array.prototype.slice.call(document.querySelectorAll('.mem-item'));
+  var days = Array.prototype.slice.call(document.querySelectorAll('.day'));
+  var state = { day: null, who: 'all', q: '', folded: false };
+
+  function apply() {
+    var shown = 0;
+    items.forEach(function (it) {
+      var ok = true;
+      if (state.day !== null) {
+        if (state.day === 'today') { if (it.dataset.day !== 'today') ok = false; }
+        else if (it.dataset.day !== String(state.day) || it.dataset.mon !== 'nov') ok = false;
+      }
+      if (ok && state.who === '重要') { if (it.dataset.imp !== '1') ok = false; }
+      else if (ok && state.who !== 'all' && it.dataset.who !== state.who) ok = false;
+      if (ok && state.q) {
+        var hay = it.textContent.toLowerCase();
+        if (hay.indexOf(state.q.toLowerCase()) < 0) ok = false;
+      }
+      if (ok && state.folded && it.dataset.mon === 'oct') ok = false;
+      it.classList.toggle('hide', !ok);
+      if (ok) shown++;
+    });
+    var empty = document.getElementById('mempty');
+    if (!empty) {
+      empty = document.createElement('li');
+      empty.id = 'mempty';
+      empty.className = 'mempty';
+      empty.textContent = '这一天没有留下补丁。';
+      document.getElementById('mlist').appendChild(empty);
+    }
+    empty.style.display = shown ? 'none' : 'block';
+    days.forEach(function (d) { d.classList.toggle('on', String(state.day) === d.dataset.d); });
+  }
+
+  days.forEach(function (d) {
+    d.addEventListener('click', function () {
+      var v = d.dataset.d;
+      state.day = (state.day === v) ? null : v;
+      apply();
+    });
+  });
+  document.querySelectorAll('.chips .chip').forEach(function (c) {
+    c.addEventListener('click', function () {
+      document.querySelectorAll('.chips .chip').forEach(function (x) {
+        x.classList.remove('on'); x.setAttribute('aria-pressed', 'false');
+      });
+      c.classList.add('on'); c.setAttribute('aria-pressed', 'true');
+      state.who = c.dataset.who;
+      apply();
+    });
+  });
+  document.getElementById('mq').addEventListener('input', function (e) {
+    state.q = e.target.value.trim();
+    apply();
+  });
+  var foldBtn = document.getElementById('fold-btn');
+  foldBtn.addEventListener('click', function () {
+    state.folded = !state.folded;
+    body.classList.toggle('folded', state.folded);
+    foldBtn.textContent = state.folded ? '展开上个月' : '叠起上个月';
+    foldBtn.setAttribute('aria-pressed', state.folded ? 'true' : 'false');
+    apply();
+  });
+
+  /* ── 时间变化 ── */
+  var range = document.getElementById('hour');
+  if (range) range.addEventListener('input', function () { scene(); });
+  scene();
+})();
+</script>
+</body>
+</html>

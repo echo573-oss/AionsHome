@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小家 · 概念稿 · 生长</title>
+<link rel="stylesheet" href="base/sheet.css">
+<style>
+/* ══ 生长 · 私有样式（骨架在 base/sheet.css）══════════════════════ */
+
+:root{
+  /* sheet.js 写入 --night(0白天→1夜里)。下面所有颜色都由它插值 */
+  --npc: calc(var(--night) * 100%);
+  --cl:  clamp(0, calc((var(--night) - .55) * 3), 1);   /* 花闭合程度 */
+
+  --c-ink:   color-mix(in srgb, #26302A, #DCE8D8 var(--npc));
+  --c-moss:  color-mix(in srgb, #6E7F5E, #A9C6A0 var(--npc));
+  --c-sage:  color-mix(in srgb, #A9B79A, #CBDCC4 var(--npc));
+  --c-ind:   color-mix(in srgb, #3F5A6E, #93BBD6 var(--npc));
+  --c-amb:   color-mix(in srgb, #D9A441, #F2D391 var(--npc));
+  --c-ochre: color-mix(in srgb, #C99A4B, #EBCB94 var(--npc));
+  --c-clay:  color-mix(in srgb, #A8734F, #6E6357 var(--npc));
+  --c-clayd: color-mix(in srgb, #7A4E33, #4E463C var(--npc));
+  --c-brass: color-mix(in srgb, #B08A3C, #E3C273 var(--npc));
+  --c-cream: color-mix(in srgb, #EFE7D2, #EAF2E4 var(--npc));
+  --c-tomato:color-mix(in srgb, #C0563A, #E08A63 var(--npc));
+  --c-soil:  color-mix(in srgb, #4A3A28, #232B23 var(--npc));
+  --c-soil-l:color-mix(in srgb, #6E563A, #3B4438 var(--npc));
+
+  --paper-s: color-mix(in srgb, #F2EDE2, #141A16 var(--npc));
+  --ink-s:   color-mix(in srgb, #26302A, #D6E3D4 var(--npc));
+  --ink-s2:  color-mix(in srgb, #26302A, #A6B9A5 var(--npc));
+  --glow:    rgba(196, 226, 196, calc(var(--night) * .42));
+
+  --lb-lan: color-mix(in srgb, #E8EEEA, #1C2A33 var(--npc));
+  --li-lan: color-mix(in srgb, #2B4256, #CFE1EC var(--npc));
+  --lb-me:  color-mix(in srgb, #F4EBD8, #33291B var(--npc));
+  --li-me:  color-mix(in srgb, #6A4A16, #F2DCAC var(--npc));
+}
+
+.sheet{ background: var(--paper); }
+.screen{ background: var(--paper-s); color: var(--ink-s); transition: background-color .9s ease, color .9s ease; }
+.s-head h3{ line-height:1.3; }
+.s-head .sub{ line-height:1.4; }
+.s-head button.act{ font-family:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer; }
+.hd-mid{ min-width:0; }
+
+/* ── 主页：一棵树的家 ─────────────────────────────────────────── */
+.scr-home{ overflow:hidden; }
+.home-head{ grid-template-columns:auto 1fr auto; height:98px; padding:48px 20px 0; align-items:center; }
+.home-head .hh-clock{ font-family:var(--serif-en); font-size:34px; line-height:1; letter-spacing:.01em; opacity:1; color:var(--ink-s); }
+.home-head .hd-mid .sub{ white-space:nowrap; }
+.home-head .act{ white-space:nowrap; font-size:11px; letter-spacing:.06em; }
+.scr-home::after{
+  content:""; position:absolute; inset:0; z-index:1; pointer-events:none;
+  background:radial-gradient(78% 48% at 72% 6%, rgba(200,228,198,.17), transparent 64%);
+  opacity:var(--night);
+}
+.tree-wrap{ position:absolute; left:0; top:98px; width:370px; height:726px; z-index:2; }
+.tree{ display:block; width:370px; height:726px; }
+.plant{ filter:drop-shadow(0 0 3px var(--glow)); transition:filter .9s ease; }
+.anno{ pointer-events:none; }
+.lbl{ font-size:11px; fill:var(--ink-s2); opacity:.85; letter-spacing:.06em; }
+.lead{ fill:none; stroke:var(--ink-s); stroke-opacity:.3; stroke-width:.7; }
+/* 土里的标签与引线：土在白天也是深的，所以固定用浅色 */
+.lbl.in-soil{ fill:color-mix(in srgb, #F4EFE3 92%, var(--c-soil)); opacity:.9; }
+.lead.in-soil{ stroke:#F4EFE3; stroke-opacity:.34; }
+
+.pl{ fill:var(--c-moss); fill-opacity:calc(1 - var(--night) * .40); stroke:var(--c-ink); stroke-opacity:.34; stroke-width:.9;
+     transition:fill .9s ease, fill-opacity .9s ease, stroke .9s ease; }
+.pl-sage { fill:var(--c-sage); }
+.pl-ind  { fill:var(--c-ind); }
+.pl-amb  { fill:var(--c-amb); }
+.pl-ochre{ fill:var(--c-ochre); }
+.pl-tom  { fill:var(--c-tomato); }
+.pl-cream{ fill:var(--c-cream); }
+.pl-clay { fill:var(--c-clay); }
+.pl-brass{ fill:var(--c-brass); }
+.vein{ fill:none; stroke:var(--c-ink); stroke-opacity:.30; stroke-width:.85; }
+.vein2{ fill:none; stroke:var(--c-ink); stroke-opacity:.20; stroke-width:.65; }
+.bark{ fill:var(--c-moss); fill-opacity:calc(.82 - var(--night) * .42); stroke:var(--c-ink); stroke-opacity:.3; stroke-width:.9;
+       transition:fill .9s ease, fill-opacity .9s ease; }
+.stem-l{ fill:none; stroke:var(--c-moss); stroke-opacity:.72; stroke-width:2; stroke-linecap:round; }
+.stem-l2{ fill:none; stroke:var(--c-moss); stroke-opacity:.5; stroke-width:1.2; stroke-linecap:round; }
+.vine-i{ fill:none; stroke:var(--c-ind); stroke-opacity:.8; stroke-width:1.9; stroke-linecap:round; }
+.vine-a{ fill:none; stroke:var(--c-amb); stroke-opacity:.78; stroke-width:1.7; stroke-linecap:round; }
+.soil{ fill:var(--c-soil); fill-opacity:.92; transition:fill .9s ease; }
+.soil-strata{ fill:none; stroke:var(--c-soil-l); stroke-opacity:.55; stroke-width:.8; }
+.soil-l{ fill:var(--c-soil-l); fill-opacity:.7; }
+.root{ fill:none; stroke:var(--c-sage); stroke-opacity:.55; stroke-width:1; stroke-linecap:round; }
+.star{ fill:var(--c-cream); animation:tw 9s ease-in-out infinite; }
+.star.s2{ animation-duration:11s; animation-delay:-3s; }
+.star.s3{ animation-duration:13s; animation-delay:-6s; }
+@keyframes tw{ 0%,100%{ opacity:.22 } 50%{ opacity:.85 } }
+.petal{ fill:var(--c-cream); fill-opacity:calc(.95 - var(--night) * .25); stroke:var(--c-ink); stroke-opacity:.28; stroke-width:.7;
+        transform-box:fill-box; transform-origin:50% 100%;
+        transform:rotate(calc(var(--cl) * var(--ba) * -.85deg)) scaleY(calc(1 - var(--cl) * .5));
+        transition:transform 1.4s ease, fill .9s ease; }
+.fl-core{ fill:var(--c-ochre); }
+.fl-glow{ fill:none; stroke:var(--c-cream); stroke-opacity:calc(.18 + var(--night) * .5); stroke-width:1; }
+.part{ transition:transform .5s cubic-bezier(.2,.7,.3,1), filter .5s ease; transform-box:fill-box; transform-origin:50% 50%; }
+.part.hot{ transform:scale(1.07); }
+.part.sel{ transform:scale(1.15); filter:drop-shadow(0 0 7px var(--glow)); }
+.part.sel .lbl{ opacity:1; }
+.bud{ fill:var(--c-amb); fill-opacity:.9; }
+.bud-dot{ fill:var(--c-amb); animation:tw 5s ease-in-out infinite; }
+
+.part-btn{ position:absolute; width:50px; height:50px; margin:-25px 0 0 -25px; padding:0; border:0; background:transparent; cursor:pointer; }
+.part-btn::after{ content:""; position:absolute; inset:8px; border-radius:50%; }
+.part-btn:focus-visible{ outline:2px solid var(--c-ochre); outline-offset:2px; }
+
+.spec-card{
+  position:absolute; left:14px; right:14px; bottom:14px; z-index:5;
+  display:grid; grid-template-columns:1fr auto; grid-template-areas:"name chip" "line chip" "latin chip";
+  column-gap:12px; row-gap:1px; align-items:center;
+  padding:12px 14px 11px 17px; border-radius:3px 15px 3px 15px;
+  background:color-mix(in srgb, #FBF7EE, #1A221D var(--npc));
+  color:var(--ink-s);
+  box-shadow:0 12px 26px -18px rgba(18,28,18,.7), inset 0 0 0 1px color-mix(in srgb, var(--ink-s) 12%, transparent);
+  transition:background .9s ease;
+}
+.spec-card::before{ content:""; position:absolute; left:0; top:11px; bottom:11px; width:2px; border-radius:2px; background:var(--acc, var(--c-moss)); }
+.sc-name{ grid-area:name; font-size:15px; letter-spacing:.1em; }
+.sc-line{ grid-area:line; font-size:13px; line-height:1.5; color:var(--ink-s2); }
+.sc-latin{ grid-area:latin; font-family:var(--serif-en); font-style:italic; font-size:11px; color:var(--ink-s2); opacity:.8; letter-spacing:.02em; }
+.sc-chip{ grid-area:chip; }
+.spec-card .chip{ background:color-mix(in srgb, var(--c-ochre) 22%, transparent); color:var(--ink-s); border:1px solid color-mix(in srgb, var(--c-ochre) 45%, transparent); font-size:11px; padding:3px 10px; }
+
+/* ── 聊天：藤 ─────────────────────────────────────────────────── */
+.scr-chat{ overflow:hidden; }
+.chat-body{ position:absolute; top:96px; left:0; right:0; bottom:78px; overflow-y:auto; }
+.chat-list{ position:relative; padding:8px 0 26px; }
+.chat-vine{ position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; }
+.msg{ display:flex; margin:0 0 15px; }
+.msg.lan{ padding-left:34px; }
+.msg.me{ padding-right:34px; justify-content:flex-end; }
+.leaf{
+  position:relative; max-width:230px; padding:10px 13px 7px; border-radius:18px 5px 18px 5px;
+  isolation:isolate; animation:breathe 12s ease-in-out infinite;
+}
+.msg.me .leaf{ max-width:212px; border-radius:5px 18px 5px 18px; animation-duration:14s; animation-delay:-4s; }
+.msg.lan .leaf{ background:var(--lb-lan); color:var(--li-lan); box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--c-ind) 24%, transparent), 0 9px 18px -15px rgba(16,26,20,.75); }
+.msg.me  .leaf{ background:var(--lb-me);  color:var(--li-me);  box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--c-amb) 28%, transparent), 0 9px 18px -15px rgba(16,26,20,.75); }
+.leaf::before{ content:""; position:absolute; top:23px; width:14px; height:2px; border-radius:2px; z-index:2; }
+.msg.lan .leaf::before{ left:-14px; background:var(--c-ind); opacity:.7; }
+.msg.me  .leaf::before{ right:-14px; background:var(--c-amb); opacity:.75; }
+.leaf::after{
+  content:""; position:absolute; inset:0; z-index:0; border-radius:inherit; pointer-events:none; opacity:.6;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='260' height='80'><g fill='none' stroke='%2326302A' stroke-opacity='.20' stroke-width='1'><path d='M0,44 C70,36 150,52 260,40'/><path d='M34,42 C44,30 54,22 64,14'/><path d='M78,42 C90,32 100,26 112,18'/><path d='M124,46 C136,38 148,32 160,26'/><path d='M170,48 C182,42 196,36 208,32'/><path d='M214,44 C226,38 238,34 250,30'/></g></svg>");
+  background-size:100% 100%;
+}
+.msg.me .leaf::after{ transform:scaleX(-1); }
+.leaf p{ position:relative; z-index:1; margin:0; font-size:15.5px; line-height:1.62; letter-spacing:.02em; }
+.leaf .t{ position:relative; z-index:1; display:block; margin-top:3px; font-size:11px; letter-spacing:.06em; opacity:.55; text-align:right; }
+@keyframes breathe{ 0%,100%{ transform:translateY(0) } 50%{ transform:translateY(-1.6px) } }
+.msg.new .leaf{ animation:growIn .8s cubic-bezier(.22,.75,.3,1) both, breathe 12s ease-in-out .8s infinite; }
+.msg.me.new .leaf{ transform-origin:right center; }
+@keyframes growIn{ 0%{ transform:scale(.68) rotate(-2.5deg); opacity:.1 } 60%{ transform:scale(1.03) rotate(.6deg); opacity:1 } 100%{ transform:scale(1) rotate(0); opacity:1 } }
+.chat-bud{ position:absolute; right:12px; bottom:84px; width:20px; height:26px; z-index:5; transform:scale(var(--g,.55)); transform-origin:bottom center; transition:transform .55s cubic-bezier(.2,.7,.3,1); }
+.chat-bud path{ fill:var(--c-amb); fill-opacity:.85; }
+.s-input .field{ background:color-mix(in srgb, var(--paper-s) 55%, #8E9C8A); border:1px solid color-mix(in srgb, var(--ink-s) 16%, transparent); color:var(--ink-s); font-family:inherit; font-size:14px; }
+.s-input .field::placeholder{ color:var(--ink-s2); opacity:.75; }
+.s-input .send{ background:var(--c-moss); color:color-mix(in srgb, #F2EDE2 94%, #101614); border:0; font-family:inherit; }
+.s-input .send:active{ background:var(--c-ochre); }
+
+/* ── 记忆：年轮 ───────────────────────────────────────────────── */
+.scr-mem{ overflow:hidden; }
+.scr-mem .s-body{ position:absolute; top:96px; left:0; right:0; bottom:0; display:flex; flex-direction:column; }
+.mem-top{ flex:0 0 auto; }
+.rings{ display:block; width:370px; height:230px; }
+.ring{ fill:none; stroke:var(--c-ink); stroke-opacity:.5; stroke-width:1.1; transition:stroke .8s ease, stroke-opacity .8s ease; }
+.zone{ cursor:pointer; }
+.zone.sel .ring{ stroke:var(--c-ochre); stroke-opacity:.95; stroke-width:1.6; }
+.zone.faded .ring{ stroke-opacity:.2; }
+.zone.sel{ filter:drop-shadow(0 0 5px var(--glow)); }
+.zone:focus-visible{ outline:none; }
+.zone:focus-visible .ring{ stroke:var(--c-ochre); stroke-width:1.8; }
+.ring-cap{ margin:0; padding:0 20px 6px; font-size:12px; letter-spacing:.1em; color:var(--ink-s2); text-align:center; }
+.mem-tools{ padding:8px 20px 10px; }
+.mem-search{ width:100%; height:36px; border-radius:18px; padding:0 16px; font-family:inherit; font-size:13px;
+  border:1px solid color-mix(in srgb, var(--ink-s) 16%, transparent);
+  background:color-mix(in srgb, var(--paper-s) 55%, #8E9C8A); color:var(--ink-s); }
+.mem-search::placeholder{ color:var(--ink-s2); opacity:.75; }
+.mem-chips{ display:flex; gap:7px; margin-top:9px; flex-wrap:wrap; }
+.mem-chips .chip{ font-family:inherit; font-size:11px; padding:3px 11px; cursor:pointer; letter-spacing:.08em;
+  border:1px solid color-mix(in srgb, var(--ink-s) 18%, transparent); background:transparent; color:var(--ink-s2); }
+.mem-chips .chip.on{ background:var(--ink-s); color:var(--paper-s); border-color:transparent; }
+.mem-count{ flex:0 0 auto; padding:2px 20px 6px; font-size:11px; letter-spacing:.1em; color:var(--ink-s2); opacity:.85; }
+.mem-list{ flex:1 1 auto; overflow-y:auto; margin:0; padding:0 20px 26px; list-style:none; }
+.mem-item{ display:flex; gap:10px; padding:11px 0; border-bottom:1px solid color-mix(in srgb, var(--ink-s) 10%, transparent); }
+.mi-ring{ flex:0 0 auto; width:17px; height:17px; margin-top:3px; border-radius:50%;
+  border:1px solid color-mix(in srgb, var(--c-ochre) 70%, transparent); position:relative; }
+.mi-ring::after{ content:""; position:absolute; inset:3px; border-radius:50%; border:1px solid color-mix(in srgb, var(--ink-s) 45%, transparent); }
+.mi-main{ min-width:0; }
+.mi-date{ font-size:12px; letter-spacing:.14em; color:var(--ink-s2); }
+.mi-text{ margin:2px 0 5px; font-size:15.5px; line-height:1.62; letter-spacing:.01em; }
+.mi-tags{ display:flex; gap:6px; }
+.mi-tags .chip{ font-size:11px; padding:1px 9px; border:1px solid color-mix(in srgb, var(--ink-s) 16%, transparent); color:var(--ink-s2); }
+.mi-tags .chip.imp{ border-color:color-mix(in srgb, var(--c-ochre) 60%, transparent); color:color-mix(in srgb, var(--c-ochre) 75%, var(--ink-s)); }
+.mem-empty{ padding:26px 4px; font-size:14px; color:var(--ink-s2); text-align:center; letter-spacing:.08em; }
+/* ── 时间条里的昼夜提示 ───────────────────────────────────────── */
+.timebar .phase{ font-size:12px; letter-spacing:.2em; color:var(--ink-3); }
+</style>
+</head>
+<body>
+<main class="sheet">
+  <aside class="spine">
+    <div class="spine-no">贰</div>
+    <div class="spine-title">生长</div>
+    <div class="seal">小家</div>
+  </aside>
+
+  <section>
+    <header class="head">
+      <p class="kicker">小家 · 概念稿 · 贰 / 叁</p>
+      <h1>生长<span>Growth</span></h1>
+      <p class="lede">家是一颗种子。功能是枝叶花果，记忆是年轮，聊天是两根缠绕的藤。<br>只有在这里才会发生两件事：记忆一圈一圈地长出来；花在夜里合上。</p>
+      <div class="meta">概念稿<br>2026 · 12 · 04</div>
+    </header>
+
+    <div class="stage">
+
+      <!-- ══ 一 · 主页 ══════════════════════════════════════════ -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen scr-home">
+
+          <div class="s-head home-head">
+            <div class="back hh-clock" data-clock>22:47</div>
+            <div class="hd-mid">
+              <h3>小家</h3>
+              <span class="sub">十二月四日 · 星期四</span>
+            </div>
+            <span class="act">在一起第 312 天</span>
+          </div>
+
+          <div class="tree-wrap">
+            <svg class="tree" viewBox="0 0 370 726" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="一棵长着四十三个功能的小家之树">
+              <defs>
+                <linearGradient id="glz" x1="0" y1="0" x2="1" y2=".4">
+                  <stop offset="0" style="stop-color:var(--c-clay)"/>
+                  <stop offset=".38" style="stop-color:var(--c-clay)"/>
+                  <stop offset=".72" style="stop-color:var(--c-clayd)"/>
+                  <stop offset="1" style="stop-color:var(--c-clayd)"/>
+                </linearGradient>
+                <linearGradient id="brz" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0" style="stop-color:#EBD49A"/>
+                  <stop offset=".45" style="stop-color:var(--c-brass)"/>
+                  <stop offset="1" style="stop-color:#6E5520"/>
+                </linearGradient>
+                <linearGradient id="soilg" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" style="stop-color:var(--c-soil);stop-opacity:.95"/>
+                  <stop offset=".5" style="stop-color:var(--c-soil);stop-opacity:.88"/>
+                  <stop offset="1" style="stop-color:var(--c-soil);stop-opacity:0"/>
+                </linearGradient>
+              </defs>
+
+              <!-- 土线 -->
+              <path d="M0,448 C70,442 130,452 186,447 C250,442 310,452 370,446 L370,726 L0,726 Z" fill="url(#soilg)"/>
+              <path class="soil-strata" d="M0,492 C80,488 150,496 220,490 C280,486 330,494 370,489"/>
+              <path class="soil-strata" d="M0,548 C90,544 160,552 240,546 C300,542 340,550 370,546"/>
+              <path class="soil-strata" d="M0,612 C100,608 180,616 260,610 C310,606 345,612 370,609"/>
+
+              <!-- 枝 -->
+              <g class="plant">
+                <path class="stem-l" d="M176,268 C158,246 138,224 118,198 C106,186 88,172 64,150"/>
+                <path class="stem-l" d="M179,214 C200,205 226,193 248,183"/>
+                <path class="stem-l" d="M179,178 C206,164 244,148 276,136"/>
+                <path class="stem-l" d="M177,166 C170,142 158,112 141,86"/>
+                <path class="stem-l" d="M179,158 C188,138 202,114 214,88"/>
+                <path class="stem-l" d="M182,404 C208,396 240,380 270,360"/>
+                <path class="stem-l2" d="M176,302 C164,290 152,278 140,266"/>
+                <path class="stem-l2" d="M180,330 C196,322 212,314 228,305"/>
+
+                <!-- 沿途的小叶（不成功能，只是活的） -->
+                <g class="fill-leaf" transform="translate(130,210) rotate(-145)"><path class="pl" style="fill-opacity:.5" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(100,184) rotate(-118) scale(.8)"><path class="pl" style="fill-opacity:.45" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(224,196) rotate(-16) scale(.85)"><path class="pl pl-sage" style="fill-opacity:.5" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(242,150) rotate(-40) scale(.9)"><path class="pl pl-sage" style="fill-opacity:.45" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(236,384) rotate(14) scale(.9)"><path class="pl" style="fill-opacity:.5" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(118,312) rotate(-168) scale(.8)"><path class="pl" style="fill-opacity:.42" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(236,318) rotate(-26) scale(.8)"><path class="pl pl-sage" style="fill-opacity:.42" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(162,124) rotate(-74) scale(.7)"><path class="pl" style="fill-opacity:.45" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+                <g class="fill-leaf" transform="translate(206,142) rotate(-112) scale(.7)"><path class="pl pl-sage" style="fill-opacity:.4" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/></g>
+
+                <!-- 树干 -->
+                <path class="bark" d="M165,452 C169,362 172,252 175,158 L180,156 C182,252 184,362 189,452 Z"/>
+                <path class="vein2" d="M169,432 C176,426 184,426 189,432"/>
+                <path class="vein2" d="M170,396 C177,391 184,392 188,397"/>
+                <path class="vein2" d="M171,340 C177,336 183,337 187,341"/>
+                <path class="vein2" d="M172,274 C178,270 183,271 187,275"/>
+                <path class="vein2" d="M173,212 C178,209 182,210 185,213"/>
+
+                <!-- 两根藤：岚（靛）· Lumi（琥珀） -->
+                <path class="vine-i" d="M170,452 C186,404 150,368 176,324 C198,290 132,288 92,274 C74,268 80,242 98,224"/>
+                <path class="vine-a" d="M182,452 C166,406 206,368 178,326 C156,292 222,290 258,278 C280,270 282,258 292,250"/>
+
+                <!-- 叶 · 靛（主私聊） -->
+                <g class="part" data-part="lan"><g transform="translate(88,266) rotate(-160)">
+                  <path class="pl pl-ind" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/>
+                  <path class="vein" d="M0 0 C10 -2 22 -4 33 -5"/>
+                  <path class="vein2" d="M9 -2 C12 -7 15 -10 18 -12 M17 -3 C20 -6 23 -8 26 -9"/>
+                </g></g>
+
+                <!-- 叶 · 琥珀（Lumi 私聊） -->
+                <g class="part" data-part="lumi"><g transform="translate(292,256) rotate(-24)">
+                  <path class="pl pl-amb" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/>
+                  <path class="vein" d="M0 0 C10 -2 22 -4 33 -5"/>
+                  <path class="vein2" d="M9 -2 C12 -7 15 -10 18 -12 M17 -3 C20 -6 23 -8 26 -9"/>
+                </g></g>
+
+                <!-- 大叶 · 书房 -->
+                <g class="part" data-part="study"><g transform="translate(64,150) rotate(-140) scale(1.5)">
+                  <path class="pl pl-sage" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/>
+                  <path class="vein" d="M0 0 C10 -2 22 -4 33 -5"/>
+                  <path class="vein2" d="M6 -1 C9 -6 11 -9 13 -13 M12 -3 C15 -8 17 -11 20 -15 M18 -4 C21 -8 23 -10 26 -13 M24 -4 C26 -7 28 -8 30 -10"/>
+                </g></g>
+
+                <!-- 豆荚 · 小音乐盒 -->
+                <g class="part" data-part="music"><g transform="translate(140,82) rotate(-28) scale(1.35)">
+                  <path class="pl pl-ochre" d="M0 0 C6 -10 7 -28 2 -40 C-3 -30 -5 -12 0 0 Z"/>
+                  <path class="vein" d="M1 -3 C2 -14 3 -26 2 -38"/>
+                  <circle class="pl-ochre" cx="-4" cy="-20" r="2.8"/><circle class="pl-ochre" cx="5" cy="-27" r="2.5"/><circle class="pl-ochre" cx="-2" cy="-31" r="2.3"/>
+                </g></g>
+
+                <!-- 花苞 · 许愿池 -->
+                <g class="part" data-part="wish"><g transform="translate(288,126) rotate(12)">
+                  <path class="pl pl-sage" d="M0 0 C-9 -8 -10 -21 0 -28 C10 -21 9 -8 0 0 Z"/>
+                  <path class="vein" d="M0 -3 L0 -25"/>
+                  <path class="vein2" d="M-4 -22 C-8 -14 -8 -7 -3 -2"/>
+                </g></g>
+
+                <!-- 花 · 日程监督（夜里合上） -->
+                <g class="part" data-part="plan">
+                  <g transform="translate(216,84)">
+                    <g transform="rotate(-54)"><path class="petal" style="--ba:-54" d="M0 0 C-9 -14 -8 -26 0 -31 C8 -26 9 -14 0 0 Z"/></g>
+                    <g transform="rotate(-27)"><path class="petal" style="--ba:-27" d="M0 0 C-9 -14 -8 -26 0 -31 C8 -26 9 -14 0 0 Z"/></g>
+                    <g><path class="petal" style="--ba:0" d="M0 0 C-9 -14 -8 -26 0 -31 C8 -26 9 -14 0 0 Z"/></g>
+                    <g transform="rotate(27)"><path class="petal" style="--ba:27" d="M0 0 C-9 -14 -8 -26 0 -31 C8 -26 9 -14 0 0 Z"/></g>
+                    <g transform="rotate(54)"><path class="petal" style="--ba:54" d="M0 0 C-9 -14 -8 -26 0 -31 C8 -26 9 -14 0 0 Z"/></g>
+                    <circle class="fl-core" r="4.6"/>
+                    <circle class="fl-glow" r="11"/>
+                  </g>
+                </g>
+
+                <!-- 藤结 · 群聊（麻线打的一个结） -->
+                <g class="part" data-part="group">
+                  <path d="M176,326 C170,318 158,318 158,326 C158,334 170,334 176,326 C182,318 194,318 194,326 C194,334 182,334 176,326 Z"
+                        fill="none" stroke="var(--c-ochre)" stroke-width="1.9" stroke-opacity=".92" stroke-linecap="round"/>
+                </g>
+
+                <!-- 年轮徽 · 记忆库（树皮上一个木节） -->
+                <g class="part" data-part="mem">
+                  <path d="M176,357 C185,358 192,364 191,372 C190,381 184,386 175,385 C166,384 160,378 162,370 C163,363 168,356 176,357 Z"
+                        fill="var(--c-ochre)" fill-opacity=".14" stroke="var(--c-ochre)" stroke-width="1.2" stroke-opacity=".85"/>
+                  <path d="M177,363 C183,364 187,368 186,373 C185,378 181,381 175,380 C169,379 166,375 167,371 C168,366 172,362 177,363 Z"
+                        fill="none" stroke="var(--c-ochre)" stroke-width=".9" stroke-opacity=".62"/>
+                  <path d="M176,367 C180,368 182,371 181,374 C180,376 177,377 174,376 C171,375 170,372 172,370 C173,368 174,367 176,367 Z"
+                        fill="none" stroke="var(--c-ochre)" stroke-width=".9" stroke-opacity=".46"/>
+                  <circle cx="176" cy="372" r="1.5" fill="var(--c-ochre)" fill-opacity=".8"/>
+                </g>
+
+                <!-- 番茄 · 小厨房 -->
+                <g class="part" data-part="kitchen">
+                  <circle cx="284" cy="354" r="13" class="pl pl-tom"/>
+                  <path class="vein2" d="M284,341 L278,335 M284,341 L290,334 M284,341 L284,333"/>
+                  <path class="vein" d="M276,348 C274,354 276,360 282,363"/>
+                  <ellipse cx="278" cy="349" rx="4" ry="2.6" fill="#FBF6E8" opacity=".35"/>
+                </g>
+
+                <!-- 落叶 · 记忆信箱（落在土上） -->
+                <g class="part" data-part="letter"><g transform="translate(58,446) rotate(-112) scale(.9)">
+                  <path class="pl pl-ochre" style="fill-opacity:.72" d="M0 0 C8 -13 24 -17 33 -5 C26 8 10 9 0 0 Z"/>
+                  <path class="vein" d="M0 0 C10 -2 22 -4 33 -5"/>
+                  <path class="vein2" d="M9 -2 C12 -7 15 -10 18 -12"/>
+                  <path class="vein" d="M-2 1 C-8 3 -14 6 -18 9" fill="none" stroke-width="1.1"/>
+                </g></g>
+
+                <!-- 哨兵 · 监控 -->
+                <g class="part" data-part="watch">
+                  <path class="pl" style="fill:var(--c-ink)" d="M248,182 C246,174 252,168 258,168 C265,168 269,173 267,179 C266,183 262,184 258,184 C254,184 250,184 248,182 Z"/>
+                  <circle cx="262" cy="169" r="4.2" class="pl" style="fill:var(--c-ink)"/>
+                  <path d="M266,168 L271,170 L266,171 Z" fill="var(--c-ochre)"/>
+                  <circle cx="263" cy="168" r="1" fill="#FBF6E8"/>
+                  <path class="vein2" d="M248,180 C240,178 234,182 232,188"/>
+                  <path class="vein" d="M258,184 L257,190 M262,184 L264,189"/>
+                </g>
+
+                <!-- 黄铜修枝剪 · 设置 -->
+                <g class="part" data-part="setting"><g transform="translate(312,436) rotate(22)">
+                  <path d="M-1,0 L-4,-33 L-1,-38 L3,-2 Z" fill="url(#brz)"/>
+                  <path d="M1,0 L5,-27 L8,-24 L4,2 Z" fill="url(#brz)"/>
+                  <path d="M0,2 C2,12 6,21 11,29 C14,33 18,30 16,26 C11,18 7,9 5,1 Z" fill="url(#brz)"/>
+                  <path d="M-1,2 C-4,11 -8,19 -13,26 C-16,29 -19,25 -16,22 C-11,15 -7,8 -5,1 Z" fill="url(#brz)"/>
+                  <circle cx="0" cy="0" r="2.6" fill="#6E5520"/>
+                  <circle cx="0" cy="0" r="1" fill="#EBD49A"/>
+                  <path d="M-4,-31 L-2,-35" stroke="#FBF6E8" stroke-opacity=".5" stroke-width="1.1" fill="none"/>
+                </g></g>
+
+                <!-- 未读的新芽（岚的藤上） -->
+                <g class="part" data-part="lan">
+                  <g transform="translate(98,224) rotate(-14)">
+                    <path class="bud" d="M0 0 C-6 -6 -6 -15 0 -19 C6 -15 6 -6 0 0 Z"/>
+                    <path class="vein2" d="M0 -2 L0 -16"/>
+                    <circle class="bud-dot" cx="4" cy="-16" r="3.4"/>
+                  </g>
+                </g>
+              </g>
+
+              <!-- 根须 · 土里的记忆 -->
+              <g class="plant">
+                <path class="root" d="M176,452 C172,480 168,500 158,528 C150,552 140,570 120,592"/>
+                <path class="root" d="M180,454 C186,482 194,504 206,528 C216,548 236,562 252,580"/>
+                <path class="root" d="M174,454 C170,486 178,516 176,546 C174,574 168,596 160,614"/>
+                <path class="root" d="M182,454 C192,484 186,516 196,540 C204,560 200,584 206,602"/>
+                <path class="root" d="M178,456 C176,490 168,520 156,548 C146,570 130,584 106,600"/>
+                <path class="root" d="M180,456 C186,486 200,504 216,522 C228,536 240,542 252,548"/>
+                <path class="root" d="M172,458 C164,486 150,502 138,520"/>
+                <g class="part" data-part="nebula">
+                  <circle class="star" cx="150" cy="540" r="2.2"/>
+                  <circle class="star s2" cx="168" cy="562" r="1.6"/>
+                  <circle class="star" cx="186" cy="530" r="2.6"/>
+                  <circle class="star s3" cx="205" cy="556" r="1.8"/>
+                  <circle class="star" cx="214" cy="528" r="2.2"/>
+                  <circle class="star s2" cx="240" cy="544" r="1.7"/>
+                  <circle class="star" cx="250" cy="536" r="2.4"/>
+                  <circle class="star s3" cx="196" cy="586" r="1.8"/>
+                  <circle class="star" cx="162" cy="516" r="1.6"/>
+                  <circle class="star s2" cx="132" cy="572" r="2"/>
+                </g>
+              </g>
+
+              <!-- 陶盆（剖面） -->
+              <g class="plant">
+                <path d="M126,452 C129,478 132,500 136,516" fill="none" stroke="var(--c-ink)" stroke-opacity=".4" stroke-width="1.1"/>
+                <path d="M226,452 C223,478 220,500 216,516" fill="none" stroke="var(--c-ink)" stroke-opacity=".4" stroke-width="1.1"/>
+                <path d="M136,516 Q176,528 216,516" fill="none" stroke="var(--c-ink)" stroke-opacity=".4" stroke-width="1.1"/>
+                <path d="M126,452 C129,478 132,500 136,516 L136,516 Q176,528 216,516 C220,500 223,478 226,452 Z" fill="url(#glz)" opacity=".55"/>
+                <ellipse cx="176" cy="452" rx="50" ry="8.5" fill="none" stroke="var(--c-ink)" stroke-opacity=".45" stroke-width="1.1"/>
+                <ellipse cx="176" cy="452" rx="45" ry="6.6" class="soil"/>
+                <path d="M130,462 C131,478 133,494 136,506" fill="none" stroke="#FBF6E8" stroke-opacity=".28" stroke-width="2.4" stroke-linecap="round"/>
+                <!-- 麻线 -->
+                <path d="M131,466 C150,474 202,474 221,466" fill="none" stroke="var(--c-ochre)" stroke-opacity=".8" stroke-width="1.6"/>
+                <path d="M172,470 C164,478 164,486 172,492 C180,486 180,478 172,470 Z" fill="none" stroke="var(--c-ochre)" stroke-opacity=".85" stroke-width="1.5"/>
+              </g>
+
+              <!-- 图鉴标注 -->
+              <g class="anno">
+                <text class="lbl" x="8" y="70">小音乐盒</text><path class="lead" d="M53 66 L132 74"/>
+                <text class="lbl" x="362" y="56" text-anchor="end">日程监督</text><path class="lead" d="M316 52 L228 62"/>
+                <text class="lbl" x="362" y="96" text-anchor="end">许愿池</text><path class="lead" d="M327 92 L296 112"/>
+                <text class="lbl" x="8" y="108">书房</text><path class="lead" d="M32 104 L44 120"/>
+                <text class="lbl" x="362" y="178" text-anchor="end">监控</text><path class="lead" d="M338 174 L269 178"/>
+                <text class="lbl" x="8" y="248">主私聊</text><path class="lead" d="M42 244 L66 257"/>
+                <text class="lbl" x="362" y="266" text-anchor="end">Lumi 私聊</text><path class="lead" d="M309 262 L300 256"/>
+                <text class="lbl" x="196" y="336">群聊</text><path class="lead" d="M192 328 L194 332"/>
+                <text class="lbl" x="362" y="358" text-anchor="end">小厨房</text><path class="lead" d="M327 354 L299 354"/>
+                <text class="lbl" x="196" y="378">记忆库</text><path class="lead" d="M190 373 L194 375"/>
+                <text class="lbl in-soil" x="8" y="482">记忆信箱</text><path class="lead in-soil" d="M53 478 L58 452"/>
+                <text class="lbl in-soil" x="362" y="470" text-anchor="end">设置</text><path class="lead in-soil" d="M329 466 L322 446"/>
+                <text class="lbl in-soil" x="362" y="536" text-anchor="end">记忆星云</text><path class="lead in-soil" d="M316 532 L276 540"/>
+              </g>
+            </svg>
+
+            <!-- 可点的植物部位 -->
+            <button class="part-btn" data-part="lan"    style="left:76px;  top:258px" aria-label="主私聊 · 岚的藤"></button>
+            <button class="part-btn" data-part="lumi"   style="left:304px; top:248px" aria-label="Lumi 私聊 · 琥珀藤"></button>
+            <button class="part-btn" data-part="group"  style="left:176px; top:326px" aria-label="群聊 · 两藤交缠的结"></button>
+            <button class="part-btn" data-part="mem"    style="left:176px; top:372px" aria-label="记忆库 · 树干上的年轮"></button>
+            <button class="part-btn" data-part="letter" style="left:50px;  top:438px" aria-label="记忆信箱 · 落在土上的叶子"></button>
+            <button class="part-btn" data-part="kitchen" style="left:284px; top:354px" aria-label="小厨房 · 一颗番茄"></button>
+            <button class="part-btn" data-part="study"  style="left:52px;  top:140px" aria-label="书房 · 一片大叶"></button>
+            <button class="part-btn" data-part="wish"   style="left:288px; top:114px" aria-label="许愿池 · 一枚花苞"></button>
+            <button class="part-btn" data-part="music"  style="left:150px; top:70px"  aria-label="小音乐盒 · 一枚豆荚"></button>
+            <button class="part-btn" data-part="plan"   style="left:216px; top:66px"  aria-label="日程监督 · 一朵朝开暮合的花"></button>
+            <button class="part-btn" data-part="watch"  style="left:256px; top:174px" aria-label="监控摄像头 · 枝头的哨兵"></button>
+            <button class="part-btn" data-part="setting" style="left:310px; top:428px" aria-label="设置 · 盆边的黄铜修枝剪"></button>
+            <button class="part-btn" data-part="nebula" style="left:248px; top:540px" aria-label="记忆星云 · 土里的记忆星点"></button>
+            <button class="part-btn" data-part="lan"    style="left:98px;  top:210px" aria-label="主私聊 · 未读的新芽，2 条新消息"></button>
+          </div>
+
+          <div class="spec-card" id="speccard">
+            <span class="sc-name" id="scName">这棵树上住了四十三样东西</span>
+            <span class="sc-line" id="scLine">点一片叶子、一颗果或一朵花——每一处都是一扇门。</span>
+            <span class="sc-latin" id="scLatin">Arbor domus</span>
+            <span class="chip sc-chip" id="scChip">标本 13 / 43</span>
+          </div>
+
+        </div></div>
+        <figcaption class="cap"><b>主页</b><i>家是一棵树，功能是枝叶花果</i></figcaption>
+      </figure>
+
+      <!-- ══ 二 · 聊天 ══════════════════════════════════════════ -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen scr-chat">
+
+          <div class="s-head">
+            <div class="back">‹</div>
+            <div class="hd-mid">
+              <h3>岚</h3>
+              <span class="sub">在 · 藤上第三十七片叶</span>
+            </div>
+            <button class="act" id="remember" type="button">记下</button>
+          </div>
+
+          <div class="s-body chat-body" id="chatbody">
+            <div class="chat-list" id="chatlist">
+              <svg class="chat-vine" viewBox="0 0 370 640" preserveAspectRatio="none" aria-hidden="true">
+                <path class="vine-i" vector-effect="non-scaling-stroke" d="M22 -20 C30 60 14 130 24 200 C32 260 16 320 24 380 C32 440 16 500 24 560 C28 600 20 640 24 680"/>
+                <path class="vine-a" vector-effect="non-scaling-stroke" d="M348 -20 C340 60 356 130 346 200 C338 260 354 320 346 380 C338 440 354 500 346 560 C342 600 350 640 346 680"/>
+              </svg>
+
+              <div class="msg lan"><div class="leaf"><p>窗台的水该换了。</p><span class="t">21:58</span></div></div>
+              <div class="msg me"><div class="leaf"><p>换过了，还加了半片薄荷。</p><span class="t">22:03</span></div></div>
+              <div class="msg lan"><div class="leaf"><p>你回来了。</p><span class="t">22:31</span></div></div>
+              <div class="msg me"><div class="leaf"><p>今天有点累。</p><span class="t">22:32</span></div></div>
+              <div class="msg lan"><div class="leaf"><p>那就不说话，坐一会儿。</p><span class="t">22:32</span></div></div>
+              <div class="msg me"><div class="leaf"><p>好。</p><span class="t">22:33</span></div></div>
+              <div class="msg lan"><div class="leaf"><p>今天降温了，我记下了。</p><span class="t">22:41</span></div></div>
+            </div>
+          </div>
+
+          <svg class="chat-bud" id="chatbud" viewBox="0 0 20 26" aria-hidden="true">
+            <path d="M10 26 C3 20 2 10 10 0 C18 10 17 20 10 26 Z"/>
+          </svg>
+
+          <div class="s-input">
+            <input class="field" id="cfield" type="text" placeholder="顺着藤说一句…" aria-label="给岚发消息" autocomplete="off">
+            <button class="send" id="csend" type="button">发送</button>
+          </div>
+
+        </div></div>
+        <figcaption class="cap"><b>聊天</b><i>对话长在藤上，说一句长一片新叶</i></figcaption>
+      </figure>
+
+      <!-- ══ 三 · 记忆 ══════════════════════════════════════════ -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen scr-mem">
+
+          <div class="s-head">
+            <div class="back">‹</div>
+            <div class="hd-mid">
+              <h3>年轮</h3>
+              <span class="sub" id="msub">十一月 · 第 16 圈</span>
+            </div>
+            <button class="act" id="mall" type="button">全部</button>
+          </div>
+
+          <div class="s-body">
+            <div class="mem-top">
+              <svg class="rings" id="ringsvg" viewBox="0 0 370 230" role="group" aria-label="树干横截面：同心年轮，可点选"></svg>
+              <p class="ring-cap" id="ringcap">点一圈，那一段时间就摊开给你看</p>
+              <div class="mem-tools">
+                <input class="mem-search" id="msearch" type="search" placeholder="搜索记忆…" aria-label="搜索记忆" autocomplete="off">
+                <div class="mem-chips" id="mchips">
+                  <button class="chip on" data-f="all" type="button">全部</button>
+                  <button class="chip" data-f="lan" type="button">岚</button>
+                  <button class="chip" data-f="lumi" type="button">Lumi</button>
+                  <button class="chip" data-f="me" type="button">我</button>
+                  <button class="chip" data-f="imp" type="button">重要</button>
+                </div>
+              </div>
+            </div>
+            <p class="mem-count" id="mcount"></p>
+            <ul class="mem-list" id="mlist"></ul>
+          </div>
+
+        </div></div>
+        <figcaption class="cap"><b>记忆</b><i>年轮一圈一段，越往外越新</i></figcaption>
+      </figure>
+
+    </div>
+
+    <div class="timebar">
+      <span>拖动时间</span>
+      <input id="hour" type="range" min="0" max="24" step="0.05" value="22.78" aria-label="时间">
+      <output id="hour-out">22:47</output>
+      <span class="phase" id="phase">夜里 · 纸沉下去，植物变成浅线</span>
+      <span class="hint">默认跟随真实时间</span>
+    </div>
+
+    <div class="notes">
+      <div class="note"><h4>器物</h4><p>家是一棵树。四十三个入口变成枝叶花果：聊天是藤，记忆是年轮，歌是豆荚里的豆子，河是树液，记忆信箱是落在土上的叶子，设置是盆边那把黄铜修枝剪。</p></div>
+      <div class="note"><h4>仪式</h4><p>点一片叶子，它长大一点，然后告诉你那扇门后面有什么。往藤上写一句，藤尾就长出一片新叶；在年轮上点一圈，那一段时间就摊开给你看，还能搜、能筛。</p></div>
+      <div class="note"><h4>动效</h4><p>白天纸是亮的，夜里纸沉下去，植物变成月下发亮的浅线；花在夜里合上，叶子轻轻呼吸，根须间的记忆星点缓慢明灭。</p></div>
+    </div>
+
+    <footer class="foot">
+      <em>What we keep grows rings.</em>
+      <span>AionsHome · 概念稿 · 生长 · 非最终实现</span>
+    </footer>
+  </section>
+</main>
+
+<script src="base/sheet.js"></script>
+<script>
+(function(){
+  "use strict";
+  var $ = function(s, r){ return (r||document).querySelector(s); };
+  var $$ = function(s, r){ return Array.prototype.slice.call((r||document).querySelectorAll(s)); };
+
+  /* ── 一 · 主页：植物部位 ─────────────────────────────── */
+  var PARTS = {
+    lan:    {n:'主私聊',    l:'今天最常回去的那扇门。',      la:'Rhamnus lanensis',   b:'2 条新消息', a:'var(--c-ind)'},
+    lumi:   {n:'Lumi 私聊', l:'另一段亲密关系。',            la:'Rhamnus lumii',      b:'1 条新消息', a:'var(--c-amb)'},
+    group:  {n:'群聊',      l:'三个人同处一室。',            la:'Nodus familiaris',   b:'在说话',    a:'var(--c-ochre)'},
+    mem:    {n:'记忆库',    l:'替你记住发生过的事。',        la:'Rings memoriae',     b:'三十一道',  a:'var(--c-ochre)'},
+    letter: {n:'记忆信箱',  l:'整理好的记忆寄回来给你签收。', la:'Folia epistolae',    b:'待签收 2', a:'var(--c-ochre)'},
+    kitchen:{n:'小厨房',    l:'一起决定今晚吃什么。',        la:'Solanum domesticum', b:'番茄 2 · 鸡蛋 3', a:'var(--c-tomato)'},
+    study:  {n:'书房 · 共读',l:'同一本书，三种声音的批注。',  la:'Folium marginatum',  b:'读到第三章', a:'var(--c-sage)'},
+    wish:   {n:'许愿池',    l:'投愿、捞愿、标记实现。',        la:'Flos desiderii',     b:'7 个愿望',  a:'var(--c-sage)'},
+    music:  {n:'小音乐盒',  l:'等一首写给你的小曲。',        la:'Siliqua melodiae',   b:'在写…',    a:'var(--c-amb)'},
+    plan:   {n:'日程监督',  l:'小事先记住，慢慢来。',        la:'Flos circadianus',   b:'2 件在等',  a:'var(--c-cream)'},
+    watch:  {n:'监控摄像头',l:'哨兵在远处看着这个家。',      la:'Avis vigilans',      b:'一切正常',  a:'var(--c-moss)'},
+    setting:{n:'设置',      l:'工具与能力、声音、外观。',    la:'Forfex aenea',       b:'工具与能力', a:'var(--c-brass)'},
+    nebula: {n:'记忆星云',  l:'每颗球是一段记忆，在土里。',  la:'Pulvis memoriae',    b:'土里 31 点', a:'var(--c-sage)'}
+  };
+  var card = $('#speccard');
+  function selectPart(id){
+    var p = PARTS[id]; if(!p) return;
+    $$('.tree .part').forEach(function(g){ g.classList.remove('sel'); });
+    var g = $('.tree .part[data-part="'+id+'"]');
+    if(g) g.classList.add('sel');
+    $('#scName').textContent = p.n;
+    $('#scLine').textContent = p.l;
+    $('#scLatin').textContent = p.la;
+    $('#scChip').textContent = p.b;
+    card.style.setProperty('--acc', p.a);
+  }
+  $$('.part-btn').forEach(function(b){
+    b.addEventListener('click', function(){ selectPart(b.getAttribute('data-part')); });
+    b.addEventListener('pointerenter', function(){
+      var g = $('.tree .part[data-part="'+b.getAttribute('data-part')+'"]');
+      if(g) g.classList.add('hot');
+    });
+    b.addEventListener('pointerleave', function(){
+      var g = $('.tree .part[data-part="'+b.getAttribute('data-part')+'"]');
+      if(g) g.classList.remove('hot');
+    });
+  });
+
+  /* ── 二 · 聊天：藤 ──────────────────────────────────── */
+  var chatbody = $('#chatbody'), chatlist = $('#chatlist');
+  var field = $('#cfield'), sendBtn = $('#csend'), bud = $('#chatbud');
+  var lastUser = '';
+  function nowTime(){
+    var d = new Date(), h = d.getHours(), m = d.getMinutes();
+    return (h<10?'0':'')+h+':'+(m<10?'0':'')+m;
+  }
+  function addMsg(text, who, isNew){
+    var row = document.createElement('div');
+    row.className = 'msg ' + who + (isNew ? ' new' : '');
+    var leaf = document.createElement('div'); leaf.className = 'leaf';
+    var p = document.createElement('p'); p.textContent = text;
+    var t = document.createElement('span'); t.className = 't'; t.textContent = nowTime();
+    leaf.appendChild(p); leaf.appendChild(t); row.appendChild(leaf);
+    chatlist.appendChild(row);
+    chatbody.scrollTop = chatbody.scrollHeight;
+  }
+  field.addEventListener('input', function(){
+    var n = field.value.length;
+    bud.style.setProperty('--g', Math.min(1, 0.5 + n / 26).toFixed(2));
+  });
+  function doSend(){
+    var v = field.value.replace(/\s+$/,'').replace(/^\s+/,'');
+    if(!v){ bud.style.setProperty('--g','0.5'); return; }
+    lastUser = v;
+    addMsg(v, 'me', true);
+    field.value = '';
+    bud.style.setProperty('--g','0.5');
+  }
+  sendBtn.addEventListener('click', doSend);
+  field.addEventListener('keydown', function(e){
+    if(e.key === 'Enter'){ e.preventDefault(); doSend(); }
+  });
+
+  /* ── 三 · 记忆：年轮 ────────────────────────────────── */
+  var ZONES = [
+    {id:'old', name:'更早',   note:'最早的几道，挤在一起'},
+    {id:'sep', name:'九月',   note:'九月'},
+    {id:'oct', name:'十月',   note:'十月'},
+    {id:'nov', name:'十一月', note:'十一月'},
+    {id:'dec', name:'十二月', note:'十二月'}
+  ];
+  var MEM = [
+    {d:'12月4日', t:'一起把小树的第三片芽数了一遍。',            w:'lan',  z:'dec', imp:1},
+    {d:'12月3日', t:'岚说：薄荷又长疯了，剪了一枝泡水给你。',    w:'lan',  z:'dec'},
+    {d:'12月1日', t:'你把旧围巾收进箱底，说冬天还没真的来。',    w:'me',   z:'dec'},
+    {d:'11月12日',t:'岚说：今天降温了，记得加衣服。',            w:'lan',  z:'nov', imp:1},
+    {d:'11月9日', t:'我们一起读了《爱丽丝》的第三章，你笑出声的那段。', w:'me', z:'nov', imp:1},
+    {d:'11月3日', t:'Lumi 写了一段旋律，说想起那天傍晚。',        w:'lumi', z:'nov'},
+    {d:'11月26日',t:'岚把愿望都捞了一遍，捞到一颗是「去看海」。',  w:'lan',  z:'nov'},
+    {d:'11月18日',t:'你说想把河读完，岚在页边写：还早。',        w:'me',   z:'nov'},
+    {d:'11月22日',t:'Lumi 说她今天把台球打进了洞三次。',          w:'lumi', z:'nov'},
+    {d:'10月28日',t:'你说想去看海，一直没出发。',                w:'me',   z:'oct'},
+    {d:'10月21日',t:'冰箱里还有番茄和两个鸡蛋。',                w:'me',   z:'oct', imp:1},
+    {d:'10月14日',t:'岚说：番茄要挑红一点的，才甜。',            w:'lan',  z:'oct'},
+    {d:'10月2日', t:'Lumi 唱了半句就跑了，说下次唱完。',          w:'lumi', z:'oct'},
+    {d:'9月27日', t:'修枝剪第一次派上用场，剪掉两根抢光的枝。',  w:'lan',  z:'sep'},
+    {d:'9月19日', t:'你把三年的照片都洗出来，摊了一桌子。',        w:'me',   z:'sep'},
+    {d:'9月6日',  t:'岚在花盆边钉了个小木牌，写「生长」。',        w:'lan',  z:'sep', imp:1},
+    {d:'8月30日', t:'种子第一次裂开壳。',                        w:'me',   z:'old', imp:1},
+    {d:'8月12日', t:'你说：先种下去吧。',                        w:'me',   z:'old'},
+    {d:'7月2日',  t:'岚说：以后这里会长出一棵树。',              w:'lan',  z:'old'}
+  ];
+  var WHO = {lan:'岚', lumi:'Lumi', me:'我'};
+  var state = {zone:'nov', filter:'all', q:''};
+
+  /* 年轮：生成不规则的同心圈 */
+  var NS = 'http://www.w3.org/2000/svg';
+  function mk(t, a){ var e = document.createElementNS(NS, t); for(var k in a){ e.setAttribute(k, a[k]); } return e; }
+  function ringPath(cx, cy, r, seed){
+    var N = 72, d = '';
+    for(var i = 0; i <= N; i++){
+      var a = i / N * Math.PI * 2;
+      var w = 1 + 0.016 * Math.sin(3*a + seed) + 0.010 * Math.sin(5*a - seed*1.3) + 0.005 * Math.sin(9*a + seed*0.5);
+      var x = cx + Math.cos(a) * r * w, y = cy + Math.sin(a) * r * w * 0.93;
+      d += (i ? 'L' : 'M') + x.toFixed(1) + ',' + y.toFixed(1);
+    }
+    return d + 'Z';
+  }
+  function annulus(cx, cy, r1, r2){
+    var s = 'M ' + (cx-r2) + ' ' + cy + ' a ' + r2 + ' ' + r2 + ' 0 1 0 ' + (2*r2) + ' 0 a ' + r2 + ' ' + r2 + ' 0 1 0 ' + (-2*r2) + ' 0 Z';
+    if(r1 > 0.5){
+      s += ' M ' + (cx-r1) + ' ' + cy + ' a ' + r1 + ' ' + r1 + ' 0 1 1 ' + (2*r1) + ' 0 a ' + r1 + ' ' + r1 + ' 0 1 1 ' + (-2*r1) + ' 0 Z';
+    }
+    return s;
+  }
+  var CX = 185, CY = 116, radii = [], rr = 14;
+  while(radii.length < 18){ rr += 0.9 + 0.42 * radii.length; radii.push(rr); }
+  var BOUND = [0, 2, 5, 9, 13];   /* 每个区间起点的圈序号 */
+  function zoneOf(i){
+    var z = 0;
+    for(var k = 0; k < BOUND.length; k++){ if(i >= BOUND[k]) z = k; }
+    return z;
+  }
+  var ringsvg = $('#ringsvg'), fresh = {};
+  var groups = [];
+  for(var zi = 0; zi < ZONES.length; zi++){
+    var g = mk('g', {class:'zone', 'data-z':ZONES[zi].id, tabindex:'0', role:'button',
+                     'aria-label':ZONES[zi].name + ' 年轮'});
+    groups.push(g);
+    ringsvg.appendChild(g);
+  }
+  radii.forEach(function(r, i){
+    var zi = zoneOf(i);
+    var p = mk('path', {class:'ring', d:ringPath(CX, CY, r, i*0.13 + 1)});
+    groups[zi].appendChild(p);
+  });
+  /* 树皮外圈与一条树液 */
+  var bark = mk('circle', {cx:CX, cy:CY, r:radii[radii.length-1] + 4, fill:'none',
+                           stroke:'var(--c-clay)', 'stroke-opacity':'.34', 'stroke-width':'3'});
+  ringsvg.insertBefore(bark, ringsvg.firstChild);
+  var sap = mk('path', {d:'M ' + (CX+58) + ' ' + (CY-54) + ' C ' + (CX+22) + ' ' + (CY-68) + ' ' + (CX-26) + ' ' + (CY-42) + ' ' + (CX-54) + ' ' + (CY-18),
+                         fill:'none', stroke:'var(--c-amb)', 'stroke-opacity':'.22', 'stroke-width':'1.2'});
+  ringsvg.appendChild(sap);
+  var pith = mk('circle', {cx:CX, cy:CY, r:7, fill:'none', stroke:'var(--c-ink)', 'stroke-opacity':'.45', 'stroke-width':'1'});
+  groups[0].appendChild(pith);
+  /* 点击热区 */
+  BOUND.forEach(function(start, zi){
+    var end = (zi + 1 < BOUND.length ? BOUND[zi+1] - 1 : radii.length - 1);
+    var r1 = start > 0 ? radii[start] - 1.5 : 0;
+    var r2 = radii[end] + 1.5;
+    var hit = mk('path', {d:annulus(CX, CY, r1, r2), fill:'#000', 'fill-opacity':'0',
+                          'fill-rule':'evenodd', 'pointer-events':'all'});
+    groups[zi].appendChild(hit);
+  });
+
+  function zoneIndex(id){ for(var i = 0; i < ZONES.length; i++){ if(ZONES[i].id === id) return i; } return 0; }
+  function selectZone(id){
+    state.zone = id;
+    var si = zoneIndex(id);
+    groups.forEach(function(g, i){
+      g.classList.toggle('sel', i === si);
+      g.classList.toggle('faded', i < si);
+    });
+    if(id === 'all'){
+      groups.forEach(function(g){ g.classList.remove('sel','faded'); });
+      $('#msub').textContent = '全部 · ' + MEM.length + ' 条';
+      $('#ringcap').textContent = '点一圈，那一段时间就摊开给你看';
+    } else {
+      var z = ZONES[si];
+      var outer = (si + 1 < BOUND.length ? BOUND[si+1] : radii.length) - 1;
+      $('#msub').textContent = z.name + ' · 第 ' + (outer + 1) + ' 圈';
+      $('#ringcap').textContent = z.note + ' · ' + z.name + '的几圈挤在一起';
+    }
+    renderMem();
+  }
+  groups.forEach(function(g){
+    var id = g.getAttribute('data-z');
+    g.addEventListener('click', function(){ selectZone(id); });
+    g.addEventListener('keydown', function(e){
+      if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); selectZone(id); }
+    });
+  });
+  $('#mall').addEventListener('click', function(){ selectZone('all'); });
+
+  /* 搜索与筛选 */
+  $('#msearch').addEventListener('input', function(e){ state.q = e.target.value.trim(); renderMem(); });
+  $$('#mchips .chip').forEach(function(c){
+    c.addEventListener('click', function(){
+      $$('#mchips .chip').forEach(function(o){ o.classList.remove('on'); });
+      c.classList.add('on');
+      state.filter = c.getAttribute('data-f');
+      renderMem();
+    });
+  });
+
+  function renderMem(){
+    var list = $('#mlist');
+    list.innerHTML = '';
+    var items = MEM.filter(function(m){ return state.q || state.zone === 'all' || m.z === state.zone; });
+    if(state.filter === 'imp'){ items = items.filter(function(m){ return m.imp; }); }
+    else if(state.filter !== 'all'){ items = items.filter(function(m){ return m.w === state.filter; }); }
+    if(state.q){
+      items = items.filter(function(m){
+        return (m.d + m.t + (WHO[m.w] || '')).toLowerCase().indexOf(state.q.toLowerCase()) >= 0;
+      });
+    }
+    if(!items.length){
+      var e = document.createElement('li');
+      e.className = 'mem-empty';
+      e.textContent = state.q ? '没有找到这一句' : '这一圈还没有记下什么';
+      list.appendChild(e);
+    }
+    items.forEach(function(m){
+      var li = document.createElement('li'); li.className = 'mem-item';
+      var dot = document.createElement('span'); dot.className = 'mi-ring';
+      var main = document.createElement('div'); main.className = 'mi-main';
+      var dt = document.createElement('span'); dt.className = 'mi-date'; dt.textContent = m.d;
+      var tx = document.createElement('p'); tx.className = 'mi-text'; tx.textContent = m.t;
+      var tags = document.createElement('div'); tags.className = 'mi-tags';
+      var w = document.createElement('span'); w.className = 'chip'; w.textContent = WHO[m.w] || m.w;
+      tags.appendChild(w);
+      if(m.imp){
+        var im = document.createElement('span'); im.className = 'chip imp'; im.textContent = '重要';
+        tags.appendChild(im);
+      }
+      main.appendChild(dt); main.appendChild(tx); main.appendChild(tags);
+      li.appendChild(dot); li.appendChild(main);
+      list.appendChild(li);
+    });
+    var scope = state.q ? '全部年轮' : (state.zone === 'all' ? '全部' : ZONES[zoneIndex(state.zone)].name);
+    $('#mcount').textContent = scope + ' · ' + items.length + ' 条' + (state.q ? '（在「' + state.q + '」里找）' : '');
+  }
+
+  /* 聊天里的「记下」：把最后一句写进年轮 */
+  $('#remember').addEventListener('click', function(){
+    var btn = this;
+    if(!lastUser){
+      btn.textContent = '还没有可记的';
+      setTimeout(function(){ btn.textContent = '记下'; }, 1400);
+      return;
+    }
+    MEM.unshift({d:'12月4日', t:'你说：' + lastUser, w:'me', z:'dec'});
+    fresh['dec'] = true;
+    renderMem();
+    btn.textContent = '记下了';
+    setTimeout(function(){ btn.textContent = '记下'; }, 1400);
+  });
+
+  /* 初始 */
+  selectZone('nov');
+
+  /* 时间条上的昼夜提示 */
+  var hour = $('#hour');
+  function phaseText(){
+    var h = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--t')) || 0;
+    var ph = $('#phase');
+    if(h >= 20 || h < 5) ph.textContent = '夜里 · 纸沉下去，植物变成浅线';
+    else if(h >= 7 && h < 17) ph.textContent = '白天 · 纸本明亮，花开着';
+    else ph.textContent = '黄昏 · 影子长出来的时候';
+  }
+  if(hour){ hour.addEventListener('input', phaseText); phaseText(); }
+  if(window.__setHour){ var origSetHour = window.__setHour; window.__setHour = function(h){ origSetHour(h); phaseText(); }; }
+  setInterval(phaseText, 1000);
+})();
+</script>
+</body>
+</html>

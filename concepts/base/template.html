@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小家 · 概念稿 模板</title>
+<link rel="stylesheet" href="sheet.css">
+<style>
+  /* 方案私有样式写在这里；骨架样式在 sheet.css */
+  .screen { background: #EDE7DA; color: var(--ink); }
+  .ph { display: grid; place-items: center; height: 100%; font-size: 15px; letter-spacing: .2em; color: var(--ink-3); }
+</style>
+</head>
+<body>
+<main class="sheet">
+  <aside class="spine">
+    <div class="spine-no">壹</div>
+    <div class="spine-title">模板</div>
+    <div class="seal">小家</div>
+  </aside>
+
+  <section>
+    <header class="head">
+      <p class="kicker">小家 · 概念稿 · 壹 / 叁</p>
+      <h1>模板<span>Template</span></h1>
+      <p class="lede">这里写一句话：这套方案的核心想象是什么，以及只有在这里才会发生的那件奇妙的事。</p>
+      <div class="meta">概念稿<br>2026 · 12 · 03</div>
+    </header>
+
+    <div class="stage">
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen"><div class="ph">主页</div></div></div>
+        <figcaption class="cap"><b>主页</b><i>一句话说明这一屏在做什么</i></figcaption>
+      </figure>
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen"><div class="ph">聊天</div></div></div>
+        <figcaption class="cap"><b>聊天</b><i>一句话说明这一屏在做什么</i></figcaption>
+      </figure>
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen"><div class="ph">记忆</div></div></div>
+        <figcaption class="cap"><b>记忆</b><i>一句话说明这一屏在做什么</i></figcaption>
+      </figure>
+    </div>
+
+    <div class="timebar">
+      <span>拖动时间</span>
+      <input id="hour" type="range" min="0" max="24" step="0.05" value="22.78" aria-label="时间">
+      <output id="hour-out">22:47</output>
+      <span class="hint">默认跟随真实时间</span>
+    </div>
+
+    <div class="notes">
+      <div class="note"><h4>器物</h4><p>每个功能变成了什么。</p></div>
+      <div class="note"><h4>仪式</h4><p>用户在上面做的那个动作变成了什么。</p></div>
+      <div class="note"><h4>动效</h4><p>什么东西在呼吸、漂浮、生长、消散。</p></div>
+    </div>
+
+    <footer class="foot">
+      <em>An italic line that states the idea.</em>
+      <span>AionsHome · 概念稿 · 非最终实现</span>
+    </footer>
+  </section>
+</main>
+<script src="sheet.js"></script>
+</body>
+</html>

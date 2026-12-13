@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小家 · 概念稿 壹 · 潮间</title>
+<link rel="stylesheet" href="base/sheet.css">
+<style>
+/* ── 潮间：昼夜用 color-mix 连续过渡，拖动时间条时整屏一起变 ── */
+.tidal {
+  --c-wall:   color-mix(in oklab, #ECE6DA calc((1 - var(--night)) * 100%), #17222B);
+  --c-fg:     color-mix(in oklab, #1E2A31 calc((1 - var(--night)) * 100%), #E9EFF0);
+  --c-fg2:    color-mix(in oklab, rgba(30,42,49,.62) calc((1 - var(--night)) * 100%), rgba(233,239,240,.62));
+  --c-fg3:    color-mix(in oklab, rgba(30,42,49,.36) calc((1 - var(--night)) * 100%), rgba(233,239,240,.36));
+  --c-sky1:   color-mix(in oklab, #C4D5D9 calc((1 - var(--night)) * 100%), #07121F);
+  --c-sky2:   color-mix(in oklab, #E6EEEC calc((1 - var(--night)) * 100%), #1D3447);
+  --c-sea:    color-mix(in oklab, #9CB6BC calc((1 - var(--night)) * 100%), #0F202D);
+  --c-water1: color-mix(in oklab, rgba(150,184,192,.72) calc((1 - var(--night)) * 100%), rgba(42,68,86,.80));
+  --c-water2: color-mix(in oklab, rgba(102,140,150,.90) calc((1 - var(--night)) * 100%), rgba(8,18,27,.95));
+  --c-wood:   color-mix(in oklab, #6E5847 calc((1 - var(--night)) * 100%), #2B221C);
+  --c-moon:   color-mix(in oklab, #FFFFFF calc((1 - var(--night)) * 100%), #F6F1E2);
+  --c-line:   color-mix(in oklab, rgba(30,42,49,.16) calc((1 - var(--night)) * 100%), rgba(233,239,240,.18));
+  --c-lan:    color-mix(in oklab, #16232B calc((1 - var(--night)) * 100%), #E8F0F2);
+  --c-me:     color-mix(in oklab, #84560F calc((1 - var(--night)) * 100%), #F2C680);
+  --c-me-bg:  color-mix(in oklab, rgba(132,86,15,.10) calc((1 - var(--night)) * 100%), rgba(242,198,128,.16));
+  --c-field:  color-mix(in oklab, rgba(255,255,255,.58) calc((1 - var(--night)) * 100%), rgba(255,255,255,.10));
+  --mist:     calc(4 * var(--night) * (1 - var(--night)));   /* 晨昏最浓 */
+  --surface-y: 462px;                                         /* 水面高度，JS 随潮位改写 */
+}
+.screen.tidal { background: var(--c-wall); color: var(--c-fg); }
+.screen.tidal::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background:
+    radial-gradient(120% 55% at 15% 0%, rgba(255,255,255,.10), transparent 62%),
+    radial-gradient(90% 45% at 95% 34%, rgba(0,0,0,.10), transparent 60%);
+}
+
+/* ── 器物：每个功能一件，画一次，用 <use> 复用（正像与倒影） ── */
+.obj { appearance: none; background: none; border: 0; padding: 0; margin: 0; color: inherit; cursor: pointer; position: relative; }
+.obj .ico { position: absolute; left: 50%; top: 0; width: 64px; height: 64px; margin-left: -32px; z-index: 1; transition: transform .5s cubic-bezier(.2,.7,.2,1); filter: drop-shadow(0 3px 4px rgba(8,14,20,.3)); }
+.obj:hover .ico, .obj:focus-visible .ico { transform: translateY(-4px) scale(1.07); }
+.obj .lab { position: absolute; left: -8px; right: -8px; text-align: center; font-size: 12px; letter-spacing: .14em; white-space: nowrap; z-index: 3; }
+.obj .refl {
+  position: absolute; left: 50%; top: 42px; width: 64px; height: 64px; margin-left: -32px; z-index: 1;
+  transform: scaleY(-1); opacity: .26; filter: blur(1.4px);
+  display: block;
+  -webkit-mask-image: linear-gradient(to top, #000 22%, transparent 70%);
+          mask-image: linear-gradient(to top, #000 22%, transparent 70%);
+}
+.obj .rip {
+  position: absolute; left: 50%; top: 40px; width: 78px; height: 16px; margin-left: -39px; z-index: 1;
+  border-radius: 50%; border: 1px solid rgba(255,255,255,.6); opacity: 0; pointer-events: none;
+  animation: rip 8s ease-out infinite;
+}
+.steam {
+  position: absolute; left: 50%; top: -12px; width: 14px; height: 24px; margin-left: -7px; z-index: 1;
+  background: radial-gradient(50% 60% at 50% 60%, rgba(255,255,255,.85), transparent 70%); filter: blur(3px);
+  animation: steam 5.4s ease-in-out infinite;
+}
+@keyframes rip   { 0% { transform: scale(.5); opacity: 0 } 18% { opacity: .5 } 100% { transform: scale(1.55); opacity: 0 } }
+@keyframes steam { 0%,100% { translate: 0 2px; scale: .9; opacity: .35 } 50% { translate: 0 -5px; scale: 1.12; opacity: .78 } }
+@keyframes bob   { 0%,100% { translate: 0 0 } 50% { translate: 0 -3px } }
+@keyframes sway  { from { translate: 0 0; rotate: -.8deg } to { translate: 0 -2px; rotate: .8deg } }
+@keyframes drift { from { translate: -4% 0 } to { translate: 4% 0 } }
+@keyframes shimmer { from { background-position: 0 0 } to { background-position: -200% 0 } }
+@keyframes breathe { from { transform: scaleY(.93) } to { transform: scaleY(1.07) } }
+@keyframes twinkle { from { opacity: calc(var(--night) * .5) } to { opacity: var(--night) } }
+@keyframes caustic { from { background-position: 0 0 } to { background-position: 300px 120px } }
+
+/* ── 主页 ─────────────────────────────────────── */
+.wall-top {
+  position: absolute; left: 26px; right: 26px; top: 58px; z-index: 3;
+  display: flex; justify-content: space-between; font-size: 12px; letter-spacing: .22em; color: var(--c-fg2);
+}
+.win {
+  position: absolute; left: 24px; right: 24px; top: 90px; height: 304px; z-index: 1;
+  border-radius: 5px; overflow: hidden;
+  background: linear-gradient(180deg, var(--c-sky1), var(--c-sky2) 74%);
+  box-shadow: 0 0 0 7px var(--c-wood), 0 0 0 8.5px rgba(0,0,0,.30), 0 24px 34px -22px rgba(0,0,0,.6);
+}
+.win::before {
+  content: ""; position: absolute; inset: 0; z-index: 5; pointer-events: none;
+  background: linear-gradient(112deg, rgba(255,255,255,.13) 0 16%, transparent 16% 40%, rgba(255,255,255,.05) 40% 47%, transparent 47%);
+}
+.sill {
+  position: absolute; left: 12px; right: 12px; top: 399px; height: 10px; z-index: 2; border-radius: 2px;
+  background: var(--c-wood); box-shadow: 0 5px 12px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.12);
+}
+.stars {
+  position: absolute; inset: 0 0 38% 0; opacity: var(--night); animation: twinkle 6s ease-in-out infinite alternate;
+  background-image:
+    radial-gradient(1.2px 1.2px at 12% 18%, #fff, transparent), radial-gradient(1px 1px at 33% 44%, #fff, transparent),
+    radial-gradient(1.3px 1.3px at 60% 12%, #fff, transparent), radial-gradient(1px 1px at 66% 54%, #fff, transparent),
+    radial-gradient(1.2px 1.2px at 90% 72%, #fff, transparent), radial-gradient(1px 1px at 94% 20%, #fff, transparent),
+    radial-gradient(1px 1px at 44% 78%, #fff, transparent), radial-gradient(1px 1px at 8% 62%, #fff, transparent);
+}
+.moon {
+  position: absolute; left: 77%; top: 27%; width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%;
+  background: radial-gradient(circle at 36% 34%, #FFFEF6, var(--c-moon) 58%, color-mix(in oklab, var(--c-moon) 62%, #8FA6B4));
+  box-shadow: 0 0 36px 10px rgba(246,241,226, calc(.10 + var(--night) * .38));
+}
+.sea { position: absolute; left: 0; right: 0; bottom: 0; height: 27%; background: linear-gradient(180deg, color-mix(in oklab, var(--c-sea) 72%, transparent), var(--c-sea)); }
+/* 月光落在海面：远窄近宽的一串碎光 */
+.sea::after {
+  content: ""; position: absolute; left: 77%; top: 1px; width: 66px; height: 78%; margin-left: -33px;
+  background:
+    radial-gradient(7px 1.4px at 50% 4%,  rgba(246,241,226,.95), transparent 72%),
+    radial-gradient(10px 1.5px at 46% 15%, rgba(246,241,226,.85), transparent 72%),
+    radial-gradient(13px 1.6px at 55% 28%, rgba(246,241,226,.75), transparent 72%),
+    radial-gradient(17px 1.8px at 45% 42%, rgba(246,241,226,.64), transparent 72%),
+    radial-gradient(21px 2px at 54% 57%, rgba(246,241,226,.52), transparent 72%),
+    radial-gradient(26px 2.2px at 47% 73%, rgba(246,241,226,.4), transparent 72%),
+    radial-gradient(32px 2.4px at 52% 90%, rgba(246,241,226,.28), transparent 72%);
+  opacity: calc(.22 + var(--night) * .62); animation: breathe 9s ease-in-out infinite alternate;
+}
+.wmist {
+  position: absolute; left: -12%; right: -12%; bottom: 19%; height: 36%; border-radius: 50%;
+  background: radial-gradient(60% 60% at 50% 50%, rgba(255,255,255,.6), transparent 70%); filter: blur(10px);
+  opacity: calc(.18 + var(--mist) * .62); animation: drift 30s ease-in-out infinite alternate;
+}
+.mullion { position: absolute; left: 52%; top: 0; bottom: 0; width: 5px; background: var(--c-wood); z-index: 4; }
+.clock {
+  position: absolute; left: 18px; top: 14px; z-index: 3;
+  font-size: 50px; font-weight: 200; line-height: 1; letter-spacing: -.01em;
+}
+.date { position: absolute; left: 20px; top: 72px; z-index: 3; font-size: 12px; letter-spacing: .2em; color: var(--c-fg2); }
+
+/* 潮痕：墙上的水渍线，潮退才看得见 */
+.marks { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+.mark { position: absolute; left: 26px; right: 26px; height: 1px; opacity: 0;
+  background: linear-gradient(90deg, transparent, rgba(110,134,146,.62) 10%, rgba(110,134,146,.34) 72%, transparent); }
+.mark::after { content: ""; position: absolute; left: 0; right: 0; top: 1px; height: 16px; background: linear-gradient(180deg, rgba(110,134,146,.18), transparent); }
+.mark span { position: absolute; right: 2px; top: -15px; font-size: 10px; letter-spacing: .16em; color: var(--c-fg2); }
+
+/* 水 */
+.water {
+  position: absolute; left: 0; right: 0; top: var(--surface-y); bottom: 0; z-index: 2;
+  background: linear-gradient(180deg, var(--c-water1), var(--c-water2));
+}
+.water::before, .cwater::before, .mwater::before {
+  content: ""; position: absolute; left: 0; right: 0; top: -1px; height: 2px;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.72) 22%, rgba(255,255,255,.22) 55%, rgba(255,255,255,.6) 80%, transparent);
+  background-size: 200% 100%; animation: shimmer 14s linear infinite;
+}
+/* 月光落进屋里的水：从水线往下，越近越宽、越淡 */
+.water::after, .cwater::after {
+  content: ""; position: absolute; left: 77%; top: 56px; width: 110px; height: 240px; margin-left: -55px; pointer-events: none;
+  background:
+    radial-gradient(10px 1.5px at 50% 3%,  rgba(246,241,226,.5), transparent 72%),
+    radial-gradient(14px 1.6px at 45% 10%, rgba(246,241,226,.46), transparent 72%),
+    radial-gradient(18px 1.8px at 56% 18%, rgba(246,241,226,.42), transparent 72%),
+    radial-gradient(23px 2px at 47% 27%, rgba(246,241,226,.37), transparent 72%),
+    radial-gradient(29px 2.2px at 54% 37%, rgba(246,241,226,.31), transparent 72%),
+    radial-gradient(36px 2.4px at 46% 48%, rgba(246,241,226,.25), transparent 72%),
+    radial-gradient(44px 2.6px at 53% 60%, rgba(246,241,226,.19), transparent 72%),
+    radial-gradient(52px 2.8px at 48% 73%, rgba(246,241,226,.14), transparent 72%),
+    radial-gradient(60px 3px at 52% 87%, rgba(246,241,226,.09), transparent 72%);
+  filter: blur(.5px);
+  opacity: calc(.2 + var(--night) * .6); animation: breathe 11s ease-in-out infinite alternate;
+}
+.caustics {
+  position: absolute; inset: 0; opacity: .17; mix-blend-mode: screen; pointer-events: none;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'><filter id='c'><feTurbulence type='fractalNoise' baseFrequency='.012 .03' numOctaves='2' seed='4'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 .96  0 0 0 2.2 -.9'/></filter><rect width='100%' height='100%' filter='url(%23c)'/></svg>");
+  background-size: 300px 300px; animation: caustic 22s linear infinite;
+}
+
+/* 浮在水面的一排：器物在水的下层，标签在水上层 */
+.floaters {
+  position: absolute; left: 4px; right: 4px; top: calc(var(--surface-y) - 48px);
+  display: grid; grid-template-columns: repeat(5, 1fr);
+}
+.obj.fl { height: 70px; }
+.obj.fl .ico { width: 70px; height: 70px; margin-left: -35px; animation: bob 7s ease-in-out infinite; }
+.obj.fl .refl { width: 70px; height: 70px; margin-left: -35px; top: 58px; }
+.obj .refl svg { display: block; width: 100%; height: 100%; }
+.obj.fl:nth-child(2) .ico { animation-delay: -1.7s; }
+.obj.fl:nth-child(3) .ico { animation-delay: -3.4s; }
+.obj.fl:nth-child(4) .ico { animation-delay: -5.1s; }
+.obj.fl:nth-child(5) .ico { animation-delay: -2.6s; }
+.obj.fl:nth-child(2) .rip { animation-delay: -2.2s; }
+.obj.fl:nth-child(3) .rip { animation-delay: -4.9s; }
+.obj.fl:nth-child(4) .rip { animation-delay: -6.3s; }
+.obj.fl:nth-child(5) .rip { animation-delay: -1.1s; }
+.obj.fl .lab { top: 78px; color: var(--c-fg); }
+
+/* 沉在窗下木台的一排：永远在水里 */
+.sunken { position: absolute; left: 6px; right: 6px; bottom: 30px; display: grid; grid-template-columns: repeat(6, 1fr); }
+.obj.sk { height: 64px; animation: sway 9s ease-in-out infinite alternate; }
+.obj.sk:nth-child(2n) { animation-delay: -4.2s; }
+.obj.sk:nth-child(3n) { animation-delay: -6.8s; }
+.obj.sk .ico { width: 46px; height: 46px; margin-left: -23px; filter: saturate(.82) brightness(.94) drop-shadow(0 2px 3px rgba(0,0,0,.35)); }
+.obj.sk .lab { top: 48px; font-size: 11px; color: var(--c-fg); }
+.sunken::after {
+  content: ""; position: absolute; left: -6px; right: -6px; top: -12px; bottom: -30px; pointer-events: none;
+  background: linear-gradient(180deg, transparent, var(--c-water2)); opacity: .42;
+}
+.ledge { position: absolute; left: 0; right: 0; bottom: 0; height: 16px; background: linear-gradient(180deg, #3B2E25, #1B1512); box-shadow: 0 -1px 0 rgba(255,255,255,.07); }
+
+/* 岚：水面上的雾 */
+.mist {
+  position: absolute; left: -25%; width: 150%; height: 86px; top: calc(var(--surface-y) - 46px); z-index: 4; pointer-events: none; border-radius: 50%;
+  background: radial-gradient(50% 50% at 50% 50%, rgba(255,255,255,.56), transparent 70%); filter: blur(16px);
+  opacity: calc(.16 + var(--mist) * .5); animation: drift 28s ease-in-out infinite alternate;
+}
+.mist.m2 { top: calc(var(--surface-y) - 122px); height: 112px; animation-duration: 38s; animation-direction: alternate-reverse; opacity: calc(.10 + var(--mist) * .42); }
+.mist.m3 { top: 292px; height: 70px; animation-duration: 46s; opacity: calc(.08 + var(--mist) * .34); }
+
+.card {
+  position: absolute; z-index: 8; width: 178px; padding: 10px 12px 11px; border-radius: 12px;
+  background: rgba(18,28,36,.9); color: #EAF0F1; box-shadow: 0 12px 24px -12px rgba(0,0,0,.6);
+  font-size: 12px; line-height: 1.6; opacity: 0; translate: 0 6px; pointer-events: none;
+  transition: opacity .25s, translate .25s;
+}
+.card.on { opacity: 1; translate: 0 0; pointer-events: auto; }
+.card b { display: block; font-size: 14px; font-weight: 500; letter-spacing: .14em; }
+.card span { display: block; opacity: .8; margin-top: 2px; }
+.card em { display: block; font-style: normal; margin-top: 5px; color: #F0C27A; letter-spacing: .08em; }
+.card em:empty { display: none; }
+
+/* ── 聊天：话落在水上 ─────────────────────────── */
+.chat .cwin { position: absolute; left: 0; right: 0; top: 0; height: 236px; overflow: hidden; z-index: 0; background: linear-gradient(180deg, var(--c-sky1), var(--c-sky2) 74%); }
+.chat .cwin::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 8px; background: var(--c-wood); }
+.chat .cwin .moon { left: 80%; top: 60%; }
+.chat .cwin .sea { height: 30%; }
+.chat .s-head { color: var(--c-fg); }
+.chat .cwater {
+  position: absolute; left: 0; right: 0; top: calc(286px - var(--rise, 0px)); bottom: 0; z-index: 1;
+  background: linear-gradient(180deg, var(--c-water1), var(--c-water2));
+}
+.chat .cwater::after { left: 80%; top: 0; height: 300px; opacity: calc(.22 + var(--night) * .58); }
+.chat .msgs {
+  position: absolute; left: 22px; right: 22px; top: calc(298px - var(--rise, 0px)); bottom: 96px; z-index: 3;
+  overflow: auto; padding-top: 8px; scrollbar-width: none;
+}
+.chat .msgs::-webkit-scrollbar { display: none; }
+.m { position: relative; max-width: 78%; margin: 0 0 20px; }
+.m p { margin: 0; font-size: 15.5px; line-height: 1.8; letter-spacing: .04em; }
+.m.lan { margin-right: auto; color: var(--c-lan); }
+.m.lan p { padding-left: 14px; border-left: 1px solid color-mix(in oklab, var(--c-lan) 45%, transparent); }
+.m.me { margin-left: auto; text-align: right; color: var(--c-me); }
+.m.me p { padding-right: 14px; border-right: 1px solid color-mix(in oklab, var(--c-me) 55%, transparent); }
+.m .rip { display: block; width: 128px; height: 11px; margin-top: 7px; border-radius: 50%; border: 1px solid currentColor; opacity: 0; animation: rip 7.5s ease-out infinite; }
+.m.me .rip { margin-left: auto; }
+.m:nth-child(2n) .rip { animation-delay: -2.6s; }
+.m:nth-child(3n) .rip { animation-delay: -4.8s; }
+.m.new p { animation: rise .9s cubic-bezier(.2,.7,.2,1) both; }
+@keyframes rise { from { opacity: 0; translate: 0 10px } to { opacity: 1; translate: 0 0 } }
+.chat .s-input { z-index: 5; margin: 0; }
+.chat .field { border: 0; outline: none; background: var(--c-field); color: var(--c-fg); font-family: inherit; }
+.chat .field::placeholder { color: var(--c-fg3); }
+.chat .send { background: var(--c-me-bg); color: var(--c-me); }
+.run { position: absolute; right: 18px; top: -26px; width: 42px; height: 42px; z-index: 4; animation: sail 2.8s cubic-bezier(.3,.6,.3,1) forwards; }
+@keyframes sail { from { translate: 0 0; opacity: 1 } 78% { opacity: 1 } to { translate: -250px 0; opacity: 0 } }
+
+/* ── 记忆：潮退后墙上的痕迹 ───────────────────── */
+.mem .s-head { color: var(--c-fg); }
+.mem .s-head .act { border: 0; background: none; color: inherit; cursor: pointer; padding: 4px 0; }
+.mem .s-body { position: absolute; inset: 100px 0 0; display: flex; flex-direction: column; }
+.mem .tools { position: relative; z-index: 4; padding: 2px 22px 10px; }
+.mem .search {
+  width: 100%; height: 38px; border: 0; border-bottom: 1px solid var(--c-line); background: transparent;
+  color: var(--c-fg); font: inherit; font-size: 14px; letter-spacing: .06em; outline: none;
+}
+.mem .search::placeholder { color: var(--c-fg3); }
+.mem .chips { display: flex; gap: 8px; margin-top: 10px; }
+.mem .chip { border: 1px solid var(--c-line); background: transparent; color: var(--c-fg2); cursor: pointer; }
+.mem .chip.on { background: var(--c-fg); color: var(--c-wall); border-color: transparent; }
+.mem .tidectl { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 11px; letter-spacing: .2em; color: var(--c-fg3); }
+.mem .tidectl input { flex: 1; height: 16px; accent-color: currentColor; cursor: ew-resize; }
+.mem .list { position: relative; z-index: 2; flex: 1 1 auto; overflow: auto; padding: 4px 22px 200px; scrollbar-width: none; }
+.mem .list::-webkit-scrollbar { display: none; }
+.mk { display: block; width: 100%; text-align: left; border: 0; background: none; color: inherit; padding: 13px 0 15px; cursor: pointer; position: relative; }
+.mk::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 1px; background: linear-gradient(90deg, rgba(110,134,146,.72), rgba(110,134,146,.26) 70%, transparent); }
+.mk::after { content: ""; position: absolute; left: 0; right: 0; top: 1px; height: 18px; background: linear-gradient(180deg, rgba(110,134,146,.16), transparent); pointer-events: none; }
+.mk .d { display: block; font-size: 11px; letter-spacing: .2em; color: var(--c-fg2); }
+.mk .t { display: block; margin-top: 3px; font-size: 15px; line-height: 1.8; letter-spacing: .03em; }
+.mk .tags { display: flex; gap: 6px; margin-top: 6px; }
+.mk .tags i { font-style: normal; font-size: 10.5px; letter-spacing: .12em; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--c-line); color: var(--c-fg2); }
+.mk .more { display: none; margin-top: 8px; font-size: 12px; color: var(--c-fg2); letter-spacing: .06em; }
+.mk.open .more { display: block; }
+.mk.sub { opacity: .3; }
+.mk[hidden] { display: none; }
+.mem .mwater {
+  position: absolute; left: 0; right: 0; bottom: 0; height: var(--mem-water, 120px); z-index: 3; pointer-events: none;
+  background: linear-gradient(180deg, var(--c-water1), var(--c-water2));
+}
+</style>
+</head>
+<body>
+
+<!-- 器物图形库：画一次，正像与倒影共用 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="g-cel" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7FA096"/><stop offset="1" stop-color="#3D5852"/></linearGradient>
+    <linearGradient id="g-cel2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#BFD5CB"/><stop offset="1" stop-color="#7C9E92"/></linearGradient>
+    <linearGradient id="g-cream" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FCF7EC"/><stop offset="1" stop-color="#D6C9AE"/></linearGradient>
+    <linearGradient id="g-amber" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#F8D592"/><stop offset="1" stop-color="#C98A3A"/></linearGradient>
+    <linearGradient id="g-brass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ECCD90"/><stop offset=".55" stop-color="#C79A52"/><stop offset="1" stop-color="#8E6A30"/></linearGradient>
+    <linearGradient id="g-wood" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8C6E54"/><stop offset="1" stop-color="#4A3729"/></linearGradient>
+    <linearGradient id="g-clay" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B47E5E"/><stop offset="1" stop-color="#6B4430"/></linearGradient>
+    <linearGradient id="g-shell" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F9F2E4"/><stop offset="1" stop-color="#D2BEA0"/></linearGradient>
+  </defs>
+
+  <symbol id="o-lan" viewBox="0 0 64 64">
+    <path d="M14 26h36c0 16-7 26-18 26S14 42 14 26z" fill="url(#g-cel)"/>
+    <ellipse cx="32" cy="26" rx="18" ry="4.5" fill="#2C443E"/>
+    <ellipse cx="32" cy="26.6" rx="15" ry="3" fill="#3C5C54"/>
+    <path d="M18 31c1 9 5 15 10 17" stroke="rgba(255,255,255,.34)" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+    <rect x="22" y="51" width="20" height="3.5" rx="1.5" fill="#2C443E"/>
+  </symbol>
+
+  <symbol id="o-lumi" viewBox="0 0 64 64">
+    <path d="M14 26h36c0 16-7 26-18 26S14 42 14 26z" fill="url(#g-cream)"/>
+    <ellipse cx="32" cy="26" rx="18" ry="4.5" fill="#D8CCB2"/>
+    <ellipse cx="32" cy="26.5" rx="15" ry="3.2" fill="url(#g-amber)"/>
+    <circle cx="35" cy="26" r="2.3" fill="#FFF8E0"/>
+    <path d="M18 31c1 9 5 15 10 17" stroke="rgba(255,255,255,.75)" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+    <rect x="22" y="51" width="20" height="3.5" rx="1.5" fill="#C7B99C"/>
+  </symbol>
+
+  <symbol id="o-bottle" viewBox="0 0 64 64">
+    <path d="M26 10h12v6c0 3 6 6 6 14v20c0 5-4 8-9 8H29c-5 0-9-3-9-8V30c0-8 6-11 6-14z" fill="rgba(214,232,236,.26)" stroke="rgba(255,255,255,.78)" stroke-width="1.4"/>
+    <rect x="27" y="5.5" width="10" height="5" rx="1.5" fill="#8C6C4C"/>
+    <g transform="rotate(-8 32 41)">
+      <rect x="24" y="34" width="16" height="14" rx="2" fill="#F4ECDA"/>
+      <path d="M27 38h10M27 41.5h7" stroke="#B9A98A" stroke-width="1"/>
+    </g>
+    <path d="M23 30c0-3 2-5 3-7" stroke="rgba(255,255,255,.85)" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+  </symbol>
+
+  <symbol id="o-bowl" viewBox="0 0 64 64">
+    <path d="M8 30h48c0 12-10 20-24 20S8 42 8 30z" fill="url(#g-cel2)"/>
+    <ellipse cx="32" cy="30" rx="24" ry="6" fill="#D3E3DD"/>
+    <ellipse cx="32" cy="30.5" rx="21" ry="4.6" fill="#9BBBBA"/>
+    <ellipse cx="36" cy="31" rx="4.6" ry="1.9" fill="url(#g-brass)"/>
+    <ellipse cx="32" cy="30.5" rx="12" ry="2.6" fill="none" stroke="rgba(255,255,255,.62)" stroke-width=".8"/>
+    <path d="M14 36c2 8 8 12 14 13" stroke="rgba(255,255,255,.5)" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+  </symbol>
+
+  <symbol id="o-boat" viewBox="0 0 64 64">
+    <path d="M32 12l14 24H18z" fill="#EFE7D4" stroke="#B4A98F" stroke-width=".7" stroke-linejoin="round"/>
+    <path d="M6 36h52l-9 14H15z" fill="#F8F3E6" stroke="#B4A98F" stroke-width=".7" stroke-linejoin="round"/>
+    <path d="M32 12v24M6 36h52M15 50l6-14M49 50l-6-14" stroke="#CDC3AB" stroke-width="1"/>
+  </symbol>
+
+  <symbol id="o-pot" viewBox="0 0 64 64">
+    <path d="M42 28c5-1 8 1 10 4" stroke="#3D5852" stroke-width="2.6" fill="none" stroke-linecap="round"/>
+    <path d="M14 27c-5-1-7 2-6 6s4 5 7 4" stroke="#3D5852" stroke-width="2.2" fill="none" stroke-linecap="round"/>
+    <path d="M14 30c0-8 6-13 14-13s14 5 14 13-5 13-14 13-14-5-14-13z" fill="url(#g-cel)"/>
+    <ellipse cx="28" cy="19" rx="6" ry="2" fill="#2C443E"/>
+    <circle cx="28" cy="16" r="2" fill="#3D5852"/>
+    <path d="M19 26c1-4 4-7 8-8" stroke="rgba(255,255,255,.32)" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+    <path d="M8 50h10c0 4-2 7-5 7s-5-3-5-7z" fill="#EBE2CE"/>
+    <path d="M27 50h10c0 4-2 7-5 7s-5-3-5-7z" fill="#D8CDB4"/>
+    <path d="M46 50h10c0 4-2 7-5 7s-5-3-5-7z" fill="#EBE2CE"/>
+  </symbol>
+
+  <symbol id="o-lock" viewBox="0 0 64 64">
+    <rect x="10" y="24" width="44" height="28" rx="3" fill="url(#g-wood)"/>
+    <path d="M10 33h44" stroke="rgba(0,0,0,.28)" stroke-width="1.2"/>
+    <path d="M14 26.5h36" stroke="rgba(255,255,255,.2)" stroke-width="1"/>
+    <path d="M29 29v-4a3 3 0 0 1 6 0v4" stroke="#B8924E" stroke-width="2" fill="none"/>
+    <rect x="27" y="29" width="10" height="12" rx="2" fill="url(#g-brass)"/>
+    <circle cx="32" cy="35" r="1.6" fill="#3A2A1A"/>
+  </symbol>
+
+  <symbol id="o-claypot" viewBox="0 0 64 64">
+    <path d="M8 34H5M56 34h3" stroke="#6B4430" stroke-width="3" stroke-linecap="round"/>
+    <path d="M10 34h44c0 10-8 17-22 17S10 44 10 34z" fill="url(#g-clay)"/>
+    <ellipse cx="32" cy="34" rx="22" ry="5" fill="#8A5A40"/>
+    <path d="M14 32c4-8 32-8 36 0z" fill="#A06E50"/>
+    <circle cx="32" cy="22" r="3" fill="#6B4430"/>
+    <path d="M18 40c2 6 7 9 12 10" stroke="rgba(255,255,255,.26)" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+  </symbol>
+
+  <symbol id="o-musicbox" viewBox="0 0 64 64">
+    <path d="M12 24l20-8 20 8" stroke="#B8924E" stroke-width="1.6" fill="none"/>
+    <rect x="10" y="30" width="44" height="22" rx="3" fill="url(#g-wood)"/>
+    <rect x="14" y="33.5" width="36" height="6" rx="2" fill="url(#g-brass)"/>
+    <path d="M17 34.5v4M21 34.5v4M25 34.5v4M29 34.5v4M33 34.5v4M37 34.5v4M41 34.5v4M45 34.5v4" stroke="#7A5A26" stroke-width="1"/>
+    <path d="M14 44h36" stroke="#DDD6C6" stroke-width="2"/>
+    <path d="M18 43v3M23 43v3M28 43v3M33 43v3M38 43v3M43 43v3" stroke="#DDD6C6" stroke-width="1.2"/>
+    <path d="M54 39h4a3 3 0 0 1 0 6h-4" stroke="url(#g-brass)" stroke-width="2.2" fill="none"/>
+  </symbol>
+
+  <symbol id="o-conch" viewBox="0 0 64 64">
+    <path d="M14 44c-4-10 2-24 14-28 10-3 20 2 22 12 2 9-4 18-14 20-8 2-18 2-22-4z" fill="url(#g-shell)"/>
+    <path d="M20 40c2-8 8-14 16-15 6-1 10 3 10 8 0 6-6 10-12 10-5 0-8-3-7-7 1-3 4-4 6-3" stroke="#C6B496" stroke-width="1.4" fill="none" stroke-linecap="round"/>
+    <path d="M30 45c-6 0-10-3-12-8" stroke="rgba(255,255,255,.55)" stroke-width="1.4" fill="none" stroke-linecap="round"/>
+  </symbol>
+
+  <symbol id="o-key" viewBox="0 0 64 64">
+    <circle cx="22" cy="24" r="10" fill="none" stroke="url(#g-brass)" stroke-width="5"/>
+    <circle cx="22" cy="24" r="3" fill="none" stroke="#B8924E" stroke-width="1.2"/>
+    <path d="M29 31l22 22" stroke="url(#g-brass)" stroke-width="5" stroke-linecap="round"/>
+    <path d="M43 45l5-5M48 50l4-4" stroke="url(#g-brass)" stroke-width="4" stroke-linecap="round"/>
+  </symbol>
+</svg>
+
+<main class="sheet">
+  <aside class="spine">
+    <div class="spine-no">壹</div>
+    <div class="spine-title">潮间</div>
+    <div class="seal">小家</div>
+  </aside>
+
+  <section>
+    <header class="head">
+      <p class="kicker">小家 · 概念稿 · 壹 / 叁</p>
+      <h1>潮间<span>Tidal</span></h1>
+      <p class="lede">家在水边。潮水会漫进房间——涨潮时器物浮起来，退潮时留下潮痕，潮痕就是记忆。岚是清晨从水面升起的雾，Lumi 是拉着潮汐的月光。</p>
+      <div class="meta">概念稿<br>2026 · 12 · 03</div>
+    </header>
+
+    <div class="stage">
+
+      <!-- 主页 -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen tidal" id="home">
+          <div class="wall-top"><span>小家</span><span id="tide-label">满潮 · 23:00</span></div>
+
+          <div class="win">
+            <div class="stars"></div>
+            <div class="moon"></div>
+            <div class="sea"></div>
+            <div class="wmist"></div>
+            <div class="clock"><span data-clock>22:47</span></div>
+            <div class="date">12月3日 周四</div>
+            <i class="mullion"></i>
+          </div>
+          <div class="sill"></div>
+
+          <div class="marks">
+            <div class="mark" data-y="476" style="top:476px"><span>11月12日</span></div>
+            <div class="mark" data-y="500" style="top:500px"><span>11月3日</span></div>
+            <div class="mark" data-y="524" style="top:524px"><span>10月21日</span></div>
+            <div class="mark" data-y="548" style="top:548px"><span>9月28日</span></div>
+          </div>
+
+          <div class="floaters">
+            <button type="button" class="obj fl" data-name="岚" data-line="主私聊 · 她在水面等你" data-badge="2 条新消息" aria-label="岚，主私聊，2 条新消息">
+              <i class="steam"></i>
+              <svg class="ico"><use href="#o-lan"/></svg>
+              <span class="refl"><svg width="64" height="64"><use href="#o-lan"/></svg></span>
+              <i class="rip"></i><span class="lab">岚</span>
+            </button>
+            <button type="button" class="obj fl" data-name="Lumi" data-line="Lumi 私聊 · 灯还亮着" data-badge="" aria-label="Lumi，Lumi 私聊">
+              <svg class="ico"><use href="#o-lumi"/></svg>
+              <span class="refl"><svg width="64" height="64"><use href="#o-lumi"/></svg></span>
+              <i class="rip"></i><span class="lab">Lumi</span>
+            </button>
+            <button type="button" class="obj fl" data-name="记忆信箱" data-line="记忆被寄回来，等你签收" data-badge="1 封待签收" aria-label="记忆信箱，1 封待签收">
+              <svg class="ico"><use href="#o-bottle"/></svg>
+              <span class="refl"><svg width="64" height="64"><use href="#o-bottle"/></svg></span>
+              <i class="rip"></i><span class="lab">记忆信箱</span>
+            </button>
+            <button type="button" class="obj fl" data-name="许愿池" data-line="投一枚硬币，看涟漪" data-badge="" aria-label="许愿池">
+              <svg class="ico"><use href="#o-bowl"/></svg>
+              <span class="refl"><svg width="64" height="64"><use href="#o-bowl"/></svg></span>
+              <i class="rip"></i><span class="lab">许愿池</span>
+            </button>
+            <button type="button" class="obj fl" data-name="河" data-line="河还在写" data-badge="岚留了一段页边札记" aria-label="河，岚留了一段页边札记">
+              <svg class="ico"><use href="#o-boat"/></svg>
+              <span class="refl"><svg width="64" height="64"><use href="#o-boat"/></svg></span>
+              <i class="rip"></i><span class="lab">河</span>
+            </button>
+          </div>
+
+          <div class="water">
+            <div class="caustics"></div>
+            <div class="sunken">
+              <button type="button" class="obj sk" data-name="群聊" data-line="三个人同处一室" data-badge="" aria-label="群聊">
+                <svg class="ico"><use href="#o-pot"/></svg><span class="lab">群聊</span>
+              </button>
+              <button type="button" class="obj sk" data-name="私人空间" data-line="只有你和她能打开" data-badge="" aria-label="私人空间">
+                <svg class="ico"><use href="#o-lock"/></svg><span class="lab">私人空间</span>
+              </button>
+              <button type="button" class="obj sk" data-name="小厨房" data-line="一起决定今晚吃什么" data-badge="今天的餐桌已更新" aria-label="小厨房，今天的餐桌已更新">
+                <svg class="ico"><use href="#o-claypot"/></svg><span class="lab">小厨房</span>
+              </button>
+              <button type="button" class="obj sk" data-name="小音乐盒" data-line="等一首写给你的小曲" data-badge="" aria-label="小音乐盒">
+                <svg class="ico"><use href="#o-musicbox"/></svg><span class="lab">小音乐盒</span>
+              </button>
+              <button type="button" class="obj sk" data-name="听潮间" data-line="把那句话的声音留在潮水里" data-badge="" aria-label="听潮间">
+                <svg class="ico"><use href="#o-conch"/></svg><span class="lab">听潮间</span>
+              </button>
+              <button type="button" class="obj sk" data-name="设置" data-line="这间屋子的总闸" data-badge="" aria-label="设置">
+                <svg class="ico"><use href="#o-key"/></svg><span class="lab">设置</span>
+              </button>
+            </div>
+            <div class="ledge"></div>
+          </div>
+
+          <div class="mist"></div><div class="mist m2"></div><div class="mist m3"></div>
+
+          <div class="card" id="card" role="status" aria-live="polite"><b></b><span></span><em></em></div>
+        </div></div>
+        <figcaption class="cap"><b>主页</b><i>一扇临水的窗，器物浮在水面</i></figcaption>
+      </figure>
+
+      <!-- 聊天 -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen tidal chat" id="chat">
+          <div class="cwin">
+            <div class="stars"></div>
+            <div class="moon"></div>
+            <div class="sea"></div>
+            <div class="wmist"></div>
+          </div>
+          <header class="s-head">
+            <span class="back" aria-hidden="true">‹</span>
+            <h3>岚<span class="sub">在水面 · 潮位 +0.4</span></h3>
+            <span class="act">夜话</span>
+          </header>
+
+          <div class="s-body msgs" id="msgs">
+            <div class="m lan"><p>你回来了。</p><i class="rip"></i></div>
+            <div class="m me"><p>今天有点累。</p><i class="rip"></i></div>
+            <div class="m lan"><p>那就不说话，坐一会儿。</p><i class="rip"></i></div>
+            <div class="m me"><p>好。</p><i class="rip"></i></div>
+            <div class="m lan"><p>今天降温了，我记下了。</p><i class="rip"></i></div>
+          </div>
+
+          <div class="cwater" id="cwater"></div>
+
+          <form class="s-input" id="chat-form" autocomplete="off">
+            <input class="field" id="chat-field" type="text" placeholder="说点什么…" aria-label="对岚说点什么">
+            <button class="send" type="submit">放纸船</button>
+          </form>
+        </div></div>
+        <figcaption class="cap"><b>聊天</b><i>话落在水上，一圈圈散开</i></figcaption>
+      </figure>
+
+      <!-- 记忆 -->
+      <figure class="device" style="margin:0">
+        <div class="phone"><div class="screen tidal mem" id="mem">
+          <header class="s-head">
+            <span class="back" aria-hidden="true">‹</span>
+            <h3>潮痕<span class="sub">十一月 · 三十一道</span></h3>
+            <button type="button" class="act" id="star-toggle">只看重要</button>
+          </header>
+
+          <div class="s-body">
+            <div class="tools">
+              <input class="search" id="mem-search" type="search" placeholder="找一句原话…" aria-label="搜索记忆">
+              <div class="chips" role="group" aria-label="按来源筛选">
+                <button type="button" class="chip on" data-who="all">全部</button>
+                <button type="button" class="chip" data-who="lan">岚</button>
+                <button type="button" class="chip" data-who="lumi">Lumi</button>
+                <button type="button" class="chip" data-who="me">我</button>
+                <button type="button" class="chip" data-who="star">重要</button>
+              </div>
+              <label class="tidectl">退潮
+                <input type="range" id="mem-tide" min="0" max="1" step="0.05" value="0.3" aria-label="潮位：越高，越不重要的记忆越淡">
+                涨潮
+              </label>
+            </div>
+
+            <div class="list" id="mem-list">
+              <button type="button" class="mk" data-who="lan" data-imp="0.95" data-star="1">
+                <span class="d">11月12日</span><span class="t">岚说：今天降温了，记得加衣服。</span>
+                <span class="tags"><i>岚</i><i>重要</i></span>
+                <span class="more">来自 11月12日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="lan" data-imp="0.8">
+                <span class="d">11月9日</span><span class="t">我们一起读了《爱丽丝》的第三章。</span>
+                <span class="tags"><i>岚</i><i>共读</i></span>
+                <span class="more">来自 11月9日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="lumi" data-imp="0.7">
+                <span class="d">11月3日</span><span class="t">Lumi 写了一段旋律，说想起那天傍晚。</span>
+                <span class="tags"><i>Lumi</i><i>小音乐盒</i></span>
+                <span class="more">来自 11月3日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="me" data-imp="0.6">
+                <span class="d">10月28日</span><span class="t">你说想去看海。</span>
+                <span class="tags"><i>我</i></span>
+                <span class="more">来自 10月28日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="me" data-imp="0.5">
+                <span class="d">10月21日</span><span class="t">冰箱里还有番茄和两个鸡蛋。</span>
+                <span class="tags"><i>我</i><i>小厨房</i></span>
+                <span class="more">来自 10月21日 的群聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="lan" data-imp="0.45">
+                <span class="d">10月14日</span><span class="t">河还在写。第三章留了札记。</span>
+                <span class="tags"><i>岚</i><i>河</i></span>
+                <span class="more">来自 10月14日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="lumi" data-imp="0.35">
+                <span class="d">10月6日</span><span class="t">灯换成了暖色的那一盏。</span>
+                <span class="tags"><i>Lumi</i></span>
+                <span class="more">来自 10月6日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="lan" data-imp="0.25">
+                <span class="d">9月28日</span><span class="t">心树不替你判断，我只听着。</span>
+                <span class="tags"><i>岚</i><i>心树</i></span>
+                <span class="more">来自 9月28日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+              <button type="button" class="mk" data-who="me" data-imp="0.15">
+                <span class="d">9月15日</span><span class="t">第一张合照，存在相册第一页。</span>
+                <span class="tags"><i>我</i><i>相册</i></span>
+                <span class="more">来自 9月15日 的私聊 · 回到原对话 · 标为重要</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="mwater" id="mwater"></div>
+        </div></div>
+        <figcaption class="cap"><b>记忆</b><i>潮退后，墙上留下的痕迹</i></figcaption>
+      </figure>
+    </div>
+
+    <div class="timebar">
+      <span>拖动时间</span>
+      <input id="hour" type="range" min="0" max="24" step="0.05" value="22.79" aria-label="时间">
+      <output id="hour-out">22:47</output>
+      <span class="hint">默认跟随真实时间 · 23 点满潮，11 点退潮</span>
+    </div>
+
+    <div class="notes">
+      <div class="note"><h4>器物</h4><p>茶盏、漂流瓶、纸船浮在水面；砂锅、八音盒、海螺沉在窗下的木台上。功能没有消失，只是换了个地方等你。</p></div>
+      <div class="note"><h4>仪式</h4><p>拖动时间，潮水真的涨落。点一下水面上的东西，它会告诉你今天有什么。聊得越久，水涨得越高。</p></div>
+      <div class="note"><h4>动效</h4><p>水面有极细的波纹和月光的倒影；雾在清晨和黄昏最浓；沉在水里的器物轻轻晃动；潮痕随水位浮出或隐没。</p></div>
+    </div>
+
+    <footer class="foot">
+      <em>What the day forgets, the tide keeps.</em>
+      <span>AionsHome · 概念稿 · 非最终实现</span>
+    </footer>
+  </section>
+</main>
+
+<script src="base/sheet.js"></script>
+<script>
+(function () {
+  var root = document.documentElement;
+  function num(v, d) { var n = parseFloat(v); return isNaN(n) ? d : n; }
+
+  /* ── 潮位：水面高度、潮痕显隐、潮汐文案 ── */
+  var home = document.getElementById('home');
+  var tideLabel = document.getElementById('tide-label');
+  var marks = Array.prototype.slice.call(home.querySelectorAll('.mark'));
+
+  function syncTide() {
+    var cs = getComputedStyle(root);
+    var tide = num(cs.getPropertyValue('--tide'), 1);
+    var h = num(cs.getPropertyValue('--t'), 22.79);
+    var y = Math.round(600 - tide * 138);          /* 退潮 600px → 满潮 462px */
+    home.style.setProperty('--surface-y', y + 'px');
+    marks.forEach(function (m) {
+      var my = num(m.getAttribute('data-y'), 0);    /* 潮痕在水线之上才显形 */
+      m.style.opacity = Math.max(0, Math.min(1, (y - my) / 46)).toFixed(2);
+    });
+    var rising = (h >= 11 && h < 23);
+    var name = tide > .9 ? '满潮' : tide < .12 ? '低潮' : (rising ? '涨潮中' : '退潮中');
+    var next = name === '满潮' ? '23:00' : name === '低潮' ? '11:00' : (rising ? '23:00 满潮' : '11:00 低潮');
+    tideLabel.textContent = name + ' · ' + next;
+  }
+  var base = window.__setHour;
+  window.__setHour = function (h) { base(h); syncTide(); };
+  document.getElementById('hour').addEventListener('input', syncTide);
+  syncTide();
+
+  /* ── 主页：点器物，浮出一张小卡 ── */
+  var card = document.getElementById('card');
+  home.querySelectorAll('.obj').forEach(function (b) {
+    b.addEventListener('click', function () {
+      card.querySelector('b').textContent = b.getAttribute('data-name');
+      card.querySelector('span').textContent = b.getAttribute('data-line');
+      card.querySelector('em').textContent = b.getAttribute('data-badge') || '';
+      var r = b.getBoundingClientRect(), s = home.getBoundingClientRect();
+      var x = Math.max(10, Math.min(s.width - 188, r.left - s.left + r.width / 2 - 89));
+      var y = Math.max(60, r.top - s.top - 92);
+      card.style.left = x + 'px';
+      card.style.top = y + 'px';
+      card.classList.add('on');
+    });
+  });
+  home.addEventListener('click', function (e) {
+    if (!e.target.closest('.obj') && !e.target.closest('.card')) card.classList.remove('on');
+  });
+
+  /* ── 聊天：发送＝放一只纸船；每说一句，水涨一点 ── */
+  var chat = document.getElementById('chat');
+  var msgs = document.getElementById('msgs');
+  var cwater = document.getElementById('cwater');
+  var field = document.getElementById('chat-field');
+  var form = document.getElementById('chat-form');
+  var said = msgs.querySelectorAll('.m').length;
+  var rise = Math.min(said * 7, 84);
+  chat.style.setProperty('--rise', rise + 'px');
+
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var text = field.value.trim();
+    if (!text) return;
+    var el = document.createElement('div');
+    el.className = 'm me new';
+    var p = document.createElement('p');
+    p.textContent = text;
+    var rip = document.createElement('i');
+    rip.className = 'rip';
+    el.appendChild(p);
+    el.appendChild(rip);
+    msgs.appendChild(el);
+    field.value = '';
+    said += 1;
+    rise = Math.min(said * 7, 84);
+    chat.style.setProperty('--rise', rise + 'px');
+    msgs.scrollTop = msgs.scrollHeight;
+
+    var boat = document.createElement('i');
+    boat.className = 'run';
+    boat.innerHTML = '<svg width="42" height="42"><use href="#o-boat"/></svg>';
+    cwater.appendChild(boat);
+    boat.addEventListener('animationend', function () { boat.remove(); });
+  });
+
+  /* ── 记忆：搜索、筛选、潮位、展开 ── */
+  var mem = document.getElementById('mem');
+  var list = document.getElementById('mem-list');
+  var items = Array.prototype.slice.call(list.querySelectorAll('.mk'));
+  var search = document.getElementById('mem-search');
+  var chips = Array.prototype.slice.call(mem.querySelectorAll('.chip'));
+  var tideR = document.getElementById('mem-tide');
+  var starBtn = document.getElementById('star-toggle');
+  var state = { q: '', who: 'all', imp: parseFloat(tideR.value) };
+
+  function applyMem() {
+    items.forEach(function (it) {
+      var who = it.getAttribute('data-who');
+      var star = it.getAttribute('data-star') === '1';
+      var okWho = state.who === 'all' || (state.who === 'star' ? star : who === state.who);
+      var okQ = !state.q || it.textContent.indexOf(state.q) !== -1;
+      it.hidden = !(okWho && okQ);
+      it.classList.toggle('sub', parseFloat(it.getAttribute('data-imp')) < state.imp);
+    });
+    chips.forEach(function (c) { c.classList.toggle('on', c.getAttribute('data-who') === state.who); });
+    starBtn.textContent = state.who === 'star' ? '看全部' : '只看重要';
+    mem.style.setProperty('--mem-water', Math.round(60 + state.imp * 380) + 'px');
+  }
+  search.addEventListener('input', function () { state.q = search.value.trim(); applyMem(); });
+  chips.forEach(function (c) {
+    c.addEventListener('click', function () { state.who = c.getAttribute('data-who'); applyMem(); });
+  });
+  starBtn.addEventListener('click', function () { state.who = state.who === 'star' ? 'all' : 'star'; applyMem(); });
+  tideR.addEventListener('input', function () { state.imp = parseFloat(tideR.value); applyMem(); });
+  items.forEach(function (it) {
+    it.addEventListener('click', function () {
+      var open = it.classList.contains('open');
+      items.forEach(function (x) { x.classList.remove('open'); });
+      if (!open) it.classList.add('open');
+    });
+  });
+  applyMem();
+})();
+</script>
+</body>
+</html>

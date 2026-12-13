@@ -1,0 +1,355 @@
+/* 小家 · 概念稿 共享底板
+   三套方案共用：纸面、字体、竖排标题与朱印、手机框、屏内页头/输入条、时间拖动。
+   每套方案只改颜色与器物，不改这里的骨架。 */
+
+:root {
+  --paper: #F3EFE6;
+  --paper-2: #EBE5D8;
+  --ink: #2A2623;
+  --ink-2: rgba(42, 38, 35, .66);
+  --ink-3: rgba(42, 38, 35, .38);
+  --rule: rgba(42, 38, 35, .16);
+  --seal: #B5382A;
+
+  --serif-cn: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  --kai-cn: "KaiTi", "STKaiti", "Kaiti SC", serif;
+  --serif-en: "Palatino Linotype", "Book Antiqua", "Constantia", Georgia, "Times New Roman", serif;
+
+  /* 由 sheet.js 按真实时间或拖动写入 */
+  --t: 22.78;      /* 小时 0–24 */
+  --night: 1;      /* 0 白天 → 1 夜里 */
+  --tide: 1;       /* 0 退潮 → 1 满潮 */
+
+  --phone-w: 390px;
+  --phone-h: 844px;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--serif-cn);
+  font-size: 16px;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* 纸纹：整页一层极淡的噪点，让屏幕和纸面有同一层触感 */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+  opacity: .5;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='260' height='260'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .17  0 0 0 0 .15  0 0 0 0 .13  0 0 0 .42 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+/* ── 版面 ───────────────────────────────────────── */
+.sheet {
+  width: 1560px;
+  margin: 0 auto;
+  padding: 64px 72px 56px;
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  column-gap: 48px;
+}
+
+.spine { display: flex; flex-direction: column; align-items: center; }
+.spine-no {
+  font-family: var(--serif-en);
+  font-size: 13px;
+  letter-spacing: .4em;
+  color: var(--ink-3);
+  margin-bottom: 28px;
+}
+.spine-title {
+  writing-mode: vertical-rl;
+  font-size: 76px;
+  line-height: 1;
+  letter-spacing: .16em;
+  font-weight: 500;
+}
+.seal {
+  margin-top: 34px;
+  width: 46px;
+  padding: 7px 0 6px;
+  background: var(--seal);
+  color: #F6EEE2;
+  writing-mode: vertical-rl;
+  font-size: 17px;
+  line-height: 1.05;
+  letter-spacing: .08em;
+  text-align: center;
+  border-radius: 3px;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, .12), inset 0 0 0 1.5px rgba(246, 238, 226, .55);
+}
+
+.head {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-areas: "kicker kicker" "title meta" "lede meta";
+  column-gap: 48px;
+  align-items: end;
+}
+.kicker {
+  grid-area: kicker;
+  margin: 0 0 14px;
+  font-size: 13px;
+  letter-spacing: .34em;
+  color: var(--ink-3);
+}
+.head h1 {
+  grid-area: title;
+  margin: 0;
+  font-size: 54px;
+  font-weight: 500;
+  letter-spacing: .1em;
+  line-height: 1.1;
+}
+.head h1 span {
+  font-family: var(--serif-en);
+  font-style: italic;
+  font-weight: 400;
+  font-size: 30px;
+  letter-spacing: .02em;
+  color: var(--ink-2);
+  margin-left: .5em;
+}
+.lede {
+  grid-area: lede;
+  margin: 18px 0 0;
+  max-width: 33em;
+  font-size: 18px;
+  line-height: 1.95;
+  color: var(--ink-2);
+}
+.head .meta {
+  grid-area: meta;
+  align-self: end;
+  text-align: right;
+  font-size: 13px;
+  letter-spacing: .26em;
+  line-height: 2;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.stage {
+  display: flex;
+  gap: 52px;
+  justify-content: flex-start;
+  margin: 52px 0 0;
+}
+.device { width: var(--phone-w); flex: 0 0 auto; }
+.cap { margin-top: 20px; text-align: center; }
+.cap b {
+  display: block;
+  font-weight: 500;
+  font-size: 19px;
+  letter-spacing: .24em;
+  margin-bottom: 2px;
+}
+.cap i {
+  display: block;
+  font-style: normal;
+  font-size: 13px;
+  letter-spacing: .18em;
+  color: var(--ink-3);
+}
+
+/* ── 手机 ───────────────────────────────────────── */
+.phone {
+  position: relative;
+  width: var(--phone-w);
+  height: var(--phone-h);
+  padding: 10px;
+  border-radius: 56px;
+  background: linear-gradient(150deg, #2C2823, #100E0C 60%);
+  box-shadow:
+    0 44px 70px -44px rgba(34, 24, 12, .62),
+    0 10px 22px -12px rgba(34, 24, 12, .42),
+    inset 0 0 0 1px rgba(255, 255, 255, .07);
+}
+.phone::after {
+  content: "";
+  position: absolute;
+  top: 21px;
+  left: 50%;
+  width: 92px;
+  height: 25px;
+  margin-left: -46px;
+  border-radius: 13px;
+  background: #0B0A09;
+  z-index: 6;
+}
+.screen {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 46px;
+  overflow: hidden;
+  isolation: isolate;
+  font-size: 16px;
+}
+
+/* 屏内通用骨架：页头 / 正文 / 输入条。三套方案只换颜色 */
+.s-head {
+  position: relative;
+  z-index: 3;
+  display: grid;
+  grid-template-columns: 28px 1fr auto;
+  align-items: center;
+  column-gap: 10px;
+  height: 100px;
+  padding: 50px 22px 0;
+}
+.s-head .back {
+  font-family: var(--serif-en);
+  font-size: 26px;
+  line-height: 1;
+  opacity: .7;
+}
+.s-head h3 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 500;
+  letter-spacing: .16em;
+}
+.s-head .sub {
+  display: block;
+  font-size: 12px;
+  letter-spacing: .12em;
+  opacity: .62;
+  margin-top: 1px;
+}
+.s-head .act {
+  font-size: 12px;
+  letter-spacing: .14em;
+  opacity: .7;
+}
+.s-body { position: relative; z-index: 2; }
+.s-input {
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px 30px;
+}
+.s-input .field {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  line-height: 42px;
+  padding: 0 16px;
+  border-radius: 21px;
+  font-size: 14px;
+  letter-spacing: .06em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.s-input .send {
+  flex: 0 0 auto;
+  height: 42px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 21px;
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: .14em;
+  cursor: pointer;
+}
+button { font-family: inherit; }
+button:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+  border-radius: 8px;
+}
+.chip {
+  display: inline-block;
+  padding: 3px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  letter-spacing: .1em;
+  white-space: nowrap;
+}
+
+/* ── 时间条 ─────────────────────────────────────── */
+.timebar {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-top: 46px;
+  padding: 16px 0 0;
+  border-top: 1px solid var(--rule);
+  font-size: 13px;
+  letter-spacing: .24em;
+  color: var(--ink-2);
+}
+.timebar output {
+  font-family: var(--serif-en);
+  font-size: 20px;
+  letter-spacing: .06em;
+  color: var(--ink);
+  min-width: 3.2em;
+}
+.timebar input[type=range] {
+  flex: 1;
+  height: 22px;
+  accent-color: var(--ink);
+  cursor: ew-resize;
+}
+.timebar .hint { color: var(--ink-3); letter-spacing: .14em; }
+
+.notes {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 52px;
+  margin-top: 34px;
+}
+.note h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: .28em;
+  color: var(--ink);
+}
+.note p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.95;
+  color: var(--ink-2);
+}
+.foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-top: 38px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+  font-size: 13px;
+  letter-spacing: .2em;
+  color: var(--ink-3);
+}
+.foot em {
+  font-family: var(--serif-en);
+  font-size: 18px;
+  letter-spacing: .02em;
+  color: var(--ink-2);
+}
+
+/* ── 动效原则：轻、慢、克制 ─────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
+  }
+}
