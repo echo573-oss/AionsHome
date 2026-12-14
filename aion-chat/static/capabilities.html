@@ -153,6 +153,8 @@
 #cacl label { display:inline-block; margin-right:6px }
 #cacl input { accent-color:var(--accent) }
 #cacl details label { margin-top:6px }
+#cacl input[type=file], #cacl select { max-width:100% }
+#cacl [data-routes] select { margin:4px }
 #cacl section p { margin:5px 0; color:var(--text2) }
 #cacl input[type=number], #cacl select { width:auto; padding:5px 8px }
 #cacl section { white-space:pre-wrap }
@@ -180,24 +182,36 @@
           <label><input type="checkbox" name="chat">B 聊天可用</label>
           <label><input type="checkbox" name="deep">C 私下深想</label>
         </div>
-        <div class="form-hint">单开 A 只观察。B 每次最多给两条灵感。C 只在私聊后思考，这里只展示本人愿意分享的文章。三个都关即可停用，记录保留。</div>
+        <div class="form-hint">单开 A 只观察。B 按情境提供灵感。C 在私聊后思考，只有居民选出的片段能回到聊天，文章另行决定是否分享。三个都关即可停用，记录保留。</div>
         <div>聊天候选：
           <label><input type="checkbox" name="memory">关联记忆</label>
           <label><input type="checkbox" name="callback">旧梗</label>
           <label><input type="checkbox" name="style">表达</label>
           <label><input type="checkbox" name="idea">念头</label>
         </div>
-        <label>共用范文 · 每行一条，情境和素材用 | 分开
-          <textarea class="form-input" name="examples" rows="3" maxlength="8000" placeholder="晚安 困了 | 把夜色写成一床刚晒过的被子"></textarea>
+        <details>
+          <summary>探索范围与范文</summary>
+          <label><input type="checkbox" name="expanded">充分探索</label>
+          <div class="form-hint">候选 3 → 7 条，每条 900 → 6000 字，追加查找 2 → 5 次。可能增加聊天费用。A 有轻想额度时，充分探索也会分批发送范文分析适用场景，计入轻想次数。</div>
+          <label><input type="checkbox" name="archive">回看当前私聊双方的历史文本</label>
+          <div class="form-hint">包含安装前记录。A 空闲时找旧场景，C 可查原话。默认最近 500 条，充分探索 5000 条。历史不区分当时的耳语模式。</div>
+          <label><input type="checkbox" name="linked">允许同一居民在开启跨聊的私聊窗口间承接思想</label>
+          <div class="form-hint">共用范文可用于群聊。导入后可直接编辑或删除整段，保存后生效。长文首行 @来源，文章间用单独一行 --- 分隔。</div>
+          <input type="file" accept=".txt,.md" multiple aria-label="导入范文">
+          <label>共用范文 · 也可以逐行写 情境|例句
+          <textarea class="form-input" name="examples" rows="7" maxlength="2000000" placeholder="晚安 困了 | 把夜色写成一床刚晒过的被子"></textarea>
         </label>
+        </details>
         <details>
           <summary>思考用量与模型</summary>
-          <div class="form-hint">使用本机 Codex 额度，会发送相关聊天和记忆片段。两人合计，检索后续想另算一次。A 设为 0 只用本地规则。</div>
-          <label>A · Luna 每天最多 <input class="form-input" type="number" name="light_limit" min="0" max="12" required> 次</label>
-          <label>C 每天最多 <input class="form-input" type="number" name="deep_limit" min="1" max="6" required> 次</label>
+          <div class="form-hint">使用本机 Codex 额度，会发送人格、关系、相关聊天和记忆片段。以下默认额度两人合计，检索后续想另算一次。A 设为 0 只用本地规则。</div>
+          <label>A · Luna 每天最多 <input class="form-input" type="number" name="light_limit" min="0" max="60" required> 次</label>
+          <label>C 每天最多 <input class="form-input" type="number" name="deep_limit" min="1" max="60" required> 次</label>
           <label>模型 <select class="form-input" name="model"><option>gpt-5.6-sol</option><option>gpt-6.1-terra</option></select></label>
           <label>推理 <select class="form-input" name="effort"><option value="low">轻</option><option value="medium">中</option><option value="high">深</option></select></label>
-          <label>输入上限 <input class="form-input" type="number" name="context" min="2000" max="12000" required> 字符</label>
+          <label>输入上限 <input class="form-input" type="number" name="context" min="2000" max="200000" required> 字符</label>
+          <div class="form-hint">勾选后单独配置模型和个人额度。模型可用性及推理档位以账号为准。</div>
+          <div data-routes></div>
         </details>
         <div class="btn-row"><button class="btn-save" type="submit">保存设置</button>
           <button class="btn-cancel" type="button">重新读取</button></div>
@@ -215,7 +229,7 @@
   </div>
 </div>
 
-<script src="/static/cacl.js?v=20261214-b4829b"></script>
+<script src="/static/cacl.js?v=20261214-7e878f"></script>
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/common.js?v=20261126-8eea75"></script>
 <script>

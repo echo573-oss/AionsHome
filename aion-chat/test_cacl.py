@@ -181,6 +181,91 @@ class Cognition(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cacl.load_book(self.key)["last"]["sent"])
         self.assertFalse(cacl.load_book(self.key)["used"])
 
+    async def test_past_pair_cross_topic_and_retraction(self):
+        await self.sql("""
+            INSERT INTO messages(id,conv_id,role,content,created_at) VALUES
+              ('old','p','user','面包店已经关门了',-80000),
+              ('fun','p','assistant','咱们又成了「闭店体验官」',-79999),
+              ('new','p','user','演唱会的票一秒售罄',12);
+        """)
+        cacl.configure(cacl.Options(shadow=True, archive=True, chat=True))
+        await self.send(4)
+        self.assertIn("闭店体验官", str(await self.send("new")))
+        await self.sql("UPDATE messages SET content='改了' WHERE id='fun'")
+        self.assertNotIn("闭店体验官", str(cacl.report()))
+
+    async def test_actor_topic_and_cross_window_revocation(self):
+        await self.sql("""
+            INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('q','第二窗',1,1);
+            INSERT INTO messages(id,conv_id,role,content,created_at) VALUES
+              ('q1','q','user','过去几个月我观察了不同河岸的萤火虫',100);
+        """)
+        cacl.configure(cacl.Options(deep=True, linked=True, deep_limit=4))
+        self.model.side_effect = [(dict(topic="萤火虫", idea="第一窗私稿"), {}),
+                                  (dict(topic="萤火虫", idea="第二窗私稿", echo="第二窗片段", cue="萤火虫"), {})]
+        await cacl.turn([], {"_conv_id":"q"}, "q1", "过去几个月我观察了不同河岸的萤火虫", [], False)
+        await asyncio.gather(*cacl._pending)
+        await asyncio.gather(*cacl._jobs.values())
+        await self.send(5)
+        self.assertIn("第一窗私稿", self.model.call_args.args[0])
+        self.assertEqual(cacl.other_topics(("room","l","connor")), [])
+        book, rows, _ = cacl.snapshot(self.key)
+        self.assertTrue(book["revisions"][0]["foreign"])
+        self.assertFalse(cacl.select(book, rows, "", "萤火虫", set(), cacl.Options(), 1))
+        picks = cacl.select(book, rows, "", "萤火虫", set(), cacl.Options(linked=True), 1)
+        self.assertEqual(picks[0]["text"], "第二窗片段")
+        await self.sql("UPDATE conversations SET include_group_messages=0 WHERE id='q'")
+        self.assertFalse(cacl.snapshot(self.key)[0]["revisions"])
+
+    async def test_multi_search_identity_and_route(self):
+        opt = cacl.Options(deep=True, dials={"aion":{"deep": dict(model="gpt-6.1-terra", effort="high",
+                                                                context=24000, limit=3)}})
+        cacl.configure(opt)
+        self.model.side_effect = [({"search":"萤火虫"}, {}), ({"search":"末班车"}, {}),
+                                  (dict(topic="夜色", idea="夜晚的路线"), {})]
+        with patch("autonomy._actor_context", AsyncMock(return_value=[dict(content="合成关系与人格")])):
+            await self.send(4)
+        self.assertEqual(self.model.await_count, 3)
+        prompt, model, effort = self.model.call_args.args
+        self.assertEqual((model, effort), ("gpt-6.1-terra", "high"))
+        self.assertIn("合成关系与人格", prompt)
+        self.assertIn("萤火虫的航线", prompt)
+        self.assertIn("末班车", prompt)
+
+    async def test_style_model_index_source_and_actor(self):
+        opt = cacl.Options(expanded=True, light_limit=1, examples="@短笺\n茶杯里有座小小的孤岛。")
+        self.model.return_value = ({"0":"开会时走神 思绪漂移"}, {})
+        await cacl.interpret_samples(opt, "aion")
+        book = dict(events=[], revisions=[], used={}, key=self.key)
+        def picks():
+            return cacl.select(book, {}, "", "开会时走神了", set(), opt, 100000)
+        self.assertTrue(picks())
+        book["key"] = ("room", "l", "connor")
+        self.assertFalse(picks())
+        book["key"] = self.key
+        opt.examples = "@短笺\n新的文字。"
+        self.assertFalse(picks())
+        self.assertEqual(cacl.today()["light"], 1)
+
+    async def test_only_shared_article_by_title_returns_to_chat(self):
+        cacl.configure(cacl.Options(deep=True, chat=True, deep_limit=3))
+        self.model.side_effect = [(dict(topic="夜光", idea="猜想", article="公开正文", share=True), {}),
+                                  (dict(topic="夜光", idea="新猜想", article="私人稿", share=False), {})]
+        await self.send(4)
+        await self.sql("UPDATE messages SET content='《夜光》呢' WHERE id='5'")
+        self.assertIn("公开正文", str(await self.send(5)))
+        self.assertIn("公开正文", self.model.call_args.args[0])
+        self.assertNotIn("私人稿", str(cacl.report()))
+        self.assertNotIn("私人稿", str(await self.send(5)))
+
+    def test_large_sample_mood(self):
+        opt = cacl.Options(examples="@合成 夜里\n困了。\n" + "星星。" * 5000, expanded=True)
+        matches = cacl.select(dict(events=[], used={}), {}, "", "眼皮要合上了", set(), opt, 1)
+        self.assertEqual(len(matches[0]["text"]), 6000)
+        self.assertIn("合成", matches[0]["why"])
+
+
+
     def test_loopback_and_validation(self):
         app = FastAPI()
         app.include_router(router)
