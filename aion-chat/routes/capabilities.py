@@ -1,4 +1,8 @@
-from fastapi import APIRouter, HTTPException
+import asyncio
+
+from fastapi import APIRouter, Depends, HTTPException
+import cacl
+from local_http import require_local_request
 from pydantic import BaseModel, Field
 
 from capabilities import capabilities_payload, set_capability_enabled, capability_state, get_capability_def
@@ -10,6 +14,17 @@ from ws import manager
 
 
 router = APIRouter()
+
+
+@router.get("/api/cacl", dependencies=[Depends(require_local_request)])
+async def cognition():
+    return await asyncio.to_thread(cacl.report)
+
+
+@router.put("/api/cacl", dependencies=[Depends(require_local_request)])
+async def save_cognition(options: cacl.Options):
+    cacl.configure(options)
+    return {"ok": True}
 
 
 class SvakomStateReport(BaseModel):

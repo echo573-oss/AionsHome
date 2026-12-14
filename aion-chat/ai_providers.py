@@ -2249,10 +2249,11 @@ _CODEX_SENTINEL_INSTRUCTIONS = "You are the AionsHome sentinel classifier. Follo
 def _build_codex_sentinel_command(
     node: str,
     script: str,
+    *, effort: str = 'none',
 ) -> list[str]:
     """Build a small, tool-free Codex profile for latency-sensitive patrols."""
     overrides = [
-        'model_reasoning_effort="none"',
+        f'model_reasoning_effort={json.dumps(effort)}',
         'model_verbosity="low"',
         f"developer_instructions={json.dumps(_CODEX_SENTINEL_INSTRUCTIONS)}",
         "features.shell_tool=false",

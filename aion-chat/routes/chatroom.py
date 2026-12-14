@@ -21,6 +21,7 @@ from database import get_db
 from ws import manager
 from memory_observability import RecallTrace
 import native_working_memory
+import cacl
 from system_logs import (
     append_tool_executions,
     collect_turn_tools,
@@ -5009,6 +5010,7 @@ async def _generate_connor_reply(room_id, room, msgs, _q, context_limit, *, conn
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
     native_working_memory.begin_room(usage_meta, _resolve_connor_model(connor_model_key),
                                      toc_meta, whisper_mode)
+    await cacl.room(connor_messages, usage_meta, msgs, query_text, toc_meta, whisper_mode)
     await add_shared_post(connor_messages, query_text, room_messages=msgs, meta=usage_meta)
     if recall_trace is not None:
         usage_meta["_recall_trace"] = recall_trace
@@ -5291,6 +5293,7 @@ async def _reply_aion(room_id, msgs, context_limit, query_text, model_key, _q, *
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": aion_msg_id, "actor": "aion"}, "_turn_id": turn_id}
     native_working_memory.begin_room(usage_meta, model_key,
                                      toc_meta if not ambient_context else {}, whisper_mode)
+    await cacl.room(aion_history, usage_meta, msgs, query_text, toc_meta, whisper_mode or bool(ambient_context))
     if not ambient_context:
         await add_shared_post(aion_history, query_text, room_messages=msgs, meta=usage_meta)
     transport_mode = resolve_model_transport_mode(model_key)
@@ -5486,6 +5489,7 @@ async def _reply_connor(room_id, msgs, context_limit, query_text, _q, *, connor_
     usage_meta: dict = {"_room_log": {"room_id": room_id, "msg_id": connor_msg_id, "actor": "connor"}, "_turn_id": turn_id}
     native_working_memory.begin_room(usage_meta, _resolve_connor_model(connor_model_key),
                                      toc_meta if not ambient_context else {}, whisper_mode)
+    await cacl.room(connor_history, usage_meta, msgs, query_text, toc_meta, whisper_mode or bool(ambient_context))
     if not ambient_context:
         await add_shared_post(connor_history, query_text, room_messages=msgs, meta=usage_meta)
     if recall_trace is not None:
