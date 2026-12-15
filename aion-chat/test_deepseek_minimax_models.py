@@ -139,16 +139,48 @@ class TestDeepSeekAndMiniMaxModels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(auto_cfg["agent_model_key"], "DeepSeek V4.1 Flash")
 
     async def test_deepseek_streaming_reasoning_cache_and_missing_key_error(self):
-        # 未配置 Key 时明确报错，不静默回退
+        # 两个 Key 均未配置时明确报错，不静默回退到其他模型
         config.SETTINGS["deepseek_key"] = ""
-        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}, clear=False):
+        config.SETTINGS["minimax_tts_key"] = ""
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "", "MINIMAX_API_KEY": ""}, clear=False):
             meta_empty = {}
             out = [c async for c in ai_providers.stream_ai(
                 [{"role": "user", "content": "hi"}], "DeepSeek V4.1 Flash", meta=meta_empty, include_device_context=False
             )]
-            self.assertTrue(any("未配置 DeepSeek API Key" in str(x) for x in out))
+            self.assertTrue(any("未配置 MiniMax 或 DeepSeek API Key" in str(x) for x in out))
 
-        # 配置 Key 后验证实际 payload、思考分离与缓存命中统计
+        # 未配独立 DeepSeek Key 但已配 MiniMax Key 时，自动复用 MiniMax Token Plan 走 DeepSeek-Flash
+        config.SETTINGS["minimax_tts_key"] = "sk-cp-shared-minimax"
+        mm_ds_client = _FakeHttpClient(_FakeStreamResp([
+            'data: {"id":"ds_mm","model":"DeepSeek-Flash","choices":[{"delta":{"reasoning_content":"简短思考"},"finish_reason":null}]}',
+            'data: {"id":"ds_mm","model":"DeepSeek-Flash","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":41,"completion_tokens":20,"total_tokens":61}}',
+            "data: [DONE]",
+        ]))
+        meta_mm = {"reasoning_effort": "low"}
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}, clear=False),
+            patch.object(ai_providers, "acquire_http_client", return_value=mm_ds_client),
+            patch("system_logs._publish"),
+            patch("system_logs.save_log"),
+        ):
+            chunks_mm = [
+                c async for c in ai_providers.stream_ai(
+                    [{"role": "user", "content": "测试"}],
+                    "DeepSeek V4.1 Flash",
+                    meta=meta_mm,
+                    include_device_context=False,
+                )
+            ]
+        text_mm = [c for c in chunks_mm if isinstance(c, str) and not c.startswith(ai_providers.CLI_STATUS_PREFIX)]
+        self.assertEqual("".join(text_mm), "OK")
+        self.assertEqual(meta_mm.get("reasoning_content"), "简短思考")
+        _m, mm_url, mm_payload, mm_headers = mm_ds_client.calls[0]
+        self.assertIn("api.minimaxi.com/v1/chat/completions", mm_url)
+        self.assertEqual(mm_payload["model"], "DeepSeek-Flash")
+        self.assertTrue(mm_payload["reasoning_split"])
+        self.assertEqual(mm_headers["Authorization"], "Bearer sk-cp-shared-minimax")
+
+        # 配置独立 DeepSeek Key 后优先直连 DeepSeek 官方
         config.SETTINGS["deepseek_key"] = "sk-ds-fake-test"
         fake_client = _FakeHttpClient(_FakeStreamResp([
             'data: {"id":"ds1","model":"DeepSeek-V4.1-Flash-1214","choices":[{"delta":{"reasoning_content":"先想一下"},"finish_reason":null}]}',

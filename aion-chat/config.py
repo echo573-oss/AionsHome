@@ -575,7 +575,8 @@ BUILTIN_MODELS = {
     "DeepSeek V4.1 Flash": {
         "provider": "deepseek",
         "model": "deepseek-flash",
-        "vision": False,
+        "minimax_model": "DeepSeek-Flash",
+        "vision": True,
         "audio": False,
         "video": False,
         "working_memory": True,

@@ -1108,7 +1108,7 @@ def _normalize_minimax_reasoning_effort(effort: str | None) -> tuple[str, str | 
     return "medium", None
 
 
-# ── DeepSeek 官方 OpenAI 兼容线路（DeepSeek V4.1 Flash） ──
+# ── DeepSeek 线路（DeepSeek V4.1 Flash：支持独立 Key 直连官方，或默认复用 MiniMax Token Plan 额度） ──
 @logged_ai_call("deepseek")
 async def call_deepseek(
     messages: list,
@@ -1118,17 +1118,63 @@ async def call_deepseek(
     max_tokens: int | None = None,
     request_timeout: float = 120,
 ):
-    api_key = get_key("deepseek")
-    if not api_key:
-        yield "[DeepSeek错误] 未配置 DeepSeek API Key，请在设置页「API 与基础账号」填写后重试"
+    direct_key = get_key("deepseek")
+    minimax_key = get_key("minimax")
+    if not direct_key and not minimax_key:
+        yield "[DeepSeek错误] 未配置 MiniMax 或 DeepSeek API Key，请在设置页填写后重试"
         return
+
+    # 未配独立 DeepSeek Key 时，复用 MiniMax Token Plan 订阅额度（模型 ID: DeepSeek-Flash）
+    if not direct_key and minimax_key:
+        mm_model = "DeepSeek-Flash" if str(model or "").lower() in ("deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash") else model
+        base_url = (os.getenv("AIONSHOME_MINIMAX_BASE_URL") or "https://api.minimaxi.com/v1").strip().rstrip("/")
+        url = _openai_chat_completions_url(base_url)
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {minimax_key}"}
+        api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
+        effort_raw = (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
+        mm_effort, effort_note = _normalize_minimax_reasoning_effort(effort_raw)
+        payload: dict = {
+            "model": mm_model,
+            "messages": api_messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "reasoning_split": True,
+            "reasoning_effort": mm_effort,
+        }
+        notes: dict[str, str] = {"route": "复用 MiniMax Token Plan 订阅额度"}
+        if effort_note:
+            notes["reasoning_effort"] = effort_note
+        if temperature is not None:
+            clamped = max(0.01, min(1.0, float(temperature)))
+            payload["temperature"] = clamped
+            if abs(clamped - float(temperature)) > 1e-6:
+                notes["temperature"] = f"MiniMax 要求范围为 (0, 1]，已钳制为 {clamped}"
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        async for chunk in _stream_openai_chat_completions(
+            provider_name="deepseek",
+            model=mm_model,
+            url=url,
+            headers=headers,
+            payload=payload,
+            api_messages=api_messages,
+            meta=meta,
+            request_timeout=request_timeout,
+            unsupported=("top_p", "seed"),
+            notes=notes,
+            environment={"billing_plan": "minimax_token_plan"},
+            error_prefix="[DeepSeek错误",
+        ):
+            yield chunk
+        return
+
     base_url = (os.getenv("AIONSHOME_DEEPSEEK_BASE_URL") or "https://api.deepseek.com").strip().rstrip("/")
     url = _openai_chat_completions_url(base_url)
-    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {direct_key}"}
     api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
     effort_raw = (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "high"
     thinking_obj, ds_effort, effort_note = _normalize_deepseek_reasoning(effort_raw)
-    payload: dict = {
+    payload = {
         "model": model,
         "messages": api_messages,
         "stream": True,
@@ -1137,7 +1183,7 @@ async def call_deepseek(
     }
     if ds_effort:
         payload["reasoning_effort"] = ds_effort
-    notes: dict[str, str] = {}
+    notes = {}
     if effort_note:
         notes["reasoning_effort"] = effort_note
     if temperature is not None:
