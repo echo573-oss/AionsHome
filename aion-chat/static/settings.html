@@ -669,7 +669,7 @@ body[data-theme="light"] .transport-mode-btn.is-active {
         <span class="summary-chevron">›</span>
       </summary>
       <div class="card-body">
-        <p class="hint">保存后，MiniMax 会作为第三条语音线路出现在音色列表。聊天和小剧场会分别记住自己选中的音色。</p>
+        <p class="hint">保存后，MiniMax 会作为第三条语音线路出现在音色列表（聊天和小剧场各自记住音色），同时供「MiniMax M4」聊天与测试窗口线路复用。</p>
         <div class="settings-grid">
           <div class="field full">
             <label class="form-label" for="minimaxTtsKeyInput">Token Plan 订阅 Key</label>
@@ -814,6 +814,10 @@ body[data-theme="light"] .transport-mode-btn.is-active {
         <div class="field">
           <label class="form-label">硅基流动 API Key</label>
           <input class="form-input mono-input" type="text" id="sfKeyInput" placeholder="输入硅基流动 API Key..." autocomplete="off">
+        </div>
+        <div class="field">
+          <label class="form-label" for="deepseekKeyInput">DeepSeek API Key（DeepSeek V4.1 Flash）</label>
+          <input class="form-input mono-input" type="password" id="deepseekKeyInput" placeholder="输入 DeepSeek API Key（sk-...）" autocomplete="off">
         </div>
         <div class="field">
           <label class="form-label">Tavily API Key（联网搜索）</label>
@@ -1529,6 +1533,7 @@ async function siwcContinueWithChatGPT() {
   $("asrModelInput").value = s.asr_model || "";
   updateAsrProviderUi(false);
   $("sfKeyInput").value = s.siliconflow_key || "";
+  $("deepseekKeyInput").value = s.deepseek_key || "";
   $("minimaxTtsKeyInput").value = s.minimax_tts_key || "";
   $("fishTtsKeyInput").value = s.fish_tts_key || "";
   $("fishTtsModelInput").value = s.fish_tts_model || "s3-pro-free";
@@ -1784,6 +1789,7 @@ async function saveSettings() {
     ...(imageGenProvider === "existing" ? imageConfig : {}),
     ...(imageGenProvider === "flowai" ? {flowai_image_model: $("flowaiModelInput").value} : {}),
     siliconflow_key: $("sfKeyInput").value.trim(),
+    deepseek_key: $("deepseekKeyInput").value.trim(),
     siwc_base_url: $("siwcBaseUrlInput").value.trim() || "http://127.0.0.1:18765",
     minimax_tts_key: $("minimaxTtsKeyInput").value.trim(),
     fish_tts_key: $("fishTtsKeyInput").value.trim(),

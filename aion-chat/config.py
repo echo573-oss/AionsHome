@@ -192,8 +192,10 @@ def get_key(provider: str) -> str:
         return SETTINGS.get("gemini_free_key", "") or SETTINGS.get("gemini_key", "")
     if provider == "aipro":
         return SETTINGS.get("aipro_key", "")
+    if provider == "deepseek":
+        return _clean_text(SETTINGS.get("deepseek_key", "")) or _clean_text(os.getenv("DEEPSEEK_API_KEY", ""))
     if provider == "minimax":
-        return SETTINGS.get("minimax_tts_key", "")
+        return _clean_text(SETTINGS.get("minimax_tts_key", "")) or _clean_text(os.getenv("MINIMAX_API_KEY", ""))
     if provider == "fish":
         return SETTINGS.get("fish_tts_key", "")
     return SETTINGS.get("siliconflow_key", "")
@@ -570,6 +572,22 @@ ANTIGRAVITY_MODELS = _read_antigravity_models()
 
 BUILTIN_MODELS = {
     "硅基GLM-5.2":      {"provider": "siliconflow", "model": "zai-org/GLM-5.2", "vision": False},
+    "DeepSeek V4.1 Flash": {
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "vision": False,
+        "audio": False,
+        "video": False,
+        "working_memory": True,
+    },
+    "MiniMax M4": {
+        "provider": "minimax",
+        "model": "MiniMax-M4",
+        "vision": False,
+        "audio": False,
+        "video": False,
+        "working_memory": True,
+    },
     "官Gem3.8flash":  {"provider": "gemini", "model": "gemini-3.8-flash", "vision": True, "audio": True},
     "官4-Argon":  {"provider": "gemini", "model": "gemini-4-argon", "vision": True, "audio": True},
     # "官Gem3.1pro":  {"provider": "gemini", "model": "gemini-3.1-pro-preview", "vision": True, "audio": True},

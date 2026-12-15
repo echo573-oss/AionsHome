@@ -1000,10 +1000,227 @@ def _openai_chat_completions_url(base_url: str) -> str:
     return f"{base}/v1/chat/completions"
 
 
+async def _stream_openai_chat_completions(
+    *,
+    provider_name: str,
+    model: str,
+    url: str,
+    headers: dict,
+    payload: dict,
+    api_messages: list,
+    meta: dict | None,
+    request_timeout: float = 120,
+    unsupported: tuple[str, ...] = ("top_p", "seed"),
+    notes: dict | None = None,
+    environment: dict | None = None,
+    error_prefix: str = "",
+):
+    """通用 OpenAI 兼容 SSE 流发送与解析器（复用于 custom_openai / deepseek / minimax）。"""
+    normal_stop_seen = False
+    _record_openai_request_log(
+        provider_name,
+        model,
+        url,
+        payload,
+        unsupported=unsupported,
+        notes=notes,
+        environment={
+            **(environment or {}),
+            **((meta or {}).get("_working_memory_env") or {}),
+        },
+    )
+    await record_sent_messages(api_messages, payload=payload)
+    runtime_state = {}
+    reasoning_status_sent = False
+    content_started = False
+    try:
+        async with acquire_http_client(httpx, timeout=request_timeout) as client:
+            async with client.stream("POST", url, json=payload, headers=headers) as resp:
+                own_stream(resp)
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    detail = _decode_relay_body(body)
+                    if meta is not None:
+                        meta["provider_error"] = f"HTTP {resp.status_code}: {detail}"
+                    yield f"{error_prefix} {resp.status_code}] {detail}" if error_prefix else detail
+                    return
+                async for line in resp.aiter_lines():
+                    data = _openai_sse_data(line)
+                    if data is None:
+                        continue
+                    if data == "[DONE]":
+                        return
+                    try:
+                        chunk = json.loads(data)
+                        _capture_openai_chunk_runtime(chunk, runtime_state)
+                        if isinstance(chunk, dict) and chunk.get("error"):
+                            if meta is not None:
+                                meta["provider_error"] = data
+                            yield f"{error_prefix}] {data}" if error_prefix else data
+                            return
+                        if meta is not None and chunk.get("usage"):
+                            _apply_openai_usage_meta(meta, chunk["usage"])
+                        choice = chunk["choices"][0] if chunk.get("choices") else {}
+                        normal_stop_seen = normal_stop_seen or choice.get("finish_reason") == "stop"
+                        delta = choice.get("delta", {})
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                        if reasoning:
+                            if meta is not None:
+                                meta["reasoning_content"] = meta.get("reasoning_content", "") + str(reasoning)
+                            if not reasoning_status_sent and not content_started:
+                                yield f"{CLI_STATUS_PREFIX}正在思考..."
+                                reasoning_status_sent = True
+                            yield StreamActivity()
+                        if delta.get("content"):
+                            content_started = True
+                            yield delta["content"]
+                        if normal_stop_seen and isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                            return
+                    except Exception:
+                        pass
+    except httpx.TimeoutException:
+        if meta is not None:
+            meta["provider_timeout"] = request_timeout
+        raise
+
+
+def _normalize_deepseek_reasoning(effort: str | None) -> tuple[dict, str | None, str | None]:
+    """按 DeepSeek V4.1 Flash 官方文档映射 thinking 与 reasoning_effort。"""
+    raw = str(effort or "").strip().lower()
+    if raw == "none":
+        return {"type": "disabled"}, None, "reasoning_effort=none 时关闭思考模式"
+    if raw in ("low", "minimal"):
+        return {"type": "enabled"}, "low", ("minimal 映射为 low" if raw == "minimal" else None)
+    if raw == "max":
+        return {"type": "enabled"}, "max", None
+    if raw in ("medium", "xhigh"):
+        return {"type": "enabled"}, "high", f"{raw} 按官方文档映射为 high"
+    return {"type": "enabled"}, "high", None
+
+
+def _normalize_minimax_reasoning_effort(effort: str | None) -> tuple[str, str | None]:
+    """按 MiniMax M4 官方文档规范化 reasoning_effort（M4 始终开启自适应思考，拒绝 none）。"""
+    raw = str(effort or "").strip().lower()
+    if raw in ("low", "medium", "high", "xhigh", "max"):
+        return raw, None
+    if raw == "none":
+        return "low", "MiniMax M4 不支持关闭思考（none 会报错），已映射为 low"
+    return "medium", None
+
+
+# ── DeepSeek 官方 OpenAI 兼容线路（DeepSeek V4.1 Flash） ──
+@logged_ai_call("deepseek")
+async def call_deepseek(
+    messages: list,
+    model: str,
+    meta: dict | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    request_timeout: float = 120,
+):
+    api_key = get_key("deepseek")
+    if not api_key:
+        yield "[DeepSeek错误] 未配置 DeepSeek API Key，请在设置页「API 与基础账号」填写后重试"
+        return
+    base_url = (os.getenv("AIONSHOME_DEEPSEEK_BASE_URL") or "https://api.deepseek.com").strip().rstrip("/")
+    url = _openai_chat_completions_url(base_url)
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+    api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
+    effort_raw = (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "high"
+    thinking_obj, ds_effort, effort_note = _normalize_deepseek_reasoning(effort_raw)
+    payload: dict = {
+        "model": model,
+        "messages": api_messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "thinking": thinking_obj,
+    }
+    if ds_effort:
+        payload["reasoning_effort"] = ds_effort
+    notes: dict[str, str] = {}
+    if effort_note:
+        notes["reasoning_effort"] = effort_note
+    if temperature is not None:
+        if thinking_obj.get("type") == "disabled":
+            payload["temperature"] = temperature
+        else:
+            notes["temperature"] = "DeepSeek V4.1 Flash 思考模式下官方忽略 temperature，未发送"
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    async for chunk in _stream_openai_chat_completions(
+        provider_name="deepseek",
+        model=model,
+        url=url,
+        headers=headers,
+        payload=payload,
+        api_messages=api_messages,
+        meta=meta,
+        request_timeout=request_timeout,
+        unsupported=("top_p", "seed"),
+        notes=notes or None,
+        error_prefix="[DeepSeek错误",
+    ):
+        yield chunk
+
+
+# ── MiniMax 官方 OpenAI 兼容线路（MiniMax M4） ────────
+@logged_ai_call("minimax")
+async def call_minimax(
+    messages: list,
+    model: str,
+    meta: dict | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    request_timeout: float = 120,
+):
+    api_key = get_key("minimax")
+    if not api_key:
+        yield "[MiniMax错误] 未配置 MiniMax API Key，请在设置页「MiniMax」填写后重试"
+        return
+    base_url = (os.getenv("AIONSHOME_MINIMAX_BASE_URL") or "https://api.minimaxi.com/v1").strip().rstrip("/")
+    url = _openai_chat_completions_url(base_url)
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+    api_messages = await asyncio.to_thread(build_multimodal_messages, messages)
+    effort_raw = (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
+    mm_effort, effort_note = _normalize_minimax_reasoning_effort(effort_raw)
+    payload: dict = {
+        "model": model,
+        "messages": api_messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "reasoning_split": True,
+        "reasoning_effort": mm_effort,
+    }
+    notes: dict[str, str] = {}
+    if effort_note:
+        notes["reasoning_effort"] = effort_note
+    if temperature is not None:
+        # MiniMax 官方要求 temperature 在 (0.0, 1.0] 范围内
+        clamped = max(0.01, min(1.0, float(temperature)))
+        payload["temperature"] = clamped
+        if abs(clamped - float(temperature)) > 1e-6:
+            notes["temperature"] = f"MiniMax 要求范围为 (0, 1]，已钳制为 {clamped}"
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    async for chunk in _stream_openai_chat_completions(
+        provider_name="minimax",
+        model=model,
+        url=url,
+        headers=headers,
+        payload=payload,
+        api_messages=api_messages,
+        meta=meta,
+        request_timeout=request_timeout,
+        unsupported=("top_p", "seed"),
+        notes=notes or None,
+        error_prefix="[MiniMax错误",
+    ):
+        yield chunk
+
+
 # ── 自定义 OpenAI 兼容中转站 ─────────────────────────
 @logged_ai_call("custom_openai")
 async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None, request_timeout: float = 120):
-    normal_stop_seen = False
     model = (cfg.get("model") or "").strip()
     url = _openai_chat_completions_url(cfg.get("base_url", ""))
     if not url or not model:
@@ -1032,11 +1249,15 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
         payload["reasoning_effort"] = (meta.get("reasoning_effort") if meta else None) or cfg.get("reasoning_effort", "high")
     elif meta and meta.get("reasoning_effort") and cfg.get("use_default_reasoning_effort") is None:
         payload["reasoning_effort"] = meta["reasoning_effort"]
-    _record_openai_request_log(
-        "custom_openai",
-        model,
-        url,
-        payload,
+    async for chunk in _stream_openai_chat_completions(
+        provider_name="custom_openai",
+        model=model,
+        url=url,
+        headers=headers,
+        payload=payload,
+        api_messages=api_messages,
+        meta=meta,
+        request_timeout=request_timeout,
         unsupported=("top_p", "seed"),
         notes={"reasoning_effort": "配置项 use_default_reasoning_effort=True 时按中转站默认不发送"}
         if "reasoning_effort" not in payload
@@ -1044,64 +1265,9 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
         environment={
             "audio_enabled": bool(cfg.get("audio", False)),
             "video_enabled": bool(cfg.get("video", False)),
-            **((meta or {}).get("_working_memory_env") or {}),
         },
-    )
-    await record_sent_messages(api_messages, payload=payload)
-    runtime_state = {}
-    reasoning_status_sent = False
-    content_started = False
-    try:
-        async with acquire_http_client(httpx, timeout=request_timeout) as client:
-            async with client.stream("POST", url, json=payload, headers=headers) as resp:
-                own_stream(resp)
-                if resp.status_code != 200:
-                    body = await resp.aread()
-                    if meta is not None:
-                        meta["provider_error"] = f"HTTP {resp.status_code}: {_decode_relay_body(body)}"
-                    yield _decode_relay_body(body)
-                    return
-                async for line in resp.aiter_lines():
-                    data = _openai_sse_data(line)
-                    if data is None:
-                        continue
-                    if data == "[DONE]":
-                        return
-                    try:
-                        chunk = json.loads(data)
-                        _capture_openai_chunk_runtime(chunk, runtime_state)
-                        if isinstance(chunk, dict) and chunk.get("error"):
-                            if meta is not None:
-                                meta["provider_error"] = data
-                            yield data
-                            return
-                        if meta is not None and chunk.get("usage"):
-                            _apply_openai_usage_meta(meta, chunk["usage"])
-                        choice = chunk["choices"][0] if chunk.get("choices") else {}
-                        normal_stop_seen = normal_stop_seen or choice.get("finish_reason") == "stop"
-                        delta = choice.get("delta", {})
-                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                        if reasoning:
-                            if meta is not None:
-                                meta["reasoning_content"] = meta.get("reasoning_content", "") + str(reasoning)
-                            if not reasoning_status_sent and not content_started:
-                                yield f"{CLI_STATUS_PREFIX}正在思考..."
-                                reasoning_status_sent = True
-                            # Reasoning is real stream activity even before visible text.
-                            yield StreamActivity()
-                        if delta.get("content"):
-                            content_started = True
-                            yield delta["content"]
-                        # Only current, nonempty usage after a normal stop is final.
-                        # Keep the last delta and usage before closing a held-open SSE.
-                        if normal_stop_seen and isinstance(chunk.get("usage"), dict) and chunk["usage"]:
-                            return
-                    except Exception:
-                        pass
-    except httpx.TimeoutException:
-        if meta is not None:
-            meta["provider_timeout"] = request_timeout
-        raise
+    ):
+        yield chunk
 
 # ── Gemini CLI ────────────────────────────────────
 def _find_gemini_script() -> str | None:
@@ -3836,7 +4002,7 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
         normalized = await _sentinel_describe_images(normalized)
         yield f"{CLI_STATUS_PREFIX}图片处理完成，正在等待模型回复..."
     call_meta = meta if meta is not None else {}
-    if cfg["provider"] in ("codex_cli", "antigravity_cli", "antigravity_acp", "kiro_acp", "vertex", "siwc"):
+    if cfg["provider"] in ("codex_cli", "antigravity_cli", "antigravity_acp", "kiro_acp", "vertex", "siwc", "deepseek", "minimax"):
         call_meta["reasoning_effort"] = _chat_effort(call_meta)
     call_meta["_model_key"] = model_key
     call_meta["_model_cfg_meta"] = {
@@ -3879,6 +4045,12 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
                     yield chunk
         elif cfg["provider"] == "custom_openai":
             async for chunk in call_custom_openai(normalized, cfg, call_meta, temperature, max_tokens, request_timeout=request_timeout):
+                yield chunk
+        elif cfg["provider"] == "deepseek":
+            async for chunk in call_deepseek(normalized, cfg["model"], call_meta, temperature, max_tokens, request_timeout=request_timeout):
+                yield chunk
+        elif cfg["provider"] == "minimax":
+            async for chunk in call_minimax(normalized, cfg["model"], call_meta, temperature, max_tokens, request_timeout=request_timeout):
                 yield chunk
         elif cfg["provider"] == "gemini_cli":
             async for chunk in call_gemini_cli(normalized, cfg["model"], call_meta, temperature, max_tokens):

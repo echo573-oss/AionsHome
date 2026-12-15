@@ -111,7 +111,7 @@ def normalize_auto_chat_config(
     reasoning_effort = None
     if supports["reasoning_effort"] and cfg.get("reasoning_effort"):
         val = str(cfg["reasoning_effort"]).strip().lower()
-        if val in ("low", "medium", "high", "xhigh"):
+        if val in ("low", "medium", "high", "xhigh", "max"):
             reasoning_effort = val
 
     temperature = None

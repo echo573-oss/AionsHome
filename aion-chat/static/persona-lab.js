@@ -500,6 +500,7 @@
               <option value="medium"${overrides.reasoning_effort === 'medium' ? ' selected' : ''}>medium</option>
               <option value="high"${overrides.reasoning_effort === 'high' ? ' selected' : ''}>high</option>
               <option value="xhigh"${overrides.reasoning_effort === 'xhigh' ? ' selected' : ''}>xhigh</option>
+              <option value="max"${overrides.reasoning_effort === 'max' ? ' selected' : ''}>max</option>
             </select>
             <div class="plab-field-hint" data-cap-hint="reasoning_effort"></div>
           </div>
@@ -1187,6 +1188,7 @@
               <option value="low"${ac.reasoning_effort === 'low' ? ' selected' : ''}>low</option>
               <option value="medium"${ac.reasoning_effort === 'medium' ? ' selected' : ''}>medium</option>
               <option value="high"${ac.reasoning_effort === 'high' ? ' selected' : ''}>high</option>
+              <option value="max"${ac.reasoning_effort === 'max' ? ' selected' : ''}>max</option>
             </select>
           </div>
         </div>

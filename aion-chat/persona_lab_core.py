@@ -178,6 +178,30 @@ _PROVIDER_LAB_POLICY: dict[str, dict[str, Any]] = {
             "max_tokens": True,
         },
     },
+    "deepseek": {
+        "allowed": True,
+        "reason": "",
+        "isolation_note": "DeepSeek 官方纯 HTTP 推理接口，无本机工具权限",
+        "supports": {
+            "base_instructions": False,
+            "verbosity": False,
+            "reasoning_effort": True,
+            "temperature": True,
+            "max_tokens": True,
+        },
+    },
+    "minimax": {
+        "allowed": True,
+        "reason": "",
+        "isolation_note": "MiniMax 官方纯 HTTP 推理接口，无本机工具权限",
+        "supports": {
+            "base_instructions": False,
+            "verbosity": False,
+            "reasoning_effort": True,
+            "temperature": True,
+            "max_tokens": True,
+        },
+    },
     "gemini_cli": {
         "allowed": False,
         "reason": "Gemini CLI 缺乏进程级全工具硬禁控参数，暂不在测试窗口开放",
@@ -192,7 +216,7 @@ _PROVIDER_LAB_POLICY: dict[str, dict[str, Any]] = {
     },
 }
 
-_VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+_VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _VALID_VERBOSITIES = ("low", "medium", "high")
 _VALID_PERSONA_MODES = ("inherit", "replace", "append")
 
