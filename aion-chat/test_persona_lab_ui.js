@@ -59,3 +59,20 @@ test('persona-lab.js 已整合阶段二自动试聊、暂停继续停止与人�
   assert.match(src, /auto-chat\/stop/);
   assert.match(src, /已为你人工接管对话/);
 });
+
+test('persona-lab.js 分支快照标签、模型字段与岚/Lumi 菜单入口完整接入', () => {
+  const h = loadHelpers();
+  assert.equal(h.formatSourceLabel('branch_snapshot', '岚', 'user'), '你');
+  assert.equal(h.formatSourceLabel('branch_snapshot', 'Lumi', 'assistant'), 'Lumi');
+  assert.match(h.formatBranchTime(1765794600), /\d{2}-\d{2} \d{2}:\d{2}/);
+
+  const labSrc = fs.readFileSync(scriptPath, 'utf8');
+  assert.match(labSrc, /\/api\/chat-branch/);
+  assert.match(labSrc, /reply-pending\/stream/);
+  assert.match(labSrc, /m\.model_key/);
+
+  const chatJs = fs.readFileSync(path.join(__dirname, 'static', 'chat.js'), 'utf8');
+  const chatroomJs = fs.readFileSync(path.join(__dirname, 'static', 'chatroom.js'), 'utf8');
+  assert.match(chatJs, /branchPrivateMsg\('/);
+  assert.match(chatroomJs, /currentRoom\?\.type === 'connor_1v1'[\s\S]*branchChatroomMsg\('/);
+});

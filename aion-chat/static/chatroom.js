@@ -3905,12 +3905,15 @@ function crMsgMenuHtml(sender, msgId, opts = {}) {
     : sender === 'user'
     ? `<button onclick="editChatroomMsg('${msgId}');closeMsgMenus()">\u7f16\u8f91</button>`
     : `<button onclick="regenerateChatroomMsg('${msgId}');closeMsgMenus()">\u91cd\u65b0\u751f\u6210</button>`;
+  const branchHtml = !opts.deleteOnly && currentRoom?.type === 'connor_1v1' && (sender === 'user' || sender === 'connor')
+    ? `<button onclick="branchChatroomMsg('${msgId}');closeMsgMenus()">分支聊天</button>` : '';
   return `
     <div class="msg-menu-wrap">
       <button class="msg-menu-btn" onclick="toggleMsgMenu(event)">\u22ef</button>
       <div class="msg-menu-dropdown">
         ${editHtml}
         ${actionHtml}
+        ${branchHtml}
         ${copyHtml}
         ${starHtml}
         <button class="danger" onclick="deleteMsg('${msgId}', this)">\u5220\u9664</button>
@@ -3946,6 +3949,36 @@ async function copyChatroomMsg(msgId) {
   } catch (e) {
     console.error('复制失败:', e);
     toast('复制失败');
+  }
+}
+
+function branchChatroomMsg(msgId) {
+  const msg = crMessagesById[msgId];
+  if (!msg || !currentRoom || currentRoom.type !== 'connor_1v1') return;
+  if (!window.PersonaLabController || typeof window.PersonaLabController.openBranchModal !== 'function') {
+    toast('分支组件未就绪');
+    return;
+  }
+  window.PersonaLabController.openBranchModal({
+    sourceWindowId: currentRoom.id,
+    sourceWindowTitle: currentRoom.title || '私聊对话',
+    sourceMessageId: msg.id,
+    sourceRole: msg.sender === 'connor' ? 'assistant' : 'user',
+    sourceContent: String(msg.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim(),
+    sourceCreatedAt: msg.created_at,
+  });
+}
+
+async function jumpToChatroomBranchSource(branchMeta) {
+  if (!branchMeta || !branchMeta.source_window_id) return;
+  if ((!currentRoom || currentRoom.id !== branchMeta.source_window_id) && typeof selectRoom === 'function') {
+    await selectRoom(branchMeta.source_window_id);
+  }
+  if (branchMeta.source_message_id) {
+    const el = document.querySelector(`[data-msg-id="${CSS.escape(branchMeta.source_message_id)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   }
 }
 

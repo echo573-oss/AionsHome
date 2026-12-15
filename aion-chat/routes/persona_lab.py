@@ -34,6 +34,7 @@ from persona_lab_core import (
     list_persona_adapters,
     regenerate_lab_last_turn_stream,
     rename_lab_window,
+    reply_pending_lab_turn_stream,
     run_lab_turn_stream,
     update_lab_window_config,
 )
@@ -259,6 +260,28 @@ async def api_regenerate_stream(window_id: str):
     async def _gen():
         try:
             async for ev in regenerate_lab_last_turn_stream(window_id):
+                yield _sse_pack(ev)
+        except ValueError as exc:
+            yield _sse_pack({"type": "error", "error": str(exc)})
+        except Exception as exc:
+            yield _sse_pack({"type": "error", "error": str(exc)})
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/windows/{window_id}/reply-pending/stream")
+async def api_reply_pending_stream(window_id: str):
+    window = await get_lab_window(window_id)
+    if not window:
+        raise HTTPException(status_code=404, detail="测试窗口不存在")
+
+    async def _gen():
+        try:
+            async for ev in reply_pending_lab_turn_stream(window_id):
                 yield _sse_pack(ev)
         except ValueError as exc:
             yield _sse_pack({"type": "error", "error": str(exc)})

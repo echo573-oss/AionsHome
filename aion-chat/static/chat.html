@@ -621,7 +621,7 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/recall-verdict.js?v=20261128-a1da63"></script>
 <script src="/static/xhs-share-card.js?v=20261203-0dbef4"></script>
 <script src="/static/chat-marginalia.js?v=20261205-fd0070"></script>
-<script src="/static/chat.js?v=20261215-7328e5"></script>
+<script src="/static/chat.js?v=20261215-72978b"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'private', scope_id:window.getCurrentConversationId?.() || ''}));</script>
@@ -661,8 +661,8 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/video-call.js?v=20260514-ec3e4a"></script>
 <link rel="stylesheet" href="/static/letter.css?v=20261206-ba65bf">
 <script src="/static/letter.js?v=20261206-9bd1f6"></script>
-<link rel="stylesheet" href="/static/persona-lab.css?v=20261215-dbe668">
-<script src="/static/persona-lab.js?v=20261215-1b2780"></script>
-<script>window.PersonaLabController = window.PersonaLabUI && window.PersonaLabUI.init({personaId:'aion', sidebarPaneId:'privateLabPane', chatAreaSelector:'main.chat-area', regularListSelector:'#convList', toggleSidebarFn:()=>typeof toggleSidebar==='function'&&toggleSidebar(), closeSidebarFn:()=>typeof closeSidebar==='function'&&closeSidebar()});</script>
+<link rel="stylesheet" href="/static/persona-lab.css?v=20261215-c63471">
+<script src="/static/persona-lab.js?v=20261215-5a591f"></script>
+<script>window.PersonaLabController = window.PersonaLabUI && window.PersonaLabUI.init({personaId:'aion', sidebarPaneId:'privateLabPane', chatAreaSelector:'main.chat-area', regularListSelector:'#convList', toggleSidebarFn:()=>typeof toggleSidebar==='function'&&toggleSidebar(), closeSidebarFn:()=>typeof closeSidebar==='function'&&closeSidebar(), onJumpToFormalSource:(bm)=>typeof jumpToPrivateBranchSource==='function'&&jumpToPrivateBranchSource(bm)});</script>
 </body>
 </html>

@@ -20,11 +20,24 @@
     return suffix ? `${value}${suffix}` : String(value);
   }
 
-  function formatSourceLabel(source, displayName) {
+  function formatSourceLabel(source, displayName, role) {
+    if (source === 'branch_snapshot') {
+      return role === 'assistant' ? (displayName || '测试角色') : '你';
+    }
     if (source === 'auto_agent') return '代聊 Agent';
     if (source === 'human') return '你';
     if (source === 'candidate_model') return displayName || '测试角色';
     return source || '';
+  }
+
+  function formatBranchTime(ts) {
+    const num = Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const d = new Date(num * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    const nowYear = new Date().getFullYear();
+    const prefix = d.getFullYear() === nowYear ? '' : `${d.getFullYear()}-`;
+    return `${prefix}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   function formatStatusLabel(status) {
@@ -169,6 +182,7 @@
           </div>
         </div>
       </header>
+      <div class="plab-branch-bar" data-plab-branchbar></div>
       <div class="plab-auto-bar" data-plab-autobar>
         <span data-plab-autobar-text></span>
         <div class="plab-auto-bar-actions" data-plab-autobar-actions></div>
@@ -203,6 +217,7 @@
     const sendBtn = stageEl.querySelector('[data-plab-send]');
     const moreBtn = stageEl.querySelector('[data-plab-more]');
     const popoverEl = stageEl.querySelector('[data-plab-popover]');
+    const branchBarEl = stageEl.querySelector('[data-plab-branchbar]');
     const autoBarEl = stageEl.querySelector('[data-plab-autobar]');
     const autoBarTextEl = stageEl.querySelector('[data-plab-autobar-text]');
     const autoBarActionsEl = stageEl.querySelector('[data-plab-autobar-actions]');
@@ -306,6 +321,35 @@
         snap.include_cross_messages ? '含近期正式背景' : '仅本窗上下文',
       ].filter(Boolean);
       subtitleEl.textContent = bits.join(' · ');
+      renderBranchBar();
+    }
+
+    function renderBranchBar() {
+      const bm = state.activeWindow && state.activeWindow.branch_meta;
+      if (!bm || !bm.source_message_id) {
+        branchBarEl.classList.remove('is-visible');
+        branchBarEl.innerHTML = '';
+        return;
+      }
+      const srcTitle = bm.source_window_title || '原私聊';
+      const timeStr = formatBranchTime(bm.source_message_created_at);
+      const count = Number(bm.snapshot_count || 0);
+      const infoBits = [
+        `来自「${srcTitle}」`,
+        timeStr,
+        count ? `携带 ${count} 条前情` : '',
+      ].filter(Boolean);
+      const jumpBtn = typeof options.onJumpToFormalSource === 'function'
+        ? '<button type="button" class="plab-branch-jump" data-plab-jump-source>查看原聊天</button>'
+        : '';
+      branchBarEl.innerHTML = `
+        <div class="plab-branch-bar-main">
+          <span class="plab-branch-bar-text">${escapeHtml(infoBits.join(' · '))}</span>
+          ${jumpBtn}
+        </div>
+        <div class="plab-branch-bar-note">历史前情固定不变；当前长期记忆可能包含分支之后的记忆，本窗口不写入正式记忆。</div>
+      `;
+      branchBarEl.classList.add('is-visible');
     }
 
     function buildDetailChipsHtml(msg, isLastAssistant) {
@@ -365,20 +409,30 @@
         return;
       }
       const lastAssistantIdx = state.messages.reduce(
-        (acc, item, idx) => (item.role === 'assistant' ? idx : acc),
+        (acc, item, idx) => (item.role === 'assistant' && item.source !== 'branch_snapshot' ? idx : acc),
+        -1
+      );
+      const lastSnapshotIdx = state.messages.reduce(
+        (acc, item, idx) => (item.source === 'branch_snapshot' ? idx : acc),
         -1
       );
       messagesEl.innerHTML = state.messages
         .map((msg, idx) => {
           const isUser = msg.role !== 'assistant';
-          const sourceLabel = formatSourceLabel(msg.source, state.displayName);
+          const isSnapshot = msg.source === 'branch_snapshot';
+          const sourceLabel = formatSourceLabel(msg.source, state.displayName, msg.role);
           const sourceBadge =
             msg.source === 'auto_agent'
               ? '<span class="plab-source-badge">代聊 Agent</span>'
-              : '';
-          const detailsHtml = buildDetailChipsHtml(msg, idx === lastAssistantIdx);
+              : isSnapshot
+                ? '<span class="plab-source-badge">历史前情</span>'
+                : '';
+          const detailsHtml = buildDetailChipsHtml(msg, idx === lastAssistantIdx && !isSnapshot);
+          const dividerHtml = idx === lastSnapshotIdx
+            ? '<div class="plab-branch-divider"><span>以上为分支前情快照（固定不变）</span></div>'
+            : '';
           return `
-            <article class="plab-msg-row ${isUser ? 'is-user' : 'is-assistant'}" data-plab-msg-id="${escapeHtml(msg.id || '')}">
+            <article class="plab-msg-row ${isUser ? 'is-user' : 'is-assistant'}${isSnapshot ? ' is-snapshot' : ''}" data-plab-msg-id="${escapeHtml(msg.id || '')}">
               <div class="plab-msg-meta">
                 <span>${escapeHtml(sourceLabel)}</span>
                 ${sourceBadge}
@@ -386,6 +440,7 @@
               <div class="plab-bubble">${escapeHtml(msg.content || '')}</div>
               ${detailsHtml}
             </article>
+            ${dividerHtml}
           `;
         })
         .join('');
@@ -879,8 +934,12 @@
       if (!state.activeWindowId || state.isGenerating) return;
       state.isGenerating = true;
       updateSendButton();
-      // 先在界面移除尾部旧回复
-      while (state.messages.length && state.messages[state.messages.length - 1].role === 'assistant') {
+      // 先在界面移除尾部旧回复（保留冻结的分支快照）
+      while (
+        state.messages.length &&
+        state.messages[state.messages.length - 1].role === 'assistant' &&
+        state.messages[state.messages.length - 1].source !== 'branch_snapshot'
+      ) {
         state.messages.pop();
       }
       const tempAssistant = {
@@ -921,6 +980,176 @@
         await openWindow(state.activeWindowId);
         await refreshWindows();
       }
+    }
+
+    async function runPendingReplyStream() {
+      if (!state.activeWindowId || state.isGenerating) return;
+      state.isGenerating = true;
+      updateSendButton();
+      const tempAssistant = {
+        id: `streaming_${Date.now()}`,
+        role: 'assistant',
+        source: 'candidate_model',
+        content: '正在用所选模型回答…',
+        recalled_memories: [],
+        blocked_tools: [],
+      };
+      state.messages.push(tempAssistant);
+      renderMessages(true);
+      let rawAcc = '';
+      try {
+        await consumeSseStream(
+          `/windows/${encodeURIComponent(state.activeWindowId)}/reply-pending/stream`,
+          null,
+          (ev) => {
+            if (ev.type === 'recall') {
+              tempAssistant.recalled_memories = ev.recalled_memories || [];
+            } else if (ev.type === 'status' && ev.text && !rawAcc) {
+              tempAssistant.content = ev.text;
+              renderMessages(true);
+            } else if (ev.type === 'chunk') {
+              rawAcc += ev.content || '';
+              tempAssistant.content = rawAcc;
+              renderMessages(true);
+            } else if (ev.type === 'done') {
+              state.messages.pop();
+              if (ev.message) state.messages.push(ev.message);
+              if (ev.status === 'error' && ev.error) notify(ev.error);
+              else if (ev.status === 'cancelled') notify('已停止生成');
+              renderMessages(true);
+            } else if (ev.type === 'error') {
+              notify(ev.error || '生成失败');
+            }
+          }
+        );
+      } catch (err) {
+        if (err.name !== 'AbortError') notify(err.message || '生成失败');
+      } finally {
+        state.isGenerating = false;
+        updateSendButton();
+        await openWindow(state.activeWindowId);
+        await refreshWindows();
+      }
+    }
+
+    async function openBranchModal(sourceInfo) {
+      if (!sourceInfo || !sourceInfo.sourceWindowId || !sourceInfo.sourceMessageId) {
+        notify('缺少来源消息信息，无法创建分支');
+        return;
+      }
+      if (!state.models.length) {
+        await loadBootstrap();
+      }
+      const isUserMsg = sourceInfo.sourceRole !== 'assistant';
+      const defaultModel = state.formalConfig.model_key || (state.models.find((m) => m.allowed_in_lab) || {}).model_key || '';
+      const defaultLimit = Number(state.formalConfig.context_limit || 30);
+      const srcTitle = String(sourceInfo.sourceWindowTitle || '原私聊').trim();
+      const preview = String(sourceInfo.sourceContent || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+      const timeText = formatBranchTime(sourceInfo.sourceCreatedAt);
+
+      const modelOptionsHtml = state.models
+        .map((m) => {
+          const disabled = m.allowed_in_lab ? '' : ' disabled';
+          const selected = m.model_key === defaultModel ? ' selected' : '';
+          const suffix = m.allowed_in_lab ? ` (${m.provider})` : `（不可用：${m.disabled_reason || '未启用'}）`;
+          return `<option value="${escapeHtml(m.model_key)}"${selected}${disabled}>${escapeHtml((m.name || m.model_key) + suffix)}</option>`;
+        })
+        .join('');
+
+      const behaviorHint = isUserMsg
+        ? '从你的消息分支：携带截至该消息的历史前情，不携带原 AI 回复，创建后立即用所选模型重新回答。'
+        : '从 AI 回复分支：携带截至该回复的历史前情，创建后由你继续聊天。';
+
+      const bodyHtml = `
+        <div class="plab-branch-preview">
+          <div class="plab-branch-preview-meta">
+            <span>来源：${escapeHtml(srcTitle)}</span>
+            ${timeText ? `<span>${escapeHtml(timeText)}</span>` : ''}
+            <span>${isUserMsg ? '你的消息' : `${escapeHtml(state.displayName || 'AI')} 的回复`}</span>
+          </div>
+          <div class="plab-branch-preview-text">${escapeHtml(preview || '（空白消息）')}</div>
+        </div>
+        <div class="plab-field">
+          <label for="plabBranchTarget">分支目标</label>
+          <select id="plabBranchTarget" class="plab-control">
+            <option value="persona_lab" selected>人格测试窗口（独立隔离）</option>
+          </select>
+        </div>
+        <div class="plab-field-row">
+          <div class="plab-field">
+            <label for="plabBranchModel">候选模型</label>
+            <select id="plabBranchModel" class="plab-control">${modelOptionsHtml}</select>
+          </div>
+          <div class="plab-field">
+            <label for="plabBranchLimit">携带前情条数（4～120）</label>
+            <input id="plabBranchLimit" class="plab-control" type="number" min="4" max="120" value="${escapeHtml(defaultLimit)}">
+          </div>
+        </div>
+        <div class="plab-field">
+          <label for="plabBranchTitle">新窗口名称（可选）</label>
+          <input id="plabBranchTitle" class="plab-control" type="text" maxlength="100" placeholder="${escapeHtml(`分支 · ${srcTitle}`)}">
+        </div>
+        <div class="plab-field-hint">${escapeHtml(behaviorHint)}</div>
+        <div class="plab-field-hint">默认关闭近期正式跨窗口背景、开启只读长期记忆召回；当前记忆库可能包含分支时间点之后的记忆，不等同于完全还原历史记忆状态。</div>
+      `;
+      const footerHtml = `
+        <button type="button" class="plab-btn" data-plab-branch-cancel>取消</button>
+        <button type="button" class="plab-btn is-primary" data-plab-branch-submit>创建分支</button>
+      `;
+      openModal('分支聊天', bodyHtml, footerHtml);
+
+      modalFooterEl.querySelector('[data-plab-branch-cancel]').addEventListener('click', closeModal);
+      const submitBtn = modalFooterEl.querySelector('[data-plab-branch-submit]');
+      submitBtn.addEventListener('click', async () => {
+        const targetType = modalBodyEl.querySelector('#plabBranchTarget').value || 'persona_lab';
+        const modelKey = modalBodyEl.querySelector('#plabBranchModel').value || '';
+        const rawLimit = Number(modalBodyEl.querySelector('#plabBranchLimit').value);
+        const historyLimit = Number.isFinite(rawLimit) ? Math.max(4, Math.min(120, Math.floor(rawLimit))) : defaultLimit;
+        const customTitle = (modalBodyEl.querySelector('#plabBranchTitle').value || '').trim();
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = '创建中…';
+        try {
+          const resp = await fetch('/api/chat-branch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              persona_id: personaId,
+              source_window_id: sourceInfo.sourceWindowId,
+              source_message_id: sourceInfo.sourceMessageId,
+              target_type: targetType,
+              title: customTitle,
+              history_limit: historyLimit,
+              config_overrides: modelKey ? { model_key: modelKey } : {},
+              trigger_reply: false,
+            }),
+          });
+          const text = await resp.text();
+          let data = {};
+          try {
+            data = text ? JSON.parse(text) : {};
+          } catch (_) {
+            data = { detail: text };
+          }
+          if (!resp.ok) {
+            throw new Error(data.detail || data.error || `创建分支失败 (${resp.status})`);
+          }
+          closeModal();
+          setSidebarPaneOpen(true);
+          await refreshWindows();
+          if (data.window && data.window.id) {
+            await openWindow(data.window.id);
+            notify(data.needs_initial_reply ? '分支已创建，正在用所选模型回答…' : '分支已创建，可以继续聊天');
+            if (data.needs_initial_reply) {
+              runPendingReplyStream();
+            }
+          }
+        } catch (err) {
+          notify(err.message || '创建分支失败');
+          submitBtn.disabled = false;
+          submitBtn.textContent = '创建分支';
+        }
+      });
     }
 
     // ── 事件绑定 ──
@@ -1293,6 +1522,16 @@
       }
     });
 
+    branchBarEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-plab-jump-source]');
+      if (!btn || !state.activeWindow || !state.activeWindow.branch_meta) return;
+      const bm = state.activeWindow.branch_meta;
+      exitLabView();
+      if (typeof options.onJumpToFormalSource === 'function') {
+        options.onJumpToFormalSource(bm);
+      }
+    });
+
     const controller = {
       state,
       elements: {
@@ -1318,6 +1557,8 @@
       loadBootstrap,
       onWindowOpened: (win) => renderAutoBar(win),
       openAutoChatModal,
+      openBranchModal,
+      runPendingReplyStream,
     };
 
     loadBootstrap().then(() => refreshWindows());
@@ -1330,6 +1571,7 @@
       escapeHtml,
       formatUnknownMetric,
       formatSourceLabel,
+      formatBranchTime,
       formatStatusLabel,
       parseSseBlock,
     },

@@ -335,10 +335,15 @@ async def ensure_persona_lab_schema(db) -> None:
             config_snapshot TEXT NOT NULL DEFAULT '{}',
             auto_chat_config TEXT NOT NULL DEFAULT '{}',
             auto_chat_state TEXT NOT NULL DEFAULT '{}',
+            branch_meta TEXT NOT NULL DEFAULT '{}',
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         )
     """)
+    try:
+        await db.execute("ALTER TABLE persona_lab_windows ADD COLUMN branch_meta TEXT NOT NULL DEFAULT '{}'")
+    except Exception:
+        pass
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_plab_windows_persona_updated "
         "ON persona_lab_windows(persona_id, updated_at DESC)"
@@ -762,6 +767,7 @@ def extract_lab_usage(meta: dict[str, Any] | None, *, duration_ms: int | None = 
 
 # ── 窗口 / 消息 / 日志 数据操作 ──
 def _row_to_window(row: aiosqlite.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "persona_id": row["persona_id"],
@@ -771,6 +777,7 @@ def _row_to_window(row: aiosqlite.Row) -> dict[str, Any]:
         "config_snapshot": _safe_json_loads(row["config_snapshot"], {}),
         "auto_chat_config": _safe_json_loads(row["auto_chat_config"], {}),
         "auto_chat_state": _safe_json_loads(row["auto_chat_state"], {}),
+        "branch_meta": _safe_json_loads(row["branch_meta"], {}) if "branch_meta" in keys else {},
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -815,11 +822,13 @@ async def create_lab_window(
     *,
     title: str = "",
     config_overrides: dict[str, Any] | None = None,
+    branch_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     adapter = get_persona_adapter(persona_id)
     formal = adapter.get_formal_config()
     clean_overrides = sanitize_no_credentials(config_overrides or {})
     snapshot = resolve_effective_config(formal, clean_overrides, persona_id=adapter.persona_id)
+    clean_branch_meta = sanitize_no_credentials(branch_meta or {}) if isinstance(branch_meta, dict) else {}
 
     window_id = f"plab_{uuid.uuid4().hex[:12]}"
     now = time.time()
@@ -829,8 +838,8 @@ async def create_lab_window(
         await db.execute(
             """
             INSERT INTO persona_lab_windows
-            (id, persona_id, title, status, config_overrides, config_snapshot, auto_chat_config, auto_chat_state, created_at, updated_at)
-            VALUES (?, ?, ?, 'idle', ?, ?, '{}', '{}', ?, ?)
+            (id, persona_id, title, status, config_overrides, config_snapshot, auto_chat_config, auto_chat_state, branch_meta, created_at, updated_at)
+            VALUES (?, ?, ?, 'idle', ?, ?, '{}', '{}', ?, ?, ?)
             """,
             (
                 window_id,
@@ -838,6 +847,7 @@ async def create_lab_window(
                 display_title,
                 json.dumps(clean_overrides, ensure_ascii=False),
                 json.dumps(snapshot, ensure_ascii=False),
+                json.dumps(clean_branch_meta, ensure_ascii=False),
                 now,
                 now,
             ),
@@ -1063,6 +1073,59 @@ async def save_lab_message(
         "usage": usage,
         "created_at": now,
     }
+
+
+async def seed_lab_branch_snapshot_messages(
+    window_id: str,
+    snapshot_messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """将固定分支前情快照批量写入实验消息表（source='branch_snapshot'，与后续实验对话严格隔离）。"""
+    if not snapshot_messages:
+        return []
+    now = time.time()
+    total = len(snapshot_messages)
+    inserted: list[dict[str, Any]] = []
+    async with get_db() as db:
+        for idx, item in enumerate(snapshot_messages):
+            role = "assistant" if item.get("role") == "assistant" else "user"
+            content = str(item.get("content") or "")
+            raw_ts = item.get("created_at")
+            try:
+                ts = float(raw_ts) if raw_ts is not None else now
+            except (TypeError, ValueError):
+                ts = now
+            # 确保快照时间严格早于当前新建窗口时刻，避免时钟漂移导致排序错位
+            max_ts = now - 0.001 * (total - idx)
+            created_at = min(ts, max_ts)
+            msg_id = f"plm_{uuid.uuid4().hex[:12]}"
+            await db.execute(
+                """
+                INSERT INTO persona_lab_messages
+                (id, window_id, role, source, content, raw_content, blocked_tools, recalled_memories, model_key, reasoning_content, usage_json, created_at)
+                VALUES (?, ?, ?, 'branch_snapshot', ?, NULL, '[]', '[]', NULL, NULL, NULL, ?)
+                """,
+                (msg_id, window_id, role, content, created_at),
+            )
+            inserted.append({
+                "id": msg_id,
+                "window_id": window_id,
+                "role": role,
+                "source": "branch_snapshot",
+                "content": content,
+                "raw_content": None,
+                "blocked_tools": [],
+                "recalled_memories": [],
+                "model_key": None,
+                "reasoning_content": None,
+                "usage": None,
+                "created_at": created_at,
+            })
+        await db.execute(
+            "UPDATE persona_lab_windows SET updated_at=? WHERE id=?",
+            (now, window_id),
+        )
+        await db.commit()
+    return inserted
 
 
 async def record_lab_call_log(
@@ -1725,10 +1788,10 @@ async def regenerate_lab_last_turn_stream(window_id: str) -> AsyncIterator[dict[
     if not msgs:
         raise ValueError("当前测试窗口还没有消息")
 
-    # 删除尾部连续的 assistant 消息，保留最后一条用户消息
+    # 删除尾部连续的候选模型回复，保留最后一条用户消息且绝不删除冻结的分支快照消息
     to_delete = []
     for m in reversed(msgs):
-        if m["role"] == "assistant":
+        if m["role"] == "assistant" and m.get("source") != "branch_snapshot":
             to_delete.append(m["id"])
         else:
             break
@@ -1753,3 +1816,44 @@ async def regenerate_lab_last_turn_stream(window_id: str) -> AsyncIterator[dict[
         save_user_message=False,
     ):
         yield event
+
+
+async def reply_pending_lab_turn_stream(window_id: str) -> AsyncIterator[dict[str, Any]]:
+    """对末尾已存在的待回复用户消息（如从用户消息分支而来）直接生成候选模型回复，不重复写入用户消息。"""
+    window = await get_lab_window(window_id)
+    if not window:
+        raise KeyError(f"测试窗口不存在: {window_id}")
+    msgs = await list_lab_messages(window_id, limit=300)
+    if not msgs or msgs[-1]["role"] != "user":
+        raise ValueError("当前测试窗口末尾没有待回答的用户消息")
+    last_user = msgs[-1]
+    async for event in run_lab_turn_stream(
+        window_id,
+        last_user["content"],
+        source=last_user["source"],
+        save_user_message=False,
+    ):
+        yield event
+
+
+_pending_reply_tasks: dict[str, asyncio.Task] = {}
+
+
+def trigger_lab_pending_reply_background(window_id: str) -> bool:
+    """在后台触发末尾待回复用户消息的生成（用于维修室 Agent 批量建窗等非流式调用）。"""
+    existing = _pending_reply_tasks.get(window_id)
+    if existing is not None and not existing.done():
+        return False
+
+    async def _runner() -> None:
+        try:
+            async for _ in reply_pending_lab_turn_stream(window_id):
+                pass
+        except Exception:
+            pass
+        finally:
+            if _pending_reply_tasks.get(window_id) is asyncio.current_task():
+                _pending_reply_tasks.pop(window_id, None)
+
+    _pending_reply_tasks[window_id] = asyncio.create_task(_runner())
+    return True

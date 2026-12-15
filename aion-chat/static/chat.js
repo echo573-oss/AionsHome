@@ -2414,7 +2414,7 @@ function renderPrivateMessageHTML(m) {
   const roleLabel = isUser ? (worldBook.user_name || '你') : (worldBook.ai_name || 'AI');
   const time = m.created_at ? fmtTime(m.created_at) : '';
   const starLabel = m.starred ? '取消星标' : '⭐ 星标';
-  const actionsHtml = `${isUser ? `<button onclick="editMsg('${m.id}');closeMsgMenus()">编辑</button>` : `<button onclick="editAiMsg('${m.id}');closeMsgMenus()">编辑</button><button onclick="regenerateMsg('${m.id}');closeMsgMenus()">重新生成</button>`}<button onclick="delMsg('${m.id}');closeMsgMenus()">删除</button><button onclick="copyMsg('${m.id}');closeMsgMenus()">复制</button><button onclick="toggleStar('${m.id}');closeMsgMenus()">${starLabel}</button>`;
+  const actionsHtml = `${isUser ? `<button onclick="editMsg('${m.id}');closeMsgMenus()">编辑</button>` : `<button onclick="editAiMsg('${m.id}');closeMsgMenus()">编辑</button><button onclick="regenerateMsg('${m.id}');closeMsgMenus()">重新生成</button>`}<button onclick="branchPrivateMsg('${m.id}');closeMsgMenus()">分支聊天</button><button onclick="delMsg('${m.id}');closeMsgMenus()">删除</button><button onclick="copyMsg('${m.id}');closeMsgMenus()">复制</button><button onclick="toggleStar('${m.id}');closeMsgMenus()">${starLabel}</button>`;
   const starBadge = m.starred ? '<span class="msg-star-badge">✨</span>' : '';
   const dotsLeft = isUser ? `<button class="msg-dots" onclick="event.stopPropagation();toggleMsgMenu('${m.id}')">&#8943;</button>` : '';
   const dotsRight = !isUser ? `<button class="msg-dots" onclick="event.stopPropagation();toggleMsgMenu('${m.id}')">&#8943;</button>` : '';
@@ -4964,6 +4964,38 @@ async function saveEdit(id) {
 function copyMsg(id) {
   const msg = currentMessages.find(m => m.id === id);
   if (msg) navigator.clipboard.writeText(msg.content);
+}
+
+function branchPrivateMsg(id) {
+  const msg = currentMessages.find(m => m.id === id);
+  if (!msg || !currentConvId) return;
+  if (!window.PersonaLabController || typeof window.PersonaLabController.openBranchModal !== 'function') {
+    if (typeof showToast === 'function') showToast('分支组件未就绪');
+    return;
+  }
+  const conv = conversations.find(c => c.id === currentConvId);
+  window.PersonaLabController.openBranchModal({
+    sourceWindowId: currentConvId,
+    sourceWindowTitle: conv?.title || '私聊对话',
+    sourceMessageId: msg.id,
+    sourceRole: msg.role === 'assistant' ? 'assistant' : 'user',
+    sourceContent: String(msg.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim(),
+    sourceCreatedAt: msg.created_at,
+  });
+}
+
+async function jumpToPrivateBranchSource(branchMeta) {
+  if (!branchMeta || !branchMeta.source_window_id) return;
+  if (currentConvId !== branchMeta.source_window_id && typeof selectConv === 'function') {
+    await selectConv(branchMeta.source_window_id);
+  }
+  if (branchMeta.source_message_id) {
+    const el = document.getElementById(`m_${branchMeta.source_message_id}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.focus?.();
+    }
+  }
 }
 
 async function regenerateMsg(aiMsgId) {
