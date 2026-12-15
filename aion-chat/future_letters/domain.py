@@ -288,6 +288,10 @@ def to_envelope_dto(
         visible_unlock_at = record.get("unlock_at") or None
 
     visual = sanitize_visual_style(record.get("visual_style"))
+    source_trace = record.get("source_trace") or {}
+    model_audit = source_trace.get("model_audit") if isinstance(source_trace, dict) else {}
+    if not isinstance(model_audit, dict):
+        model_audit = {}
     return {
         "id": record["id"],
         "author_id": record["author_id"],
@@ -317,9 +321,13 @@ def to_envelope_dto(
         "model_key": record.get("model_key") or "",
         "model_provider": record.get("model_provider") or "",
         "model_id": record.get("model_id") or "",
+        "confirmed_model_id": str(model_audit.get("confirmed_model_id") or ""),
+        "confirmed_provider": str(model_audit.get("confirmed_provider") or ""),
+        "model_verification": str(model_audit.get("model_verification") or ("unreported" if record.get("model_key") else "")),
+        "persona_config_sha256": str(model_audit.get("persona_config_sha256") or ""),
         "persona_source": record.get("persona_source") or "",
         "writing_mode": record.get("writing_mode") or "",
-        "source_trace": record.get("source_trace") or {},
+        "source_trace": source_trace,
         "attachment_count": int(record.get("attachment_count") or 0),
         "integrity_ok": verify_letter_integrity(record),
     }

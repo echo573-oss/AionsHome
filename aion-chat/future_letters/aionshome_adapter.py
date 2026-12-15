@@ -1,16 +1,23 @@
 """现役 AionsHome 宿主适配器（唯一耦合现役小家模块的薄边界层）。
 
 职责：
-- 复用 chat_branching（7d662a9）实现「重访旧日」与时间分层「随机回忆」，并注册 target_type="future_letter"。
-- 复用 persona_lab_core / persona_lab_adapters 只读获取正常人格基线与模型能力（不耦合 persona_lab_* 表）。
-- 复用 system_logs.private_model_call() + ai_providers.stream_ai() 实现零日志/零热会话/严格模型锁定调用。
-- 复用 active_memory_search / rooms / life_diary 提供受角色权限约束的只读探索工具。
+- 复用 chat_branching（7d662a9）实现「重访旧日」（保存真正不可变快照）与时间分层「随机回忆」，
+  并注册 target_type="future_letter"。
+- 复用 persona_lab_core / persona_lab_adapters 只读获取正常人格基线、配置哈希与模型能力
+  （不耦合 persona_lab_* 数据表）。
+- 复用 system_logs.private_model_call() + ai_providers.stream_ai() 实现零日志、零热会话、
+  严格区分“请求模型”与“供应商实际确认模型”的锁定调用。
+- 复用 active_memory_search / rooms / life_diary 以及可选的《河》（routes/river.py + river_navigation.py）
+  提供受角色权限约束的只读探索与完整原文展开能力。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +44,63 @@ from .manifest import BranchExcerpt, ModelInvocationResult
 from .session_runner import ModelLockError
 from .store import FutureLettersStore
 
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>[\s\S]*?</meta\s*>", re.IGNORECASE)
+
+
+def _clean_chat_text(raw_content: str, *, role: str = "", attachments: Any = None) -> str:
+    text = str(raw_content or "")
+    if role in ("assistant", "aion", "connor"):
+        text = _META_TAG_RE.sub("", text).strip()
+    if attachments:
+        try:
+            from river_digest import _extract_media_transcript
+
+            merged = _extract_media_transcript({"role": role, "content": text, "attachments": attachments})
+            if merged:
+                text = merged
+        except Exception:
+            pass
+    return text.strip()
+
+
+def _format_local_ts(ts: float | None) -> str:
+    if not ts or float(ts) <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def _models_match(requested_model_id: str, response_model: str) -> bool:
+    """判断供应商返回的模型标识是否与请求模型一致（兼容日期快照/区域路径后缀，拒绝不同模型族）。"""
+    req = str(requested_model_id or "").strip().lower()
+    resp = str(response_model or "").strip().lower()
+    if not req or not resp:
+        return False
+    # 剥离 Vertex/OpenRouter 风格的路径前缀（如 publishers/google/models/gemini-x 或 models/gemini-x）
+    req_tail = req.rsplit("/", 1)[-1]
+    resp_tail = resp.rsplit("/", 1)[-1]
+    if resp_tail == req_tail:
+        return True
+    # 允许供应商追加快照版本号后缀（例如 gpt-5.6-sol -> gpt-5.6-sol-2026-10-01）
+    if resp_tail.startswith(req_tail + "-") or resp_tail.startswith(req_tail + "@"):
+        return True
+    return False
+
+
+def _compute_persona_config_sha256(system_messages: list[dict[str, Any]], *, base_instructions: str = "") -> str:
+    h = hashlib.sha256()
+    for m in system_messages:
+        h.update(str(m.get("role") or "").encode("utf-8"))
+        h.update(b"\x1f")
+        h.update(str(m.get("content") or "").encode("utf-8"))
+        h.update(b"\x1e")
+    if base_instructions:
+        h.update(b"base:")
+        h.update(base_instructions.encode("utf-8"))
+    return h.hexdigest()[:16]
+
 
 class AionsHomeFutureLettersHost:
     """现役 AionsHome 的 FutureLettersHostAdapter 实现。"""
@@ -49,6 +113,28 @@ class AionsHomeFutureLettersHost:
             return dict(load_worldbook() or {})
         except Exception:
             return {}
+
+    def _has_river_chapters_sync(self) -> bool:
+        """快速只读探测当前库是否存在可阅读的《河》章节（缺表返回 False，不强依赖《河》）。"""
+        try:
+            db_path = Path(config.DB_PATH)
+            if not db_path.is_file():
+                return False
+            con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=3)
+            try:
+                has_tbl = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_chapters' LIMIT 1"
+                ).fetchone()
+                if not has_tbl:
+                    return False
+                has_row = con.execute(
+                    "SELECT 1 FROM river_chapters WHERE status <> 'archived' LIMIT 1"
+                ).fetchone()
+                return has_row is not None
+            finally:
+                con.close()
+        except Exception:
+            return False
 
     def list_actors(self) -> list[dict[str, Any]]:
         import persona_lab_adapters  # noqa: F401
@@ -109,7 +195,6 @@ class AionsHomeFutureLettersHost:
             raise ValueError(f"模型 {raw} 不存在于当前模型表")
         if is_model_deprecated(resolved):
             raise ValueError(f"模型 {resolved} 已停用")
-        # 再做一次 resolve_model_key 核对，防止 stream_ai 内部发生意外改写
         if resolve_model_key(resolved) != resolved:
             raise ValueError(f"模型 {resolved} 解析结果漂移，已拒绝调用")
         return {
@@ -138,6 +223,7 @@ class AionsHomeFutureLettersHost:
         ai_name = adapter.get_display_name()
         user_name = str(wb.get("user_name") or "用户").strip() or "用户"
         persona_text = str(formal.get("persona_text") or "")
+        base_instructions = str(formal.get("base_instructions") or "")
 
         if pid == "aion":
             system_messages = build_persona_prefix(
@@ -158,23 +244,48 @@ class AionsHomeFutureLettersHost:
             )
             persona_source = f"chatroom:{pid}_persona"
 
+        # 补充正常聊天中使用的稳定世界背景条目（仅限稳定设定，不注入近期动态或日常聊天工具指令）
+        worldbook_entries = wb.get("entries") or wb.get("world_info") or []
+        if isinstance(worldbook_entries, list) and worldbook_entries:
+            bg_lines = []
+            for item in worldbook_entries:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("enabled") is False:
+                    continue
+                title = str(item.get("title") or item.get("name") or "").strip()
+                content = str(item.get("content") or "").strip()
+                if content:
+                    bg_lines.append(f"- {title}：{content}" if title else f"- {content}")
+            if bg_lines:
+                system_messages.append({
+                    "role": "system",
+                    "content": "[世界背景设定]\n" + "\n".join(bg_lines),
+                })
+
+        persona_sha = _compute_persona_config_sha256(system_messages, base_instructions=base_instructions)
+        river_available = pid == "aion" and self._has_river_chapters_sync()
+
         return {
             "actor_id": pid,
             "display_name": ai_name,
-            "persona_source": persona_source,
+            "persona_source": f"{persona_source}#sha256:{persona_sha}",
+            "persona_config_sha256": persona_sha,
             "system_messages": system_messages,
             "formal_model_key": str(formal.get("model_key") or ""),
             "mode": mode,
             "model_key": model_key,
+            "river_available": river_available,
         }
 
-    async def get_present_context_excerpt(self, actor_id: str, *, limit: int = 12) -> str:
+    async def get_present_context_excerpt(self, actor_id: str, *, limit: int = 20) -> str:
+        """仅用于「当下随笔」：按较宽裕的预算保留完整近期消息，不激进截断。"""
         pid = str(actor_id or "").strip().lower()
         if pid not in ("aion", "connor"):
             return ""
         merged = await fetch_merged_timeline(
             pid,
-            max(4, min(20, int(limit or 12))),
+            max(4, min(30, int(limit or 20))),
             include_group=True,
             include_peer_dm=False,
         )
@@ -189,9 +300,11 @@ class AionsHomeFutureLettersHost:
         lines: list[str] = []
         for item in rendered[-limit:]:
             sender = item.get("_timeline_sender") or item.get("role") or ""
-            text = str(item.get("content") or "").strip()
+            text = _clean_chat_text(str(item.get("content") or ""), role=sender)
             if text:
-                lines.append(f"- [{sender}] {text[:320]}")
+                if len(text) > 2500:
+                    text = text[:2500] + f"……（单条超长已截断，原长 {len(text)} 字）"
+                lines.append(f"- [{sender}] {text}")
         return "\n".join(lines)
 
     async def extract_branch_excerpt(
@@ -200,7 +313,7 @@ class AionsHomeFutureLettersHost:
         source_window_id: str,
         source_message_id: str,
         *,
-        history_limit: int = 24,
+        history_limit: int = 30,
     ) -> BranchExcerpt:
         snap = await extract_branch_snapshot(
             actor_id,
@@ -215,7 +328,7 @@ class AionsHomeFutureLettersHost:
         actor_id: str,
         *,
         exclude_window_ids: set[str] | None = None,
-        history_limit: int = 20,
+        history_limit: int = 24,
     ) -> BranchExcerpt | None:
         """跨时间分层均匀随机抽样（先均匀抽年月桶，再抽窗口与锚点），避免偏向近期或高频日期。"""
         pid = str(actor_id or "").strip().lower()
@@ -250,7 +363,6 @@ class AionsHomeFutureLettersHost:
         if not rows:
             return None
 
-        # 按 YYYY-MM 分层装桶，桶内再按 window_id 分组
         buckets: dict[str, dict[str, list[str]]] = {}
         for r in rows:
             ts = float(r["created_at"] or 0.0)
@@ -259,7 +371,6 @@ class AionsHomeFutureLettersHost:
             mid = str(r["message_id"])
             buckets.setdefault(month_key, {}).setdefault(wid, []).append(mid)
 
-        # 优先使用含未抽过窗口的月份桶
         preferred_months = [
             mk for mk, wmap in buckets.items() if any(wid not in excluded for wid in wmap)
         ]
@@ -279,6 +390,648 @@ class AionsHomeFutureLettersHost:
             history_limit=history_limit,
         )
         return _snapshot_to_excerpt(snap)
+
+    # ── 通用只读原文展开（private:ID / chatroom:ID / memory:ID） ──
+    async def _expand_single_chat_source(
+        self,
+        db: aiosqlite.Connection,
+        *,
+        actor_id: str,
+        kind: str,
+        msg_id: str,
+        before_n: int = 5,
+        after_n: int = 5,
+    ) -> dict[str, Any]:
+        before_n = max(0, min(20, int(before_n)))
+        after_n = max(0, min(20, int(after_n)))
+        ref = f"{kind}:{msg_id}"
+
+        if kind == "private":
+            if actor_id != "aion":
+                return {"ok": False, "ref": ref, "status": "forbidden", "available": False, "reason": "无权读取主私聊原文"}
+            anchor = await (await db.execute(
+                """
+                SELECT m.rowid AS _rowid, m.id, m.conv_id AS window_id, m.role AS sender,
+                       m.content, m.attachments, m.created_at, COALESCE(c.title, '') AS window_title
+                FROM messages m
+                LEFT JOIN conversations c ON c.id = m.conv_id
+                WHERE m.id = ? AND m.role IN ('user', 'assistant')
+                """,
+                (msg_id,),
+            )).fetchone()
+            if not anchor:
+                return {"ok": False, "ref": ref, "status": "not_found", "available": False, "reason": "未在私聊库中找到该消息 ID"}
+            prev_rows = list(reversed(await (await db.execute(
+                """
+                SELECT rowid AS _rowid, id, conv_id AS window_id, role AS sender, content, attachments, created_at
+                FROM messages
+                WHERE conv_id = ? AND role IN ('user', 'assistant')
+                  AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                ORDER BY created_at DESC, rowid DESC LIMIT ?
+                """,
+                (anchor["window_id"], anchor["created_at"], anchor["created_at"], anchor["_rowid"], before_n),
+            )).fetchall())) if before_n > 0 else []
+            next_rows = list(await (await db.execute(
+                """
+                SELECT rowid AS _rowid, id, conv_id AS window_id, role AS sender, content, attachments, created_at
+                FROM messages
+                WHERE conv_id = ? AND role IN ('user', 'assistant')
+                  AND (created_at > ? OR (created_at = ? AND rowid > ?))
+                ORDER BY created_at ASC, rowid ASC LIMIT ?
+                """,
+                (anchor["window_id"], anchor["created_at"], anchor["created_at"], anchor["_rowid"], after_n),
+            )).fetchall()) if after_n > 0 else []
+        elif kind == "chatroom":
+            anchor = await (await db.execute(
+                """
+                SELECT m.rowid AS _rowid, m.id, m.room_id AS window_id, m.sender,
+                       m.content, m.attachments, m.created_at,
+                       COALESCE(r.title, '') AS window_title, COALESCE(r.type, '') AS room_type
+                FROM chatroom_messages m
+                LEFT JOIN chatroom_rooms r ON r.id = m.room_id
+                WHERE m.id = ?
+                """,
+                (msg_id,),
+            )).fetchone()
+            if not anchor:
+                return {"ok": False, "ref": ref, "status": "not_found", "available": False, "reason": "未在聊天室库中找到该消息 ID"}
+            # 角色权限隔离：岚只读群聊，Lumi 可读群聊和自己的 1v1
+            if actor_id == "aion" and anchor["room_type"] == "connor_1v1":
+                return {"ok": False, "ref": ref, "status": "forbidden", "available": False, "reason": "无权读取他人私聊窗口"}
+            prev_rows = list(reversed(await (await db.execute(
+                """
+                SELECT rowid AS _rowid, id, room_id AS window_id, sender, content, attachments, created_at
+                FROM chatroom_messages
+                WHERE room_id = ? AND sender IN ('user', 'aion', 'connor')
+                  AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                ORDER BY created_at DESC, rowid DESC LIMIT ?
+                """,
+                (anchor["window_id"], anchor["created_at"], anchor["created_at"], anchor["_rowid"], before_n),
+            )).fetchall())) if before_n > 0 else []
+            next_rows = list(await (await db.execute(
+                """
+                SELECT rowid AS _rowid, id, room_id AS window_id, sender, content, attachments, created_at
+                FROM chatroom_messages
+                WHERE room_id = ? AND sender IN ('user', 'aion', 'connor')
+                  AND (created_at > ? OR (created_at = ? AND rowid > ?))
+                ORDER BY created_at ASC, rowid ASC LIMIT ?
+                """,
+                (anchor["window_id"], anchor["created_at"], anchor["created_at"], anchor["_rowid"], after_n),
+            )).fetchall()) if after_n > 0 else []
+        else:
+            return {"ok": False, "ref": ref, "status": "unsupported", "available": False, "reason": f"不支持的来源类型：{kind}"}
+
+        ordered = [*prev_rows, anchor, *next_rows]
+        messages = [
+            {
+                "source_id": f"{kind}:{r['id']}",
+                "sender": r["sender"],
+                "time": _format_local_ts(r["created_at"]),
+                "content": _clean_chat_text(r["content"], role=str(r["sender"] or ""), attachments=r["attachments"]),
+                "is_anchor": str(r["id"]) == str(anchor["id"]),
+            }
+            for r in ordered
+        ]
+        return {
+            "ok": True,
+            "ref": ref,
+            "status": "resolved",
+            "available": True,
+            "kind": kind,
+            "window_id": anchor["window_id"],
+            "window_title": anchor["window_title"] or ("私聊" if kind == "private" else "聊天室"),
+            "messages": messages,
+        }
+
+    async def _expand_memory_source(
+        self,
+        db: aiosqlite.Connection,
+        *,
+        actor_id: str,
+        mem_id: str,
+        before_n: int = 3,
+        after_n: int = 3,
+    ) -> dict[str, Any]:
+        table = "memories" if actor_id == "aion" else "chatroom_memories"
+        has_tbl = await (await db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        )).fetchone()
+        if not has_tbl:
+            return {"ok": False, "id": mem_id, "status": "not_found", "available": False}
+
+        if table == "memories":
+            row = await (await db.execute(
+                "SELECT id, content, type, created_at, archive_state, source_conv, source_msg_id, source_start_ts, source_end_ts "
+                "FROM memories WHERE id = ?",
+                (mem_id,),
+            )).fetchone()
+        else:
+            row = await (await db.execute(
+                "SELECT id, content, scope AS type, created_at, archive_state, source_room AS source_conv, source_msg_id, source_start_ts, source_end_ts "
+                "FROM chatroom_memories WHERE id = ? AND scope = 'connor'",
+                (mem_id,),
+            )).fetchone()
+        if not row:
+            return {"ok": False, "id": mem_id, "status": "not_found", "available": False, "reason": "未找到该记忆记录"}
+
+        d = dict(row)
+        resolved_segments: list[dict[str, Any]] = []
+        raw_src_ids: list[str] = []
+        raw_mid = str(d.get("source_msg_id") or "").strip()
+        if raw_mid:
+            if raw_mid.startswith(("private:", "chatroom:")):
+                raw_src_ids.append(raw_mid)
+            else:
+                prefix = "chatroom" if (table == "chatroom_memories" or str(d.get("source_conv") or "").startswith("chatroom:")) else "private"
+                raw_src_ids.append(f"{prefix}:{raw_mid}")
+        else:
+            try:
+                from memory import _resolve_lineage_source_groups
+
+                exact_ids, _approx = await _resolve_lineage_source_groups(
+                    "main" if table == "memories" else "connor", d, get_db
+                )
+                raw_src_ids.extend(exact_ids[:6])
+            except Exception:
+                pass
+
+        for sid in raw_src_ids[:4]:
+            if ":" in sid:
+                k, mid = sid.split(":", 1)
+                seg = await self._expand_single_chat_source(
+                    db, actor_id=actor_id, kind=k, msg_id=mid, before_n=before_n, after_n=after_n
+                )
+                resolved_segments.append(seg)
+
+        return {
+            "ok": True,
+            "id": d["id"],
+            "status": "resolved",
+            "available": True,
+            "content": str(d.get("content") or ""),
+            "type": str(d.get("type") or ""),
+            "archive_state": str(d.get("archive_state") or "active"),
+            "created_at": _format_local_ts(d.get("created_at")),
+            "source_start": _format_local_ts(d.get("source_start_ts")),
+            "source_end": _format_local_ts(d.get("source_end_ts")),
+            "source_segments": resolved_segments,
+        }
+
+    # ── 《河》可选只读探索实现（仅 actor == "aion" 且存在 river_chapters 时可用） ──
+    async def _river_list_catalog(self, args: dict[str, Any]) -> dict[str, Any]:
+        from river_navigation import merge_navigation_additions, read_local_navigation
+
+        vol_filter = str(args.get("volume") or "").strip().lower()
+        theme_filter = str(args.get("theme") or "").strip().lower()
+        query = str(args.get("query") or "").strip().lower()
+
+        async with get_db() as db:
+            db.row_factory = aiosqlite.Row
+            has_tbl = await (await db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_chapters' LIMIT 1"
+            )).fetchone()
+            if not has_tbl:
+                return {"ok": False, "error": "当前环境没有《河》数据表"}
+
+            rows = await (await db.execute(
+                """
+                SELECT id, source_key, title, subtitle, period_label, status,
+                       length(trim(COALESCE(reflection, ''))) > 0 AS has_reflection,
+                       source_refs, memory_ids, sort_order, created_at
+                FROM river_chapters
+                WHERE status <> 'archived'
+                ORDER BY sort_order ASC, created_at ASC, id ASC
+                """
+            )).fetchall()
+
+            try:
+                base_nav = await read_local_navigation()
+                has_add = await (await db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_navigation_additions' LIMIT 1"
+                )).fetchone()
+                nav = await merge_navigation_additions(db, base_nav) if has_add else base_nav
+            except Exception:
+                nav = {"volumes": [], "themes": []}
+
+        chapters_by_key: dict[str, dict[str, Any]] = {}
+        all_chapters: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                refs = json.loads(r["source_refs"] or "[]")
+            except Exception:
+                refs = []
+            try:
+                mids = json.loads(r["memory_ids"] or "[]")
+            except Exception:
+                mids = []
+            item = {
+                "id": r["id"],
+                "source_key": r["source_key"] or "",
+                "title": r["title"],
+                "subtitle": r["subtitle"] or "",
+                "period_label": r["period_label"] or "",
+                "status": r["status"],
+                "has_reflection": bool(r["has_reflection"]),
+                "source_ref_count": len(refs) if isinstance(refs, list) else 0,
+                "memory_id_count": len(mids) if isinstance(mids, list) else 0,
+            }
+            if query:
+                hay = f"{item['title']} {item['subtitle']} {item['period_label']} {item['source_key']}".lower()
+                if query not in hay:
+                    continue
+            all_chapters.append(item)
+            if item["source_key"]:
+                chapters_by_key[item["source_key"].upper()] = item
+
+        used_ids: set[str] = set()
+        volumes_out: list[dict[str, Any]] = []
+        for v in nav.get("volumes") or []:
+            v_title = str(v.get("title") or "")
+            if vol_filter and vol_filter not in v_title.lower():
+                continue
+            v_chapters = []
+            for k in v.get("keys") or []:
+                ch = chapters_by_key.get(str(k).upper())
+                if ch:
+                    v_chapters.append(ch)
+                    used_ids.add(ch["id"])
+            if v_chapters or not query:
+                volumes_out.append({"title": v_title, "chapters": v_chapters})
+
+        unfiled = [ch for ch in all_chapters if ch["id"] not in used_ids]
+        if unfiled and (not vol_filter or "未编入卷" in vol_filter):
+            volumes_out.append({"title": "未编入卷", "chapters": unfiled})
+
+        themes_out: list[dict[str, Any]] = []
+        for t in nav.get("themes") or []:
+            t_title = str(t.get("title") or "")
+            if theme_filter and theme_filter not in t_title.lower():
+                continue
+            entries = []
+            for e in t.get("entries") or []:
+                k = str(e.get("key") or "").upper()
+                ch = chapters_by_key.get(k)
+                if ch:
+                    entries.append({
+                        "chapter_id": ch["id"],
+                        "source_key": ch["source_key"],
+                        "title": ch["title"],
+                        "period_label": ch["period_label"],
+                    })
+                elif not query:
+                    entries.append({"chapter_id": "", "source_key": k, "title": str(e.get("title") or ""), "available": False})
+            if entries:
+                themes_out.append({"title": t_title, "entries": entries})
+
+        return {
+            "ok": True,
+            "total_chapters": len(all_chapters),
+            "volumes": volumes_out,
+            "echo_themes": themes_out,
+            "tip": "你可以调用 river_read_chapter（可设 include_narrative=false 跳过已提炼正文直奔原文引用）或 river_expand_sources 展开真实历史聊天。",
+        }
+
+    async def _find_river_chapter(self, db: aiosqlite.Connection, args: dict[str, Any]) -> dict[str, Any] | None:
+        from routes.river import SELECT_CHAPTER, _decode
+
+        chapter_id = str(args.get("chapter_id") or "").strip()
+        source_key = str(args.get("source_key") or "").strip()
+        row = None
+        if chapter_id:
+            row = await (await db.execute(
+                f"SELECT {SELECT_CHAPTER} FROM river_chapters WHERE id = ? AND status <> 'archived'",
+                (chapter_id,),
+            )).fetchone()
+        elif source_key:
+            row = await (await db.execute(
+                f"SELECT {SELECT_CHAPTER} FROM river_chapters WHERE UPPER(source_key) = UPPER(?) AND status <> 'archived'",
+                (source_key,),
+            )).fetchone()
+        return _decode(row) if row else None
+
+    async def _river_read_chapter(self, args: dict[str, Any]) -> dict[str, Any]:
+        from river_navigation import merge_navigation_additions, read_local_navigation
+        from routes.river import _linked_memories, _resolve_source_links
+
+        include_narrative = bool(args.get("include_narrative", True))
+        async with get_db() as db:
+            db.row_factory = aiosqlite.Row
+            has_tbl = await (await db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_chapters' LIMIT 1"
+            )).fetchone()
+            if not has_tbl:
+                return {"ok": False, "error": "当前环境没有《河》数据表"}
+            ch = await self._find_river_chapter(db, args)
+            if not ch:
+                return {"ok": False, "error": "未找到对应的《河》章节（请传入有效的 chapter_id 或 source_key）"}
+            source_links = await _resolve_source_links(db, ch.get("source_refs") or [])
+            linked_memories = await _linked_memories(db, ch.get("memory_ids") or [])
+            # 找出该章所在的回声主题，方便沿回声索引继续探索
+            related_echoes: list[dict[str, Any]] = []
+            skey = str(ch.get("source_key") or "").upper()
+            if skey:
+                try:
+                    base_nav = await read_local_navigation()
+                    has_add = await (await db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_navigation_additions' LIMIT 1"
+                    )).fetchone()
+                    nav = await merge_navigation_additions(db, base_nav) if has_add else base_nav
+                    for theme in nav.get("themes") or []:
+                        keys = [str(e.get("key") or "").upper() for e in theme.get("entries") or []]
+                        if skey in keys:
+                            related_echoes.append({
+                                "theme": theme["title"],
+                                "peers": [
+                                    {"source_key": e["key"], "title": e["title"]}
+                                    for e in theme.get("entries") or []
+                                    if str(e.get("key") or "").upper() != skey
+                                ],
+                            })
+                except Exception:
+                    pass
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "id": ch["id"],
+            "source_key": ch["source_key"],
+            "title": ch["title"],
+            "subtitle": ch["subtitle"],
+            "period_label": ch["period_label"],
+            "status": ch["status"],
+            "include_narrative": include_narrative,
+            "source_refs": ch.get("source_refs") or [],
+            "source_links": source_links,
+            "memory_ids": ch.get("memory_ids") or [],
+            "linked_memories": linked_memories,
+            "related_echoes": related_echoes,
+        }
+        if include_narrative:
+            out["content"] = ch["content"]
+            out["reflection"] = ch["reflection"]
+        else:
+            out["narrative_skipped_note"] = "已按要求跳过叙事正文与「后来」，请使用 river_expand_sources 直接阅读真实聊天原文。"
+        return out
+
+    async def _river_expand_sources(self, args: dict[str, Any]) -> dict[str, Any]:
+        """展开《河》章节的 source_refs 与 memory_ids：
+        - 跨窗口、不连续时间段、「后来」补充追加的引用各自按窗口与时间簇分段，保留完整原文及前后文；
+        - 早期 RAW 手稿引用或已丢失消息 ID 如实标为 unresolved，绝不编造、绝不静默替换。
+        """
+        before_n = max(0, min(20, int(args.get("before_n", 4))))
+        after_n = max(0, min(20, int(args.get("after_n", 4))))
+        max_chars = max(2000, min(40_000, int(args.get("max_chars", 16_000))))
+
+        async with get_db() as db:
+            db.row_factory = aiosqlite.Row
+            refs: list[str] = []
+            mem_ids: list[str] = []
+            chapter_meta: dict[str, Any] = {}
+
+            if args.get("chapter_id") or args.get("source_key"):
+                has_tbl = await (await db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_chapters' LIMIT 1"
+                )).fetchone()
+                if not has_tbl:
+                    return {"ok": False, "error": "当前环境没有《河》数据表"}
+                ch = await self._find_river_chapter(db, args)
+                if not ch:
+                    return {"ok": False, "error": "未找到对应的《河》章节"}
+                refs = list(ch.get("source_refs") or [])
+                mem_ids = list(ch.get("memory_ids") or [])
+                chapter_meta = {
+                    "chapter_id": ch["id"],
+                    "source_key": ch["source_key"],
+                    "title": ch["title"],
+                    "period_label": ch["period_label"],
+                }
+            if isinstance(args.get("refs"), list):
+                refs = [str(x).strip() for x in args["refs"] if str(x).strip()]
+            if isinstance(args.get("memory_ids"), list):
+                mem_ids = [str(x).strip() for x in args["memory_ids"] if str(x).strip()]
+
+            # 1. 分类解析 source_refs
+            anchors_by_window: dict[tuple[str, str], dict[str, Any]] = {}
+            unresolved_refs: list[dict[str, Any]] = []
+
+            for raw_ref in refs:
+                ref = str(raw_ref or "").strip()
+                if not ref:
+                    continue
+                if ref.startswith("private:") and len(ref) > len("private:"):
+                    mid = ref.split(":", 1)[1]
+                    row = await (await db.execute(
+                        """
+                        SELECT m.rowid AS _rowid, m.id, m.conv_id AS window_id, m.role AS sender,
+                               m.content, m.attachments, m.created_at, COALESCE(c.title, '') AS window_title
+                        FROM messages m
+                        LEFT JOIN conversations c ON c.id = m.conv_id
+                        WHERE m.id = ? AND m.role IN ('user', 'assistant')
+                        """,
+                        (mid,),
+                    )).fetchone()
+                    if not row:
+                        unresolved_refs.append({
+                            "ref": ref,
+                            "status": "not_found",
+                            "available": False,
+                            "reason": "该私聊消息 ID 在当前聊天库中未找到（可能早于入库或已清理）",
+                        })
+                        continue
+                    key = ("private", str(row["window_id"]))
+                    grp = anchors_by_window.setdefault(
+                        key,
+                        {"kind": "private", "window_id": str(row["window_id"]), "window_title": row["window_title"] or "私聊", "anchors": []},
+                    )
+                    grp["anchors"].append(dict(row))
+                elif ref.startswith("chatroom:") and len(ref) > len("chatroom:"):
+                    mid = ref.split(":", 1)[1]
+                    row = await (await db.execute(
+                        """
+                        SELECT m.rowid AS _rowid, m.id, m.room_id AS window_id, m.sender,
+                               m.content, m.attachments, m.created_at,
+                               COALESCE(r.title, '') AS window_title, COALESCE(r.type, '') AS room_type
+                        FROM chatroom_messages m
+                        LEFT JOIN chatroom_rooms r ON r.id = m.room_id
+                        WHERE m.id = ?
+                        """,
+                        (mid,),
+                    )).fetchone()
+                    if not row:
+                        unresolved_refs.append({
+                            "ref": ref,
+                            "status": "not_found",
+                            "available": False,
+                            "reason": "该群聊消息 ID 在当前聊天库中未找到",
+                        })
+                        continue
+                    if row["room_type"] == "connor_1v1":
+                        unresolved_refs.append({
+                            "ref": ref,
+                            "status": "forbidden",
+                            "available": False,
+                            "reason": "跳过他人 1v1 私聊窗口引用",
+                        })
+                        continue
+                    key = ("chatroom", str(row["window_id"]))
+                    grp = anchors_by_window.setdefault(
+                        key,
+                        {"kind": "chatroom", "window_id": str(row["window_id"]), "window_title": row["window_title"] or "群聊", "anchors": []},
+                    )
+                    grp["anchors"].append(dict(row))
+                else:
+                    # 早期 RAW 手稿或离线卡片备注引用，如实标注无直接消息 ID 映射
+                    unresolved_refs.append({
+                        "ref": ref,
+                        "status": "unmapped_raw_ref",
+                        "available": False,
+                        "reason": "早期手稿/离线卡片文本引用，现役聊天库无直接消息 ID 映射，未做猜测替换",
+                    })
+
+            # 2. 按窗口 + 不连续时间簇分组展开前后文（合并同簇去重，跨窗口/跨时段独立分段）
+            segments_out: list[dict[str, Any]] = []
+            used_chars = 0
+            truncated_segments = 0
+
+            for grp in anchors_by_window.values():
+                kind = grp["kind"]
+                wid = grp["window_id"]
+                anchors = sorted(grp["anchors"], key=lambda r: (float(r["created_at"] or 0), int(r["_rowid"])))
+                # 按时间差 > 2 小时拆分为不连续时间簇
+                clusters: list[list[dict[str, Any]]] = []
+                for anc in anchors:
+                    if not clusters:
+                        clusters.append([anc])
+                    else:
+                        prev_ts = float(clusters[-1][-1]["created_at"] or 0)
+                        cur_ts = float(anc["created_at"] or 0)
+                        if abs(cur_ts - prev_ts) > 7200:
+                            clusters.append([anc])
+                        else:
+                            clusters[-1].append(anc)
+
+                for cluster in clusters:
+                    anchor_ids = {str(a["id"]) for a in cluster}
+                    first_a = cluster[0]
+                    last_a = cluster[-1]
+                    if kind == "private":
+                        prev_rows = list(reversed(await (await db.execute(
+                            """
+                            SELECT rowid AS _rowid, id, role AS sender, content, attachments, created_at
+                            FROM messages
+                            WHERE conv_id = ? AND role IN ('user', 'assistant')
+                              AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                            ORDER BY created_at DESC, rowid DESC LIMIT ?
+                            """,
+                            (wid, first_a["created_at"], first_a["created_at"], first_a["_rowid"], before_n),
+                        )).fetchall())) if before_n > 0 else []
+                        mid_rows = list(await (await db.execute(
+                            """
+                            SELECT rowid AS _rowid, id, role AS sender, content, attachments, created_at
+                            FROM messages
+                            WHERE conv_id = ? AND role IN ('user', 'assistant')
+                              AND (created_at > ? OR (created_at = ? AND rowid >= ?))
+                              AND (created_at < ? OR (created_at = ? AND rowid <= ?))
+                            ORDER BY created_at ASC, rowid ASC
+                            """,
+                            (
+                                wid,
+                                first_a["created_at"], first_a["created_at"], first_a["_rowid"],
+                                last_a["created_at"], last_a["created_at"], last_a["_rowid"],
+                            ),
+                        )).fetchall())
+                        next_rows = list(await (await db.execute(
+                            """
+                            SELECT rowid AS _rowid, id, role AS sender, content, attachments, created_at
+                            FROM messages
+                            WHERE conv_id = ? AND role IN ('user', 'assistant')
+                              AND (created_at > ? OR (created_at = ? AND rowid > ?))
+                            ORDER BY created_at ASC, rowid ASC LIMIT ?
+                            """,
+                            (wid, last_a["created_at"], last_a["created_at"], last_a["_rowid"], after_n),
+                        )).fetchall()) if after_n > 0 else []
+                    else:
+                        prev_rows = list(reversed(await (await db.execute(
+                            """
+                            SELECT rowid AS _rowid, id, sender, content, attachments, created_at
+                            FROM chatroom_messages
+                            WHERE room_id = ? AND sender IN ('user', 'aion', 'connor')
+                              AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                            ORDER BY created_at DESC, rowid DESC LIMIT ?
+                            """,
+                            (wid, first_a["created_at"], first_a["created_at"], first_a["_rowid"], before_n),
+                        )).fetchall())) if before_n > 0 else []
+                        mid_rows = list(await (await db.execute(
+                            """
+                            SELECT rowid AS _rowid, id, sender, content, attachments, created_at
+                            FROM chatroom_messages
+                            WHERE room_id = ? AND sender IN ('user', 'aion', 'connor')
+                              AND (created_at > ? OR (created_at = ? AND rowid >= ?))
+                              AND (created_at < ? OR (created_at = ? AND rowid <= ?))
+                            ORDER BY created_at ASC, rowid ASC
+                            """,
+                            (
+                                wid,
+                                first_a["created_at"], first_a["created_at"], first_a["_rowid"],
+                                last_a["created_at"], last_a["created_at"], last_a["_rowid"],
+                            ),
+                        )).fetchall())
+                        next_rows = list(await (await db.execute(
+                            """
+                            SELECT rowid AS _rowid, id, sender, content, attachments, created_at
+                            FROM chatroom_messages
+                            WHERE room_id = ? AND sender IN ('user', 'aion', 'connor')
+                              AND (created_at > ? OR (created_at = ? AND rowid > ?))
+                            ORDER BY created_at ASC, rowid ASC LIMIT ?
+                            """,
+                            (wid, last_a["created_at"], last_a["created_at"], last_a["_rowid"], after_n),
+                        )).fetchall()) if after_n > 0 else []
+
+                    seen_ids: set[str] = set()
+                    seg_msgs: list[dict[str, Any]] = []
+                    for r in [*prev_rows, *mid_rows, *next_rows]:
+                        rid = str(r["id"])
+                        if rid in seen_ids:
+                            continue
+                        seen_ids.add(rid)
+                        text = _clean_chat_text(r["content"], role=str(r["sender"] or ""), attachments=r["attachments"])
+                        seg_msgs.append({
+                            "source_id": f"{kind}:{rid}",
+                            "sender": r["sender"],
+                            "time": _format_local_ts(r["created_at"]),
+                            "content": text,
+                            "is_anchor": rid in anchor_ids,
+                        })
+
+                    seg_size = sum(len(m["content"]) + 60 for m in seg_msgs)
+                    if used_chars + seg_size > max_chars and segments_out:
+                        truncated_segments += 1
+                        continue
+                    used_chars += seg_size
+                    segments_out.append({
+                        "kind": kind,
+                        "window_id": wid,
+                        "window_title": grp["window_title"],
+                        "time_start": seg_msgs[0]["time"] if seg_msgs else "",
+                        "time_end": seg_msgs[-1]["time"] if seg_msgs else "",
+                        "anchor_refs": [f"{kind}:{a['id']}" for a in cluster],
+                        "messages": seg_msgs,
+                    })
+
+            # 3. 关联 memory_ids 溯源
+            memories_out: list[dict[str, Any]] = []
+            for mid in mem_ids[:12]:
+                memories_out.append(
+                    await self._expand_memory_source(db, actor_id="aion", mem_id=mid, before_n=2, after_n=2)
+                )
+
+        return {
+            "ok": True,
+            **chapter_meta,
+            "resolved_segments": segments_out,
+            "omitted_segments_by_budget": truncated_segments,
+            "unresolved_refs": unresolved_refs,
+            "memories": memories_out,
+        }
 
     async def explore_readonly_tool(
         self,
@@ -305,7 +1058,7 @@ class AionsHomeFutureLettersHost:
                 mode=mode,  # type: ignore[arg-type]
                 date_text=str(args.get("date") or "").strip(),
                 range_text=str(args.get("range") or "").strip(),
-                include_detail=bool(args.get("detail", False)),
+                include_detail=bool(args.get("detail", True)),
                 history=bool(args.get("history", False)),
                 source_id=str(args.get("open") or "").strip()[:160],
                 study=bool(args.get("study", False)),
@@ -316,15 +1069,43 @@ class AionsHomeFutureLettersHost:
                 "count": len(results),
                 "items": [
                     {
-                        "id": r.memory_id,
+                        "id": r.memory_id if r.raw.get("history") else f"memory:{r.memory_id}",
                         "store": r.store,
-                        "content": str(r.content or "")[:400],
-                        "occurred_at": r.occurred_at,
-                        "sources": [str(s)[:240] for s in (r.sources or [])[:2]],
+                        "content": str(r.content or ""),
+                        "occurred_at": _format_local_ts(r.occurred_at),
+                        "sources": [str(s) for s in (r.sources or [])[:4]],
                     }
-                    for r in results[:8]
+                    for r in results[:10]
                 ],
+                "tip": "如需查看某条记忆或聊天记录的完整上下文，请调用 open_source。",
             }
+
+        if tool_name == "open_source":
+            source_id = str(args.get("source_id") or args.get("id") or "").strip()
+            if ":" not in source_id:
+                return {"ok": False, "error": "source_id 需为 private:ID / chatroom:ID / memory:ID 格式"}
+            kind, raw_id = source_id.split(":", 1)
+            kind = kind.strip().lower()
+            before_n = int(args.get("before_n", 5))
+            after_n = int(args.get("after_n", 5))
+            async with get_db() as db:
+                db.row_factory = aiosqlite.Row
+                if kind == "memory":
+                    return await self._expand_memory_source(
+                        db, actor_id=pid, mem_id=raw_id.strip(), before_n=before_n, after_n=after_n
+                    )
+                return await self._expand_single_chat_source(
+                    db, actor_id=pid, kind=kind, msg_id=raw_id.strip(), before_n=before_n, after_n=after_n
+                )
+
+        if tool_name in ("river_list_catalog", "river_read_chapter", "river_expand_sources"):
+            if pid != "aion":
+                return {"ok": False, "error": "《河》仅对岚开放只读翻阅"}
+            if tool_name == "river_list_catalog":
+                return await self._river_list_catalog(args)
+            if tool_name == "river_read_chapter":
+                return await self._river_read_chapter(args)
+            return await self._river_expand_sources(args)
 
         if tool_name == "list_room_notes":
             from rooms import list_room_notes
@@ -341,7 +1122,7 @@ class AionsHomeFutureLettersHost:
                         "status": n.get("status") or "",
                         "created_at": n.get("created_at"),
                     }
-                    for n in (notes or [])[:25]
+                    for n in (notes or [])[:30]
                 ],
             }
 
@@ -362,7 +1143,7 @@ class AionsHomeFutureLettersHost:
                     "id": hit.get("id"),
                     "title": hit.get("title") or "",
                     "mood": hit.get("mood") or "",
-                    "content": str(hit.get("content") or "")[:3000],
+                    "content": str(hit.get("content") or "")[:12000],
                     "created_at": hit.get("created_at"),
                 },
             }
@@ -388,7 +1169,7 @@ class AionsHomeFutureLettersHost:
             if not target.is_file():
                 return {"ok": False, "error": f"未找到 {date_str} 的生活日记"}
             text = target.read_text(encoding="utf-8", errors="replace")
-            return {"ok": True, "date": date_str, "content": text[:3000]}
+            return {"ok": True, "date": date_str, "content": text[:12000]}
 
         return {"ok": False, "error": f"未知只读探索工具：{tool_name}"}
 
@@ -405,6 +1186,8 @@ class AionsHomeFutureLettersHost:
     ) -> ModelInvocationResult:
         spec = self.validate_locked_model(locked_model_key)
         resolved_key = spec["model_key"]
+        requested_model_id = str(spec["model_id"] or "")
+        requested_provider = str(spec["provider"] or "")
         supports = spec["supports"]
 
         call_meta: dict[str, Any] = {
@@ -453,11 +1236,25 @@ class AionsHomeFutureLettersHost:
             )
 
         actual_key = str(call_meta.get("_model_key") or resolved_key)
+        # 严格区分：仅当供应商/CLI 实际回传 response_model 时才标记为 confirmed，绝不用配置表 ID 冒充！
+        confirmed_model_id = str(call_meta.get("response_model") or "").strip()
+        confirmed_provider = str(call_meta.get("response_provider") or "").strip()
+        if confirmed_model_id:
+            if not requested_model_id or _models_match(requested_model_id, confirmed_model_id):
+                verification = "verified"
+            else:
+                verification = "mismatch"
+        else:
+            verification = "unreported"
+
         return ModelInvocationResult(
             text="".join(parts),
             actual_model_key=actual_key,
-            actual_provider=spec["provider"],
-            actual_model_id=spec["model_id"],
+            actual_provider=requested_provider,
+            actual_model_id=requested_model_id,
+            confirmed_model_id=confirmed_model_id,
+            confirmed_provider=confirmed_provider,
+            model_verification=verification,
             persona_source=f"aionshome:{actor_id}",
             usage={
                 "duration_ms": duration_ms,
@@ -481,6 +1278,20 @@ def _snapshot_to_excerpt(snap: BranchSnapshot) -> BranchExcerpt:
         messages=[m.to_dict() for m in snap.messages],
         meta=snap.to_branch_meta(),
     )
+
+
+def _snapshot_to_frozen_dict(snap: BranchSnapshot) -> dict[str, Any]:
+    return {
+        "persona_id": snap.persona_id,
+        "source_type": snap.source_type,
+        "source_window_id": snap.source_window_id,
+        "source_window_title": snap.source_window_title,
+        "source_message_id": snap.source_message_id,
+        "source_message_created_at": snap.source_message_created_at,
+        "source_message_preview": snap.source_message_preview,
+        "messages": [m.to_dict() for m in snap.messages],
+        "meta": snap.to_branch_meta(),
+    }
 
 
 # ── 单例访问（自动跟随 config.DATA_DIR，支持测试隔离目录切换） ──
@@ -515,7 +1326,7 @@ def get_campaign_manager() -> WritingCampaignManager:
 
 # ── 注册通用历史分支目标适配器：target_type="future_letter" ──
 class FutureLetterBranchTarget(BranchTargetAdapter):
-    """将任意正式私聊历史点分支为一次隔离的「重访旧日」写信机会（默认待启动，不擅自消耗额度）。"""
+    """将任意正式私聊历史点分支为一次隔离的「重访旧日」写信机会（保存不可变快照，不自动消耗额度）。"""
 
     target_type = "future_letter"
 
@@ -550,6 +1361,7 @@ class FutureLetterBranchTarget(BranchTargetAdapter):
                 "source_window_title": snapshot.source_window_title,
                 "source_message_id": snapshot.source_message_id,
                 "history_limit": snapshot.history_limit,
+                "frozen_snapshot": _snapshot_to_frozen_dict(snapshot),
             },
             origin="chat_branch",
         )
@@ -646,4 +1458,3 @@ async def process_formal_chat_letter_requests(
         except Exception:
             pass
     return cleaned, created
-

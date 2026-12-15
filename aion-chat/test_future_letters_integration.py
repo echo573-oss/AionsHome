@@ -184,11 +184,243 @@ class TestFutureLettersAionsHomeIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(opp["branch_spec"]["source_window_id"], "conv_old")
         self.assertEqual(opp["branch_spec"]["source_message_id"], "m_old_2")
 
+        # 冻结快照不受原聊天后续编辑影响
+        async with get_db() as db:
+            await db.execute("UPDATE messages SET content = '已被后来编辑改写' WHERE id = 'm_old_2'")
+            await db.commit()
+        frozen_msgs = opp["branch_spec"]["frozen_snapshot"]["messages"]
+        self.assertEqual(frozen_msgs[-1]["content"], "嗯，我们喝了热可可。")
+
         # 排除 conv_recent 后随机回忆必命中 conv_old
         host = get_host()
         excerpt = await host.sample_random_memory_excerpt("aion", exclude_window_ids={"conv_recent"})
         self.assertIsNotNone(excerpt)
         self.assertEqual(excerpt.source_window_id, "conv_old")
+
+    async def test_codex_app_server_actual_route_isolation_and_confirmed_model_audit(self):
+        """针对岚实际 Codex App Server 线路（codex_cli）：用无意义测试材料验证真实隔离与模型确认。"""
+        import codex_app_server
+
+        dummy_body = "DUMMY_NOISE_CODEX_ISOLATION_9021"
+        observed_calls: list[dict] = []
+
+        async def _fake_stream_codex(command, **kwargs):
+            observed_calls.append({
+                "session_key": kwargs.get("session_key"),
+                "resolve_turn": kwargs.get("resolve_turn"),
+                "in_private": system_logs.is_private_model_call(),
+                "requested_model": kwargs.get("model"),
+                "has_runtime_meta": isinstance(kwargs.get("runtime_meta"), dict),
+            })
+            # 模拟 Codex App Server thread/start 真实回填 model 与 modelProvider（第 1 次匹配，第 2 次故意漂移）
+            rm = kwargs.get("runtime_meta")
+            if len(observed_calls) == 1:
+                codex_app_server._record_thread_runtime(
+                    {"userAgent": "codex-test/1.0"},
+                    {"model": "gpt-5.6-sol", "modelProvider": "openai"},
+                    "thr_ephemeral_1",
+                    runtime_meta=rm,
+                )
+                yield codex_app_server.CodexAppServerEvent(
+                    "text_delta",
+                    text=json.dumps({
+                        "action": "seal_letter",
+                        "letter": {
+                            "recipient_id": "user",
+                            "title": "Codex隔离无意义测试信",
+                            "body": dummy_body,
+                            "unlock_mode": "scheduled",
+                            "unlock_at": "2031-01-01",
+                        },
+                        "continue": False,
+                    }, ensure_ascii=False),
+                )
+            else:
+                codex_app_server._record_thread_runtime(
+                    {"userAgent": "codex-test/1.0"},
+                    {"model": "gpt-other-unexpected", "modelProvider": "openai"},
+                    "thr_ephemeral_2",
+                    runtime_meta=rm,
+                )
+                yield codex_app_server.CodexAppServerEvent(
+                    "text_delta",
+                    text=json.dumps({"action": "finish"}),
+                )
+
+        fake_codex_models = {
+            "Codex-5.6-Sol-Test": {
+                "name": "Codex 5.6 Sol Test",
+                "provider": "codex_cli",
+                "model": "gpt-5.6-sol",
+                "vision": False,
+            }
+        }
+        with patch.dict(config.MODELS, fake_codex_models, clear=False), \
+             patch("ai_providers.MODELS", config.MODELS), \
+             patch("persona_lab_core.MODELS", config.MODELS), \
+             patch("ai_providers.get_codex_script", return_value="fake-codex.js"), \
+             patch("ai_providers.get_cli_version", return_value="0.0.0-test"), \
+             patch("ai_providers.stream_codex_app_server", side_effect=_fake_stream_codex):
+            host = get_host()
+            store = get_store()
+            mgr = WritingCampaignManager(store, host)
+            camp = mgr.create_campaign(
+                title="Codex路线隔离验证",
+                actor_id="aion",
+                locked_model_key="Codex-5.6-Sol-Test",
+                explicit_opportunities=[
+                    {"writing_mode": "quiet_solitude"},
+                    {"writing_mode": "quiet_solitude"},
+                ],
+            )
+            res = await mgr.run_campaign_inline(camp["id"])
+
+        # 1. 第 1 次机会成功并获得 Codex App Server 真实确认模型；第 2 次发生上游漂移立即暂停
+        self.assertEqual(len(observed_calls), 2)
+        for call in observed_calls:
+            self.assertIsNone(call["session_key"])
+            self.assertIsNone(call["resolve_turn"])
+            self.assertTrue(call["in_private"])
+            self.assertTrue(call["has_runtime_meta"])
+        self.assertEqual(res["status"], "paused")
+        self.assertEqual(res["opportunities"][0]["status"], "completed")
+        self.assertEqual(res["opportunities"][1]["status"], "failed")
+        self.assertEqual(res["opportunities"][1]["error_code"], "model:responseMismatch")
+
+        lid = res["opportunities"][0]["letter_ids"][0]
+        env = store.get_envelope(lid, viewer_id="user")
+        self.assertEqual(env["model_key"], "Codex-5.6-Sol-Test")
+        self.assertEqual(env["confirmed_model_id"], "gpt-5.6-sol")
+        self.assertEqual(env["confirmed_provider"], "openai")
+        self.assertEqual(env["model_verification"], "verified")
+        self.assertTrue(env["persona_config_sha256"])
+
+        # 2. 确认无意义测试正文 0 写入 system_logs.db 与 chat.db
+        log_db = Path(system_logs.LOG_DB_PATH)
+        if log_db.exists():
+            con = sqlite3.connect(str(log_db))
+            try:
+                rows = con.execute("SELECT prompt_messages, output_text FROM logs").fetchall()
+                self.assertNotIn(dummy_body, json.dumps(rows, ensure_ascii=False))
+            finally:
+                con.close()
+        async with get_db() as db:
+            for sql in ("SELECT content FROM messages", "SELECT content FROM memories", "SELECT content FROM chatroom_messages"):
+                rows = await (await db.execute(sql)).fetchall()
+                self.assertNotIn(dummy_body, json.dumps([r[0] for r in rows], ensure_ascii=False))
+
+    async def test_river_readonly_catalog_narrative_skip_and_source_expansion(self):
+        """验证《河》作为可选叙事索引：卷目/回声浏览、跳过叙事直读原文、跨窗口不连续时段展开、RAW 引用如实标注。"""
+        from routes.river import ensure_river_tables
+
+        t1 = 1710000000.0
+        t2 = t1 + 86400.0  # 相隔 1 天（不连续时间段）
+        async with get_db() as db:
+            await ensure_river_tables(db)
+            await db.execute(
+                "INSERT OR REPLACE INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                ("conv_rv", "河边夜谈", t1, t2),
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("rv_m1", "conv_rv", "user", "窗外的雨停了", t1),
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("rv_m2", "conv_rv", "assistant", "我们去听风吧", t1 + 10),
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("rv_m3", "conv_rv", "user", "后来又想起了那晚的灯", t2),
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO chatroom_rooms (id, type, title, created_at, updated_at) VALUES (?, 'group', ?, ?, ?)",
+                ("room_grp", "客厅群聊", t1, t2),
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO chatroom_messages (id, room_id, sender, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("grp_m1", "room_grp", "user", "群里一起吃西瓜", t1 + 50),
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO memories (id, content, type, created_at, source_conv, source_msg_id) VALUES (?, ?, 'event', ?, ?, ?)",
+                ("mem_rv_1", "雨停后一起听风的记忆", t1, "conv_rv", "rv_m2"),
+            )
+            await db.execute(
+                """
+                INSERT OR REPLACE INTO river_chapters
+                    (id, source_key, title, subtitle, period_label, content, reflection, source_refs, memory_ids, status, sort_order, created_at, updated_at, version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', 1, ?, ?, 1)
+                """,
+                (
+                    "river_ch_1",
+                    "RAW-0005-RIVER-0001",
+                    "雨停后的灯",
+                    "窗边夜话",
+                    "2024年春",
+                    "这是已提炼的叙事正文 NARRATIVE_BODY_ONLY",
+                    "后来重读时的新体会",
+                    json.dumps(
+                        [
+                            "private:rv_m2",
+                            "private:rv_m3",
+                            "chatroom:grp_m1",
+                            "RAW-0005.md：M0100–M0140",
+                            "private:msg_missing_404",
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(["mem_rv_1", "mem_missing_404"], ensure_ascii=False),
+                    t1,
+                    t2,
+                ),
+            )
+            await db.commit()
+
+        nav_path = Path(config.DATA_DIR) / "river_navigation.json"
+        nav_path.write_text(
+            json.dumps(
+                {
+                    "volumes": [{"title": "第一卷｜初春", "keys": ["RAW-0005-RIVER-0001"]}],
+                    "themes": [{"title": "雨夜与灯", "entries": [{"key": "RAW-0005-RIVER-0001", "title": "雨停后的灯"}]}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        host = get_host()
+        # 1. 目录浏览不塞正文，带卷目和回声索引
+        cat = await host.explore_readonly_tool("aion", "river_list_catalog", {})
+        self.assertTrue(cat["ok"])
+        self.assertEqual(cat["volumes"][0]["title"], "第一卷｜初春")
+        self.assertEqual(cat["echo_themes"][0]["title"], "雨夜与灯")
+        self.assertNotIn("NARRATIVE_BODY_ONLY", json.dumps(cat, ensure_ascii=False))
+
+        # 2. 按需跳过叙事正文（include_narrative=False）直奔来源引用
+        ch_no_nar = await host.explore_readonly_tool(
+            "aion", "river_read_chapter", {"source_key": "RAW-0005-RIVER-0001", "include_narrative": False}
+        )
+        self.assertTrue(ch_no_nar["ok"])
+        self.assertNotIn("content", ch_no_nar)
+        self.assertEqual(len(ch_no_nar["source_refs"]), 5)
+
+        # 3. 展开原文：跨窗口（private + chatroom）且同窗口不连续时间段（rv_m2 与 rv_m3）各自成段，
+        # 早期 RAW 引用与缺失 ID 如实标注不编造不替换
+        exp = await host.explore_readonly_tool(
+            "aion", "river_expand_sources", {"chapter_id": "river_ch_1", "before_n": 2, "after_n": 2}
+        )
+        self.assertTrue(exp["ok"])
+        self.assertEqual(len(exp["resolved_segments"]), 3)  # conv_rv 时段1、conv_rv 时段2、room_grp
+        unresolved = {u["ref"]: u["status"] for u in exp["unresolved_refs"]}
+        self.assertEqual(unresolved["RAW-0005.md：M0100–M0140"], "unmapped_raw_ref")
+        self.assertEqual(unresolved["private:msg_missing_404"], "not_found")
+        mem_statuses = {m["id"]: m["status"] for m in exp["memories"]}
+        self.assertEqual(mem_statuses["mem_rv_1"], "resolved")
+        self.assertEqual(mem_statuses["mem_missing_404"], "not_found")
+
+        # 4. 权限隔离：connor 不能读取《河》
+        denied = await host.explore_readonly_tool("connor", "river_list_catalog", {})
+        self.assertFalse(denied["ok"])
 
     async def test_formal_chat_zero_body_writing_request_bridge(self):
         raw = "晚安，祝你好梦。[FUTURE_LETTER_REQUEST:今晚聊到海边灯塔很有感触|free_roam]"

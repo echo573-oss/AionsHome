@@ -62,4 +62,13 @@ test('future-letters frontend avoids native dialogs and is registered in home-ap
   assert.ok(htmlSource.includes('/static/aion-dialog.js'), '应复用统一模态弹窗');
   assert.ok(homeAppsSource.includes("id: 'future-letters'"), '应在首页与手账目录注册入口');
   assert.ok(homeAppsSource.includes("url: '/future-letters'"));
+  assert.ok(jsSource.includes("model_verification === 'verified'"), '应区分显示已确认与未回报的模型状态');
+  assert.ok(jsSource.includes("searchParams") || jsSource.includes("URLSearchParams"), '应支持通过 tab 参数直达写信日面板');
+});
+
+test('persona-lab branch modal exposes future_letter target without auto-triggering model', () => {
+  const plabSource = fs.readFileSync(path.join(__dirname, 'static', 'persona-lab.js'), 'utf8');
+  assert.ok(plabSource.includes('/api/chat-branch/targets'), '分支弹窗应动态查询已注册目标');
+  assert.ok(plabSource.includes('future_letter'), '分支弹窗应支持分支到寄往以后');
+  assert.ok(plabSource.includes("if (targetType === 'future_letter')"), '分支到寄往以后后不应自动触发模型回复');
 });

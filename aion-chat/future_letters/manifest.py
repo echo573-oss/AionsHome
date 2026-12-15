@@ -47,14 +47,28 @@ MODULE_MANIFEST: dict[str, Any] = {
 
 
 @dataclass(frozen=True)
+class ContextBudget:
+    """可配置的上下文预算（优先保留完整消息，避免激进短截断）。"""
+
+    branch_total_chars: int = 24_000
+    branch_single_message_max_chars: int = 8_000
+    present_total_chars: int = 12_000
+    tool_result_max_chars: int = 18_000
+
+
+@dataclass(frozen=True)
 class ModelInvocationResult:
-    """宿主执行一次私密模型调用后的真实回执（用于模型锁定审计与来源追溯）。"""
+    """宿主执行一次私密模型调用后的真实回执（严格区分请求配置与上游实际确认身份）。"""
 
     text: str
     actual_model_key: str
     actual_provider: str = ""
     actual_model_id: str = ""
+    confirmed_model_id: str = ""
+    confirmed_provider: str = ""
+    model_verification: str = "unreported"  # "verified" | "unreported" | "mismatch"
     persona_source: str = ""
+    persona_config_sha256: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     private_isolated: bool = False
     ephemeral_session: bool = False

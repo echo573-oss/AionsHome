@@ -1040,6 +1040,25 @@
       if (!state.models.length) {
         await loadBootstrap();
       }
+      let supportedTargets = ['persona_lab'];
+      try {
+        const tResp = await fetch('/api/chat-branch/targets', { cache: 'no-store' });
+        if (tResp.ok) {
+          const tData = await tResp.json();
+          if (Array.isArray(tData.targets) && tData.targets.length) {
+            supportedTargets = tData.targets;
+          }
+        }
+      } catch (_) {}
+      const targetLabels = {
+        persona_lab: '人格测试窗口（独立隔离）',
+        future_letter: '寄往以后 · 待写信机会（重访旧日，不自动调用模型）',
+      };
+      const targetOptionsHtml = supportedTargets
+        .filter((t) => targetLabels[t])
+        .map((t, idx) => `<option value="${escapeHtml(t)}"${idx === 0 ? ' selected' : ''}>${escapeHtml(targetLabels[t])}</option>`)
+        .join('') || '<option value="persona_lab" selected>人格测试窗口（独立隔离）</option>';
+
       const isUserMsg = sourceInfo.sourceRole !== 'assistant';
       const defaultModel = state.formalConfig.model_key || (state.models.find((m) => m.allowed_in_lab) || {}).model_key || '';
       const defaultLimit = Number(state.formalConfig.context_limit || 30);
@@ -1056,9 +1075,11 @@
         })
         .join('');
 
-      const behaviorHint = isUserMsg
+      const labBehaviorHint = isUserMsg
         ? '从你的消息分支：携带截至该消息的历史前情，不携带原 AI 回复，创建后立即用所选模型重新回答。'
         : '从 AI 回复分支：携带截至该回复的历史前情，创建后由你继续聊天。';
+      const futureLetterBehaviorHint =
+        '将截至此刻的历史对话保存为不可变快照，登记进「寄往以后」的待执行写信机会；不会自动调用模型，也不会进入正式聊天或系统日志。';
 
       const bodyHtml = `
         <div class="plab-branch-preview">
@@ -1071,13 +1092,11 @@
         </div>
         <div class="plab-field">
           <label for="plabBranchTarget">分支目标</label>
-          <select id="plabBranchTarget" class="plab-control">
-            <option value="persona_lab" selected>人格测试窗口（独立隔离）</option>
-          </select>
+          <select id="plabBranchTarget" class="plab-control">${targetOptionsHtml}</select>
         </div>
         <div class="plab-field-row">
           <div class="plab-field">
-            <label for="plabBranchModel">候选模型</label>
+            <label for="plabBranchModel" data-plab-branch-model-label>候选模型</label>
             <select id="plabBranchModel" class="plab-control">${modelOptionsHtml}</select>
           </div>
           <div class="plab-field">
@@ -1086,10 +1105,10 @@
           </div>
         </div>
         <div class="plab-field">
-          <label for="plabBranchTitle">新窗口名称（可选）</label>
+          <label for="plabBranchTitle" data-plab-branch-title-label>新窗口名称（可选）</label>
           <input id="plabBranchTitle" class="plab-control" type="text" maxlength="100" placeholder="${escapeHtml(`分支 · ${srcTitle}`)}">
         </div>
-        <div class="plab-field-hint">${escapeHtml(behaviorHint)}</div>
+        <div class="plab-field-hint" data-plab-branch-hint>${escapeHtml(labBehaviorHint)}</div>
         <div class="plab-field-hint">默认关闭近期正式跨窗口背景、开启只读长期记忆召回；当前记忆库可能包含分支时间点之后的记忆，不等同于完全还原历史记忆状态。</div>
       `;
       const footerHtml = `
@@ -1098,14 +1117,31 @@
       `;
       openModal('分支聊天', bodyHtml, footerHtml);
 
-      modalFooterEl.querySelector('[data-plab-branch-cancel]').addEventListener('click', closeModal);
+      const targetSelect = modalBodyEl.querySelector('#plabBranchTarget');
+      const modelLabelEl = modalBodyEl.querySelector('[data-plab-branch-model-label]');
+      const titleLabelEl = modalBodyEl.querySelector('[data-plab-branch-title-label]');
+      const titleInputEl = modalBodyEl.querySelector('#plabBranchTitle');
+      const hintEl = modalBodyEl.querySelector('[data-plab-branch-hint]');
       const submitBtn = modalFooterEl.querySelector('[data-plab-branch-submit]');
+
+      const syncBranchTargetUI = () => {
+        const isFutureLetter = targetSelect.value === 'future_letter';
+        if (modelLabelEl) modelLabelEl.textContent = isFutureLetter ? '锁定写信模型' : '候选模型';
+        if (titleLabelEl) titleLabelEl.textContent = isFutureLetter ? '写信轻提示 / 标题（可选）' : '新窗口名称（可选）';
+        if (titleInputEl) titleInputEl.placeholder = isFutureLetter ? `重访旧日 · ${srcTitle}` : `分支 · ${srcTitle}`;
+        if (hintEl) hintEl.textContent = isFutureLetter ? futureLetterBehaviorHint : labBehaviorHint;
+        if (submitBtn && !submitBtn.disabled) submitBtn.textContent = isFutureLetter ? '加入待写信机会' : '创建分支';
+      };
+      targetSelect.addEventListener('change', syncBranchTargetUI);
+      syncBranchTargetUI();
+
+      modalFooterEl.querySelector('[data-plab-branch-cancel]').addEventListener('click', closeModal);
       submitBtn.addEventListener('click', async () => {
-        const targetType = modalBodyEl.querySelector('#plabBranchTarget').value || 'persona_lab';
+        const targetType = targetSelect.value || 'persona_lab';
         const modelKey = modalBodyEl.querySelector('#plabBranchModel').value || '';
         const rawLimit = Number(modalBodyEl.querySelector('#plabBranchLimit').value);
         const historyLimit = Number.isFinite(rawLimit) ? Math.max(4, Math.min(120, Math.floor(rawLimit))) : defaultLimit;
-        const customTitle = (modalBodyEl.querySelector('#plabBranchTitle').value || '').trim();
+        const customTitle = (titleInputEl.value || '').trim();
 
         submitBtn.disabled = true;
         submitBtn.textContent = '创建中…';
@@ -1135,6 +1171,10 @@
             throw new Error(data.detail || data.error || `创建分支失败 (${resp.status})`);
           }
           closeModal();
+          if (targetType === 'future_letter') {
+            notify('已保存历史快照到「寄往以后」待执行写信机会（未自动调用模型）');
+            return;
+          }
           setSidebarPaneOpen(true);
           await refreshWindows();
           if (data.window && data.window.id) {
@@ -1147,7 +1187,7 @@
         } catch (err) {
           notify(err.message || '创建分支失败');
           submitBtn.disabled = false;
-          submitBtn.textContent = '创建分支';
+          syncBranchTargetUI();
         }
       });
     }

@@ -225,7 +225,16 @@
     }
 
     const traceBits = [];
-    if (letter.model_key) traceBits.push(`模型：${letter.model_key}`);
+    if (letter.model_key) {
+      if (letter.model_verification === 'verified' && letter.confirmed_model_id) {
+        traceBits.push(`模型：${letter.model_key}（已确认：${letter.confirmed_model_id}）`);
+      } else if (letter.model_verification === 'unreported') {
+        traceBits.push(`模型：${letter.model_key}（供应商未回传实际模型名）`);
+      } else {
+        traceBits.push(`模型：${letter.model_key}`);
+      }
+    }
+    if (letter.persona_config_sha256) traceBits.push(`人设配置指纹：${letter.persona_config_sha256}`);
     if (letter.writing_mode) traceBits.push(`情境：${MODE_LABELS[letter.writing_mode] || letter.writing_mode}`);
     traceBits.push(letter.integrity_ok ? '原文完整性校验通过' : '警告：原文校验未通过');
     document.getElementById('flReaderTrace').textContent = traceBits.join(' · ');
@@ -648,6 +657,10 @@
       toast(err.message || '初始化信匣配置失败');
     }
     await loadLetters();
+    const initialTab = new URLSearchParams(window.location.search).get('tab');
+    if (initialTab && ['mailbox', 'compose', 'campaigns', 'backup'].includes(initialTab)) {
+      switchTab(initialTab);
+    }
   }
 
   document.addEventListener('DOMContentLoaded', init);

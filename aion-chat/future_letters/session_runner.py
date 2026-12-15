@@ -2,8 +2,9 @@
 
 核心边界：
 - 每次写信机会使用全新、独立的私密会话，绝不继承上一封信的正文或写作过程。
-- 严格校验锁定模型与私密隔离标志，绝不静默切换模型。
-- 默认不向写信者提及退役/告别等诱导文案；是否写、写几封、写给谁、怎么拆完全由写信者决定。
+- 严格区分请求模型与供应商实际确认的模型身份；模型不一致、不可用或未私密隔离时立即中止。
+- 可配置上下文预算，优先保留完整消息，支持主动展开原文与可选《河》叙事索引。
+- 每次模型调用即时记账、每次封存即时增量记录 letter_id，配合 attempt 幂等键确保重试绝不误吞新信。
 - 写信过程中的探索结果与草稿仅驻留本次函数内存，绝不写入系统日志、正式聊天或活动报告。
 """
 from __future__ import annotations
@@ -22,18 +23,22 @@ from .domain import (
     WRITING_MODE_LABELS,
     LetterError,
 )
-from .manifest import BranchExcerpt, FutureLettersHostAdapter, ModelInvocationResult
+from .manifest import BranchExcerpt, ContextBudget, FutureLettersHostAdapter, ModelInvocationResult
 from .store import FutureLettersStore
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 EXPLORE_TOOLS = frozenset({
     "search_memory",
+    "open_source",
     "list_room_notes",
     "read_room_note",
     "list_life_diary_dates",
     "read_life_diary",
     "list_visible_envelopes",
+    "river_list_catalog",
+    "river_read_chapter",
+    "river_expand_sources",
 })
 
 
@@ -88,18 +93,73 @@ def _parse_action_json(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
-def _format_branch_excerpt_text(excerpt: BranchExcerpt) -> str:
-    lines = [
-        f"[历史片段来源（只读参考）]",
+def _excerpt_from_frozen_snapshot(raw: dict[str, Any]) -> BranchExcerpt | None:
+    if not isinstance(raw, dict):
+        return None
+    msgs = raw.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    return BranchExcerpt(
+        persona_id=str(raw.get("persona_id") or ""),
+        source_type=str(raw.get("source_type") or "formal_private"),
+        source_window_id=str(raw.get("source_window_id") or ""),
+        source_window_title=str(raw.get("source_window_title") or ""),
+        source_message_id=str(raw.get("source_message_id") or ""),
+        source_message_created_at=float(raw.get("source_message_created_at") or 0.0),
+        source_message_preview=str(raw.get("source_message_preview") or ""),
+        messages=[dict(m) for m in msgs if isinstance(m, dict)],
+        meta=dict(raw.get("meta") or {}),
+    )
+
+
+def _format_branch_excerpt_text(
+    excerpt: BranchExcerpt,
+    *,
+    budget: ContextBudget,
+) -> str:
+    """按上下文预算优先保留完整消息（从锚点往回尽力收录完整内容，避免激进短截断）。"""
+    header = [
+        "[历史片段来源（只读不可变快照）]",
         f"原窗口：{excerpt.source_window_title or excerpt.source_window_id}",
         "说明：你是现在的自己，只是安静地重访过去这一段真实对话，不需要假装回到过去的时间点。",
+        "如需进一步展开某条消息的前后文，可调用 open_source 工具。",
         "",
     ]
-    for msg in excerpt.messages[-24:]:
-        role_label = "对方" if msg.get("role") == "user" else "你"
+    total_budget = max(2000, int(budget.branch_total_chars or 24_000))
+    single_max = max(800, int(budget.branch_single_message_max_chars or 8_000))
+    used = sum(len(line) + 1 for line in header)
+
+    selected_reversed: list[str] = []
+    omitted_count = 0
+    for msg in reversed(excerpt.messages):
         content = str(msg.get("content") or "").strip()
-        if content:
-            lines.append(f"- {role_label}：{content[:600]}")
+        if not content:
+            continue
+        role_label = "对方" if msg.get("role") == "user" else "你"
+        msg_id = str(msg.get("source_message_id") or "").strip()
+        ts_val = msg.get("created_at")
+        time_tag = ""
+        try:
+            if ts_val and float(ts_val) > 0:
+                time_tag = datetime.fromtimestamp(float(ts_val), tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            time_tag = ""
+        if len(content) > single_max:
+            content = content[:single_max] + f"……（单条超长已截断，原长 {len(content)} 字）"
+        meta_bits = [bit for bit in (time_tag, f"private:{msg_id}" if msg_id else "") if bit]
+        prefix = f"[{ ' · '.join(meta_bits) }] " if meta_bits else ""
+        line = f"- {prefix}{role_label}：{content}"
+
+        if used + len(line) + 1 > total_budget and selected_reversed:
+            omitted_count += 1
+            continue
+        selected_reversed.append(line)
+        used += len(line) + 1
+
+    lines = list(header)
+    if omitted_count > 0:
+        lines.append(f"（更早的 {omitted_count} 条消息因上下文预算省略，可用 open_source 按需展开）")
+    lines.extend(reversed(selected_reversed))
     return "\n".join(lines)
 
 
@@ -110,6 +170,7 @@ def _build_session_instructions(
     actors: list[dict[str, Any]],
     writing_mode: str,
     allow_exploration: bool,
+    river_available: bool,
     max_rounds: int,
     prompt_hint: str,
 ) -> str:
@@ -120,9 +181,18 @@ def _build_session_instructions(
 
     tools_doc = ""
     if allow_exploration:
+        river_doc = ""
+        if river_available:
+            river_doc = (
+                '- `{"action":"explore","tool":"river_list_catalog","args":{"volume":"","theme":"","query":""}}`：浏览《河》的卷目、章节目录与回声索引（不塞正文，可先看目录再选）。\n'
+                '- `{"action":"explore","tool":"river_read_chapter","args":{"chapter_id":"...","source_key":"","include_narrative":true}}`：按需阅读某章叙事正文与「后来」及引用列表；设 `include_narrative:false` 可跳过已提炼叙事、只拿来源引用直接读聊天原文。\n'
+                '- `{"action":"explore","tool":"river_expand_sources","args":{"chapter_id":"...","source_key":"","before_n":4,"after_n":4}}`：根据该章的 source_refs 与 memory_ids 展开真实历史聊天原文及前后文（无法定位的早期 RAW 引用会如实标明）。\n'
+            )
         tools_doc = (
             "你可以在动笔前自主探索你有权访问的只读材料（可探索 0 到多次）：\n"
             '- `{"action":"explore","tool":"search_memory","args":{"query":"关键词","mode":"relevant|latest|earliest","history":false,"study":false}}`：搜索自己的长期记忆、历史聊天或书房共读。\n'
+            '- `{"action":"explore","tool":"open_source","args":{"source_id":"private:ID|chatroom:ID|memory:ID","before_n":5,"after_n":5}}`：按来源 ID 展开完整聊天原文及前后文。\n'
+            f"{river_doc}"
             '- `{"action":"explore","tool":"list_room_notes","args":{}}` / `{"action":"explore","tool":"read_room_note","args":{"note_id":"..."}}`：翻看自己房间里的笔记/日记。\n'
             '- `{"action":"explore","tool":"list_life_diary_dates","args":{"limit":15}}` / `{"action":"explore","tool":"read_life_diary","args":{"date":"YYYY-MM-DD"}}`：查看已记录的生活日记。\n'
             '- `{"action":"explore","tool":"list_visible_envelopes","args":{}}`：只看信匣里已有的公开信封（看不到未拆正文）。\n'
@@ -169,6 +239,7 @@ def _assert_locked_result(
     *,
     expected_model_key: str,
     expected_provider: str,
+    expected_model_id: str = "",
 ) -> None:
     if not result.private_isolated or not result.ephemeral_session:
         raise ModelLockError(
@@ -185,6 +256,11 @@ def _assert_locked_result(
             f"模型线路校验失败：要求 {expected_provider}，实际返回 {result.actual_provider}",
             code="model:providerMismatch",
         )
+    if result.model_verification == "mismatch":
+        raise ModelLockError(
+            f"供应商实际返回模型与锁定要求不一致：请求 {expected_model_id or expected_model_key}，实际返回 {result.confirmed_model_id or '未知'}",
+            code="model:responseMismatch",
+        )
     stripped = str(result.text or "").strip()
     if stripped.startswith("[") and ("错误]" in stripped[:28] or "model error" in stripped[:40].lower()):
         raise ModelLockError(f"锁定模型调用失败：{stripped[:240]}", code="model:providerError")
@@ -198,6 +274,7 @@ async def run_writing_opportunity(
     actor_id: str,
     writing_mode: str,
     locked_model_key: str,
+    attempt: int = 1,
     campaign_id: str | None = None,
     prompt_hint: str = "",
     branch_spec: dict[str, Any] | None = None,
@@ -207,12 +284,15 @@ async def run_writing_opportunity(
     max_exploration_rounds: int = 4,
     remaining_call_budget: int | None = None,
     exclude_window_ids: set[str] | None = None,
+    context_budget: ContextBudget | None = None,
     cancel_checker: Callable[[], bool] | None = None,
 ) -> OpportunityRunResult:
     """执行一次完全独立的隔离写信机会。"""
     mode = str(writing_mode or "quiet_solitude").strip().lower()
     if mode not in WRITING_MODES:
         raise LetterError("opportunity:badMode", f"不支持的写信模式：{writing_mode}", status_code=422)
+
+    budget = context_budget or ContextBudget()
 
     # 1. 前置严格校验锁定模型（绝不自动回退）
     try:
@@ -239,27 +319,32 @@ async def run_writing_opportunity(
     used_source_window_id = ""
 
     if mode == "present_note":
-        excerpt_text = await host.get_present_context_excerpt(actor_id, limit=12)
+        excerpt_text = await host.get_present_context_excerpt(actor_id, limit=20)
         if excerpt_text.strip():
-            context_blocks.append(f"[当下生活与近期片段（只读参考）]\n{excerpt_text.strip()}")
+            trimmed_present = excerpt_text.strip()
+            if len(trimmed_present) > budget.present_total_chars:
+                trimmed_present = trimmed_present[-budget.present_total_chars :]
+            context_blocks.append(f"[当下生活与近期片段（只读参考）]\n{trimmed_present}")
             source_trace["present_context_included"] = True
     elif mode == "revisit_branch":
         spec = dict(branch_spec or {})
-        src_win = str(spec.get("source_window_id") or "").strip()
-        src_msg = str(spec.get("source_message_id") or "").strip()
-        history_limit = int(spec.get("history_limit") or 24)
-        excerpt: BranchExcerpt | None = None
-        if src_win and src_msg:
-            excerpt = await host.extract_branch_excerpt(
-                actor_id, src_win, src_msg, history_limit=history_limit
-            )
-        else:
-            # 未显式挑消息时，退回到均匀历史片段抽样，仍保持重访旧日体验
-            excerpt = await host.sample_random_memory_excerpt(
-                actor_id, exclude_window_ids=exclude_window_ids, history_limit=history_limit
-            )
+        excerpt: BranchExcerpt | None = _excerpt_from_frozen_snapshot(spec.get("frozen_snapshot") or {})
         if excerpt is not None:
-            context_blocks.append(_format_branch_excerpt_text(excerpt))
+            source_trace["branch_snapshot_frozen"] = True
+        else:
+            src_win = str(spec.get("source_window_id") or "").strip()
+            src_msg = str(spec.get("source_message_id") or "").strip()
+            history_limit = int(spec.get("history_limit") or 30)
+            if src_win and src_msg:
+                excerpt = await host.extract_branch_excerpt(
+                    actor_id, src_win, src_msg, history_limit=history_limit
+                )
+            else:
+                excerpt = await host.sample_random_memory_excerpt(
+                    actor_id, exclude_window_ids=exclude_window_ids, history_limit=history_limit
+                )
+        if excerpt is not None:
+            context_blocks.append(_format_branch_excerpt_text(excerpt, budget=budget))
             used_source_window_id = excerpt.source_window_id
             source_trace["branch"] = {
                 "source_type": excerpt.source_type,
@@ -271,10 +356,10 @@ async def run_writing_opportunity(
             }
     elif mode == "random_memory":
         excerpt = await host.sample_random_memory_excerpt(
-            actor_id, exclude_window_ids=exclude_window_ids, history_limit=20
+            actor_id, exclude_window_ids=exclude_window_ids, history_limit=24
         )
         if excerpt is not None:
-            context_blocks.append(_format_branch_excerpt_text(excerpt))
+            context_blocks.append(_format_branch_excerpt_text(excerpt, budget=budget))
             used_source_window_id = excerpt.source_window_id
             source_trace["random_memory"] = {
                 "source_window_id": excerpt.source_window_id,
@@ -285,6 +370,7 @@ async def run_writing_opportunity(
             }
 
     allow_exploration = mode in ("free_roam", "revisit_branch", "random_memory", "present_note")
+    river_available = bool(baseline.get("river_available", False))
     max_rounds = max(1, min(10, int(max_exploration_rounds or 4)))
     if remaining_call_budget is not None:
         max_rounds = min(max_rounds, max(0, int(remaining_call_budget)))
@@ -311,6 +397,7 @@ async def run_writing_opportunity(
             actors=actors,
             writing_mode=mode,
             allow_exploration=allow_exploration,
+            river_available=river_available,
             max_rounds=max_rounds,
             prompt_hint=prompt_hint,
         ),
@@ -322,38 +409,51 @@ async def run_writing_opportunity(
     opening_parts.append("请按 JSON 格式决定下一步：探索材料、封存一封信，或直接结束这次机会。")
     session_messages.append({"role": "user", "content": "\n\n".join(opening_parts)})
 
-    # 3. 多轮隔离执行循环（所有中间消息仅存在于局部内存）
+    # 3. 多轮隔离执行循环（所有中间消息仅存在于局部内存；调用计数与已封存信件实时落库）
     calls_used = 0
-    sealed_ids: list[str] = []
+    existing_opp = store.get_opportunity(opportunity_id)
+    sealed_ids: list[str] = list(existing_opp.get("letter_ids") or []) if existing_opp else []
+    new_sealed_count = 0
     decision_note = ""
     persona_source = str(baseline.get("persona_source") or f"host:{actor_id}")
+    persona_sha = str(baseline.get("persona_config_sha256") or "")
 
     for round_idx in range(1, max_rounds + 1):
         if cancel_checker and cancel_checker():
             raise SessionCancelledError()
 
-        inv_result = await host.invoke_locked_private_model(
-            actor_id=actor_id,
-            messages=list(session_messages),
-            locked_model_key=resolved_key,
-            reasoning_effort=reasoning_effort,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            cancel_checker=cancel_checker,
-        )
-        calls_used += 1
+        try:
+            inv_result = await host.invoke_locked_private_model(
+                actor_id=actor_id,
+                messages=list(session_messages),
+                locked_model_key=resolved_key,
+                reasoning_effort=reasoning_effort,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                cancel_checker=cancel_checker,
+            )
+        finally:
+            # 无论调用成功、报错还是中途取消，只要发起了底层调用就立刻记账，绝不漏计预算
+            calls_used += 1
+            store.increment_model_calls(opportunity_id, campaign_id=campaign_id, delta=1)
+
         _assert_locked_result(
             inv_result,
             expected_model_key=resolved_key,
             expected_provider=resolved_provider,
+            expected_model_id=resolved_model_id,
         )
 
         action_obj = _parse_action_json(inv_result.text)
         if not action_obj:
             if round_idx >= max_rounds:
-                decision_note = "已封存信件" if sealed_ids else "本次未产生结构化投递指令，已自然结束"
+                decision_note = (
+                    f"本次封存了 {new_sealed_count} 封信"
+                    if new_sealed_count
+                    else "本次未产生结构化投递指令，已自然结束"
+                )
                 break
-            session_messages.append({"role": "assistant", "content": inv_result.text[:1500]})
+            session_messages.append({"role": "assistant", "content": inv_result.text[:2500]})
             session_messages.append({
                 "role": "user",
                 "content": '请只输出一个合法 JSON 对象（action 取 "explore" / "seal_letter" / "finish"）。',
@@ -363,8 +463,8 @@ async def run_writing_opportunity(
         action = str(action_obj.get("action") or "").strip().lower()
         if action == "finish":
             decision_note = (
-                f"本次封存了 {len(sealed_ids)} 封信"
-                if sealed_ids
+                f"本次封存了 {new_sealed_count} 封信"
+                if new_sealed_count
                 else "安静思考后决定这次先不写信"
             )
             break
@@ -401,11 +501,15 @@ async def run_writing_opportunity(
 
             session_messages.append({"role": "assistant", "content": inv_result.text})
             remaining = max_rounds - round_idx
+            serialized_tool = json.dumps(tool_out, ensure_ascii=False)
+            max_tool_chars = max(2000, int(budget.tool_result_max_chars or 18_000))
+            if len(serialized_tool) > max_tool_chars:
+                serialized_tool = serialized_tool[:max_tool_chars] + "……（结果超出单轮预算，可缩小查询范围或用 open_source 指定条目展开）"
             session_messages.append({
                 "role": "user",
                 "content": (
                     f"[只读探索结果 · {tool_name}]\n"
-                    f"{json.dumps(tool_out, ensure_ascii=False)[:6000]}\n\n"
+                    f"{serialized_tool}\n\n"
                     f"（剩余可用轮数：{remaining}。你可以继续探索、用 seal_letter 封存信件，或用 finish 结束。）"
                 ),
             })
@@ -424,7 +528,22 @@ async def run_writing_opportunity(
             for idx, item in enumerate(items, start=1):
                 rec_id = str(item.get("recipient_id") or "user").strip() or "user"
                 rec_name = actor_name_map.get(rec_id, rec_id)
-                idem_key = f"opp:{opportunity_id}:r{round_idx}:i{idx}"
+                # 含 attempt 编号：同轮重试幂等防重，但失败重启后绝不会撞旧信导致误吞新信
+                idem_key = f"opp:{opportunity_id}:a{attempt}:r{round_idx}:i{idx}"
+                letter_trace = {
+                    **source_trace,
+                    "model_audit": {
+                        "requested_model_key": resolved_key,
+                        "requested_provider": resolved_provider,
+                        "requested_model_id": resolved_model_id,
+                        "confirmed_model_id": inv_result.confirmed_model_id or "",
+                        "confirmed_provider": inv_result.confirmed_provider or "",
+                        "model_verification": inv_result.model_verification or "unreported",
+                        "persona_config_sha256": inv_result.persona_config_sha256 or persona_sha,
+                    },
+                }
+                # model_id 列仅记录上游实际确认值（未回报时如实留空，避免将配置表 ID 伪装为供应商返回）
+                confirmed_or_empty_model_id = str(inv_result.confirmed_model_id or "")
                 try:
                     sealed = store.seal_letter(
                         author_id=actor_id,
@@ -441,26 +560,31 @@ async def run_writing_opportunity(
                         unlock_window_end=item.get("unlock_window_end"),
                         unlock_condition=str(item.get("unlock_condition") or ""),
                         model_key=inv_result.actual_model_key,
-                        model_provider=inv_result.actual_provider or resolved_provider,
-                        model_id=inv_result.actual_model_id or resolved_model_id,
+                        model_provider=inv_result.confirmed_provider or inv_result.actual_provider or resolved_provider,
+                        model_id=confirmed_or_empty_model_id,
                         persona_source=inv_result.persona_source or persona_source,
                         writing_mode=mode,
                         campaign_id=campaign_id,
                         opportunity_id=opportunity_id,
-                        source_trace=source_trace,
+                        source_trace=letter_trace,
                         idempotency_key=idem_key,
                         viewer_id=actor_id,
                     )
                     env = sealed["envelope"]
-                    if env["id"] not in sealed_ids:
-                        sealed_ids.append(env["id"])
+                    sealed_ids = store.append_opportunity_letter(opportunity_id, env["id"])
+                    if not sealed.get("deduplicated"):
+                        new_sealed_count += 1
                     seal_feedback.append(f"已封存《{env['title']}》（id={env['id']}，{env['unlock_hint']}）")
                 except LetterError as exc:
                     seal_feedback.append(f"封存失败（{exc.code}）：{exc.message}")
 
             want_continue = bool(action_obj.get("continue", False))
             if not want_continue or round_idx >= max_rounds:
-                decision_note = f"本次封存了 {len(sealed_ids)} 封信" if sealed_ids else "投递未成功，已结束"
+                decision_note = (
+                    f"本次封存了 {new_sealed_count} 封信"
+                    if new_sealed_count
+                    else "投递未成功，已结束"
+                )
                 break
 
             # 继续写下一封时，不把刚写的正文回显进后续轮次，仅回传非剧透封存回执
@@ -480,14 +604,18 @@ async def run_writing_opportunity(
         # 未知 action
         if round_idx >= max_rounds:
             break
-        session_messages.append({"role": "assistant", "content": inv_result.text[:1000]})
+        session_messages.append({"role": "assistant", "content": inv_result.text[:1500]})
         session_messages.append({
             "role": "user",
             "content": '未知 action。请仅使用 "explore"、"seal_letter" 或 "finish"。',
         })
 
     if not decision_note:
-        decision_note = f"本次封存了 {len(sealed_ids)} 封信" if sealed_ids else "本次未封存信件"
+        decision_note = (
+            f"本次封存了 {new_sealed_count} 封信"
+            if new_sealed_count
+            else "本次未封存信件"
+        )
 
     return OpportunityRunResult(
         opportunity_id=opportunity_id,

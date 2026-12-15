@@ -616,12 +616,14 @@ def _record_openai_request_log(
     record_generation_params(actual_sent=sent, unsupported=unsupported, notes=notes)
 
 
-def _capture_openai_chunk_runtime(chunk: dict, state: dict) -> None:
+def _capture_openai_chunk_runtime(chunk: dict, state: dict, meta: dict | None = None) -> None:
     if state.get("done") or not isinstance(chunk, dict):
         return
     updates = {}
     if chunk.get("model"):
         updates["response_model"] = chunk["model"]
+        if meta is not None:
+            meta["response_model"] = str(chunk["model"])
     if chunk.get("system_fingerprint"):
         updates["system_fingerprint"] = chunk["system_fingerprint"]
     if chunk.get("id"):
@@ -690,7 +692,7 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
                         return
                     try:
                         chunk = json.loads(data)
-                        _capture_openai_chunk_runtime(chunk, runtime_state)
+                        _capture_openai_chunk_runtime(chunk, runtime_state, meta)
                         if meta is not None and "usage" in chunk and chunk["usage"]:
                             _apply_openai_usage_meta(meta, chunk["usage"])
                         choice = chunk["choices"][0] if chunk.get("choices") else {}
@@ -881,6 +883,8 @@ async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, 
                             mv = chunk.get("modelVersion")
                             rid = chunk.get("responseId")
                             if mv or rid:
+                                if meta is not None and mv:
+                                    meta["response_model"] = str(mv)
                                 update_runtime_info({
                                     "model_version": mv,
                                     "response_id": rid,
@@ -958,7 +962,7 @@ async def call_aipro(messages: list, model: str, meta: dict | None = None, tempe
                     return
                 try:
                     chunk = json.loads(data)
-                    _capture_openai_chunk_runtime(chunk, runtime_state)
+                    _capture_openai_chunk_runtime(chunk, runtime_state, meta)
                     if isinstance(chunk, dict) and chunk.get("error"):
                         yield data
                         return
@@ -1052,7 +1056,7 @@ async def _stream_openai_chat_completions(
                         return
                     try:
                         chunk = json.loads(data)
-                        _capture_openai_chunk_runtime(chunk, runtime_state)
+                        _capture_openai_chunk_runtime(chunk, runtime_state, meta)
                         if isinstance(chunk, dict) and chunk.get("error"):
                             if meta is not None:
                                 meta["provider_error"] = data
@@ -3478,6 +3482,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 "prompt": prompt,
                 "image_paths": list(image_paths),
                 "reasoning_summary": reasoning_summary_val,
+                "runtime_meta": meta,
             }
             if dynamic:
                 stream_kwargs["effort"] = effort_norm
@@ -3976,7 +3981,7 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
                             chunk = json.loads(data)
                         except Exception:
                             continue
-                        _capture_openai_chunk_runtime(chunk, runtime_state)
+                        _capture_openai_chunk_runtime(chunk, runtime_state, meta)
                         if isinstance(chunk, dict) and chunk.get("error"):
                             err = chunk["error"]
                             msg = err.get("message") if isinstance(err, dict) else str(err)

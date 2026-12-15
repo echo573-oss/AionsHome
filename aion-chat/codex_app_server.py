@@ -574,7 +574,18 @@ async def _start_ephemeral_thread(
     )
 
 
-def _record_thread_runtime(init_result: dict | None, thread_result: dict | None, thread_id: str, **extra) -> None:
+def _record_thread_runtime(
+    init_result: dict | None,
+    thread_result: dict | None,
+    thread_id: str,
+    runtime_meta: dict | None = None,
+    **extra,
+) -> None:
+    if isinstance(runtime_meta, dict) and isinstance(thread_result, dict):
+        if thread_result.get("model"):
+            runtime_meta["response_model"] = str(thread_result["model"])
+        if thread_result.get("modelProvider"):
+            runtime_meta["response_provider"] = str(thread_result["modelProvider"])
     if not current_log_id():
         return
     env_info = {
@@ -981,6 +992,7 @@ async def stream_codex_app_server(
     resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
     on_turn_resolved: Callable[[str, list[str], bool, dict], Awaitable[None] | None] | None = None,
     idle_ttl_seconds: float = _DEFAULT_THREAD_IDLE_TTL_SECONDS,
+    runtime_meta: dict | None = None,
 ) -> AsyncIterator[CodexAppServerEvent]:
     """Start one App Server turn (ephemeral one-shot or pooled persistent thread) and stream events."""
 
@@ -1030,7 +1042,7 @@ async def stream_codex_app_server(
         thread_id = str((thread_result.get("thread") or {}).get("id") or "")
         if not thread_id:
             raise CodexAppServerError("thread/start returned no thread id")
-        _record_thread_runtime(init_result, thread_result, thread_id)
+        _record_thread_runtime(init_result, thread_result, thread_id, runtime_meta=runtime_meta)
 
         inputs = [{"type": "text", "text": prompt}]
         inputs.extend(

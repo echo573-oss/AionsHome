@@ -537,6 +537,153 @@ class TestFutureLettersCoreStandalone(unittest.TestCase):
         self.assertEqual(after["status"], "paused")
         self.assertEqual(after["opportunities"][2]["status"], "pending")
 
+    def test_partial_delivery_interrupt_retry_preserves_letters_and_budget(self):
+        # 同一机会第 1 轮先封存 1 封信(continue=true)，第 2 轮抛网络异常；重试后第 1 轮又写下 1 封新信
+        call_seq = {"n": 0}
+
+        def responder(_idx, _msgs, model_key):
+            call_seq["n"] += 1
+            n = call_seq["n"]
+            if n == 1:
+                return ModelInvocationResult(
+                    text=json.dumps({
+                        "action": "seal_letter",
+                        "letter": {"recipient_id": "user", "title": "中断前写好的第一封", "body": "第一封绝不能丢"},
+                        "continue": True,
+                    }),
+                    actual_model_key=model_key,
+                    actual_provider="vertex",
+                    confirmed_model_id="lan-2026",
+                    model_verification="verified",
+                    private_isolated=True,
+                    ephemeral_session=True,
+                )
+            if n == 2:
+                raise RuntimeError("模拟网络超时中断")
+            return ModelInvocationResult(
+                text=json.dumps({
+                    "action": "seal_letter",
+                    "letter": {"recipient_id": "user", "title": "重试后新写的第二封", "body": "重试不能撞旧幂等键把这封吞掉"},
+                    "continue": False,
+                }),
+                actual_model_key=model_key,
+                actual_provider="vertex",
+                confirmed_model_id="lan-2026",
+                model_verification="verified",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "camp_retry", responder)
+        store = FutureLettersStore(self.root / "camp_retry")
+        mgr = WritingCampaignManager(store, host)
+        camp = mgr.create_campaign(
+            title="中断重试防丢信测试",
+            actor_id="aion",
+            locked_model_key="locked-lan-v1",
+            explicit_opportunities=[{"writing_mode": "quiet_solitude"}],
+        )
+        paused = asyncio.run(mgr.run_campaign_inline(camp["id"]))
+        self.assertEqual(paused["status"], "paused")
+        # 即使第 2 次调用抛了异常，预算统计仍精确记为 2 次，且第 1 封信已经安全保留
+        self.assertEqual(paused["used_model_calls"], 2)
+        self.assertEqual(paused["opportunities"][0]["model_calls_used"], 2)
+        self.assertEqual(paused["opportunities"][0]["letters_created_count"], 1)
+        self.assertEqual(len(store.list_envelopes()), 1)
+
+        # 重试失败机会：attempt 递增为 2，第 2 封新信必须独立封存不被旧幂等键吞掉
+        resumed = asyncio.run(mgr.run_campaign_inline(camp["id"], retry_failed=True))
+        self.assertEqual(resumed["status"], "completed")
+        self.assertEqual(resumed["used_model_calls"], 3)
+        self.assertEqual(resumed["opportunities"][0]["attempt_count"], 2)
+        self.assertEqual(resumed["opportunities"][0]["letters_created_count"], 2)
+        self.assertEqual(len(store.list_envelopes()), 2)
+
+        # 已完成活动不允许重复启动
+        with self.assertRaises(LetterError) as ctx:
+            mgr.start_campaign_background(camp["id"])
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_frozen_branch_snapshot_preserves_full_message_and_unreported_vs_mismatch_audit(self):
+        long_msg = "这是一段很长的真实对话回忆，" * 90  # >1200 字，不应被旧 600 字截断砍掉
+        captured_prompts: list[str] = []
+
+        def responder(idx, msgs, model_key):
+            captured_prompts.append(json.dumps(msgs, ensure_ascii=False))
+            if idx == 0:
+                return ModelInvocationResult(
+                    text=json.dumps({
+                        "action": "seal_letter",
+                        "letter": {"recipient_id": "user", "title": "未回报模型测试信", "body": "正文"},
+                        "continue": False,
+                    }),
+                    actual_model_key=model_key,
+                    actual_provider="vertex",
+                    actual_model_id="lan-2026",
+                    confirmed_model_id="",
+                    model_verification="unreported",
+                    persona_config_sha256="abcdef1234567890",
+                    private_isolated=True,
+                    ephemeral_session=True,
+                )
+            return ModelInvocationResult(
+                text=json.dumps({"action": "finish"}),
+                actual_model_key=model_key,
+                actual_provider="vertex",
+                actual_model_id="lan-2026",
+                confirmed_model_id="totally-different-model",
+                model_verification="mismatch",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "camp_frozen", responder)
+        # 如果误重查 extract_branch_excerpt 直接报错，证明确实走了不可变 frozen_snapshot
+        async def _boom(*_a, **_kw):
+            raise AssertionError("应优先读取不可变 frozen_snapshot，不得重查动态窗口")
+        host.extract_branch_excerpt = _boom  # type: ignore[method-assign]
+
+        store = FutureLettersStore(self.root / "camp_frozen")
+        mgr = WritingCampaignManager(store, host)
+        camp = mgr.create_campaign(
+            title="冻结快照与模型审计测试",
+            actor_id="aion",
+            locked_model_key="locked-lan-v1",
+            explicit_opportunities=[
+                {
+                    "writing_mode": "revisit_branch",
+                    "branch_spec": {
+                        "source_window_id": "w_frozen",
+                        "source_message_id": "m_frozen",
+                        "frozen_snapshot": {
+                            "persona_id": "aion",
+                            "source_type": "formal_private",
+                            "source_window_id": "w_frozen",
+                            "source_window_title": "冻结旧窗",
+                            "source_message_id": "m_frozen",
+                            "source_message_created_at": 1700000000.0,
+                            "source_message_preview": "很长的回忆",
+                            "messages": [{"source_message_id": "m_frozen", "role": "user", "content": long_msg, "created_at": 1700000000.0}],
+                        },
+                    },
+                },
+                {"writing_mode": "quiet_solitude"},
+            ],
+        )
+        res = asyncio.run(mgr.run_campaign_inline(camp["id"]))
+        # 第 1 次机会成功并保留完整 1200+ 字消息，且未把配置表 ID 伪装成 confirmed_model_id
+        self.assertIn(long_msg, captured_prompts[0])
+        envelopes = store.list_envelopes()
+        self.assertEqual(len(envelopes), 1)
+        self.assertEqual(envelopes[0]["model_id"], "")
+        self.assertEqual(envelopes[0]["confirmed_model_id"], "")
+        self.assertEqual(envelopes[0]["model_verification"], "unreported")
+        self.assertEqual(envelopes[0]["persona_config_sha256"], "abcdef1234567890")
+        # 第 2 次机会供应商返回模型不匹配，立即暂停并标记 model:responseMismatch
+        self.assertEqual(res["status"], "paused")
+        self.assertEqual(res["opportunities"][1]["status"], "failed")
+        self.assertEqual(res["opportunities"][1]["error_code"], "model:responseMismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

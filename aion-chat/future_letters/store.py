@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS writing_opportunities (
     locked_model_key TEXT NOT NULL DEFAULT '',
     prompt_hint TEXT NOT NULL DEFAULT '',
     branch_spec_json TEXT NOT NULL DEFAULT '{}',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
     model_calls_used INTEGER NOT NULL DEFAULT 0,
     letters_created_count INTEGER NOT NULL DEFAULT 0,
     letter_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -213,6 +214,10 @@ class FutureLettersStore:
             con = sqlite3.connect(str(self.db_path), timeout=15)
             try:
                 con.executescript(_SCHEMA_SQL)
+                try:
+                    con.execute("ALTER TABLE writing_opportunities ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
+                except sqlite3.OperationalError:
+                    pass
                 con.commit()
             finally:
                 con.close()
@@ -990,6 +995,7 @@ class FutureLettersStore:
             "locked_model_key": row["locked_model_key"] or "",
             "prompt_hint": row["prompt_hint"] or "",
             "branch_spec": _safe_json_loads(row["branch_spec_json"], {}),
+            "attempt_count": int(row["attempt_count"] or 0) if "attempt_count" in row.keys() else 0,
             "model_calls_used": int(row["model_calls_used"] or 0),
             "letters_created_count": int(row["letters_created_count"] or 0),
             "letter_ids": _safe_json_loads(row["letter_ids_json"], []),
@@ -1128,6 +1134,89 @@ class FutureLettersStore:
         vals.append(opportunity_id)
         with self._connect() as con:
             con.execute(f"UPDATE writing_opportunities SET {', '.join(sets)} WHERE id = ?", vals)
+            con.commit()
+
+    def begin_opportunity_attempt(self, opportunity_id: str) -> int:
+        """原子递增执行轮次编号（attempt_count）并置为 running，防止重试撞上历史幂等键。"""
+        now_iso = utc_now_iso()
+        with self._connect() as con:
+            con.execute(
+                """
+                UPDATE writing_opportunities
+                SET status = 'running',
+                    attempt_count = COALESCE(attempt_count, 0) + 1,
+                    error_code = '',
+                    error_message = '',
+                    started_at = COALESCE(started_at, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now_iso, now_iso, opportunity_id),
+            )
+            row = con.execute(
+                "SELECT attempt_count FROM writing_opportunities WHERE id = ?",
+                (opportunity_id,),
+            ).fetchone()
+            con.commit()
+        return int(row["attempt_count"] or 1) if row else 1
+
+    def append_opportunity_letter(self, opportunity_id: str, letter_id: str) -> list[str]:
+        """增量登记已封存信件 ID（合并去重，绝不覆盖丢失先前部分投递成功的信件）。"""
+        now_iso = utc_now_iso()
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT letter_ids_json FROM writing_opportunities WHERE id = ?",
+                (opportunity_id,),
+            ).fetchone()
+            existing = _safe_json_loads(row["letter_ids_json"], []) if row else []
+            merged = list(existing)
+            if letter_id and letter_id not in merged:
+                merged.append(letter_id)
+            con.execute(
+                """
+                UPDATE writing_opportunities
+                SET letter_ids_json = ?,
+                    letters_created_count = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(merged, ensure_ascii=False), len(merged), now_iso, opportunity_id),
+            )
+            con.commit()
+        return merged
+
+    def increment_model_calls(
+        self,
+        opportunity_id: str,
+        *,
+        campaign_id: str | None = None,
+        delta: int = 1,
+    ) -> None:
+        """每次底层模型调用后立即原子记账，确保异常或暂停绝不漏计调用预算。"""
+        step = max(0, int(delta or 0))
+        if step <= 0:
+            return
+        now_iso = utc_now_iso()
+        with self._connect() as con:
+            con.execute(
+                """
+                UPDATE writing_opportunities
+                SET model_calls_used = COALESCE(model_calls_used, 0) + ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (step, now_iso, opportunity_id),
+            )
+            if campaign_id:
+                con.execute(
+                    """
+                    UPDATE writing_campaigns
+                    SET used_model_calls = COALESCE(used_model_calls, 0) + ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (step, now_iso, campaign_id),
+                )
             con.commit()
 
     def recover_interrupted_campaigns(self) -> int:
