@@ -437,8 +437,99 @@ async def _call_actor(actor: str, messages: list[dict]) -> str:
     return await _collect(stream_ai(messages, await _aion_model(), meta))
 
 
+async def _fetch_room_row(room_id: str) -> dict | None:
+    if not room_id:
+        return None
+    async with get_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM chatroom_rooms WHERE id=?", (room_id,))
+        row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+def _group_timeline_kwargs(room_id: str, include_cross: bool) -> dict:
+    if not include_cross:
+        return {
+            "room_id": room_id,
+            "include_private": False,
+            "include_group": True,
+            "include_peer_dm": False,
+        }
+    return {"room_id": room_id, "include_peer_dm": True}
+
+
+async def _resolve_actor_timeline_kwargs(actor: str) -> dict:
+    """根据角色当前活跃窗口的跨窗口/群聊及双人开门开关，构造时间线查询过滤参数。"""
+    if actor == "aion":
+        target = (manager.get_aion_last_active() or "").strip()
+        if target.startswith("chatroom:"):
+            active_room_id = target.split(":", 1)[1].strip()
+            try:
+                room = await _fetch_room_row(active_room_id)
+                if room and room.get("type") == "group":
+                    raw = room.get("include_cross_messages")
+                    include_cross = True if raw is None else bool(raw)
+                    return _group_timeline_kwargs(active_room_id, include_cross)
+            except Exception:
+                pass
+        try:
+            async with get_db() as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute("SELECT * FROM conversations ORDER BY updated_at DESC LIMIT 1")
+                row = await cur.fetchone()
+            if row:
+                conv = dict(row)
+                conv_id = conv["id"]
+                raw = conv.get("include_group_messages")
+                include_group = True if raw is None else bool(raw)
+                raw_peer = conv.get("include_peer_dm")
+                include_peer_dm = include_group if raw_peer is None else bool(raw_peer)
+                if not include_group:
+                    return {
+                        "conv_id": conv_id,
+                        "include_group": False,
+                        "include_peer_dm": include_peer_dm,
+                    }
+                return {
+                    "conv_id": conv_id,
+                    "room_id": await _latest_group_room_id(),
+                    "include_group": True,
+                    "include_peer_dm": include_peer_dm,
+                }
+        except Exception:
+            pass
+        return {"room_id": await _latest_group_room_id()}
+
+    try:
+        active_room_id = (manager.get_connor_last_active() or "").strip() or await _latest_connor_room_id()
+        room = await _fetch_room_row(active_room_id or "")
+        if room:
+            room_type = room.get("type")
+            raw = room.get("include_cross_messages")
+            include_cross = True if raw is None else bool(raw)
+            if room_type == "connor_1v1":
+                raw_peer = room.get("include_peer_dm")
+                include_peer_dm = include_cross if raw_peer is None else bool(raw_peer)
+                if not include_cross:
+                    return {
+                        "connor_room_id": active_room_id,
+                        "include_group": False,
+                        "include_peer_dm": include_peer_dm,
+                    }
+                return {
+                    "connor_room_id": active_room_id,
+                    "room_id": await _latest_group_room_id(),
+                    "include_group": True,
+                    "include_peer_dm": include_peer_dm,
+                }
+            if room_type == "group":
+                return _group_timeline_kwargs(active_room_id, include_cross)
+    except Exception:
+        pass
+    return {"room_id": await _latest_group_room_id()}
+
+
 async def _actor_context(actor: str, limit: int = 30, *, include_history: bool = True) -> list[dict]:
-    room_id = await _latest_group_room_id() if include_history else None
     wb = load_worldbook()
     from context_blocks import build_persona_prefix
     messages: list[dict] = []
@@ -452,7 +543,8 @@ async def _actor_context(actor: str, limit: int = 30, *, include_history: bool =
         )
         if not include_history:
             return messages
-        timeline = await fetch_merged_timeline("aion", limit, room_id=room_id)
+        timeline_kwargs = await _resolve_actor_timeline_kwargs("aion")
+        timeline = await fetch_merged_timeline("aion", limit, **timeline_kwargs)
         messages.extend(render_merged_timeline(
             timeline,
             "aion",
@@ -475,7 +567,8 @@ async def _actor_context(actor: str, limit: int = 30, *, include_history: bool =
     )
     if not include_history:
         return messages
-    timeline = await fetch_merged_timeline("connor", limit, room_id=room_id)
+    timeline_kwargs = await _resolve_actor_timeline_kwargs("connor")
+    timeline = await fetch_merged_timeline("connor", limit, **timeline_kwargs)
     messages.extend(render_merged_timeline(
         timeline,
         "connor",

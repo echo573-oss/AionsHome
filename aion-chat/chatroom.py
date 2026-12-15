@@ -1580,10 +1580,10 @@ async def _fetch_group_timeline(
     )
 
 
-async def _load_room_include_cross_messages(room_id: str) -> bool:
-    """读取房间是否合入跨窗口/群聊历史开关，兼容缺少新列的旧/测试表。"""
+async def _load_room_context_flags(room_id: str) -> tuple[bool, bool]:
+    """读取房间是否合入群聊消息及双人开门聊天开关，兼容缺少新列的旧/测试表。"""
     if not room_id:
-        return True
+        return True, True
     try:
         import context_builder
         async with context_builder.get_db() as db:
@@ -1591,11 +1591,21 @@ async def _load_room_include_cross_messages(room_id: str) -> bool:
             cur = await db.execute("SELECT * FROM chatroom_rooms WHERE id=?", (room_id,))
             row = await cur.fetchone()
         if not row:
-            return True
-        raw = dict(row).get("include_cross_messages")
-        return True if raw is None else bool(raw)
+            return True, True
+        data = dict(row)
+        raw_cross = data.get("include_cross_messages")
+        include_group = True if raw_cross is None else bool(raw_cross)
+        raw_peer_dm = data.get("include_peer_dm")
+        include_peer_dm = include_group if raw_peer_dm is None else bool(raw_peer_dm)
+        return include_group, include_peer_dm
     except Exception:
-        return True
+        return True, True
+
+
+async def _load_room_include_cross_messages(room_id: str) -> bool:
+    """读取房间是否合入跨窗口/群聊历史开关，兼容缺少新列的旧/测试表。"""
+    include_group, _ = await _load_room_context_flags(room_id)
+    return include_group
 
 
 @timed("aion_context")
@@ -1936,6 +1946,7 @@ async def build_connor_1v1_context(
     digest_result: dict = None,
     whisper_mode: bool = False,
     include_cross_messages: bool | None = None,
+    include_peer_dm: bool | None = None,
     toc_refresh_out: dict | None = None,
     recall_trace=None,
     voice_runtime_text: str = "",
@@ -1977,18 +1988,20 @@ async def build_connor_1v1_context(
         if message is not None:
             target.append(message)
 
-    include_group = (
-        await _load_room_include_cross_messages(room_id)
-        if include_cross_messages is None
-        else bool(include_cross_messages)
+    default_group, default_peer = (
+        await _load_room_context_flags(room_id)
+        if include_cross_messages is None or include_peer_dm is None
+        else (bool(include_cross_messages), bool(include_peer_dm))
     )
-    # 私聊窗口彼此隔离，按房间开关决定是否合并群聊时间线（对齐主私聊 conv_id 隔离语义）。
+    include_group = default_group if include_cross_messages is None else bool(include_cross_messages)
+    include_peer = default_peer if include_peer_dm is None else bool(include_peer_dm)
+    # 私聊窗口彼此隔离，按房间开关决定是否合并群聊时间线与双人开门聊天（对齐主私聊 conv_id 隔离语义）。
     merged = await fetch_merged_timeline(
         "connor",
         context_limit,
         connor_room_id=room_id,
         include_group=include_group,
-        include_peer_dm=include_group,
+        include_peer_dm=include_peer,
     )
 
     # 时间线读法说明：紧挨着它描述的对话记录，不要隔着状态和资料两整块。
@@ -2060,11 +2073,14 @@ async def build_connor_1v1_context(
             related_msg_ref["_recalled_memory_source_block"] = str(mem_result["recalled_memory_source_block"])
         data.append(related_msg_ref)
 
-    private_note = (
-        "下面的对话记录可能混合了私聊和群聊的内容，让你了解完整上下文。"
-        if include_group
-        else "当前窗口仅包含本次私聊的对话记录，未混入群聊消息。"
-    )
+    if include_group and include_peer:
+        private_note = "下面的对话记录可能混合了私聊、群聊和双人开门聊天的内容，让你了解完整上下文。"
+    elif include_group:
+        private_note = "下面的对话记录可能混合了私聊和群聊的内容，未混入双人开门聊天。"
+    elif include_peer:
+        private_note = "下面的对话记录仅包含本次私聊与双人开门聊天，未混入群聊消息。"
+    else:
+        private_note = "当前窗口仅包含本次私聊的对话记录，未混入群聊消息与双人开门聊天。"
     instructions.append({"role": "system", "content": (
         "[私聊说明]\n"
         "你现在在和用户的私聊窗口中。\n"

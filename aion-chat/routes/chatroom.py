@@ -2825,7 +2825,10 @@ def _room_with_model_defaults(room: dict, cfg: dict | None = None) -> dict:
     if not (room.get("connor_model") or "").strip():
         room["connor_model"] = (cfg.get("connor_model") or "").strip() or "Codex"
     raw_cross = room.get("include_cross_messages")
-    room["include_cross_messages"] = True if raw_cross is None else bool(raw_cross)
+    include_cross = True if raw_cross is None else bool(raw_cross)
+    room["include_cross_messages"] = include_cross
+    raw_peer_dm = room.get("include_peer_dm")
+    room["include_peer_dm"] = include_cross if raw_peer_dm is None else bool(raw_peer_dm)
     return room
 
 
@@ -3297,6 +3300,7 @@ class RoomCreate(BaseModel):
     title: str = "新聊天室"
     type: str = "group"  # "group" | "connor_1v1"
     include_cross_messages: bool = True
+    include_peer_dm: bool = True
 
 
 class RoomUpdate(BaseModel):
@@ -3307,6 +3311,7 @@ class RoomUpdate(BaseModel):
     context_minutes: Optional[int] = None
     ai_chat_rounds: Optional[int] = None
     include_cross_messages: Optional[bool] = None
+    include_peer_dm: Optional[bool] = None
 
 
 class IntimacyToggle(BaseModel):
@@ -3586,6 +3591,7 @@ class ChatroomSettingsUpdate(ConfigUpdate):
     context_limit: Optional[int] = None
     ai_chat_rounds: Optional[int] = None
     include_cross_messages: Optional[bool] = None
+    include_peer_dm: Optional[bool] = None
 
 
 def _apply_config_update(cfg: dict, body: ConfigUpdate, *, include_models: bool = True) -> dict:
@@ -3818,6 +3824,9 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         if body.include_cross_messages is not None:
             sets.append("include_cross_messages=?")
             values.append(int(bool(body.include_cross_messages)))
+        if body.include_peer_dm is not None:
+            sets.append("include_peer_dm=?")
+            values.append(int(bool(body.include_peer_dm)))
         if sets:
             sets.append("updated_at=?")
             values.extend([time.time(), room_id])
@@ -3840,7 +3849,7 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         save_chatroom_config(cfg)
         await db.commit()
 
-    if any(v is not None for v in (body.include_cross_messages, body.aion_model, body.connor_model)):
+    if any(v is not None for v in (body.include_cross_messages, body.include_peer_dm, body.aion_model, body.connor_model)):
         native_working_memory.clear("room", room_id)
     # The HTTP save result no longer waits for every WebSocket client.
     spawn_generation_task(manager.broadcast(attach_sync_seq(sync_event, seq)))
@@ -3853,6 +3862,7 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
         "aion_model": room.get("aion_model"),
         "connor_model": room.get("connor_model"),
         "include_cross_messages": room.get("include_cross_messages"),
+        "include_peer_dm": room.get("include_peer_dm"),
     }}))
     return {"ok": True, **payload}
 
@@ -3865,12 +3875,13 @@ async def create_room(body: RoomCreate):
     aion_model = (cfg.get("aion_model") or "").strip()
     connor_model = (cfg.get("connor_model") or "").strip() or "Codex"
     include_cross_messages = bool(body.include_cross_messages)
+    include_peer_dm = bool(body.include_peer_dm)
 
     async with get_db() as db:
         await db.execute(
-            "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, aion_model, connor_model, include_cross_messages, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (room_id, body.title, body.type, "", "", aion_model, connor_model, int(include_cross_messages), now, now),
+            "INSERT INTO chatroom_rooms (id, title, type, aion_persona, connor_persona, aion_model, connor_model, include_cross_messages, include_peer_dm, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (room_id, body.title, body.type, "", "", aion_model, connor_model, int(include_cross_messages), int(include_peer_dm), now, now),
         )
         try:
             import window_toc
@@ -3884,6 +3895,7 @@ async def create_room(body: RoomCreate):
         "aion_persona": "", "connor_persona": "",
         "aion_model": aion_model, "connor_model": connor_model,
         "include_cross_messages": include_cross_messages,
+        "include_peer_dm": include_peer_dm,
         "context_limit": 30, "context_minutes": 30, "ai_chat_rounds": 1,
         "created_at": now, "updated_at": now, "message_count": 0,
     }
@@ -3907,6 +3919,9 @@ async def update_room(room_id: str, body: RoomUpdate):
         if body.include_cross_messages is not None:
             sets.append("include_cross_messages=?")
             vals.append(int(bool(body.include_cross_messages)))
+        if body.include_peer_dm is not None:
+            sets.append("include_peer_dm=?")
+            vals.append(int(bool(body.include_peer_dm)))
         if sets:
             sets.append("updated_at=?")
             vals.append(time.time())
@@ -3919,6 +3934,9 @@ async def update_room(room_id: str, body: RoomUpdate):
         payload["context_minutes"] = context_limit
     if body.include_cross_messages is not None:
         payload["include_cross_messages"] = bool(body.include_cross_messages)
+    if body.include_peer_dm is not None:
+        payload["include_peer_dm"] = bool(body.include_peer_dm)
+    if body.include_cross_messages is not None or body.include_peer_dm is not None:
         native_working_memory.clear("room", room_id)
     await manager.broadcast({"type": "chatroom_room_updated", "data": payload})
     return {"ok": True}
@@ -3967,7 +3985,10 @@ async def get_room(room_id: str):
         room = dict(row)
         room["context_limit"] = room.get("context_minutes", 30)
         raw_cross = room.get("include_cross_messages")
-        room["include_cross_messages"] = True if raw_cross is None else bool(raw_cross)
+        include_cross = True if raw_cross is None else bool(raw_cross)
+        room["include_cross_messages"] = include_cross
+        raw_peer_dm = room.get("include_peer_dm")
+        room["include_peer_dm"] = include_cross if raw_peer_dm is None else bool(raw_peer_dm)
         return room
 
 

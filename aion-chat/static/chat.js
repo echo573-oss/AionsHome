@@ -1971,6 +1971,9 @@ function handleSync(msg) {
     if (data.id === currentConvId && typeof data.include_group_messages === "boolean" && $("includeGroupToggle")) {
       $("includeGroupToggle").checked = data.include_group_messages;
     }
+    if (data.id === currentConvId && typeof data.include_peer_dm === "boolean" && $("includePeerDmToggle")) {
+      $("includePeerDmToggle").checked = data.include_peer_dm;
+    }
   } else if (type === "conv_deleted") {
     window.AionOfflineChat?.remove('private:' + data.id);
     conversations = conversations.filter(c => c.id !== data.id);
@@ -4189,6 +4192,11 @@ async function selectConv(id) {
     $("modelSelect").value = conv.model;
     renderModelEffort();
     if ($("includeGroupToggle")) $("includeGroupToggle").checked = conv.include_group_messages !== false;
+    if ($("includePeerDmToggle")) {
+      $("includePeerDmToggle").checked = typeof conv.include_peer_dm === "boolean"
+        ? conv.include_peer_dm
+        : conv.include_group_messages !== false;
+    }
   }
   // Fetch annotations alongside messages, but don't hold the message view
   // behind two extra network round trips.
@@ -4423,6 +4431,15 @@ async function toggleIncludeGroupMessages() {
   const conv = conversations.find(c => c.id === currentConvId);
   if (conv) conv.include_group_messages = include_group_messages;
   await api("PUT", `/api/conversations/${currentConvId}`, { include_group_messages });
+}
+
+async function toggleIncludePeerDmMessages() {
+  const el = $("includePeerDmToggle");
+  if (!el || !currentConvId) return;
+  const include_peer_dm = !!el.checked;
+  const conv = conversations.find(c => c.id === currentConvId);
+  if (conv) conv.include_peer_dm = include_peer_dm;
+  await api("PUT", `/api/conversations/${currentConvId}`, { include_peer_dm });
 }
 
 async function renameConv(id) {

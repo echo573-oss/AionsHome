@@ -871,22 +871,27 @@ def _conversation_dict(row) -> dict:
     data["reasoning_effort"] = window_effort("private", data["id"])
     data["ai302_effort"] = window_effort("private", data["id"], native=True)
     raw_group = data.get("include_group_messages")
-    data["include_group_messages"] = True if raw_group is None else bool(raw_group)
+    include_group = True if raw_group is None else bool(raw_group)
+    data["include_group_messages"] = include_group
+    raw_peer_dm = data.get("include_peer_dm")
+    data["include_peer_dm"] = include_group if raw_peer_dm is None else bool(raw_peer_dm)
     return data
 
 
-async def _load_conv_runtime_settings(conv_id: str) -> tuple[str, bool]:
-    """读取会话的生效模型与是否合入群聊消息开关，兼容缺少新列的旧/测试表。"""
+async def _load_conv_runtime_settings(conv_id: str) -> tuple[str, bool, bool]:
+    """读取会话的生效模型、是否合入群聊消息及双人开门聊天开关，兼容缺少新列的旧/测试表。"""
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
         cur = await db.execute("SELECT * FROM conversations WHERE id=?", (conv_id,))
         conv = await cur.fetchone()
     if not conv:
-        return resolve_model_key(DEFAULT_MODEL), True
+        return resolve_model_key(DEFAULT_MODEL), True, True
     data = dict(conv)
     raw_group = data.get("include_group_messages")
     include_group = True if raw_group is None else bool(raw_group)
-    return resolve_model_key(data.get("model") or DEFAULT_MODEL), include_group
+    raw_peer_dm = data.get("include_peer_dm")
+    include_peer_dm = include_group if raw_peer_dm is None else bool(raw_peer_dm)
+    return resolve_model_key(data.get("model") or DEFAULT_MODEL), include_group, include_peer_dm
 
 
 def _decode_message_attachments(raw: Any) -> list:
@@ -1457,11 +1462,13 @@ class ConvCreate(BaseModel):
     title: str = "新对话"
     model: str = DEFAULT_MODEL
     include_group_messages: bool = True
+    include_peer_dm: bool = True
 
 class ConvUpdate(BaseModel):
     title: Optional[str] = None
     model: Optional[str] = None
     include_group_messages: Optional[bool] = None
+    include_peer_dm: Optional[bool] = None
 
 
 class IntimacyToggle(BaseModel):
@@ -1542,10 +1549,11 @@ async def create_conversation(body: ConvCreate):
     conv_id = f"conv_{int(now*1000)}"
     model = resolve_model_key(body.model)
     include_group_messages = bool(body.include_group_messages)
+    include_peer_dm = bool(body.include_peer_dm)
     async with get_db() as db:
         await db.execute(
-            "INSERT INTO conversations (id, title, model, include_group_messages, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-            (conv_id, body.title, model, int(include_group_messages), now, now)
+            "INSERT INTO conversations (id, title, model, include_group_messages, include_peer_dm, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (conv_id, body.title, model, int(include_group_messages), int(include_peer_dm), now, now)
         )
         try:
             import window_toc
@@ -1559,6 +1567,7 @@ async def create_conversation(body: ConvCreate):
         "title": body.title,
         "model": model,
         "include_group_messages": include_group_messages,
+        "include_peer_dm": include_peer_dm,
         "created_at": now,
         "updated_at": now,
     }
@@ -1580,6 +1589,9 @@ async def update_conversation(conv_id: str, body: ConvUpdate):
     if body.include_group_messages is not None:
         sets.append("include_group_messages=?")
         values.append(int(bool(body.include_group_messages)))
+    if body.include_peer_dm is not None:
+        sets.append("include_peer_dm=?")
+        values.append(int(bool(body.include_peer_dm)))
     if sets:
         sets.append("updated_at=?")
         values.extend([now, conv_id])
@@ -1591,7 +1603,9 @@ async def update_conversation(conv_id: str, body: ConvUpdate):
         payload["model"] = model
     if body.include_group_messages is not None:
         payload["include_group_messages"] = bool(body.include_group_messages)
-    if body.include_group_messages is not None or model is not None:
+    if body.include_peer_dm is not None:
+        payload["include_peer_dm"] = bool(body.include_peer_dm)
+    if body.include_group_messages is not None or body.include_peer_dm is not None or model is not None:
         native_working_memory.clear("private", conv_id)
     await manager.broadcast({"type": "conv_updated", "data": {"id": conv_id, **payload}})
     await export_conversation(conv_id)
@@ -2007,11 +2021,11 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         await window_toc.notify_toc_updated("private", conv_id)
 
     # 4. 重新构建上下文并调用 AI（复用 send_message 的逻辑）
-    model_key, include_group = await _load_conv_runtime_settings(conv_id)
+    model_key, include_group, include_peer_dm = await _load_conv_runtime_settings(conv_id)
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
     merged = await fetch_merged_timeline(
-        "aion", body.context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_group
+        "aion", body.context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_peer_dm
     )
     history = render_merged_timeline(merged, "aion", include_note=False)
 
@@ -2738,11 +2752,11 @@ async def send_message(conv_id: str, body: MsgCreate):
         except (ValueError, Exception):
             pass
 
-    model_key, include_group = await _load_conv_runtime_settings(conv_id)
+    model_key, include_group, include_peer_dm = await _load_conv_runtime_settings(conv_id)
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
     merged = await fetch_merged_timeline(
-        "aion", body.context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_group
+        "aion", body.context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_peer_dm
     )
     history = render_merged_timeline(merged, "aion", include_note=False)
 
@@ -4941,11 +4955,11 @@ async def perform_activity_check(
 @router.post("/api/conversations/{conv_id}/regenerate")
 @cancellable("private", _save_cancelled_reply)
 async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode: bool = False, fast_mode: bool = False, temperature: Optional[float] = None, max_tokens: Optional[int] = None, tts_enabled: bool = False, tts_voice: str = ""):
-    model_key, include_group = await _load_conv_runtime_settings(conv_id)
+    model_key, include_group, include_peer_dm = await _load_conv_runtime_settings(conv_id)
 
     # ── 合并私聊 + 群聊消息为统一时间线 ──
     merged = await fetch_merged_timeline(
-        "aion", context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_group
+        "aion", context_limit, conv_id=conv_id, include_group=include_group, include_peer_dm=include_peer_dm
     )
     history = render_merged_timeline(merged, "aion", include_note=False)
     trigger_user = next((row for row in reversed(merged) if row.get("sender") == "user"), {})

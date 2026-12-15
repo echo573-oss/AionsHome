@@ -5708,6 +5708,14 @@ function crPopulateSettings(room, cfg = {}) {
   if (crossLabel) {
     crossLabel.textContent = isConnor1v1 ? '加入群聊消息' : '加入跨窗口历史（其他群聊与私聊）';
   }
+  const peerDmField = document.getElementById('fieldIncludePeerDm');
+  if (peerDmField) peerDmField.style.display = isConnor1v1 ? '' : 'none';
+  const peerDmToggle = document.getElementById('setIncludePeerDm');
+  if (peerDmToggle) {
+    peerDmToggle.checked = typeof room?.include_peer_dm === 'boolean'
+      ? room.include_peer_dm
+      : room?.include_cross_messages !== false;
+  }
 }
 
 async function openSettings() {
@@ -6067,6 +6075,9 @@ async function saveSettings() {
       context_limit: parseInt(document.getElementById('setContextLimit').value) || 30,
       ai_chat_rounds: parseInt(document.getElementById('setAiRounds').value) || 1,
       include_cross_messages: !!document.getElementById('setIncludeCrossMessages')?.checked,
+      ...(currentRoom?.type === 'connor_1v1'
+        ? { include_peer_dm: !!document.getElementById('setIncludePeerDm')?.checked }
+        : {}),
       aion_model: nextAionModel,
       connor_model: nextConnorModel,
       tts_enabled: !!document.getElementById('setTtsEnabled').checked,
@@ -6087,7 +6098,7 @@ async function saveSettings() {
       // 超时可能发生在服务器已落盘之后；只读核对避免误报失败。
       const checked = await api(`/rooms/${roomId}/settings`, { timeoutMs: 8000 }).catch(() => null);
       if (!checked || !Object.entries(payload).every(([key, value]) =>
-        (key === 'context_limit' || key === 'ai_chat_rounds' || key === 'include_cross_messages'
+        (key === 'context_limit' || key === 'ai_chat_rounds' || key === 'include_cross_messages' || key === 'include_peer_dm'
           ? checked.room?.[key]
           : checked.config?.[key]) === value)) {
         throw saveError;
@@ -6964,6 +6975,12 @@ function connectWS() {
           if (document.getElementById('settingsOverlay').classList.contains('active') && !crSettingsDirtyAt) {
             const crossToggle = document.getElementById('setIncludeCrossMessages');
             if (crossToggle) crossToggle.checked = currentRoom.include_cross_messages !== false;
+            const peerDmToggle = document.getElementById('setIncludePeerDm');
+            if (peerDmToggle) {
+              peerDmToggle.checked = typeof currentRoom.include_peer_dm === 'boolean'
+                ? currentRoom.include_peer_dm
+                : currentRoom.include_cross_messages !== false;
+            }
           }
         }
         renderRoomList();

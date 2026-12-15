@@ -119,6 +119,7 @@ async def init_db():
                 title TEXT NOT NULL,
                 model TEXT NOT NULL DEFAULT 'gemini-3-flash',
                 include_group_messages INTEGER NOT NULL DEFAULT 1,
+                include_peer_dm INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             )
@@ -127,6 +128,10 @@ async def init_db():
             await db.execute("ALTER TABLE conversations ADD COLUMN include_group_messages INTEGER NOT NULL DEFAULT 1")
         except Exception:
             pass
+        conv_cols = {row[1] for row in await (await db.execute("PRAGMA table_info(conversations)")).fetchall()}
+        if "include_peer_dm" not in conv_cols:
+            await db.execute("ALTER TABLE conversations ADD COLUMN include_peer_dm INTEGER NOT NULL DEFAULT 1")
+            await db.execute("UPDATE conversations SET include_peer_dm = COALESCE(include_group_messages, 1)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -696,6 +701,7 @@ async def init_db():
                 context_minutes INTEGER DEFAULT 30,
                 ai_chat_rounds INTEGER DEFAULT 3,
                 include_cross_messages INTEGER NOT NULL DEFAULT 1,
+                include_peer_dm INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             )
@@ -710,6 +716,10 @@ async def init_db():
                 await db.execute(f"ALTER TABLE chatroom_rooms ADD COLUMN {col} {defn}")
             except Exception:
                 pass
+        room_cols = {row[1] for row in await (await db.execute("PRAGMA table_info(chatroom_rooms)")).fetchall()}
+        if "include_peer_dm" not in room_cols:
+            await db.execute("ALTER TABLE chatroom_rooms ADD COLUMN include_peer_dm INTEGER NOT NULL DEFAULT 1")
+            await db.execute("UPDATE chatroom_rooms SET include_peer_dm = COALESCE(include_cross_messages, 1)")
         # ── 聊天室消息表 ──
         await db.execute("""
             CREATE TABLE IF NOT EXISTS chatroom_messages (
