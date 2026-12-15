@@ -4,7 +4,7 @@
 
 import atexit, json, os, re, shutil, sys, tempfile, threading, time
 from pathlib import Path
-from vertex_route import VERTEX_CREDENTIALS_PATH, VERTEX_MODELS
+from vertex_route import VERTEX_CREDENTIALS_PATH, VERTEX_MODELS, VERTEX_US_ADC_PATH, vertex_us_project
 
 # ── 路径 ─────────────────────────────────────────
 BASE_DIR = Path(__file__).parent
@@ -718,8 +718,9 @@ def refresh_custom_models() -> None:
     """根据 settings.json 里的自定义线路刷新运行时模型列表。"""
     MODELS.clear()
     MODELS.update(BUILTIN_MODELS)
-    if get_key("vertex") or VERTEX_CREDENTIALS_PATH.is_file():
-        for label, model_id in VERTEX_MODELS:
+    legacy_vertex_available = get_key("vertex") or VERTEX_CREDENTIALS_PATH.is_file()
+    for label, model_id in VERTEX_MODELS:
+        if legacy_vertex_available or (VERTEX_US_ADC_PATH.is_file() and vertex_us_project(model_id)):
             MODELS[label] = {"provider": "vertex", "model": model_id, "vision": True, "audio": True,
                              "working_memory": model_id == "gemini-4-argon"}
     MODELS.update(ANTIGRAVITY_MODELS)

@@ -2,6 +2,8 @@
 AI 模型调用：硅基流动 / Gemini 流式 + 多模态消息构建
 """
 
+from urllib.parse import urlsplit
+
 import json, base64, hashlib, mimetypes, asyncio, shutil, subprocess, os, re, time, uuid
 import logging
 import native_working_memory
@@ -75,7 +77,7 @@ from session_cache_helpers import (
     normalize_device_context_for_dedup,
 )
 from config import VERTEX_CREDENTIALS_PATH
-from vertex_route import load_vertex_credentials, vertex_endpoint
+from vertex_route import VERTEX_US_HOST, load_vertex_credentials, vertex_endpoint, vertex_us_project
 from stream_safety import StreamActivity
 
 # CLI 状态前缀：yield 此前缀的 chunk 会被 _bg_generate 拦截为状态事件，不送入 TTS 和正文
@@ -744,7 +746,9 @@ def _normalize_vertex_thinking_level(effort: str | None) -> tuple[str | None, st
 
 
 def _vertex_endpoint(model: str):
-    return vertex_endpoint(model, get_key("vertex"), _vertex_credentials, stream=True)
+    us_project = vertex_us_project(model)
+    options = {"us_project": us_project} if us_project else {}
+    return vertex_endpoint(model, get_key("vertex"), _vertex_credentials, stream=True, **options)
 
 
 @logged_ai_call("vertex")
@@ -765,7 +769,8 @@ async def call_vertex(messages: list, model: str, meta: dict | None = None, temp
 async def _stream_gemini(messages, url, headers, meta, temperature, max_tokens, include_audio, reasoning_effort: str | None = None):
     normal_stop_seen = False
     dropped_chunks = 0  # 解析失败被丢弃的流式分片计数
-    provider_name = "vertex" if "aiplatform.googleapis.com" in url else "gemini"
+    vertex_hosts = {"aiplatform.googleapis.com", VERTEX_US_HOST}
+    provider_name = "vertex" if urlsplit(url).hostname in vertex_hosts else "gemini"
     model_match = re.search(r"/models/([^/:?]+)", url)
     model_id = model_match.group(1) if model_match else "unknown"
     working = {}
