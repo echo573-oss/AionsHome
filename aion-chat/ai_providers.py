@@ -56,7 +56,7 @@ from codex_app_server import (
     build_codex_app_server_command,
     stream_codex_app_server,
 )
-from codex_chat_profile import prepare_chat_model_catalog
+from codex_chat_profile import prepare_chat_model_catalog, supports_turn_effort
 import antigravity_cli
 import antigravity_acp
 import kiro_acp
@@ -3157,42 +3157,45 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
     workspace = _codex_chat_workspace()
 
     main_chat = _should_use_persistent_cli_session(meta)
-    cmd = _build_codex_chat_command(
-        node,
-        get_codex_script(),
-        workspace,
-        model,
-        image_paths=image_paths,
-        reasoning_effort=effort,
-        verbosity=verbosity_norm,
-        reasoning_summary=reasoning_summary_val,
-        main_chat=main_chat,
-    )
-    cli_version = await get_cli_version("codex_cli", [node, get_codex_script(), "--version"])
-    record_runtime_info(
-        provider="codex_cli",
-        model_id=model,
-        endpoint="stdio://codex-app-server",
-        api_interface="codex_app_server_jsonrpc",
-        environment={
-            "cli_version": cli_version,
-            "sandbox": "read-only",
-            "approval_policy": "never",
-            "image_count": len(image_paths),
-        },
-    )
-    record_generation_params(
-        actual_sent={
-            "reasoning_effort": effort_norm,
-            "model_verbosity": verbosity_norm,
-            "reasoning_summary": reasoning_summary_val,
-        },
-        unsupported=("temperature", "top_p", "max_tokens", "seed"),
-        field_aliases={"reasoning_effort": "model_reasoning_effort"},
-    )
-
     try:
         env = _build_codex_chat_environment()
+        dynamic = main_chat and supports_turn_effort(env.get("CODEX_HOME"), model)
+        # 支持配置更新的模型固定启动基线，切档只发到本轮，不替换进程或改变线程签名。
+        baseline = "low" if dynamic else effort_norm
+        cmd = _build_codex_chat_command(
+            node,
+            get_codex_script(),
+            workspace,
+            model,
+            image_paths=image_paths,
+            reasoning_effort=baseline,
+            verbosity=verbosity_norm,
+            reasoning_summary=reasoning_summary_val,
+            main_chat=main_chat,
+        )
+        cli_version = await get_cli_version("codex_cli", [node, get_codex_script(), "--version"])
+        record_runtime_info(
+            provider="codex_cli",
+            model_id=model,
+            endpoint="stdio://codex-app-server",
+            api_interface="codex_app_server_jsonrpc",
+            environment={
+                "cli_version": cli_version,
+                "sandbox": "read-only",
+                "approval_policy": "never",
+                "image_count": len(image_paths),
+            },
+        )
+        record_generation_params(
+            actual_sent={
+                "reasoning_effort": effort_norm,
+                "model_verbosity": verbosity_norm,
+                "reasoning_summary": reasoning_summary_val,
+            },
+            unsupported=("temperature", "top_p", "max_tokens", "seed"),
+            field_aliases={"reasoning_effort": "turn/start.effort" if dynamic else "model_reasoning_effort"},
+        )
+
         async with _codex_semaphore():
             resolve_turn = (
                 _build_codex_thread_resolver(
@@ -3200,7 +3203,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     full_prompt=prompt,
                     full_image_paths=image_paths,
                     model=model,
-                    effort=effort_norm,
+                    effort=baseline,
                     verbosity=verbosity_norm,
                     reasoning_summary=reasoning_summary_val,
                 )
@@ -3215,6 +3218,8 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 "image_paths": list(image_paths),
                 "reasoning_summary": reasoning_summary_val,
             }
+            if dynamic:
+                stream_kwargs["effort"] = effort_norm
             prompt_logged = False
             if resolve_turn is not None:
                 scope_key = _codex_session_scope_key(meta)

@@ -41,6 +41,18 @@ def _chat_catalog_text(node: str, script: str, cache: Path | None, cache_mtime_n
     return json.dumps(build_chat_model_catalog(source), ensure_ascii=False)
 
 
+def supports_turn_effort(home, model):
+    """只信任陪伴进程实际加载的模型目录，旧版或未知模型沿用启动档位。"""
+    if not home:
+        return False
+    try:
+        rows = json.loads((Path(home) / "companion-models.json").read_text(encoding="utf-8"))["models"]
+        return any(row["slug"] == model and row.get("supports_reasoning_effort_updates") is True
+                   for row in rows)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def prepare_chat_model_catalog(
     chat_home: Path, node: str, script: str, *, source_cache: Path | None = None,
 ) -> Path:

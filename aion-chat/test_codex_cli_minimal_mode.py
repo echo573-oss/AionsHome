@@ -315,6 +315,47 @@ class CodexCliMinimalModeTests(unittest.TestCase):
 
 
 class CodexCliMinimalModeAsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_turn_effort_switch_keeps_supported_thread_only(self):
+        from functools import partial
+        from context_blocks import context_message, CTX_PERSONA, CTX_RUNTIME, apply_prompt_cache_layout
+        from codex_app_server import close_codex_sessions, stream_codex_app_server
+        from test_codex_app_server import _MultiTurnProcess
+        self.addAsyncCleanup(close_codex_sessions)
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        models = ["gpt-6.2-sol", "gpt-6.3-astra"]
+        Path(home, "companion-models.json").write_text(json.dumps({"models": [
+            {"slug": m, "supports_reasoning_effort_updates": True} for m in models
+        ]}), encoding="utf-8")
+        spawned = []
+
+        async def spawn(*args, **kwargs):
+            proc = _MultiTurnProcess()
+            spawned.append(proc)
+            return proc
+
+        self.enterContext(patch.object(ai_providers, "_CODEX_SCRIPT", "test.js"))
+        self.enterContext(patch.object(ai_providers, "_CODEX_WORKSPACE", home))
+        self.enterContext(patch.object(ai_providers, "_build_codex_chat_environment", return_value={"CODEX_HOME": home}))
+        self.enterContext(patch.object(ai_providers, "get_cli_version", return_value="test"))
+        self.enterContext(patch.object(ai_providers, "stream_codex_app_server", partial(stream_codex_app_server, spawn=spawn)))
+        self.enterContext(patch("capabilities.is_capability_enabled", return_value=True))
+        for model in [*models, "legacy"]:
+            spawned.clear()
+            history = [context_message(CTX_PERSONA, "测试"), context_message(CTX_RUNTIME, "现在是上午")]
+            for i, effort in enumerate(("low", "high", "low"), 1):
+                history.append({"role": "user", "_timeline_sender": "user", "content": f"历史消息 - 甲：问题{i}"})
+                chunks = [x async for x in ai_providers.call_codex_cli.__wrapped__(
+                    apply_prompt_cache_layout(history), model, {"_conv_id": model}, reasoning_effort=effort)]
+                reply = "".join(x for x in chunks if not isinstance(x, StreamActivity))
+                self.assertIn("回复", reply)
+                history.append({"role": "user", "_timeline_sender": "assistant", "content": "历史消息 - 乙：" + reply})
+            calls = [m for p in spawned for m in p.messages]
+            expected = 1 if model in models else 3
+            self.assertEqual(len(spawned), expected)
+            self.assertEqual(sum(m.get("method") == "thread/start" for m in calls), expected)
+            self.assertEqual([m["params"].get("effort") for m in calls if m.get("method") == "turn/start"],
+                             ["low", "high", "low"] if model in models else [None]*3)
+
     async def test_missing_companion_prompt_does_not_spawn_codex(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             missing_prompt = Path(tmpdir) / "missing.md"
