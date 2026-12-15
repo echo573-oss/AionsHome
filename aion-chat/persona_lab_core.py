@@ -843,7 +843,6 @@ async def create_lab_window(
             ),
         )
         await db.commit()
-    native_working_memory.clear("lab", f"{window_id}:candidate_model")
     return await get_lab_window(window_id)
 
 
@@ -950,7 +949,6 @@ async def rename_lab_window(window_id: str, title: str) -> dict[str, Any]:
             (clean_title[:80], now, window_id),
         )
         await db.commit()
-    native_working_memory.clear("lab", f"{window_id}:candidate_model")
     return await get_lab_window(window_id)
 
 
@@ -1245,6 +1243,82 @@ def _lab_timeline_for_working_memory(lab_messages: list[dict[str, Any]]) -> list
     ]
 
 
+def _merge_lab_usages(usages: list[dict[str, Any]]) -> dict[str, Any]:
+    """合并同一对话回合内（首轮 + 主动搜索补充回复）的用量用于消息展示；未提供的指标保持 None。"""
+    valid = [u for u in usages if isinstance(u, dict)]
+    if not valid:
+        return extract_lab_usage(None, duration_ms=None)
+    if len(valid) == 1:
+        return dict(valid[0])
+
+    def _sum_opt(key: str) -> int | None:
+        vals = [u[key] for u in valid if u.get(key) is not None]
+        return sum(vals) if vals else None
+
+    in_tok = _sum_opt("input_tokens")
+    out_tok = _sum_opt("output_tokens")
+    tot_tok = _sum_opt("total_tokens")
+    if tot_tok is None and in_tok is not None and out_tok is not None:
+        tot_tok = in_tok + out_tok
+    cached_tok = _sum_opt("cached_tokens")
+    cache_hit: bool | None = None
+    if cached_tok is not None:
+        cache_hit = cached_tok > 0
+    elif any(u.get("cache_hit") is True for u in valid):
+        cache_hit = True
+    elif any(u.get("cache_hit") is False for u in valid):
+        cache_hit = False
+    dur_ms = _sum_opt("duration_ms")
+    log_ids = [str(u["system_log_id"]) for u in valid if u.get("system_log_id")]
+    return {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "total_tokens": tot_tok,
+        "cached_tokens": cached_tok,
+        "cache_hit": cache_hit,
+        "duration_ms": dur_ms,
+        "system_log_id": log_ids[-1] if log_ids else None,
+        "call_count": len(valid),
+    }
+
+
+async def _await_with_cancel(coro, *, cancel_event: asyncio.Event, timeout: float):
+    """等待异步操作，同时响应 cancel_event 立即中止。"""
+    if cancel_event.is_set():
+        coro.close()
+        raise asyncio.CancelledError()
+    work_task = asyncio.create_task(coro)
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {work_task, cancel_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done:
+            work_task.cancel()
+            try:
+                await work_task
+            except BaseException:
+                pass
+            raise asyncio.CancelledError()
+        if work_task in done:
+            return work_task.result()
+        work_task.cancel()
+        try:
+            await work_task
+        except BaseException:
+            pass
+        raise asyncio.TimeoutError()
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            try:
+                await cancel_task
+            except BaseException:
+                pass
+
+
 async def _run_readonly_memory_search_followup(
     *,
     window: dict[str, Any],
@@ -1257,20 +1331,28 @@ async def _run_readonly_memory_search_followup(
     temperature: float | None,
     max_tokens: int | None,
     cancel_event: asyncio.Event,
-) -> tuple[str | None, list[dict[str, Any]]]:
-    """在测试窗口内执行受控的只读主动记忆搜索与二次回复（复用正式聊天机制，零写入副作用）。"""
+) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """在测试窗口内执行受控的只读主动记忆搜索与二次回复（复用正式聊天机制，零写入副作用）。
+
+    返回 (final_text, search_trace_entries, followup_call_records, was_cancelled)。
+    """
     _clean_first, requests = extract_memory_search_requests(first_raw_text, enabled=True)
     if not requests:
-        return None, []
+        return None, [], [], False
 
     actor = str(window["persona_id"]).strip().lower()
     if actor not in ("aion", "connor"):
-        return None, []
+        return None, [], [], False
+
+    if cancel_event.is_set():
+        return None, [], [], True
 
     search_trace_entries: list[dict[str, Any]] = []
+    followup_calls: list[dict[str, Any]] = []
     try:
-        results = await asyncio.wait_for(
+        results = await _await_with_cancel(
             search_actor_memories(actor, requests, study_audience=(actor,)),
+            cancel_event=cancel_event,
             timeout=30.0,
         )
         search_context = format_memory_search_context(results, original_question)
@@ -1298,6 +1380,8 @@ async def _run_readonly_memory_search_followup(
                 "source_end_ts": r.occurred_end or None,
                 "evidence_summary": "；".join(r.sources[:2]) if r.sources else "",
             })
+    except asyncio.CancelledError:
+        return None, search_trace_entries, followup_calls, True
     except Exception as exc:
         search_context = f"本轮主动记忆搜索失败（{type(exc).__name__}）；不要补造细节，按已知内容如实回答。"
 
@@ -1307,41 +1391,99 @@ async def _run_readonly_memory_search_followup(
     ]
 
     async def _generate_followup(msgs: list[dict[str, Any]]) -> str:
+        if cancel_event.is_set():
+            raise asyncio.CancelledError()
         # 严格遵守红线 #3：工具二次回复走一次性干净进程（带 _parent_log_id），绝不污染热会话与工作记忆
         followup_meta = {
             k: v for k, v in base_meta.items()
-            if k not in ("_lab_session_key", "_working_memory_env")
+            if k not in (
+                "_lab_session_key",
+                "_working_memory_env",
+                "prompt_tokens",
+                "input_tokens",
+                "completion_tokens",
+                "output_tokens",
+                "total_tokens",
+                "cached_tokens",
+                "cache_read_input_tokens",
+                "prompt_cache_hit_tokens",
+                "cache_hit",
+                "reasoning_content",
+                "system_log_id",
+                "raw",
+                "provider_error",
+            )
         }
         followup_meta["_ephemeral_session"] = True
         followup_meta["_parent_log_id"] = base_meta.get("system_log_id") or base_meta.get("_turn_id") or "plab_search"
+
+        f_started = time.monotonic()
         parts: list[str] = []
-        async for chunk in stream_ai(
-            msgs,
-            model_key,
-            meta=followup_meta,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            cancel_event=cancel_event,
-            include_device_context=False,
-        ):
+        f_status = "ok"
+        f_error: str | None = None
+        try:
+            async for chunk in stream_ai(
+                msgs,
+                model_key,
+                meta=followup_meta,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                cancel_event=cancel_event,
+                include_device_context=False,
+            ):
+                if cancel_event.is_set():
+                    f_status = "cancelled"
+                    break
+                if isinstance(chunk, StreamActivity):
+                    continue
+                if isinstance(chunk, str) and chunk.startswith(CLI_STATUS_PREFIX):
+                    continue
+                if chunk:
+                    parts.append(str(chunk))
             if cancel_event.is_set():
-                break
-            if isinstance(chunk, StreamActivity):
-                continue
-            if isinstance(chunk, str) and chunk.startswith(CLI_STATUS_PREFIX):
-                continue
-            if chunk:
-                parts.append(str(chunk))
+                f_status = "cancelled"
+        except asyncio.CancelledError:
+            f_status = "cancelled"
+            raise
+        except Exception as exc:
+            f_status = "error"
+            f_error = str(exc)
+            raise
+        finally:
+            f_duration_ms = round((time.monotonic() - f_started) * 1000)
+            f_text = "".join(parts)
+            if f_status == "ok" and f_text.startswith("[") and "错误]" in f_text[:24]:
+                f_status = "error"
+                f_error = f_text
+            f_usage = extract_lab_usage(followup_meta, duration_ms=f_duration_ms)
+            followup_calls.append({
+                "model_key": model_key,
+                "provider": str(snapshot.get("provider") or ""),
+                "system_log_id": followup_meta.get("system_log_id"),
+                "usage": f_usage,
+                "duration_ms": f_duration_ms,
+                "status": f_status,
+                "error": f_error,
+                "reasoning_content": str(followup_meta.get("reasoning_content") or "").strip() or None,
+            })
+
+        if f_status == "cancelled" or cancel_event.is_set():
+            raise asyncio.CancelledError()
         return "".join(parts)
 
-    final_text = await continue_memory_search(
-        actor,
-        followup_messages,
-        _generate_followup,
-        original_question,
-        study_audience=(actor,),
-    )
-    return final_text, search_trace_entries
+    try:
+        final_text = await continue_memory_search(
+            actor,
+            followup_messages,
+            _generate_followup,
+            original_question,
+            study_audience=(actor,),
+        )
+        if cancel_event.is_set():
+            return None, search_trace_entries, followup_calls, True
+        return final_text, search_trace_entries, followup_calls, False
+    except asyncio.CancelledError:
+        return None, search_trace_entries, followup_calls, True
 
 
 async def run_lab_turn_stream(
@@ -1371,10 +1513,16 @@ async def run_lab_turn_stream(
         _active_cancel_events[window_id] = cancel_event
         user_msg = None
         started = time.monotonic()
+        first_duration_ms: int | None = None
         raw_parts: list[str] = []
         status = "ok"
         error_text: str | None = None
         ctx_result = AdapterContextResult(messages=[])
+        search_trace_entries: list[dict[str, Any]] = []
+        followup_calls: list[dict[str, Any]] = []
+        raw_full = ""
+        first_call_status = "ok"
+        first_call_error: str | None = None
 
         try:
             if save_user_message:
@@ -1444,47 +1592,71 @@ async def run_lab_turn_stream(
 
             if cancel_event.is_set():
                 status = "cancelled"
+            first_duration_ms = round((time.monotonic() - started) * 1000)
+            raw_full = "".join(raw_parts)
+            first_call_status = status
+            if first_call_status == "ok" and raw_full.startswith("[") and "错误]" in raw_full[:24]:
+                first_call_status = "error"
+                first_call_error = raw_full
+                status = "error"
+                error_text = raw_full
+
+            # 主动记忆搜索及二次回复全程保持在 _active_cancel_events 保护期内，随时响应停止/取消/人工接管
+            if status == "ok" and raw_full and not cancel_event.is_set():
+                followup_text, search_trace_entries, followup_calls, followup_cancelled = (
+                    await _run_readonly_memory_search_followup(
+                        window=window,
+                        snapshot=snapshot,
+                        base_messages=ctx_result.messages,
+                        first_raw_text=raw_full,
+                        original_question=query_text,
+                        model_key=model_key,
+                        base_meta=call_meta,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        cancel_event=cancel_event,
+                    )
+                )
+                if followup_cancelled or cancel_event.is_set():
+                    status = "cancelled"
+                elif followup_text is not None:
+                    raw_full = followup_text
+                    yield {"type": "status", "text": "已按只读记忆检索结果完成补充回复"}
         except asyncio.CancelledError:
             status = "cancelled"
-            raise
+            if first_duration_ms is None:
+                first_duration_ms = round((time.monotonic() - started) * 1000)
+                first_call_status = "cancelled"
         except Exception as exc:
             status = "error"
             error_text = str(exc)
+            if first_duration_ms is None:
+                first_duration_ms = round((time.monotonic() - started) * 1000)
+                first_call_status = "error"
+                first_call_error = error_text
         finally:
             if _active_cancel_events.get(window_id) is cancel_event:
                 _active_cancel_events.pop(window_id, None)
 
-        raw_full = "".join(raw_parts)
-        search_trace_entries: list[dict[str, Any]] = []
-        if status == "ok" and raw_full and not cancel_event.is_set():
-            followup_text, search_trace_entries = await _run_readonly_memory_search_followup(
-                window=window,
-                snapshot=snapshot,
-                base_messages=ctx_result.messages,
-                first_raw_text=raw_full,
-                original_question=query_text,
-                model_key=model_key,
-                base_meta=call_meta,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                cancel_event=cancel_event,
-            )
-            if followup_text is not None:
-                raw_full = followup_text
-                yield {"type": "status", "text": "已按只读记忆检索结果完成补充回复"}
-
-        duration_ms = round((time.monotonic() - started) * 1000)
         if status == "ok" and raw_full.startswith("[") and "错误]" in raw_full[:24]:
             status = "error"
             error_text = raw_full
 
+        first_usage = extract_lab_usage(call_meta, duration_ms=first_duration_ms)
+        combined_usage = _merge_lab_usages([first_usage, *(fc["usage"] for fc in followup_calls)])
         visible_text, blocked_tools = intercept_lab_tool_commands(raw_full)
-        usage = extract_lab_usage(call_meta, duration_ms=duration_ms)
-        reasoning_content = str(call_meta.get("reasoning_content") or "").strip() or None
+
+        reasoning_parts = []
+        if str(call_meta.get("reasoning_content") or "").strip():
+            reasoning_parts.append(str(call_meta["reasoning_content"]).strip())
+        for fc in followup_calls:
+            if fc.get("reasoning_content"):
+                reasoning_parts.append(fc["reasoning_content"])
+        reasoning_content = "\n\n".join(reasoning_parts) or None
         all_recalled_records = list(ctx_result.recalled_memories) + search_trace_entries
 
         assistant_msg = None
-        if visible_text or blocked_tools or status == "ok":
+        if status != "cancelled" and (visible_text or blocked_tools or status == "ok"):
             save_content = visible_text or ("（模型仅输出了被拦截的工具请求，已阻止执行）" if blocked_tools else "")
             if save_content:
                 assistant_msg = await save_lab_message(
@@ -1497,24 +1669,39 @@ async def run_lab_turn_stream(
                     recalled_memories=all_recalled_records,
                     model_key=model_key,
                     reasoning_content=reasoning_content,
-                    usage=usage,
+                    usage=combined_usage,
                 )
                 if status == "ok":
                     call_meta["_msg_id"] = assistant_msg["id"]
                     native_working_memory.commit(call_meta, save_content)
 
+        # 首轮 1 条 + 每次主动搜索补充回复各 1 条，零漏计、零重复统计
+        msg_id = assistant_msg["id"] if assistant_msg else None
         log_record = await record_lab_call_log(
             window_id,
-            message_id=assistant_msg["id"] if assistant_msg else None,
+            message_id=msg_id,
             caller_role="candidate_model",
             model_key=model_key,
             provider=str(snapshot.get("provider") or ""),
             system_log_id=call_meta.get("system_log_id"),
-            usage=usage,
-            duration_ms=duration_ms,
-            status=status,
-            error=error_text,
+            usage=first_usage,
+            duration_ms=first_duration_ms,
+            status=first_call_status,
+            error=first_call_error,
         )
+        for fc in followup_calls:
+            await record_lab_call_log(
+                window_id,
+                message_id=msg_id,
+                caller_role="candidate_model",
+                model_key=fc["model_key"],
+                provider=fc["provider"],
+                system_log_id=fc["system_log_id"],
+                usage=fc["usage"],
+                duration_ms=fc["duration_ms"],
+                status=fc["status"],
+                error=fc["error"],
+            )
 
         yield {
             "type": "done",
@@ -1523,7 +1710,7 @@ async def run_lab_turn_stream(
             "message": assistant_msg,
             "blocked_tools": blocked_tools,
             "recalled_memories": all_recalled_records,
-            "usage": usage,
+            "usage": combined_usage,
             "log": log_record,
         }
 

@@ -664,7 +664,7 @@ async def stop_auto_chat(window_id: str, *, reason: str = "已手动停止") -> 
 
 
 async def human_takeover(window_id: str) -> dict[str, Any]:
-    """人工接管：真人发消息前立即阻止自动代聊继续产生用户发言，避免并发冲突或重复发言。"""
+    """人工接管：真人发消息前立即阻止自动代聊继续产生用户发言，并中断正在进行的主动搜索/二次回复。"""
     rt = _get_runtime(window_id)
     task_to_wait: asyncio.Task | None = None
     async with rt.op_lock:
@@ -672,6 +672,9 @@ async def human_takeover(window_id: str) -> dict[str, Any]:
         # 如果当前正在由代聊 Agent 生成下一条用户发言，立刻中止，绝不让 Agent 与真人同时发言
         if rt.agent_cancel_event is not None:
             rt.agent_cancel_event.set()
+        if rt.candidate_cancel_event is not None:
+            rt.candidate_cancel_event.set()
+        cancel_lab_generation(window_id)
         if rt.task and not rt.task.done():
             task_to_wait = rt.task
 

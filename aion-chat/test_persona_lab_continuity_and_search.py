@@ -1,6 +1,7 @@
 """测试窗口上下文连续性（热会话隔离 + 通用滚动工作记忆）与只读主动记忆搜索验收测试。"""
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import sys
@@ -31,6 +32,7 @@ import database
 import memory
 import native_working_memory as wm
 import persona_lab_adapters
+import persona_lab_autochat
 import persona_lab_core
 
 
@@ -254,6 +256,161 @@ class TestPersonaLabContinuityAndSearch(unittest.IsolatedAsyncioTestCase):
         async with database.get_db() as db:
             rows = await (await db.execute("SELECT content FROM memories")).fetchall()
             self.assertNotIn("FORBIDDEN_WRITE_IN_FOLLOWUP", " ".join(r[0] for r in rows))
+
+    async def test_rename_preserves_rolling_working_memory(self):
+        win_a = await persona_lab_core.create_lab_window(
+            "aion", title="原窗口名", config_overrides={"model_key": "HTTP-Rolling", "include_memory_recall": True}
+        )
+        sent_payloads: list[list[dict]] = []
+
+        async def _fake_custom_openai(messages, cfg, meta=None, temperature=None, max_tokens=None, request_timeout=120):
+            sent_payloads.append(list(messages))
+            yield "好的"
+
+        async def _fake_embed(_text, **_kwargs):
+            return None
+
+        round_idx = {"n": 0}
+
+        async def _fake_digest(_recent):
+            round_idx["n"] += 1
+            if round_idx["n"] == 1:
+                return {"keywords": ["青石巷", "旧书店", "绝版诗集"], "topic": "旧书店", "is_search_needed": False}
+            return {"keywords": ["天气"], "topic": "闲聊", "is_search_needed": False}
+
+        with (
+            patch.object(memory, "get_embedding", _fake_embed),
+            patch.object(persona_lab_adapters, "instant_digest", _fake_digest),
+            patch.object(ai_providers, "call_custom_openai", _fake_custom_openai),
+            patch.object(ai_providers, "with_current_device_context", side_effect=lambda m: m),
+        ):
+            _ = [e async for e in persona_lab_core.run_lab_turn_stream(win_a["id"], "青石巷旧书店那本诗集")]
+            wm_key = ("lab", f"{win_a['id']}:candidate_model", "aion")
+            self.assertIn(wm_key, wm._windows)
+
+            # 单纯重命名测试窗口，绝不清空滚动工作记忆
+            renamed = await persona_lab_core.rename_lab_window(win_a["id"], "改名后的窗口")
+            self.assertEqual(renamed["title"], "改名后的窗口")
+            self.assertIn(wm_key, wm._windows)
+
+            _ = [e async for e in persona_lab_core.run_lab_turn_stream(win_a["id"], "今天风挺舒服")]
+
+        turn2_text = "\n".join(str(m.get("content") or "") for m in sent_payloads[1])
+        self.assertIn("本次谈话先前想起的经历", turn2_text)
+        self.assertIn("青石巷旧书店", turn2_text)
+
+    async def test_active_search_followup_usage_accounting_and_cancellation(self):
+        win_u = await persona_lab_core.create_lab_window(
+            "aion", config_overrides={"model_key": "HTTP-Rolling", "include_memory_recall": False}
+        )
+
+        # 1. 验证首轮 + 二次回复模型用量全部准确计入且不重复统计
+        async def _fake_stream_with_usage(messages, model_key, meta=None, cancel_event=None, **kwargs):
+            if not (meta or {}).get("_parent_log_id"):
+                if meta is not None:
+                    meta["prompt_tokens"] = 100
+                    meta["completion_tokens"] = 15
+                    meta["cached_tokens"] = 20
+                    meta["system_log_id"] = "syslog_first"
+                yield "[MEMORY_SEARCH:青石巷|detail]"
+            else:
+                if meta is not None:
+                    meta["prompt_tokens"] = 220
+                    meta["completion_tokens"] = 45
+                    meta["cached_tokens"] = 80
+                    meta["system_log_id"] = "syslog_followup"
+                    meta["reasoning_content"] = "核对检索结果"
+                yield "找到了，是在青石巷旧书店淘到的绝版诗集。"
+
+        async def _fake_embed(_text, **_kwargs):
+            return None
+
+        with (
+            patch.object(active_memory_search, "get_embedding", _fake_embed),
+            patch.object(persona_lab_core, "stream_ai", _fake_stream_with_usage),
+        ):
+            evs = [e async for e in persona_lab_core.run_lab_turn_stream(win_u["id"], "查一下旧书店")]
+
+        done = next(e for e in evs if e["type"] == "done")
+        self.assertEqual(done["status"], "ok")
+        self.assertEqual(done["usage"]["input_tokens"], 320)
+        self.assertEqual(done["usage"]["output_tokens"], 60)
+        self.assertEqual(done["usage"]["cached_tokens"], 100)
+        self.assertEqual(done["usage"]["call_count"], 2)
+
+        logs = await persona_lab_core.list_lab_logs(win_u["id"])
+        self.assertEqual(len(logs), 2)
+        summary = await persona_lab_core.get_window_usage_summary(win_u["id"])
+        self.assertEqual(summary["candidate_model"]["calls"], 2)
+        self.assertEqual(summary["candidate_model"]["input_tokens"], 320)
+        self.assertEqual(summary["candidate_model"]["output_tokens"], 60)
+        self.assertEqual(summary["candidate_model"]["cached_tokens"], 100)
+
+        # 2. 验证检索期间停止/取消立即中止，不再发二次回复请求
+        win_c1 = await persona_lab_core.create_lab_window(
+            "aion", config_overrides={"model_key": "HTTP-Rolling", "include_memory_recall": False}
+        )
+        search_entered = asyncio.Event()
+        followup_called = {"count": 0}
+
+        async def _slow_search(*args, **kwargs):
+            search_entered.set()
+            await asyncio.sleep(5)
+            return []
+
+        async def _stream_trigger_search(messages, model_key, meta=None, cancel_event=None, **kwargs):
+            if not (meta or {}).get("_parent_log_id"):
+                yield "[MEMORY_SEARCH:青石巷|detail]"
+            else:
+                followup_called["count"] += 1
+                yield "不应执行"
+
+        async def _collect(wid, text):
+            return [e async for e in persona_lab_core.run_lab_turn_stream(wid, text)]
+
+        with (
+            patch.object(persona_lab_core, "search_actor_memories", _slow_search),
+            patch.object(persona_lab_core, "stream_ai", _stream_trigger_search),
+        ):
+            t1 = asyncio.create_task(_collect(win_c1["id"], "慢检索取消测试"))
+            await asyncio.wait_for(search_entered.wait(), timeout=2.0)
+            self.assertTrue(persona_lab_core.cancel_lab_generation(win_c1["id"]))
+            evs_c1 = await asyncio.wait_for(t1, timeout=2.0)
+
+        done_c1 = next(e for e in evs_c1 if e["type"] == "done")
+        self.assertEqual(done_c1["status"], "cancelled")
+        self.assertEqual(followup_called["count"], 0)
+
+        # 3. 验证二次回复生成期间人工接管可立即中断并记为 cancelled
+        win_c2 = await persona_lab_core.create_lab_window(
+            "aion", config_overrides={"model_key": "HTTP-Rolling", "include_memory_recall": False}
+        )
+        followup_entered = asyncio.Event()
+
+        async def _stream_slow_followup(messages, model_key, meta=None, cancel_event=None, **kwargs):
+            if not (meta or {}).get("_parent_log_id"):
+                yield "[MEMORY_SEARCH:青石巷|detail]"
+            else:
+                followup_entered.set()
+                for _ in range(40):
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    await asyncio.sleep(0.02)
+                yield "不应完成"
+
+        with (
+            patch.object(active_memory_search, "get_embedding", _fake_embed),
+            patch.object(persona_lab_core, "stream_ai", _stream_slow_followup),
+        ):
+            t2 = asyncio.create_task(_collect(win_c2["id"], "二次回复人工接管取消测试"))
+            await asyncio.wait_for(followup_entered.wait(), timeout=2.0)
+            await persona_lab_autochat.human_takeover(win_c2["id"])
+            evs_c2 = await asyncio.wait_for(t2, timeout=2.0)
+
+        done_c2 = next(e for e in evs_c2 if e["type"] == "done")
+        self.assertEqual(done_c2["status"], "cancelled")
+        summary_c2 = await persona_lab_core.get_window_usage_summary(win_c2["id"])
+        self.assertEqual(summary_c2["candidate_model"]["cancelled_calls"], 1)
 
 
 if __name__ == "__main__":
