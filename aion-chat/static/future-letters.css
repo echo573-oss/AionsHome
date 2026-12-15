@@ -1,0 +1,572 @@
+/* 寄往以后 · 未来信匣样式（沿用 common.css 语义变量，支持浅色/深色与 375px 窄屏） */
+
+.fl-page {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.fl-topbar {
+  gap: 10px;
+}
+
+.fl-title-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.fl-title-group h1 {
+  font-size: 17px;
+  font-weight: 650;
+  margin: 0;
+  line-height: 1.25;
+}
+
+.fl-subtitle {
+  font-size: 12px;
+  color: var(--text2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-icon-btn,
+.fl-btn-secondary {
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.fl-icon-btn:hover,
+.fl-btn-secondary:hover {
+  background: var(--surface2);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.fl-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.fl-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.fl-tab {
+  min-height: 40px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text2);
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.fl-tab.active {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.fl-main {
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 16px calc(32px + env(safe-area-inset-bottom, 0px));
+}
+
+.fl-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.fl-chip {
+  min-height: 36px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text2);
+  font-size: 13px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.fl-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* 实体纸感信封网格 */
+.fl-envelope-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  gap: 16px;
+}
+
+.fl-envelope {
+  --env-bg: var(--surface);
+  --env-edge: var(--border);
+  --env-ink: var(--text);
+  --env-sub: var(--text2);
+  --wax-bg: #a93b3b;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 18px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--env-edge);
+  background:
+    linear-gradient(155deg, color-mix(in srgb, var(--env-bg) 96%, #fff 4%), var(--env-bg));
+  color: var(--env-ink);
+  box-shadow: 0 4px 14px color-mix(in srgb, #000 8%, transparent);
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.fl-envelope::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 5px;
+  border-radius: 14px 14px 0 0;
+  background: color-mix(in srgb, var(--wax-bg) 55%, transparent);
+  opacity: 0.65;
+}
+
+.fl-envelope:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px color-mix(in srgb, #000 12%, transparent);
+}
+
+/* 信封色系（浅色与深色均保持可读对比度） */
+.fl-envelope[data-color="warm-cream"] { --env-bg: color-mix(in srgb, var(--surface) 88%, #efe2c8 12%); }
+.fl-envelope[data-color="sage-mist"]  { --env-bg: color-mix(in srgb, var(--surface) 86%, #bdd0c0 14%); }
+.fl-envelope[data-color="slate-blue"] { --env-bg: color-mix(in srgb, var(--surface) 86%, #b5c7d9 14%); }
+.fl-envelope[data-color="ochre-linen"]{ --env-bg: color-mix(in srgb, var(--surface) 86%, #dfbe95 14%); }
+.fl-envelope[data-color="rose-clay"]  { --env-bg: color-mix(in srgb, var(--surface) 86%, #dfb8b8 14%); }
+.fl-envelope[data-color="night-ink"]  { --env-bg: color-mix(in srgb, var(--surface) 82%, #4a5a7a 18%); }
+
+/* 封蜡色系 */
+.fl-envelope[data-wax="crimson-wax"] { --wax-bg: #a33a3a; }
+.fl-envelope[data-wax="pine-wax"]    { --wax-bg: #3b6b52; }
+.fl-envelope[data-wax="amber-wax"]   { --wax-bg: #a66c2a; }
+.fl-envelope[data-wax="indigo-wax"]  { --wax-bg: #3f5282; }
+.fl-envelope[data-wax="silver-wax"]  { --wax-bg: #717c8c; }
+
+.fl-env-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--env-sub);
+}
+
+.fl-postmark {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px dashed color-mix(in srgb, var(--env-sub) 45%, transparent);
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fl-wax-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--wax-bg) 72%, #fff 28%), var(--wax-bg));
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: inset 0 -2px 4px rgba(0, 0, 0, 0.25), 0 2px 5px rgba(0, 0, 0, 0.16);
+}
+
+.fl-envelope.is-opened .fl-wax-badge {
+  opacity: 0.55;
+  border: 1px dashed rgba(255, 255, 255, 0.65);
+}
+
+.fl-env-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.fl-env-epigraph {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--env-sub);
+  overflow-wrap: anywhere;
+}
+
+.fl-env-route {
+  font-size: 12px;
+  color: var(--env-sub);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.fl-env-hint {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  color: var(--env-sub);
+}
+
+.fl-env-actions {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fl-env-btn {
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.fl-env-btn.primary {
+  background: var(--wax-bg);
+  border-color: var(--wax-bg);
+  color: #fff;
+}
+
+.fl-env-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 表单与面板容器 */
+.fl-sheet {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+}
+
+.fl-list-section {
+  margin-top: 16px;
+}
+
+.fl-section-title {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.fl-section-subtitle {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.fl-section-desc {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text2);
+}
+
+.fl-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.fl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.fl-form-grid .fl-field {
+  margin-bottom: 0;
+}
+
+.fl-page input.form-input,
+.fl-page select.form-input,
+.fl-page textarea.form-input {
+  font-size: 16px;
+  min-height: 42px;
+}
+
+.fl-body-textarea {
+  min-height: 220px;
+  line-height: 1.8;
+  resize: vertical;
+}
+
+.fl-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface2);
+  margin-bottom: 14px;
+}
+
+.fl-modes-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 0 0 14px;
+}
+
+.fl-modes-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-top: 6px;
+}
+
+.fl-mode-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.fl-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fl-card-row {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  background: var(--bg);
+}
+
+.fl-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.fl-card-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.fl-card-meta {
+  font-size: 12px;
+  color: var(--text2);
+  line-height: 1.6;
+}
+
+.fl-opp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.fl-opp-item {
+  font-size: 12px;
+  color: var(--text2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  justify-content: space-between;
+}
+
+.fl-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.fl-status-line {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--text2);
+  min-height: 20px;
+}
+
+/* 拆信后的信纸阅读模态框 */
+.fl-reader-dialog {
+  width: min(680px, calc(100vw - 24px));
+  max-height: calc(100vh - 36px);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  overflow: auto;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+}
+
+.fl-reader-dialog::backdrop {
+  background: rgba(15, 18, 24, 0.56);
+  backdrop-filter: blur(4px);
+}
+
+.fl-letter-paper {
+  padding: 26px 24px 22px;
+  background: var(--surface);
+}
+
+.fl-letter-paper[data-paper="ruled-letter"] {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent,
+    transparent 29px,
+    color-mix(in srgb, var(--border) 55%, transparent) 30px
+  );
+}
+
+.fl-letter-paper[data-paper="grid-journal"] {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--border) 35%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--border) 35%, transparent) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.fl-letter-head {
+  border-bottom: 1px dashed var(--border);
+  padding-bottom: 14px;
+  margin-bottom: 18px;
+}
+
+.fl-letter-postmark {
+  font-size: 12px;
+  color: var(--text2);
+  margin-bottom: 6px;
+}
+
+.fl-letter-head h2 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  line-height: 1.35;
+}
+
+.fl-letter-epigraph {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--text2);
+  font-style: italic;
+}
+
+.fl-letter-meta {
+  font-size: 12px;
+  color: var(--text2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.fl-letter-body {
+  font-size: 15px;
+  line-height: 1.9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-height: 120px;
+  padding: 4px 0 16px;
+}
+
+.fl-letter-attachments {
+  border-top: 1px dashed var(--border);
+  padding: 12px 0;
+  font-size: 13px;
+}
+
+.fl-letter-foot {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fl-letter-trace {
+  font-size: 12px;
+  color: var(--text3);
+  line-height: 1.6;
+}
+
+.fl-reader-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+@media (max-width: 520px) {
+  .fl-main {
+    padding: 12px 12px calc(28px + env(safe-area-inset-bottom, 0px));
+  }
+  .fl-envelope-grid {
+    grid-template-columns: 1fr;
+  }
+  .fl-letter-paper {
+    padding: 20px 16px 18px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fl-envelope,
+  .fl-tab,
+  .fl-icon-btn,
+  .fl-btn-secondary {
+    transition: none;
+  }
+}

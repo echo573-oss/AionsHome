@@ -427,6 +427,11 @@ async def lifespan(app: FastAPI):
         await recover_interrupted_lab_windows()
     except Exception:
         logging.getLogger(__name__).exception("Persona lab recovery skipped")
+    try:
+        from future_letters.aionshome_adapter import get_store as get_future_letters_store
+        await asyncio.to_thread(get_future_letters_store().recover_interrupted_campaigns)
+    except Exception:
+        logging.getLogger(__name__).exception("Future letters campaign recovery skipped")
     from peer_dm import stop as stop_peer_dm
     shutdown.register_producer("peer_dm", stop_peer_dm)
     from persona_lab_autochat import stop_all_auto_chats
@@ -778,6 +783,12 @@ try:
     enable_study_assets()
 except Exception as exc:
     print(f"[study] module unavailable: {type(exc).__name__}")
+# Optional: 寄往以后（独立未来信匣与时间胶囊模块，可完整拆卸迁移）
+try:
+    from routes import future_letters as future_letters_routes
+    app.include_router(future_letters_routes.router)
+except Exception as exc:
+    print(f"[future_letters] module unavailable: {type(exc).__name__}")
 # Optional: Lumi memory nebula (read-only view of memory-sky/data/sky.json); failures must not block startup.
 try:
     from memory_nebula.routes import install as install_memory_nebula
@@ -950,6 +961,14 @@ async def memory_compression_page():
 @app.get("/memory-mailbox")
 async def memory_mailbox_page():
     return FileResponse(BASE_DIR / "static" / "memory-mailbox.html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
+@app.get("/future-letters")
+async def future_letters_page():
+    return FileResponse(
+        BASE_DIR / "static" / "future-letters.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 @app.get("/schedule")
 async def schedule_page():

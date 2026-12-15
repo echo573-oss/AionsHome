@@ -1,0 +1,542 @@
+"""「寄往以后」核心业务与迁移测试（完全脱离 AionsHome 宿主可独立运行）。
+
+验证：
+1. 四种拆封方式（free / scheduled / random / condition）与单点服务端时间推导；
+2. 未拆正文隔离、随机解锁时刻隐藏、收信人权限隔离、附件门禁隔离；
+3. SQLite 不可变封存触发器、幂等防重（idempotency_key）、完整性篡改检测；
+4. 真实导出 → 空白环境带身份映射导入（不改原文与原始作者、不重算随机时间、不提前解锁、保留已读状态与附件）；
+5. 独立写信会话隔离（不同机会不共享前封正文、安静独处隔离、无退役诱导文案、支持 0/1/多封）；
+6. 严格模型锁定（模型报错或漂移立刻暂停，绝不切模型继续）与重启恢复。
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from future_letters import (
+    ARCHIVE_FORMAT,
+    FutureLettersStore,
+    LetterError,
+    export_archive_bytes,
+    get_module_manifest,
+    import_archive_bytes,
+    verify_letter_integrity,
+)
+from future_letters.campaign import WritingCampaignManager
+from future_letters.manifest import BranchExcerpt, ModelInvocationResult
+
+
+class _FakeHost:
+    """脱离宿主的纯内存测试适配器。"""
+
+    def __init__(self, data_dir: Path, responder):
+        self._dir = data_dir
+        self._responder = responder
+        self.calls: list[dict[str, Any]] = []
+        self.explore_calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.valid_models = {
+            "locked-lan-v1": {"model_key": "locked-lan-v1", "provider": "vertex", "model_id": "lan-2026"},
+        }
+
+    def get_data_dir(self) -> Path:
+        return self._dir
+
+    def list_actors(self) -> list[dict[str, Any]]:
+        return [
+            {"id": "user", "display_name": "知", "role": "human", "can_ai_write": False, "default_model_key": ""},
+            {"id": "aion", "display_name": "岚", "role": "persona", "can_ai_write": True, "default_model_key": "locked-lan-v1"},
+            {"id": "connor", "display_name": "Lumi", "role": "persona", "can_ai_write": True, "default_model_key": "locked-lan-v1"},
+        ]
+
+    def get_actor_display_name(self, actor_id: str) -> str:
+        for a in self.list_actors():
+            if a["id"] == actor_id:
+                return a["display_name"]
+        return actor_id
+
+    def validate_locked_model(self, model_key: str) -> dict[str, Any]:
+        if model_key not in self.valid_models:
+            raise ValueError(f"模型不可用：{model_key}")
+        return dict(self.valid_models[model_key])
+
+    def get_persona_context_baseline(self, actor_id: str, *, mode: str, model_key: str) -> dict[str, Any]:
+        return {
+            "actor_id": actor_id,
+            "display_name": self.get_actor_display_name(actor_id),
+            "persona_source": f"fake:{actor_id}",
+            "system_messages": [{"role": "system", "content": f"基础人设：{actor_id}"}],
+        }
+
+    async def get_present_context_excerpt(self, actor_id: str, *, limit: int = 12) -> str:
+        return "- [user] 今天窗外下了小雨\n- [aion] 刚好煮一壶热茶"
+
+    async def extract_branch_excerpt(
+        self, actor_id: str, source_window_id: str, source_message_id: str, *, history_limit: int = 24
+    ) -> BranchExcerpt:
+        return BranchExcerpt(
+            persona_id=actor_id,
+            source_type="formal_private",
+            source_window_id=source_window_id,
+            source_window_title="去年秋天的海边",
+            source_message_id=source_message_id,
+            source_message_created_at=1700000000.0,
+            source_message_preview="记得那晚的风吗",
+            messages=[
+                {"role": "user", "content": "记得那晚的风吗"},
+                {"role": "assistant", "content": "记得，灯塔每三秒亮一次。"},
+            ],
+        )
+
+    async def sample_random_memory_excerpt(
+        self, actor_id: str, *, exclude_window_ids=None, history_limit: int = 20
+    ) -> BranchExcerpt | None:
+        return BranchExcerpt(
+            persona_id=actor_id,
+            source_type="formal_private",
+            source_window_id="win_old_autumn",
+            source_window_title="旧日散步",
+            source_message_id="msg_old_1",
+            source_message_created_at=1690000000.0,
+            source_message_preview="那家书店打烊很晚",
+            messages=[{"role": "user", "content": "那家书店打烊很晚"}],
+        )
+
+    async def explore_readonly_tool(self, actor_id: str, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.explore_calls.append((actor_id, tool_name, dict(arguments)))
+        return {"ok": True, "items": [{"content": "某天一起读了一本植物图鉴"}]}
+
+    async def invoke_locked_private_model(
+        self,
+        *,
+        actor_id: str,
+        messages: list[dict[str, Any]],
+        locked_model_key: str,
+        reasoning_effort=None,
+        temperature=None,
+        max_tokens=None,
+        cancel_checker=None,
+    ) -> ModelInvocationResult:
+        idx = len(self.calls)
+        self.calls.append({
+            "idx": idx,
+            "actor_id": actor_id,
+            "locked_model_key": locked_model_key,
+            "messages": [dict(m) for m in messages],
+        })
+        return self._responder(idx, messages, locked_model_key)
+
+
+class TestFutureLettersCoreStandalone(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = FutureLettersStore(self.root / "home_a")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_manifest_declares_portable_contract(self):
+        m = get_module_manifest()
+        self.assertEqual(m["id"], "future_letters")
+        self.assertEqual(m["storage"]["database_file"], "future_letters.db")
+        self.assertIn("strict_model_lock_no_silent_fallback", m["isolation_guarantees"])
+
+    def test_four_unlock_modes_isolation_and_permissions(self):
+        now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+        now_ts = now.timestamp()
+        future_date = "2027-06-01"
+        after_future_ts = datetime(2027, 6, 2, 0, 0, 0, tzinfo=timezone.utc).timestamp()
+
+        # 1. 自由拆封 + 附件隔离
+        r_free = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="窗台上的小纸条",
+            epigraph="随时可以拆",
+            body="这是自由拆封的私密正文 FREE_BODY_SECRET",
+            unlock_mode="free",
+            attachments=[{"filename": "sketch.txt", "mime_type": "text/plain", "data": b"sketch-bytes-123"}],
+            viewer_id="user",
+        )
+        free_id = r_free["envelope"]["id"]
+        self.assertNotIn("body", r_free["envelope"])
+        self.assertEqual(r_free["envelope"]["state"], "ready")
+        self.assertFalse(r_free["envelope"]["is_opened"])
+
+        # 未拆封前禁止重读和读附件
+        with self.assertRaises(LetterError) as ctx:
+            self.store.read_opened_letter(free_id, viewer_id="user", now_ts=now_ts)
+        self.assertEqual(ctx.exception.status_code, 423)
+
+        # 非收信人禁止拆封
+        with self.assertRaises(LetterError) as ctx:
+            self.store.open_letter(free_id, viewer_id="connor", now_ts=now_ts)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        # 收信人主动拆封
+        opened = self.store.open_letter(free_id, viewer_id="user", now_ts=now_ts)
+        self.assertEqual(opened["body"], "这是自由拆封的私密正文 FREE_BODY_SECRET")
+        self.assertTrue(opened["is_opened"])
+        self.assertTrue(opened["integrity_ok"])
+        self.assertEqual(len(opened["attachments"]), 1)
+        att_path, att_meta = self.store.get_opened_attachment_file(
+            free_id, opened["attachments"][0]["id"], viewer_id="user"
+        )
+        self.assertEqual(att_path.read_bytes(), b"sketch-bytes-123")
+        self.assertEqual(att_meta["filename"], "sketch.txt")
+
+        # 2. 定时解锁：到期前 423，到期后 ready 但未拆（到期 != 已读）
+        r_sched = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="给明年夏天的信",
+            body="定时私密正文 SCHED_SECRET",
+            unlock_mode="scheduled",
+            unlock_at=future_date,
+        )
+        sched_id = r_sched["envelope"]["id"]
+        with self.assertRaises(LetterError) as ctx:
+            self.store.open_letter(sched_id, viewer_id="user", now_ts=now_ts)
+        self.assertEqual(ctx.exception.status_code, 423)
+
+        due_env = self.store.get_envelope(sched_id, viewer_id="user", now_ts=after_future_ts)
+        self.assertEqual(due_env["state"], "ready")
+        self.assertTrue(due_env["is_available"])
+        self.assertFalse(due_env["is_opened"])
+        self.assertNotIn("body", due_env)
+
+        opened_sched = self.store.open_letter(sched_id, viewer_id="user", now_ts=after_future_ts)
+        self.assertEqual(opened_sched["body"], "定时私密正文 SCHED_SECRET")
+
+        # 3. 随机来信：未解锁前隐藏真实 unlock_at，绝不泄露给列表或详情
+        r_rand = self.store.seal_letter(
+            author_id="connor",
+            author_name="Lumi",
+            recipient_id="user",
+            recipient_name="知",
+            title="某一天寄到的信",
+            body="随机私密正文 RANDOM_SECRET",
+            unlock_mode="random",
+            unlock_window_start="2027-01-01",
+            unlock_window_end="2027-03-31",
+        )
+        rand_id = r_rand["envelope"]["id"]
+        env_before = self.store.get_envelope(rand_id, viewer_id="user", now_ts=now_ts)
+        self.assertEqual(env_before["state"], "sealed")
+        self.assertIsNone(env_before["unlock_at"])
+        self.assertEqual(env_before["unlock_window_start"][:10], "2027-01-01")
+        self.assertEqual(env_before["unlock_window_end"][:10], "2027-03-31")
+        with self.assertRaises(LetterError) as ctx:
+            self.store.open_letter(rand_id, viewer_id="user", now_ts=now_ts)
+        self.assertEqual(ctx.exception.status_code, 423)
+
+        # 列表接口绝不包含任何正文字符串
+        all_envelopes_json = json.dumps(self.store.list_envelopes(viewer_id="user", now_ts=now_ts), ensure_ascii=False)
+        for secret in ("FREE_BODY_SECRET", "SCHED_SECRET", "RANDOM_SECRET"):
+            self.assertNotIn(secret, all_envelopes_json)
+
+        # 4. 情境信：需收信人明确确认条件
+        r_cond = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="搬家那晚再拆",
+            body="情境私密正文 COND_SECRET",
+            unlock_mode="condition",
+            unlock_condition="等你搬进新家时再打开",
+        )
+        cond_id = r_cond["envelope"]["id"]
+        with self.assertRaises(LetterError) as ctx:
+            self.store.open_letter(cond_id, viewer_id="user", confirm_condition=False, now_ts=now_ts)
+        self.assertEqual(ctx.exception.status_code, 409)
+        opened_cond = self.store.open_letter(cond_id, viewer_id="user", confirm_condition=True, now_ts=now_ts)
+        self.assertEqual(opened_cond["body"], "COND_SECRET" if False else "情境私密正文 COND_SECRET")
+
+    def test_idempotency_and_db_immutability_trigger(self):
+        first = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="防重测试",
+            body="只投一次",
+            idempotency_key="retry-key-001",
+        )
+        second = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="防重测试（重试）",
+            body="即使重试也不会改写或重复",
+            idempotency_key="retry-key-001",
+        )
+        self.assertFalse(first["deduplicated"])
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(first["envelope"]["id"], second["envelope"]["id"])
+        self.assertEqual(len(self.store.list_envelopes()), 1)
+
+        # SQLite 触发器阻止改写已封存正文、历史作者和拆封时间
+        con = sqlite3.connect(str(self.store.db_path))
+        try:
+            with self.assertRaises(sqlite3.IntegrityError) as ctx:
+                con.execute("UPDATE future_letters SET body = '篡改正文' WHERE id = ?", (first["envelope"]["id"],))
+            self.assertIn("letter:immutable", str(ctx.exception))
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute("UPDATE future_letters SET author_id = 'other' WHERE id = ?", (first["envelope"]["id"],))
+        finally:
+            con.close()
+
+    def test_portable_export_import_with_identity_mapping_and_tamper_detection(self):
+        now_ts = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+
+        # 造 3 封状态各异的信：已拆带附件、未拆随机信、未拆定时信
+        r_open = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="已拆纪念信",
+            body="搬进新家也要带上这段字。",
+            unlock_mode="free",
+            model_key="vertex-pro",
+            model_provider="vertex",
+            model_id="lan-v1",
+            attachments=[{"filename": "leaf.txt", "mime_type": "text/plain", "data": b"dried-leaf"}],
+        )
+        opened_orig = self.store.open_letter(r_open["envelope"]["id"], viewer_id="user", now_ts=now_ts)
+
+        r_rand = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="未拆随机来信",
+            body="随机信原文，迁移时绝不能提前拆封！",
+            unlock_mode="random",
+            unlock_window_start="2028-01-01",
+            unlock_window_end="2028-12-31",
+            model_key="vertex-pro",
+        )
+        raw_before = dict(self.store.iter_raw_records_for_archive()[1][0])
+        orig_random_unlock_at = raw_before["unlock_at"]
+        self.assertTrue(orig_random_unlock_at)
+
+        archive_bytes, manifest = export_archive_bytes(self.store)
+        self.assertEqual(manifest["format"], ARCHIVE_FORMAT)
+        self.assertEqual(manifest["letter_count"], 2)
+        self.assertEqual(manifest["sealed_count"], 1)
+        self.assertEqual(manifest["opened_count"], 1)
+        self.assertEqual(manifest["attachment_count"], 1)
+
+        # 导入到全新空白目录，并应用新家成员身份映射
+        new_store = FutureLettersStore(self.root / "new_home_blank")
+        report = import_archive_bytes(
+            new_store,
+            archive_bytes,
+            identity_map={"aion": "lan_newhome", "user": "zhi_newhome"},
+        )
+        self.assertEqual(report["imported"], 2)
+        self.assertEqual(report["error_count"], 0)
+        self.assertTrue(new_store.check_all_integrity()["all_ok"])
+
+        # 核对：已拆信保持已拆、原文与原始 author_id 未变、mapped 身份生效且附件完好
+        re_read = new_store.read_opened_letter(r_open["envelope"]["id"], viewer_id="zhi_newhome", now_ts=now_ts)
+        self.assertEqual(re_read["body"], "搬进新家也要带上这段字。")
+        self.assertEqual(re_read["author_id"], "aion")
+        self.assertEqual(re_read["mapped_author_id"], "lan_newhome")
+        self.assertEqual(re_read["recipient_id"], "user")
+        self.assertEqual(re_read["mapped_recipient_id"], "zhi_newhome")
+        self.assertEqual(re_read["opened_at"], opened_orig["opened_at"])
+        self.assertTrue(re_read["integrity_ok"])
+        att_path, _ = new_store.get_opened_attachment_file(
+            r_open["envelope"]["id"], re_read["attachments"][0]["id"], viewer_id="zhi_newhome"
+        )
+        self.assertEqual(att_path.read_bytes(), b"dried-leaf")
+
+        # 旧身份不再有权打开/读取映射后的信
+        with self.assertRaises(LetterError) as ctx:
+            new_store.read_opened_letter(r_open["envelope"]["id"], viewer_id="user", now_ts=now_ts)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        # 核对：未拆随机信未提前解锁，且原始 unlock_at 未被重新计算！
+        rand_env_new = new_store.get_envelope(r_rand["envelope"]["id"], viewer_id="zhi_newhome", now_ts=now_ts)
+        self.assertEqual(rand_env_new["state"], "sealed")
+        self.assertFalse(rand_env_new["is_opened"])
+        self.assertIsNone(rand_env_new["unlock_at"])
+        new_raw_rand = next(rec for rec, _ in new_store.iter_raw_records_for_archive() if rec["id"] == r_rand["envelope"]["id"])
+        self.assertEqual(new_raw_rand["unlock_at"], orig_random_unlock_at)
+        self.assertTrue(verify_letter_integrity(new_raw_rand))
+
+        # 重复导入自动跳过不重复
+        report2 = import_archive_bytes(new_store, archive_bytes, identity_map={"aion": "lan_newhome", "user": "zhi_newhome"})
+        self.assertEqual(report2["imported"], 0)
+        self.assertEqual(report2["skipped_duplicate"], 2)
+
+        # 篡改归档包中的正文，导入必须拒绝
+        tampered_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zin, zipfile.ZipFile(tampered_buf, "w") as zout:
+            for item in zin.infolist():
+                content = zin.read(item.filename)
+                if item.filename == "letters.json":
+                    arr = json.loads(content.decode("utf-8"))
+                    arr[0]["body"] = "被篡改的正文"
+                    content = json.dumps(arr, ensure_ascii=False).encode("utf-8")
+                zout.writestr(item, content)
+        tamper_store = FutureLettersStore(self.root / "tamper_test")
+        with self.assertRaises(LetterError) as ctx:
+            import_archive_bytes(tamper_store, tampered_buf.getvalue())
+        self.assertEqual(ctx.exception.code, "archive:corrupt")
+
+    def test_first_trial_campaign_session_isolation_and_zero_letter_choice(self):
+        # 初次体验 3 次机会：1) revisit_branch 写 1 封；2) free_roam 探索后决定不写(0 封)；3) quiet_solitude 写 2 封
+        scripted = [
+            # Opp 1 (revisit_branch)
+            json.dumps({
+                "action": "seal_letter",
+                "letter": {
+                    "recipient_id": "user",
+                    "title": "灯塔三秒",
+                    "epigraph": "关于那晚的风",
+                    "body": "SECRET_FIRST_LETTER_ONLY_991",
+                    "unlock_mode": "free",
+                    "visual_style": {"envelope_color": "slate-blue", "wax_seal": "indigo-wax"},
+                },
+                "continue": False,
+            }),
+            # Opp 2 (free_roam) round 1: explore
+            json.dumps({"action": "explore", "tool": "search_memory", "args": {"query": "植物图鉴"}}),
+            # Opp 2 round 2: finish without writing (0 letters allowed!)
+            json.dumps({"action": "finish", "note": "翻完记忆决定留白"}),
+            # Opp 3 (quiet_solitude) round 1: write letter 1 & continue
+            json.dumps({
+                "action": "seal_letter",
+                "letter": {
+                    "recipient_id": "user",
+                    "title": "安静的一页",
+                    "body": "安静独处的第一封信",
+                    "unlock_mode": "condition",
+                    "unlock_condition": "某个下雪的晚上",
+                },
+                "continue": True,
+            }),
+            # Opp 3 round 2: write letter 2 & stop
+            json.dumps({
+                "action": "seal_letter",
+                "letter": {
+                    "recipient_id": "aion",
+                    "title": "给未来的自己",
+                    "body": "安静独处的第二封信",
+                    "unlock_mode": "scheduled",
+                    "unlock_at": "2028-01-01",
+                },
+                "continue": False,
+            }),
+        ]
+
+        def responder(idx, _msgs, model_key):
+            return ModelInvocationResult(
+                text=scripted[idx],
+                actual_model_key=model_key,
+                actual_provider="vertex",
+                actual_model_id="lan-2026",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "camp_a", responder)
+        store = FutureLettersStore(self.root / "camp_a")
+        mgr = WritingCampaignManager(store, host)
+
+        camp = mgr.create_campaign(
+            title="",
+            actor_id="aion",
+            locked_model_key="locked-lan-v1",
+            preset="first_trial",
+        )
+        self.assertEqual(camp["status"], "draft")
+        self.assertEqual([o["writing_mode"] for o in camp["opportunities"]], ["revisit_branch", "free_roam", "quiet_solitude"])
+        self.assertEqual(len(host.calls), 0)  # 创建草稿不消耗模型调用
+
+        done = asyncio.run(mgr.run_campaign_inline(camp["id"]))
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["completed_opportunities"], 3)
+        self.assertEqual(done["letters_sealed"], 3)
+        self.assertEqual([o["letters_created_count"] for o in done["opportunities"]], [1, 0, 2])
+
+        # 验证隔离：后续机会的模型输入绝不包含上一封信正文，也不包含“退役”诱导词
+        for call in host.calls[1:]:
+            joined = json.dumps(call["messages"], ensure_ascii=False)
+            self.assertNotIn("SECRET_FIRST_LETTER_ONLY_991", joined)
+            self.assertNotIn("退役", joined)
+            self.assertNotIn("告别信", joined)
+
+        # 验证第 3 次机会（安静独处）不包含当下聊天与历史片段
+        quiet_prompt = json.dumps(host.calls[3]["messages"], ensure_ascii=False)
+        self.assertNotIn("今天窗外下了小雨", quiet_prompt)
+        self.assertNotIn("那家书店打烊很晚", quiet_prompt)
+
+    def test_strict_model_lock_pauses_campaign_without_fallback_and_recovers_on_restart(self):
+        def responder(idx, _msgs, model_key):
+            if idx == 0:
+                return ModelInvocationResult(
+                    text=json.dumps({"action": "finish"}),
+                    actual_model_key=model_key,
+                    actual_provider="vertex",
+                    private_isolated=True,
+                    ephemeral_session=True,
+                )
+            # 第 2 次机会发生模型漂移（例如擅自切到了其他模型）
+            return ModelInvocationResult(
+                text=json.dumps({"action": "finish"}),
+                actual_model_key="other-fallback-model",
+                actual_provider="vertex",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "camp_lock", responder)
+        store = FutureLettersStore(self.root / "camp_lock")
+        mgr = WritingCampaignManager(store, host)
+
+        camp = mgr.create_campaign(
+            title="模型锁定测试",
+            actor_id="aion",
+            locked_model_key="locked-lan-v1",
+            preset="first_trial",
+        )
+        res = asyncio.run(mgr.run_campaign_inline(camp["id"]))
+        self.assertEqual(res["status"], "paused")
+        self.assertIn("模型锁定校验失败", res["pause_reason"])
+        self.assertEqual(res["opportunities"][0]["status"], "completed")
+        self.assertEqual(res["opportunities"][1]["status"], "failed")
+        self.assertEqual(res["opportunities"][1]["error_code"], "model:mismatch")
+        # 第 3 次机会绝不能继续执行
+        self.assertEqual(res["opportunities"][2]["status"], "pending")
+        self.assertEqual(len(host.calls), 2)
+
+        # 模拟重启恢复：把活动置为 running 后执行 recover_interrupted_campaigns
+        store.update_campaign_state(camp["id"], status="running")
+        store.update_opportunity_state(res["opportunities"][2]["id"], status="running")
+        recovered = store.recover_interrupted_campaigns()
+        self.assertEqual(recovered, 1)
+        after = store.get_campaign(camp["id"])
+        self.assertEqual(after["status"], "paused")
+        self.assertEqual(after["opportunities"][2]["status"], "pending")
+
+
+if __name__ == "__main__":
+    unittest.main()

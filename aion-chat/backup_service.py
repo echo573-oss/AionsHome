@@ -48,6 +48,7 @@ EXTRA_DBS = (
     "study.db",
     "external_activity.db",
     "qq_social/social.db",
+    "future_letters.db",
 )
 # 快照里除了数据库还要带上这些；附件和锚点必须与 db 同时间点。
 EXTRA_FILES = (
@@ -82,6 +83,7 @@ EXTRA_DIRS = (
     "books",
     "themes",
     "songs",
+    "future_letters_attachments",
 )
 # 凭据管理器里的目标名（Windows Credential Manager）
 CRED_TARGET = "AionsHome:chat-backup:webdav"

@@ -249,6 +249,7 @@ _INTERCEPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("mcp_call", re.compile(r"\[MCP:([^\]]+)\]", re.IGNORECASE)),
     ("web_search", re.compile(r"\[SEARCH:([^\]]+)\]", re.IGNORECASE)),
     ("music_play", re.compile(r"\[MUSIC:([^\]]+)\]", re.IGNORECASE)),
+    ("future_letter_request", re.compile(r"[\[［【]\s*FUTURE_LETTER_REQUEST\s*[：:]\s*([^\]］】]+)[\]］】]", re.IGNORECASE)),
 )
 # 支持原生热会话的 CLI / App Server / ACP Provider
 _HOT_SESSION_PROVIDERS = frozenset({"codex_cli", "antigravity_cli", "antigravity_acp", "kiro_acp"})

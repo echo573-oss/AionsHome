@@ -174,6 +174,7 @@ _DB_FILENAMES = (
     "study.db",
     "external_activity.db",
     "qq_social/social.db",
+    "future_letters.db",
 )
 _DEFAULT_SERVER_PORT = 8080
 

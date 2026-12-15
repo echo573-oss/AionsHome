@@ -1,0 +1,654 @@
+'use strict';
+/* 寄往以后 · 未来信匣前端交互（与后端严格隔离契约对齐，零原生弹窗） */
+(function (root) {
+  const MODE_LABELS = {
+    present_note: '当下随笔',
+    revisit_branch: '重访旧日',
+    random_memory: '随机回忆',
+    free_roam: '自由漫游',
+    quiet_solitude: '安静独处',
+    manual: '亲手写下',
+  };
+
+  const CAMPAIGN_STATUS_LABELS = {
+    draft: '待启动',
+    running: '进行中',
+    paused: '已暂停',
+    completed: '已完成',
+    failed: '已中止',
+  };
+
+  const OPP_STATUS_LABELS = {
+    pending: '等待中',
+    running: '写信中',
+    completed: '已完成',
+    failed: '失败',
+  };
+
+  function formatShortDate(iso) {
+    if (!iso) return '';
+    return String(iso).slice(0, 10);
+  }
+
+  function escapeHtml(text) {
+    return String(text == null ? '' : text)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function envelopeActionLabel(env) {
+    if (env.is_opened) return '重新展信';
+    if (!env.can_open) return '静候拆封';
+    if (env.requires_condition_confirm) return '确认情境并拆封';
+    return '拆开这封信';
+  }
+
+  function renderEnvelopeCardHtml(env) {
+    const visual = env.visual_style || {};
+    const color = visual.envelope_color || 'warm-cream';
+    const wax = visual.wax_seal || 'crimson-wax';
+    const postmark = visual.postmark || (formatShortDate(env.written_at) ? `${formatShortDate(env.written_at)} · 封存` : '未来信匣');
+    const waxChar = env.is_opened ? '启' : '封';
+    const openedCls = env.is_opened ? ' is-opened' : '';
+    const epigraphHtml = env.epigraph
+      ? `<p class="fl-env-epigraph">${escapeHtml(env.epigraph)}</p>`
+      : '';
+    const actionLabel = envelopeActionLabel(env);
+    const btnPrimary = (!env.is_opened && env.can_open) ? ' primary' : '';
+    const btnDisabled = (!env.is_opened && !env.can_open) ? ' disabled' : '';
+    const integrityWarn = env.integrity_ok === false ? ' · 校验异常' : '';
+
+    return `
+      <article class="fl-envelope${openedCls}" data-id="${escapeHtml(env.id)}" data-color="${escapeHtml(color)}" data-wax="${escapeHtml(wax)}">
+        <div class="fl-env-top">
+          <span class="fl-postmark">${escapeHtml(postmark)}</span>
+          <span class="fl-wax-badge" aria-hidden="true">${waxChar}</span>
+        </div>
+        <h3 class="fl-env-title">${escapeHtml(env.title || '无题信笺')}</h3>
+        ${epigraphHtml}
+        <div class="fl-env-route">
+          <span>写信：${escapeHtml(env.author_name || env.author_id)}</span>
+          <span>收信：${escapeHtml(env.recipient_name || env.recipient_id)}</span>
+        </div>
+        <div class="fl-env-hint">${escapeHtml(env.unlock_hint || '')}${escapeHtml(integrityWarn)}</div>
+        <div class="fl-env-actions">
+          <span class="fl-card-meta">${escapeHtml(MODE_LABELS[env.writing_mode] || '')}</span>
+          <button type="button" class="fl-env-btn${btnPrimary}" data-action="open-or-read" data-letter-id="${escapeHtml(env.id)}"${btnDisabled}>${escapeHtml(actionLabel)}</button>
+        </div>
+      </article>
+    `;
+  }
+
+  // 供 Node 单测直接导入验证纯渲染与文案逻辑
+  const exportedHelpers = {
+    formatShortDate,
+    envelopeActionLabel,
+    renderEnvelopeCardHtml,
+    MODE_LABELS,
+  };
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedHelpers;
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return;
+  }
+  root.FutureLettersUI = exportedHelpers;
+
+  let metaCache = null;
+  let currentFilter = 'all';
+  let currentEnvelopes = [];
+  let activeOpenedLetter = null;
+  let pendingIdempotencyKey = '';
+
+  function newIdempotencyKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return 'web-' + window.crypto.randomUUID();
+    }
+    return 'web-' + Date.now() + '-' + Math.random().toString(16).slice(2, 10);
+  }
+
+  function toast(msg) {
+    if (typeof window.showToast === 'function') {
+      window.showToast(msg);
+    }
+  }
+
+  async function askConfirm(message, opts) {
+    if (typeof window.aionConfirm === 'function') {
+      return await window.aionConfirm(message, opts || {});
+    }
+    return true;
+  }
+
+  async function apiJson(url, opts) {
+    const res = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
+    const text = await res.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch (_) {
+      data = { detail: text };
+    }
+    if (!res.ok) {
+      const detail = data && data.detail;
+      const msg = (detail && typeof detail === 'object' ? detail.message : detail) || `请求失败（${res.status}）`;
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll('.fl-tab').forEach((btn) => {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('.fl-panel').forEach((sec) => {
+      sec.hidden = sec.dataset.panel !== tabName;
+    });
+    if (tabName === 'campaigns') {
+      loadCampaigns();
+    }
+  }
+
+  function updateSummaryHeader(summary) {
+    const el = document.getElementById('flSummaryText');
+    if (!el || !summary) return;
+    const parts = [`共 ${summary.total || 0} 封信`];
+    if (summary.ready_to_open) parts.push(`${summary.ready_to_open} 封待拆`);
+    if (summary.sealed_waiting) parts.push(`${summary.sealed_waiting} 封静候中`);
+    if (summary.opened) parts.push(`${summary.opened} 封已读`);
+    el.textContent = parts.join(' · ');
+  }
+
+  function renderEnvelopes() {
+    const grid = document.getElementById('flEnvelopeGrid');
+    if (!grid) return;
+    const list = currentFilter === 'all'
+      ? currentEnvelopes
+      : currentEnvelopes.filter((e) => e.state === currentFilter);
+    if (!list.length) {
+      grid.innerHTML = '<div class="list-empty">信匣这里还是空的，可以亲手写一封信，或在「写信日」安排写信机会。</div>';
+      return;
+    }
+    grid.innerHTML = list.map(renderEnvelopeCardHtml).join('');
+  }
+
+  async function loadLetters() {
+    try {
+      const data = await apiJson('/api/future-letters/letters?viewer_id=user');
+      currentEnvelopes = Array.isArray(data.envelopes) ? data.envelopes : [];
+      updateSummaryHeader(data.summary);
+      renderEnvelopes();
+    } catch (err) {
+      toast(err.message || '加载信匣失败');
+    }
+  }
+
+  function openReaderDialog(letter) {
+    activeOpenedLetter = letter;
+    const dialog = document.getElementById('flReaderDialog');
+    const paper = document.getElementById('flReaderPaper');
+    const visual = letter.visual_style || {};
+    paper.dataset.paper = visual.paper_style || 'plain-cotton';
+    document.getElementById('flReaderPostmark').textContent =
+      visual.postmark || `写于 ${formatShortDate(letter.written_at)}`;
+    document.getElementById('flReaderTitle').textContent = letter.title || '无题信笺';
+    const epiEl = document.getElementById('flReaderEpigraph');
+    epiEl.textContent = letter.epigraph || '';
+    epiEl.hidden = !letter.epigraph;
+
+    const metaBits = [
+      `写信人：${letter.author_name || letter.author_id}`,
+      `收信人：${letter.recipient_name || letter.recipient_id}`,
+      `写于：${formatShortDate(letter.written_at)}`,
+    ];
+    if (letter.opened_at) metaBits.push(`拆封于：${formatShortDate(letter.opened_at)}`);
+    document.getElementById('flReaderMeta').innerHTML = metaBits.map((b) => `<span>${escapeHtml(b)}</span>`).join('');
+    document.getElementById('flReaderBody').textContent = letter.body || '';
+
+    const attBox = document.getElementById('flReaderAttachments');
+    const atts = Array.isArray(letter.attachments) ? letter.attachments : [];
+    if (atts.length) {
+      attBox.hidden = false;
+      attBox.innerHTML = '<strong>附件：</strong>' + atts.map((a) => (
+        `<a href="/api/future-letters/letters/${encodeURIComponent(letter.id)}/attachments/${encodeURIComponent(a.id)}?viewer_id=user" target="_blank" rel="noopener">${escapeHtml(a.filename)}</a>`
+      )).join(' · ');
+    } else {
+      attBox.hidden = true;
+      attBox.innerHTML = '';
+    }
+
+    const traceBits = [];
+    if (letter.model_key) traceBits.push(`模型：${letter.model_key}`);
+    if (letter.writing_mode) traceBits.push(`情境：${MODE_LABELS[letter.writing_mode] || letter.writing_mode}`);
+    traceBits.push(letter.integrity_ok ? '原文完整性校验通过' : '警告：原文校验未通过');
+    document.getElementById('flReaderTrace').textContent = traceBits.join(' · ');
+
+    if (typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    } else {
+      dialog.setAttribute('open', 'open');
+    }
+  }
+
+  async function handleOpenOrRead(letterId) {
+    const env = currentEnvelopes.find((item) => item.id === letterId);
+    if (!env) return;
+
+    try {
+      if (env.is_opened) {
+        const data = await apiJson(`/api/future-letters/letters/${encodeURIComponent(letterId)}/content?viewer_id=user`);
+        openReaderDialog(data.letter);
+        return;
+      }
+      if (!env.can_open) {
+        toast(env.unlock_hint || '这封信还没到拆封的时候');
+        return;
+      }
+      let confirmCondition = false;
+      if (env.requires_condition_confirm) {
+        const ok = await askConfirm(
+          `写信人留下的开启条件是：「${env.unlock_condition || '由你自行判断'}」。确定现在拆开这封信吗？`,
+          { title: '拆开情境信', confirmText: '确认拆封' }
+        );
+        if (!ok) return;
+        confirmCondition = true;
+      } else {
+        const ok = await askConfirm(
+          `要现在亲手拆开《${env.title || '无题信笺'}》吗？拆封时间会被记录下来。`,
+          { title: '拆开信封', confirmText: '拆封阅读' }
+        );
+        if (!ok) return;
+      }
+      const data = await apiJson(`/api/future-letters/letters/${encodeURIComponent(letterId)}/open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ viewer_id: 'user', confirm_condition: confirmCondition }),
+      });
+      await loadLetters();
+      openReaderDialog(data.letter);
+    } catch (err) {
+      toast(err.message || '暂时无法拆开这封信');
+    }
+  }
+
+  function syncUnlockExtraFields() {
+    const mode = document.getElementById('flUnlockModeSelect').value;
+    document.getElementById('flUnlockExtraScheduled').hidden = mode !== 'scheduled';
+    document.getElementById('flUnlockExtraRandom').hidden = mode !== 'random';
+    document.getElementById('flUnlockExtraCondition').hidden = mode !== 'condition';
+  }
+
+  async function handleComposeSubmit(event) {
+    event.preventDefault();
+    const btn = document.getElementById('flSealSubmitBtn');
+    const mode = document.getElementById('flUnlockModeSelect').value;
+    if (!pendingIdempotencyKey) {
+      pendingIdempotencyKey = newIdempotencyKey();
+    }
+    const payload = {
+      author_id: 'user',
+      recipient_id: document.getElementById('flRecipientSelect').value || 'user',
+      title: document.getElementById('flTitleInput').value.trim(),
+      epigraph: document.getElementById('flEpigraphInput').value.trim(),
+      body: document.getElementById('flBodyInput').value.trim(),
+      unlock_mode: mode,
+      unlock_at: mode === 'scheduled' ? document.getElementById('flUnlockDateInput').value : null,
+      unlock_window_start: mode === 'random' ? document.getElementById('flRandomStartInput').value : null,
+      unlock_window_end: mode === 'random' ? document.getElementById('flRandomEndInput').value : null,
+      unlock_condition: mode === 'condition' ? document.getElementById('flConditionInput').value.trim() : '',
+      visual_style: {
+        envelope_color: document.getElementById('flColorSelect').value,
+        paper_style: document.getElementById('flPaperSelect').value,
+        wax_seal: document.getElementById('flWaxSelect').value,
+        postmark: document.getElementById('flPostmarkInput').value.trim(),
+      },
+      idempotency_key: pendingIdempotencyKey,
+    };
+    if (!payload.title || !payload.body) {
+      toast('请填写信封标题和正文');
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = '封存中…';
+    try {
+      await apiJson('/api/future-letters/letters', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      pendingIdempotencyKey = '';
+      document.getElementById('flComposeForm').reset();
+      syncUnlockExtraFields();
+      toast('已用火漆封存进信匣');
+      await loadLetters();
+      switchTab('mailbox');
+    } catch (err) {
+      toast(err.message || '封存失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '火漆封存进信匣';
+    }
+  }
+
+  function populateMetaControls(meta) {
+    metaCache = meta;
+    const actors = Array.isArray(meta.actors) ? meta.actors : [];
+    const models = Array.isArray(meta.models) ? meta.models : [];
+
+    const recSelect = document.getElementById('flRecipientSelect');
+    recSelect.innerHTML = actors.map((a) => (
+      `<option value="${escapeHtml(a.id)}">${escapeHtml(a.display_name || a.id)}</option>`
+    )).join('') + '<option value="all">未来的大家</option>';
+
+    const aiActors = actors.filter((a) => a.can_ai_write);
+    const campActor = document.getElementById('flCampActor');
+    campActor.innerHTML = aiActors.map((a) => (
+      `<option value="${escapeHtml(a.id)}">${escapeHtml(a.display_name || a.id)}</option>`
+    )).join('');
+
+    const campModel = document.getElementById('flCampModel');
+    campModel.innerHTML = models.map((m) => (
+      `<option value="${escapeHtml(m.model_key)}">${escapeHtml(m.name || m.model_key)}（${escapeHtml(m.provider)}）</option>`
+    )).join('');
+
+    const syncDefaultModel = () => {
+      const selectedActor = aiActors.find((a) => a.id === campActor.value);
+      if (selectedActor && selectedActor.default_model_key) {
+        const exists = models.some((m) => m.model_key === selectedActor.default_model_key);
+        if (exists) campModel.value = selectedActor.default_model_key;
+      }
+    };
+    syncDefaultModel();
+    campActor.onchange = syncDefaultModel;
+
+    const modesList = document.getElementById('flCampModesList');
+    const modes = Array.isArray(meta.writing_modes) ? meta.writing_modes : [];
+    const defaultChecked = new Set(['revisit_branch', 'free_roam', 'quiet_solitude']);
+    modesList.innerHTML = modes.map((m) => (
+      `<label class="fl-mode-check">
+        <input type="checkbox" name="camp_mode" value="${escapeHtml(m.id)}" ${defaultChecked.has(m.id) ? 'checked' : ''}>
+        <span>${escapeHtml(m.label)}</span>
+      </label>`
+    )).join('');
+  }
+
+  async function loadCampaigns() {
+    try {
+      const data = await apiJson('/api/future-letters/campaigns');
+      renderCampaigns(data.campaigns || []);
+      renderStandaloneOpportunities(data.standalone_opportunities || []);
+    } catch (err) {
+      const box = document.getElementById('flCampaignList');
+      if (box) box.innerHTML = `<div class="list-empty">${escapeHtml(err.message || '仅限本机查看写信活动')}</div>`;
+    }
+  }
+
+  function renderCampaigns(list) {
+    const box = document.getElementById('flCampaignList');
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = '<div class="list-empty">还没有创建过写信日活动。</div>';
+      return;
+    }
+    box.innerHTML = list.map((c) => {
+      const statusLabel = CAMPAIGN_STATUS_LABELS[c.status] || c.status;
+      const canStart = c.status === 'draft' || c.status === 'paused';
+      const canPause = c.status === 'running' || c.is_running;
+      const hasFailed = (c.opportunities || []).some((o) => o.status === 'failed');
+      const oppsHtml = (c.opportunities || []).map((o) => (
+        `<div class="fl-opp-item">
+          <span>#${o.seq} · ${escapeHtml(MODE_LABELS[o.writing_mode] || o.writing_mode)} · ${escapeHtml(OPP_STATUS_LABELS[o.status] || o.status)}</span>
+          <span>${escapeHtml(o.decision_note || o.error_message || (o.letters_created_count ? `已封存 ${o.letters_created_count} 封` : ''))}</span>
+        </div>`
+      )).join('');
+      return `
+        <div class="fl-card-row">
+          <div class="fl-card-head">
+            <span class="fl-card-title">${escapeHtml(c.title)}（${escapeHtml(statusLabel)}）</span>
+            <div class="fl-action-row">
+              ${canStart ? `<button type="button" class="fl-btn-secondary" data-camp-action="start" data-camp-id="${escapeHtml(c.id)}">${c.status === 'paused' ? '继续活动' : '确认开始'}</button>` : ''}
+              ${canStart && hasFailed ? `<button type="button" class="fl-btn-secondary" data-camp-action="retry" data-camp-id="${escapeHtml(c.id)}">重试失败项</button>` : ''}
+              ${canPause ? `<button type="button" class="fl-btn-secondary" data-camp-action="pause" data-camp-id="${escapeHtml(c.id)}">暂停</button>` : ''}
+            </div>
+          </div>
+          <div class="fl-card-meta">
+            锁定模型：${escapeHtml(c.locked_model_key)} · 进度：${c.completed_opportunities}/${c.opportunity_count} 次机会 · 已封存：${c.letters_sealed} 封 · 模型调用：${c.used_model_calls}/${c.max_total_model_calls}
+            ${c.pause_reason ? `<br>暂停说明：${escapeHtml(c.pause_reason)}` : ''}
+          </div>
+          <div class="fl-opp-list">${oppsHtml}</div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderStandaloneOpportunities(list) {
+    const box = document.getElementById('flStandaloneList');
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = '<div class="list-empty">暂无独立的写信机会记录。</div>';
+      return;
+    }
+    box.innerHTML = list.map((o) => {
+      const canRun = o.status === 'pending' || o.status === 'failed';
+      return `
+        <div class="fl-card-row">
+          <div class="fl-card-head">
+            <span class="fl-card-title">${escapeHtml(MODE_LABELS[o.writing_mode] || o.writing_mode)} · ${escapeHtml(OPP_STATUS_LABELS[o.status] || o.status)}</span>
+            ${canRun ? `<button type="button" class="fl-btn-secondary" data-opp-run="${escapeHtml(o.id)}">立即执行此次机会</button>` : ''}
+          </div>
+          <div class="fl-card-meta">
+            写信人：${escapeHtml(o.actor_id)} · 锁定模型：${escapeHtml(o.locked_model_key || '待指定')}
+            ${o.prompt_hint ? `<br>轻提示：${escapeHtml(o.prompt_hint)}` : ''}
+            ${o.decision_note ? `<br>结果：${escapeHtml(o.decision_note)}` : ''}
+            ${o.error_message ? `<br>异常：${escapeHtml(o.error_message)}` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function createCampaignDraft(preset) {
+    const actorId = document.getElementById('flCampActor').value || 'aion';
+    const modelKey = document.getElementById('flCampModel').value;
+    if (!modelKey) {
+      toast('请先选择要锁定的模型');
+      return;
+    }
+    const checkedModes = Array.from(document.querySelectorAll('input[name="camp_mode"]:checked')).map((el) => el.value);
+    const body = {
+      title: preset === 'first_trial' ? '初次体验 · 写信日' : (document.getElementById('flCampTitle').value.trim() || '写信日'),
+      actor_id: actorId,
+      locked_model_key: modelKey,
+      preset: preset || '',
+      opportunity_count: preset === 'first_trial' ? 3 : Number(document.getElementById('flCampCount').value || 3),
+      allowed_modes: preset === 'first_trial' ? [] : checkedModes,
+      reasoning_effort: document.getElementById('flCampEffort').value || null,
+      max_exploration_rounds: Number(document.getElementById('flCampRounds').value || 4),
+    };
+    try {
+      await apiJson('/api/future-letters/campaigns', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      toast('已创建活动草稿（尚未启动，确认后点击“确认开始”）');
+      await loadCampaigns();
+    } catch (err) {
+      toast(err.message || '创建活动失败');
+    }
+  }
+
+  async function handleCampaignAction(action, campaignId) {
+    try {
+      if (action === 'start' || action === 'retry') {
+        const ok = await askConfirm(
+          '确认启动本次写信日活动？活动会严格使用已锁定的模型，在完全独立的私密会话中运行。',
+          { title: '确认启动写信日', confirmText: '启动活动' }
+        );
+        if (!ok) return;
+        await apiJson(`/api/future-letters/campaigns/${encodeURIComponent(campaignId)}/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ retry_failed: action === 'retry' }),
+        });
+        toast('活动已启动');
+      } else if (action === 'pause') {
+        await apiJson(`/api/future-letters/campaigns/${encodeURIComponent(campaignId)}/pause`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: '用户手动暂停' }),
+        });
+        toast('已请求暂停活动');
+      }
+      await loadCampaigns();
+    } catch (err) {
+      toast(err.message || '操作失败');
+    }
+  }
+
+  async function handleRunStandalone(oppId, btn) {
+    const ok = await askConfirm('确认使用已锁定模型执行这次独立写信机会？', { title: '执行写信机会', confirmText: '开始写信' });
+    if (!ok) return;
+    btn.disabled = true;
+    btn.textContent = '写信中…';
+    try {
+      await apiJson(`/api/future-letters/opportunities/${encodeURIComponent(oppId)}/run`, {
+        method: 'POST',
+      });
+      toast('本次写信机会已完成');
+      await Promise.all([loadCampaigns(), loadLetters()]);
+    } catch (err) {
+      toast(err.message || '执行失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '立即执行此次机会';
+    }
+  }
+
+  async function handleCheckIntegrity() {
+    const el = document.getElementById('flIntegrityStatus');
+    el.textContent = '正在核验每一封信的完整性…';
+    try {
+      const data = await apiJson('/api/future-letters/integrity');
+      el.textContent = data.all_ok
+        ? `全部 ${data.total} 封信件原文完整性校验通过。`
+        : `共 ${data.total} 封信，其中 ${data.corrupted_count} 封校验异常。`;
+    } catch (err) {
+      el.textContent = err.message || '校验失败';
+    }
+  }
+
+  async function handleImportSubmit(event) {
+    event.preventDefault();
+    const fileInput = document.getElementById('flImportFile');
+    const statusEl = document.getElementById('flImportStatus');
+    if (!fileInput.files || !fileInput.files[0]) {
+      toast('请先选择归档文件');
+      return;
+    }
+    const form = new FormData();
+    form.append('file', fileInput.files[0]);
+    form.append('identity_map', document.getElementById('flIdentityMap').value.trim() || '{}');
+    statusEl.textContent = '正在导入并核验完整性…';
+    try {
+      const res = await fetch('/api/future-letters/import', { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) {
+        const msg = (data.detail && data.detail.message) || data.detail || '导入失败';
+        throw new Error(msg);
+      }
+      statusEl.textContent = `导入完成：新增 ${data.imported} 封，跳过重复 ${data.skipped_duplicate} 封，异常 ${data.error_count} 封。`;
+      await loadLetters();
+    } catch (err) {
+      statusEl.textContent = err.message || '导入失败';
+    }
+  }
+
+  async function init() {
+    document.getElementById('flBackBtn').addEventListener('click', () => {
+      if (typeof window.navigateSubPageBack === 'function') {
+        window.navigateSubPageBack();
+      } else {
+        window.location.href = '/';
+      }
+    });
+    document.getElementById('flRefreshBtn').addEventListener('click', () => {
+      loadLetters();
+      const activeTab = document.querySelector('.fl-tab.active');
+      if (activeTab && activeTab.dataset.tab === 'campaigns') loadCampaigns();
+    });
+    document.querySelectorAll('.fl-tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+    document.querySelectorAll('.fl-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        currentFilter = chip.dataset.state || 'all';
+        document.querySelectorAll('.fl-chip').forEach((c) => c.classList.toggle('active', c === chip));
+        renderEnvelopes();
+      });
+    });
+
+    document.getElementById('flEnvelopeGrid').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action="open-or-read"]');
+      if (btn) handleOpenOrRead(btn.dataset.letterId);
+    });
+
+    document.getElementById('flUnlockModeSelect').addEventListener('change', syncUnlockExtraFields);
+    document.getElementById('flComposeForm').addEventListener('submit', handleComposeSubmit);
+
+    document.getElementById('flCreateTrialBtn').addEventListener('click', () => createCampaignDraft('first_trial'));
+    document.getElementById('flCampaignForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      createCampaignDraft('');
+    });
+    document.getElementById('flCampaignList').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-camp-action]');
+      if (btn) handleCampaignAction(btn.dataset.campAction, btn.dataset.campId);
+    });
+    document.getElementById('flStandaloneList').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-opp-run]');
+      if (btn) handleRunStandalone(btn.dataset.oppRun, btn);
+    });
+
+    document.getElementById('flExportBtn').addEventListener('click', () => {
+      window.location.href = '/api/future-letters/export';
+    });
+    document.getElementById('flIntegrityBtn').addEventListener('click', handleCheckIntegrity);
+    document.getElementById('flImportForm').addEventListener('submit', handleImportSubmit);
+
+    document.getElementById('flCloseReaderBtn').addEventListener('click', () => {
+      const dialog = document.getElementById('flReaderDialog');
+      if (typeof dialog.close === 'function') dialog.close();
+      else dialog.removeAttribute('open');
+    });
+    document.getElementById('flCopyLetterBtn').addEventListener('click', async () => {
+      if (!activeOpenedLetter) return;
+      const text = `《${activeOpenedLetter.title}》\n\n${activeOpenedLetter.body}`;
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('已复制正文，你可以自由决定是否分享');
+      } catch (_) {
+        toast('复制未成功，可手动选中正文复制');
+      }
+    });
+
+    syncUnlockExtraFields();
+    try {
+      const meta = await apiJson('/api/future-letters/meta');
+      populateMetaControls(meta);
+    } catch (err) {
+      toast(err.message || '初始化信匣配置失败');
+    }
+    await loadLetters();
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})(typeof window !== 'undefined' ? window : globalThis);

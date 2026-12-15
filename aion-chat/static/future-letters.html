@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>寄往以后 · 未来信匣</title>
+<link rel="stylesheet" href="/static/common.css?v=20260514-077017">
+<link rel="stylesheet" href="/static/aion-dialog.css?v=20261203-9174f4">
+<link rel="stylesheet" href="/static/future-letters.css?v=20261215-edcea7">
+<script src="/static/common.js?v=20261126-8eea75"></script>
+<script src="/static/theme.js?v=20261121-29d87e"></script>
+<script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
+</head>
+<body class="sub-page fl-page">
+  <header class="top-bar fl-topbar">
+    <button type="button" class="back-btn" id="flBackBtn" aria-label="返回">&lt;</button>
+    <div class="fl-title-group">
+      <h1>寄往以后</h1>
+      <span class="fl-subtitle" id="flSummaryText">安放写给未来的一封封信</span>
+    </div>
+    <button type="button" class="fl-icon-btn" id="flRefreshBtn" aria-label="刷新信匣">刷新</button>
+  </header>
+
+  <nav class="fl-tabs" role="tablist" aria-label="未来信匣分区">
+    <button type="button" class="fl-tab active" role="tab" aria-selected="true" data-tab="mailbox">信匣</button>
+    <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="compose">写一封信</button>
+    <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="campaigns">写信日</button>
+    <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="backup">带走与校验</button>
+  </nav>
+
+  <main class="page-content fl-main">
+    <!-- 1. 信匣陈列 -->
+    <section class="fl-panel" id="flPanelMailbox" data-panel="mailbox">
+      <div class="fl-filter-row" role="group" aria-label="按信件状态筛选">
+        <button type="button" class="fl-chip active" data-state="all">全部</button>
+        <button type="button" class="fl-chip" data-state="ready">等待拆封</button>
+        <button type="button" class="fl-chip" data-state="condition_waiting">情境信</button>
+        <button type="button" class="fl-chip" data-state="sealed">静候到来</button>
+        <button type="button" class="fl-chip" data-state="opened">已拆封</button>
+      </div>
+      <div class="fl-envelope-grid" id="flEnvelopeGrid" aria-live="polite"></div>
+    </section>
+
+    <!-- 2. 写一封信（本人亲手封存） -->
+    <section class="fl-panel" id="flPanelCompose" data-panel="compose" hidden>
+      <form class="fl-sheet" id="flComposeForm">
+        <h2 class="fl-section-title">亲手封存一封信</h2>
+        <p class="fl-section-desc">封存后正文将被妥善收进信匣，不再修改，也不会进入聊天记录或记忆库。</p>
+
+        <div class="fl-form-grid">
+          <label class="fl-field">
+            <span class="form-label">收信人</span>
+            <select class="form-input" id="flRecipientSelect" name="recipient_id"></select>
+          </label>
+          <label class="fl-field">
+            <span class="form-label">拆封方式</span>
+            <select class="form-input" id="flUnlockModeSelect" name="unlock_mode">
+              <option value="free">自由拆封（随时可打开）</option>
+              <option value="scheduled">定时解锁（指定日期后可拆）</option>
+              <option value="random">随机来信（在时间范围内某天悄悄到来）</option>
+              <option value="condition">情境信（写下开启条件，由收信人自行判断）</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="fl-form-grid" id="flUnlockExtraScheduled" hidden>
+          <label class="fl-field">
+            <span class="form-label">解锁日期</span>
+            <input type="date" class="form-input" id="flUnlockDateInput" name="unlock_at">
+          </label>
+        </div>
+
+        <div class="fl-form-grid" id="flUnlockExtraRandom" hidden>
+          <label class="fl-field">
+            <span class="form-label">最早可能到来</span>
+            <input type="date" class="form-input" id="flRandomStartInput" name="unlock_window_start">
+          </label>
+          <label class="fl-field">
+            <span class="form-label">最晚到来日期</span>
+            <input type="date" class="form-input" id="flRandomEndInput" name="unlock_window_end">
+          </label>
+        </div>
+
+        <div class="fl-field" id="flUnlockExtraCondition" hidden>
+          <label class="form-label" for="flConditionInput">开启条件</label>
+          <input type="text" class="form-input" id="flConditionInput" name="unlock_condition" maxlength="300" placeholder="例如：等你搬进新家、或者某个睡不着的雨夜再打开">
+        </div>
+
+        <label class="fl-field">
+          <span class="form-label">信封标题</span>
+          <input type="text" class="form-input" id="flTitleInput" name="title" maxlength="120" required placeholder="写在信封正面的一句话">
+        </label>
+
+        <label class="fl-field">
+          <span class="form-label">信封寄语（可选，拆封前可见）</span>
+          <input type="text" class="form-input" id="flEpigraphInput" name="epigraph" maxlength="300" placeholder="可以留一小句不剧透的嘱咐或线索">
+        </label>
+
+        <div class="fl-form-grid fl-visual-row">
+          <label class="fl-field">
+            <span class="form-label">信封纸色</span>
+            <select class="form-input" id="flColorSelect" name="envelope_color">
+              <option value="warm-cream">暖米白</option>
+              <option value="sage-mist">鼠尾草笺</option>
+              <option value="slate-blue">雾蓝纸</option>
+              <option value="ochre-linen">淡赭亚麻</option>
+              <option value="rose-clay">晚霞陶粉</option>
+              <option value="night-ink">夜墨深蓝</option>
+            </select>
+          </label>
+          <label class="fl-field">
+            <span class="form-label">信纸样式</span>
+            <select class="form-input" id="flPaperSelect" name="paper_style">
+              <option value="plain-cotton">素面棉纸</option>
+              <option value="ruled-letter">横格信笺</option>
+              <option value="grid-journal">方格手账纸</option>
+              <option value="botanical-edge">枝叶暗纹纸</option>
+            </select>
+          </label>
+          <label class="fl-field">
+            <span class="form-label">封蜡印章</span>
+            <select class="form-input" id="flWaxSelect" name="wax_seal">
+              <option value="crimson-wax">朱砂封蜡</option>
+              <option value="pine-wax">松针封蜡</option>
+              <option value="amber-wax">琥珀封蜡</option>
+              <option value="indigo-wax">靛蓝封蜡</option>
+              <option value="silver-wax">月银封蜡</option>
+            </select>
+          </label>
+          <label class="fl-field">
+            <span class="form-label">邮戳文字（可选）</span>
+            <input type="text" class="form-input" id="flPostmarkInput" name="postmark" maxlength="80" placeholder="例如：小家窗边 · 冬">
+          </label>
+        </div>
+
+        <label class="fl-field">
+          <span class="form-label">信件正文</span>
+          <textarea class="form-input fl-body-textarea" id="flBodyInput" name="body" rows="10" required placeholder="慢慢写，写完后火漆封口。"></textarea>
+        </label>
+
+        <div class="btn-row">
+          <button type="submit" class="btn-save" id="flSealSubmitBtn">火漆封存进信匣</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 3. 写信日特别活动 -->
+    <section class="fl-panel" id="flPanelCampaigns" data-panel="campaigns" hidden>
+      <div class="fl-sheet">
+        <h2 class="fl-section-title">组织一次「写信日」</h2>
+        <p class="fl-section-desc">每次写信机会都会使用独立的私密会话，彼此不继承上一封信的正文，也不进入聊天记录和系统日志。活动会严格锁定所选模型，失败或额度不足时立即暂停，绝不自动更换其他模型。</p>
+
+        <div class="fl-preset-bar">
+          <button type="button" class="fl-btn-secondary" id="flCreateTrialBtn">一键创建「初次体验」草稿（3 次机会）</button>
+          <span class="form-hint">包含：重访旧日、自由漫游、安静独处各 1 次。建好后需你手动点“开始”才会调用模型。</span>
+        </div>
+
+        <form class="fl-campaign-form" id="flCampaignForm">
+          <div class="fl-form-grid">
+            <label class="fl-field">
+              <span class="form-label">活动名称</span>
+              <input type="text" class="form-input" id="flCampTitle" value="写信日" maxlength="100">
+            </label>
+            <label class="fl-field">
+              <span class="form-label">写信人格</span>
+              <select class="form-input" id="flCampActor"></select>
+            </label>
+          </div>
+          <div class="fl-form-grid">
+            <label class="fl-field">
+              <span class="form-label">严格锁定模型</span>
+              <select class="form-input" id="flCampModel" required></select>
+            </label>
+            <label class="fl-field">
+              <span class="form-label">推理强度（可选）</span>
+              <select class="form-input" id="flCampEffort">
+                <option value="">跟随模型默认</option>
+                <option value="low">低</option>
+                <option value="medium">中</option>
+                <option value="high">高</option>
+              </select>
+            </label>
+          </div>
+          <div class="fl-form-grid">
+            <label class="fl-field">
+              <span class="form-label">写信机会次数</span>
+              <input type="number" class="form-input" id="flCampCount" min="1" max="30" value="3">
+            </label>
+            <label class="fl-field">
+              <span class="form-label">单次最多探索轮数</span>
+              <input type="number" class="form-input" id="flCampRounds" min="1" max="10" value="4">
+            </label>
+          </div>
+          <fieldset class="fl-modes-box">
+            <legend class="form-label">允许使用的写信情境</legend>
+            <div class="fl-modes-list" id="flCampModesList"></div>
+          </fieldset>
+          <div class="btn-row">
+            <button type="submit" class="btn-save" id="flCreateCampBtn">创建活动草稿</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="fl-sheet fl-list-section">
+        <h3 class="fl-section-subtitle">写信日活动记录</h3>
+        <div id="flCampaignList" class="fl-stack"></div>
+      </div>
+
+      <div class="fl-sheet fl-list-section">
+        <h3 class="fl-section-subtitle">独立写信机会（含历史分支与日常主动申请）</h3>
+        <div id="flStandaloneList" class="fl-stack"></div>
+      </div>
+    </section>
+
+    <!-- 4. 带走与完整性校验 -->
+    <section class="fl-panel" id="flPanelBackup" data-panel="backup" hidden>
+      <div class="fl-sheet">
+        <h2 class="fl-section-title">完整带走与迁移校验</h2>
+        <p class="fl-section-desc">可以将整个未来信匣（含未拆信件、已拆信件、附件、作者与模型记录、随机解锁时间及完整性校验码）打包带走，未来直接迁入新小家。导出与导入都不会提前拆封或改写原文。</p>
+        <div class="fl-action-row">
+          <button type="button" class="btn-save" id="flExportBtn">导出便携归档包（.zip）</button>
+          <button type="button" class="fl-btn-secondary" id="flIntegrityBtn">检查全部信件完整性</button>
+        </div>
+        <p class="fl-status-line" id="flIntegrityStatus" role="status"></p>
+      </div>
+
+      <div class="fl-sheet fl-list-section">
+        <h3 class="fl-section-subtitle">从归档包导入信匣</h3>
+        <form id="flImportForm" class="fl-stack">
+          <label class="fl-field">
+            <span class="form-label">选择归档文件（.zip）</span>
+            <input type="file" class="form-input" id="flImportFile" accept=".zip,application/zip" required>
+          </label>
+          <label class="fl-field">
+            <span class="form-label">可选：成员身份映射（仅在新旧小家标识不同时填写）</span>
+            <textarea class="form-input" id="flIdentityMap" rows="3" placeholder='留空则保持原身份，例如：{"aion": "lan_new"}'></textarea>
+          </label>
+          <div class="btn-row">
+            <button type="submit" class="fl-btn-secondary" id="flImportSubmitBtn">导入并校验完整性</button>
+          </div>
+        </form>
+        <p class="fl-status-line" id="flImportStatus" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <!-- 拆信/读信纸笺模态框 -->
+  <dialog class="fl-reader-dialog" id="flReaderDialog" aria-labelledby="flReaderTitle">
+    <article class="fl-letter-paper" id="flReaderPaper">
+      <header class="fl-letter-head">
+        <div class="fl-letter-postmark" id="flReaderPostmark"></div>
+        <h2 id="flReaderTitle"></h2>
+        <p class="fl-letter-epigraph" id="flReaderEpigraph"></p>
+        <div class="fl-letter-meta" id="flReaderMeta"></div>
+      </header>
+      <div class="fl-letter-body" id="flReaderBody"></div>
+      <div class="fl-letter-attachments" id="flReaderAttachments" hidden></div>
+      <footer class="fl-letter-foot">
+        <div class="fl-letter-trace" id="flReaderTrace"></div>
+        <div class="fl-reader-actions">
+          <button type="button" class="fl-btn-secondary" id="flCopyLetterBtn">复制正文以便分享</button>
+          <button type="button" class="btn-save" id="flCloseReaderBtn">折好放回信匣</button>
+        </div>
+      </footer>
+    </article>
+  </dialog>
+
+  <script src="/static/future-letters.js?v=20261215-11005b" defer></script>
+</body>
+</html>

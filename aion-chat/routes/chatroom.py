@@ -1157,6 +1157,13 @@ async def _process_chatroom_commands(
         source_type="chatroom",
         source_ref=f"chatroom:{room_id}:{msg_id}",
     )
+    try:
+        from future_letters.aionshome_adapter import process_formal_chat_letter_requests
+        full_text, _ = await process_formal_chat_letter_requests(
+            full_text, actor=_rn_actor, source_window_id=str(room_id or "")
+        )
+    except ImportError:
+        pass
 
     # ── MOMENT (朋友圈) ──
     moment_matches = MOMENT_CMD_PATTERN.findall(full_text)

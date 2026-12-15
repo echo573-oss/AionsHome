@@ -2378,6 +2378,13 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             full_text, _ = await process_chat_room_note_commands(
                 full_text, actor="aion", source_type="private_chat", source_ref=f"{conv_id or ''}:{ai_msg_id}"
             )
+            try:
+                from future_letters.aionshome_adapter import process_formal_chat_letter_requests
+                full_text, _ = await process_formal_chat_letter_requests(
+                    full_text, actor="aion", source_window_id=str(conv_id or "")
+                )
+            except ImportError:
+                pass
             moment_matches = MOMENT_CMD_PATTERN.findall(full_text)
             if moment_matches:
                 full_text = MOMENT_CMD_PATTERN.sub("", full_text).strip()
@@ -3181,6 +3188,13 @@ async def send_message(conv_id: str, body: MsgCreate):
             full_text, _ = await process_chat_room_note_commands(
                 full_text, actor="aion", source_type="private_chat", source_ref=f"{conv_id or ''}:{ai_msg_id}"
             )
+            try:
+                from future_letters.aionshome_adapter import process_formal_chat_letter_requests
+                full_text, _ = await process_formal_chat_letter_requests(
+                    full_text, actor="aion", source_window_id=str(conv_id or "")
+                )
+            except ImportError:
+                pass
             # 检测 [MOMENT:...] 朋友圈指令
             moment_matches = MOMENT_CMD_PATTERN.findall(full_text)
             if moment_matches:
@@ -5348,6 +5362,13 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             full_text, _ = await process_chat_room_note_commands(
                 full_text, actor="aion", source_type="private_chat", source_ref=f"{conv_id or ''}:{ai_msg_id}"
             )
+            try:
+                from future_letters.aionshome_adapter import process_formal_chat_letter_requests
+                full_text, _ = await process_formal_chat_letter_requests(
+                    full_text, actor="aion", source_window_id=str(conv_id or "")
+                )
+            except ImportError:
+                pass
             # 检测 [MOMENT:...] 朋友圈指令
             moment_matches = MOMENT_CMD_PATTERN.findall(full_text)
             if moment_matches:
