@@ -12,6 +12,11 @@ from pathlib import Path
 
 from codex_app_server import _close_process, _read_json_line, _write_json, _capture_stderr
 from repair_files import export_file, file_record
+from repair_persona_lab_tools import (
+    ALL_PERSONA_LAB_TOOL_NAMES,
+    PERSONA_LAB_TOOLS,
+    execute_persona_lab_tool,
+)
 from repair_runtime import RUNTIME_FLAGS, WORKFLOW_INSTRUCTIONS, prepare_repair_skills
 
 
@@ -27,6 +32,7 @@ TOOLS = [
     tool_spec("repair_read_history", "读取本维修任务的早期完整对话。offset 从 0 起，每次最多返回 20 条。",
               {"offset": {"type": "integer", "minimum": 0}}),
     tool_spec("repair_restart_home", "仅在用户已确认的方案包含重启时重启小家主服务；维修进程继续运行并检查恢复结果。", {}),
+    *PERSONA_LAB_TOOLS,
 ]
 
 
@@ -231,6 +237,13 @@ async def run_codex(store, job, instructions, context):
                                 # Finish restoring the service before acknowledging stop.
                                 await restart
                                 raise
+                        elif name in ALL_PERSONA_LAB_TOOL_NAMES:
+                            result = await asyncio.to_thread(
+                                execute_persona_lab_tool,
+                                name,
+                                arguments,
+                                writing=writing,
+                            )
                         else:
                             raise ValueError("当前模式或已确认方案未授权此工具。")
                         reply = {"success": True, "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=False)}]}

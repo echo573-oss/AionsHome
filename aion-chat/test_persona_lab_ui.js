@@ -50,3 +50,12 @@ test('岚私聊与 Lumi 私聊均挂载同一套共享前端组件且不硬编�
   assert.match(chatroomHtml, /persona-lab\.js\?v=/);
   assert.match(chatroomHtml, /personaId:'connor'/);
 });
+
+test('persona-lab.js 已整合阶段二自动试聊、暂停继续停止与人工接管文案', () => {
+  const src = fs.readFileSync(scriptPath, 'utf8');
+  assert.match(src, /auto-chat\/start/);
+  assert.match(src, /auto-chat\/pause/);
+  assert.match(src, /auto-chat\/resume/);
+  assert.match(src, /auto-chat\/stop/);
+  assert.match(src, /已为你人工接管对话/);
+});

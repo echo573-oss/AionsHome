@@ -9,6 +9,14 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 import persona_lab_adapters  # noqa: F401 - 确保内置人格适配器完成注册
+from persona_lab_autochat import (
+    get_auto_chat_status,
+    human_takeover,
+    pause_auto_chat,
+    resume_auto_chat,
+    start_auto_chat,
+    stop_auto_chat,
+)
 from persona_lab_core import (
     cancel_lab_generation,
     clone_lab_window,
@@ -54,6 +62,22 @@ class CloneWindowBody(BaseModel):
 
 class SendLabMessageBody(BaseModel):
     content: str = Field(..., min_length=1, max_length=40000)
+
+
+class StartAutoChatBody(BaseModel):
+    agent_model_key: str = Field(default="", max_length=128)
+    agent_prompt: str = Field(default="", max_length=12000)
+    guidance: str = Field(default="", max_length=12000)
+    opening_message: str = Field(default="", max_length=12000)
+    max_rounds: int = Field(default=5, ge=1, le=50)
+    append_rounds: bool = Field(default=False)
+    reasoning_effort: Optional[str] = None
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
+
+
+class ResumeAutoChatBody(BaseModel):
+    additional_rounds: Optional[int] = Field(default=None, ge=1, le=50)
 
 
 @router.get("/personas")
@@ -157,6 +181,10 @@ async def api_clone_window(window_id: str, body: CloneWindowBody):
 
 @router.delete("/windows/{window_id}")
 async def api_delete_window(window_id: str):
+    try:
+        await stop_auto_chat(window_id, reason="窗口已删除")
+    except KeyError:
+        pass
     deleted = await delete_lab_window(window_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="测试窗口不存在")
@@ -203,6 +231,8 @@ async def api_send_message_stream(window_id: str, body: SendLabMessageBody):
     window = await get_lab_window(window_id)
     if not window:
         raise HTTPException(status_code=404, detail="测试窗口不存在")
+    # 人工接管：真人发消息前先立即暂停自动代聊，绝不与 Agent 并发抢发
+    await human_takeover(window_id)
 
     async def _gen():
         try:
@@ -249,3 +279,51 @@ async def api_abort_generation(window_id: str):
         raise HTTPException(status_code=404, detail="测试窗口不存在")
     cancelled = cancel_lab_generation(window_id)
     return {"ok": True, "cancelled": cancelled}
+
+
+@router.get("/windows/{window_id}/auto-chat/status")
+async def api_auto_chat_status(window_id: str):
+    try:
+        return await get_auto_chat_status(window_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/windows/{window_id}/auto-chat/start")
+async def api_auto_chat_start(window_id: str, body: StartAutoChatBody):
+    try:
+        return await start_auto_chat(
+            window_id,
+            body.model_dump(exclude={"append_rounds"}),
+            append_rounds=body.append_rounds,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/windows/{window_id}/auto-chat/pause")
+async def api_auto_chat_pause(window_id: str):
+    try:
+        return await pause_auto_chat(window_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/windows/{window_id}/auto-chat/resume")
+async def api_auto_chat_resume(window_id: str, body: ResumeAutoChatBody = ResumeAutoChatBody()):
+    try:
+        return await resume_auto_chat(window_id, additional_rounds=body.additional_rounds)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/windows/{window_id}/auto-chat/stop")
+async def api_auto_chat_stop(window_id: str):
+    try:
+        return await stop_auto_chat(window_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))

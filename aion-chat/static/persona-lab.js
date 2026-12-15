@@ -162,7 +162,7 @@
             <button type="button" class="plab-menu-item" data-plab-action="snapshot" role="menuitem">查看生效快照</button>
             <button type="button" class="plab-menu-item" data-plab-action="clone" role="menuitem">复制配置新建窗口</button>
             <button type="button" class="plab-menu-item" data-plab-action="logs" role="menuitem">调用记录与用量</button>
-            <button type="button" class="plab-menu-item" data-plab-action="auto" role="menuitem" hidden>自动试聊设置</button>
+            <button type="button" class="plab-menu-item" data-plab-action="auto" role="menuitem">自动试聊</button>
             <div class="plab-menu-divider"></div>
             <button type="button" class="plab-menu-item" data-plab-action="rename" role="menuitem">重命名窗口</button>
             <button type="button" class="plab-menu-item is-danger" data-plab-action="delete" role="menuitem">删除测试窗口</button>
@@ -233,8 +233,16 @@
       toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
 
+    function stopAutoPolling() {
+      if (state.autoPollTimer) {
+        clearInterval(state.autoPollTimer);
+        state.autoPollTimer = null;
+      }
+    }
+
     function exitLabView() {
       closePopover();
+      stopAutoPolling();
       state.activeWindowId = null;
       state.activeWindow = null;
       stageEl.classList.remove('is-visible');
@@ -797,6 +805,11 @@
 
       const content = inputEl.value.trim();
       if (!content) return;
+      const wasAutoRunning = state.activeWindow && state.activeWindow.status === 'running';
+      if (wasAutoRunning) {
+        stopAutoPolling();
+        notify('已为你人工接管对话');
+      }
       inputEl.value = '';
       state.isGenerating = true;
       updateSendButton();
@@ -1064,6 +1077,220 @@
       }
     }
 
+    function renderAutoBar(win) {
+      const w = win || state.activeWindow;
+      if (!w) {
+        autoBarEl.classList.remove('is-visible');
+        stopAutoPolling();
+        return;
+      }
+      const st = w.status || 'idle';
+      const ac = w.auto_chat_config || {};
+      const as = w.auto_chat_state || {};
+      const hasAuto = !!(ac.agent_model_key || (st && st !== 'idle'));
+      if (!hasAuto) {
+        autoBarEl.classList.remove('is-visible');
+        stopAutoPolling();
+        return;
+      }
+      const completed = Number(as.completed_rounds || 0);
+      const target = Number(as.target_rounds || ac.max_rounds || 0);
+      const agentLabel = ac.agent_model_name || ac.agent_model_key || '代聊模型';
+      const detailBits = [`${formatStatusLabel(st)}`];
+      if (target > 0) detailBits.push(`第 ${completed}/${target} 轮`);
+      detailBits.push(`代聊：${agentLabel}`);
+      if (st === 'paused' && as.pause_reason) detailBits.push(as.pause_reason);
+      if (st === 'error' && as.last_error) detailBits.push(as.last_error);
+      if (st === 'running') detailBits.push('直接发消息即自动接管');
+      autoBarTextEl.textContent = detailBits.join(' · ');
+
+      const btns = [];
+      if (st === 'running') {
+        btns.push('<button type="button" class="plab-mini-btn" data-plab-auto-op="pause">暂停</button>');
+        btns.push('<button type="button" class="plab-mini-btn is-danger" data-plab-auto-op="stop">停止</button>');
+      } else if (st === 'paused' || st === 'stopped' || st === 'error') {
+        if (completed < target && st !== 'error') {
+          btns.push('<button type="button" class="plab-mini-btn is-primary" data-plab-auto-op="resume">继续</button>');
+        }
+        btns.push('<button type="button" class="plab-mini-btn" data-plab-auto-op="append">追加轮数</button>');
+        btns.push('<button type="button" class="plab-mini-btn" data-plab-auto-op="setup">调整设置</button>');
+      } else if (st === 'completed') {
+        btns.push('<button type="button" class="plab-mini-btn" data-plab-auto-op="append">追加轮数</button>');
+        btns.push('<button type="button" class="plab-mini-btn" data-plab-auto-op="setup">再次试聊</button>');
+      }
+      autoBarActionsEl.innerHTML = btns.join('');
+      autoBarEl.classList.add('is-visible');
+
+      if (st === 'running' && !state.autoPollTimer) {
+        state.autoPollTimer = setInterval(async () => {
+          if (!state.activeWindowId || state.isGenerating) return;
+          try {
+            const [winData, msgData] = await Promise.all([
+              apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}`),
+              apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/messages`),
+            ]);
+            const prevCount = state.messages.length;
+            state.activeWindow = winData.window;
+            state.messages = Array.isArray(msgData.messages) ? msgData.messages : [];
+            renderHeader();
+            renderAutoBar(state.activeWindow);
+            if (state.messages.length !== prevCount) {
+              renderMessages(true);
+            }
+            refreshWindows();
+            if (state.activeWindow.status !== 'running') {
+              stopAutoPolling();
+            }
+          } catch (_) {
+            // 忽略单次轮询失败
+          }
+        }, 1800);
+      } else if (st !== 'running') {
+        stopAutoPolling();
+      }
+    }
+
+    async function openAutoChatModal() {
+      if (!state.activeWindowId) return;
+      if (!state.models.length) await loadBootstrap();
+      const w = state.activeWindow || {};
+      const ac = w.auto_chat_config || {};
+      const defaultAgentModel =
+        ac.agent_model_key ||
+        (w.config_snapshot && w.config_snapshot.model_key) ||
+        (state.models.find((m) => m.allowed_in_lab) || {}).model_key ||
+        '';
+      const modelOptionsHtml = state.models
+        .map((m) => {
+          const sel = m.model_key === defaultAgentModel ? ' selected' : '';
+          const dis = m.allowed_in_lab ? '' : ' disabled';
+          const suffix = m.allowed_in_lab ? ` (${m.provider})` : ` [暂不开放：${m.disabled_reason}]`;
+          return `<option value="${escapeHtml(m.model_key)}"${sel}${dis}>${escapeHtml(m.name + suffix)}</option>`;
+        })
+        .join('');
+      const hasHistory = state.messages.length > 0;
+      const bodyHtml = `
+        <div class="plab-field-hint">代聊 Agent 在后台自由对话，只读取本测试窗口聊天记录与下方指导，不会接触被测人格的私有记忆或系统设定。你随时可以直接发消息人工接管。</div>
+        <div class="plab-field">
+          <label for="plabAutoModel">代聊 Agent 模型</label>
+          <select id="plabAutoModel" class="plab-control">${modelOptionsHtml}</select>
+        </div>
+        <div class="plab-field-row">
+          <div class="plab-field">
+            <label for="plabAutoRounds">聊天轮数（1~50）</label>
+            <input id="plabAutoRounds" class="plab-control" type="number" min="1" max="50" value="${escapeHtml(ac.max_rounds || 5)}">
+          </div>
+          <div class="plab-field" data-auto-cap="reasoning_effort">
+            <label for="plabAutoEffort">代聊推理强度</label>
+            <select id="plabAutoEffort" class="plab-control">
+              <option value="">默认</option>
+              <option value="low"${ac.reasoning_effort === 'low' ? ' selected' : ''}>low</option>
+              <option value="medium"${ac.reasoning_effort === 'medium' ? ' selected' : ''}>medium</option>
+              <option value="high"${ac.reasoning_effort === 'high' ? ' selected' : ''}>high</option>
+            </select>
+          </div>
+        </div>
+        <div class="plab-field">
+          <label for="plabAutoOpening">第一条开场消息（可选，空窗口首轮原样发送）</label>
+          <textarea id="plabAutoOpening" class="plab-textarea" placeholder="例如：最近总觉得有点累，想随便聊点轻松的事。">${escapeHtml(ac.opening_message || '')}</textarea>
+        </div>
+        <div class="plab-field">
+          <label for="plabAutoGuidance">聊天指导 / 想聊的话题</label>
+          <textarea id="plabAutoGuidance" class="plab-textarea" placeholder="写下想自然聊到的话题、氛围或节奏要求，代聊 Agent 会围绕它自由展开对话">${escapeHtml(ac.guidance || '')}</textarea>
+        </div>
+        <div class="plab-field">
+          <label for="plabAutoPrompt">代聊角色提示词（可选，留空用默认自然对话风格）</label>
+          <textarea id="plabAutoPrompt" class="plab-textarea" placeholder="可自定义说话习惯或身份，不强制扮演任何固定角色">${escapeHtml(ac.agent_prompt || '')}</textarea>
+        </div>
+        ${hasHistory ? '<div class="plab-switch-row"><div class="plab-switch-text"><span>在已有记录基础上追加轮数</span><small>开启后将在当前已完成轮数后继续追加</small></div><input id="plabAutoAppend" type="checkbox" checked></div>' : ''}
+      `;
+      const footerHtml = `
+        <button type="button" class="btn-cancel" data-plab-modal-cancel>取消</button>
+        <button type="button" class="btn-save" data-plab-auto-start>开始自动试聊</button>
+      `;
+      openModal('自动试聊设置', bodyHtml, footerHtml);
+
+      const modelSelect = modalBodyEl.querySelector('#plabAutoModel');
+      const effortField = modalBodyEl.querySelector('[data-auto-cap="reasoning_effort"]');
+      const effortSelect = modalBodyEl.querySelector('#plabAutoEffort');
+      function syncAutoCaps() {
+        const caps = findModelCaps(modelSelect.value);
+        const ok = !!(caps && caps.supports && caps.supports.reasoning_effort);
+        effortField.classList.toggle('is-disabled', !ok);
+        effortSelect.disabled = !ok;
+      }
+      modelSelect.addEventListener('change', syncAutoCaps);
+      syncAutoCaps();
+
+      const startBtn = modalFooterEl.querySelector('[data-plab-auto-start]');
+      startBtn.addEventListener('click', async () => {
+        const payload = {
+          agent_model_key: modelSelect.value,
+          max_rounds: Number(modalBodyEl.querySelector('#plabAutoRounds').value) || 5,
+          opening_message: modalBodyEl.querySelector('#plabAutoOpening').value.trim(),
+          guidance: modalBodyEl.querySelector('#plabAutoGuidance').value.trim(),
+          agent_prompt: modalBodyEl.querySelector('#plabAutoPrompt').value.trim(),
+          append_rounds: !!(modalBodyEl.querySelector('#plabAutoAppend') && modalBodyEl.querySelector('#plabAutoAppend').checked),
+        };
+        if (!effortSelect.disabled && effortSelect.value) {
+          payload.reasoning_effort = effortSelect.value;
+        }
+        startBtn.disabled = true;
+        startBtn.textContent = '启动中…';
+        try {
+          await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/auto-chat/start`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          closeModal();
+          await openWindow(state.activeWindowId);
+          await refreshWindows();
+          notify('后台自动试聊已启动');
+        } catch (err) {
+          notify(err.message || '启动失败');
+          startBtn.disabled = false;
+          startBtn.textContent = '开始自动试聊';
+        }
+      });
+    }
+
+    autoBarActionsEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-plab-auto-op]');
+      if (!btn || !state.activeWindowId) return;
+      const op = btn.getAttribute('data-plab-auto-op');
+      try {
+        if (op === 'pause') {
+          await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/auto-chat/pause`, { method: 'POST' });
+          notify('已请求暂停，当前轮结束后停止');
+        } else if (op === 'stop') {
+          await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/auto-chat/stop`, { method: 'POST' });
+          notify('自动试聊已停止');
+        } else if (op === 'resume') {
+          await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/auto-chat/resume`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          notify('自动试聊已继续');
+        } else if (op === 'append') {
+          const val = await askPrompt('要追加几轮自动试聊？（1~50）', '3');
+          const rounds = Number(val);
+          if (!rounds || rounds < 1) return;
+          await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/auto-chat/resume`, {
+            method: 'POST',
+            body: JSON.stringify({ additional_rounds: Math.min(50, Math.floor(rounds)) }),
+          });
+          notify(`已追加 ${Math.min(50, Math.floor(rounds))} 轮自动试聊`);
+        } else if (op === 'setup') {
+          await openAutoChatModal();
+          return;
+        }
+        await openWindow(state.activeWindowId);
+        await refreshWindows();
+      } catch (err) {
+        notify(err.message || '操作失败');
+      }
+    });
+
     const controller = {
       state,
       elements: {
@@ -1083,11 +1310,12 @@
       renderHeader,
       renderMessages,
       renderWindowList,
+      renderAutoBar,
       exitLabView,
       notify,
       loadBootstrap,
-      onWindowOpened: null,
-      openAutoChatModal: null,
+      onWindowOpened: (win) => renderAutoBar(win),
+      openAutoChatModal,
     };
 
     loadBootstrap().then(() => refreshWindows());

@@ -429,6 +429,8 @@ async def lifespan(app: FastAPI):
         logging.getLogger(__name__).exception("Persona lab recovery skipped")
     from peer_dm import stop as stop_peer_dm
     shutdown.register_producer("peer_dm", stop_peer_dm)
+    from persona_lab_autochat import stop_all_auto_chats
+    shutdown.register_producer("persona_lab_autochat", stop_all_auto_chats)
     shutdown.register_dependency("archive_worker", functools.partial(stop_archive_worker, 5.0), timeout=7.0)
     try:
         archive_init = await asyncio.to_thread(init_and_migrate_archive)

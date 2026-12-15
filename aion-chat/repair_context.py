@@ -54,6 +54,8 @@ async def build_context(store, task_id, actor):
         "不要只说等待后端开放权限，也不要让用户自己找命令执行。"
         "重启方案应简短：调用专用重启工具，检查原服务身份，重启后等待健康检查恢复，汇报结果；"
         "专用工具已经知道本项目启动方式和健康检查地址，不把这些已接入的信息当成必须向用户索要的条件。\n"
+        "人格测试窗口：已接入 persona_lab_* 结构化工具，可随时只读查询可用模型、测试窗口列表、配置快照与聊天记录；"
+        "批量创建测试窗口、修改配置或启动/控制自动试聊属于消耗额度的执行操作，先在聊天中列出清晰的测试方案（模型、开场白、指导与轮数）经用户确认后再执行。\n"
     )
     rules_path = Path.home() / ".codex" / "skills" / "config-driven-names" / "SKILL.md"
     rules = rules_path.read_text(encoding="utf-8") if rules_path.is_file() else "所有显示名称从现有配置和名称 helper 读取，不硬编码人名。"
