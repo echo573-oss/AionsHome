@@ -2,6 +2,7 @@
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
 import os
 
@@ -25,6 +26,20 @@ MAX_ITEMS = _positive("AIONSHOME_WORKING_MEMORY_ITEMS", 16)
 MAX_CHARS = _positive("AIONSHOME_WORKING_MEMORY_CHARS", 3200)
 _HEADER = "[本次谈话先前想起的经历]\n这些往事不是当前状态，只供自然联想，不必刻意提及。"
 _log = logging.getLogger(__name__)
+# 普通 HTTP API 接入统一复用本套召回记忆滚动保留机制（vertex 仍以模型项 working_memory 标记为准）
+_GENERAL_API_WORKING_MEMORY_PROVIDERS = frozenset({
+    "gemini", "siliconflow", "aipro", "custom_openai", "302.ai", "siwc", "deepseek", "minimax",
+})
+
+
+def _model_uses_working_memory(cfg: dict) -> bool:
+    if not isinstance(cfg, dict) or not cfg:
+        return False
+    if cfg.get("working_memory") is False:
+        return False
+    if cfg.get("working_memory") is True:
+        return True
+    return str(cfg.get("provider") or "") in _GENERAL_API_WORKING_MEMORY_PROVIDERS
 
 
 @dataclass
@@ -47,6 +62,16 @@ def clear(kind=None, window_id=None):
 
 
 def _key(meta):
+    if not isinstance(meta, dict):
+        return ("private", None, "aion")
+    lab_wid = meta.get("_lab_window_id")
+    if lab_wid:
+        caller_role = str(meta.get("_lab_caller_role") or "candidate_model").strip()
+        # 代聊 Agent 绝不访问被测人格的记忆与工作记忆状态
+        if caller_role == "auto_agent":
+            return ("lab", None, None)
+        persona_id = str(meta.get("_lab_persona_id") or "").strip().lower() or None
+        return ("lab", f"{lab_wid}:{caller_role}", persona_id)
     room = meta.get("_room_log") or {}
     if room:
         return ("room", room.get("room_id"), room.get("actor"))
@@ -68,10 +93,14 @@ def begin_room(meta, model_key, toc, whisper):
 
 
 def begin(meta, model_key, timeline, recalled, surfaced, *, whisper=False, reset=False):
-    """主聊入口登记本次候选 ID 和展示指纹；不持有请求、正文或召回对象。"""
+    """主聊与测试窗口入口登记本次候选 ID 和展示指纹；不持有请求、正文或召回对象。"""
     key = _key(meta)
-    cfg = MODELS.get(resolve_model_key(model_key), {})
-    if not (all(key) and cfg.get("working_memory") and _enabled() and timeline and meta.get("_turn_id")):
+    raw_key = str(model_key or "").strip()
+    cfg = MODELS.get(raw_key)
+    if cfg is None and raw_key.startswith("AGY · "):
+        cfg = MODELS.get(resolve_model_key(raw_key))
+    cfg = cfg or {}
+    if not (all(key) and _model_uses_working_memory(cfg) and _enabled() and timeline and meta.get("_turn_id")):
         _windows.pop(key, None)
         return
     from memory import format_recalled_memories_for_prompt
@@ -79,7 +108,7 @@ def begin(meta, model_key, timeline, recalled, surfaced, *, whisper=False, reset
     reason = ""
     if window.reply:
         mid, digest = window.reply
-        sender = "assistant" if key[0] == "private" else key[2]
+        sender = "assistant" if key[0] in ("private", "lab") else key[2]
         if reset or not any(m.get("id") == mid and m.get("sender") == sender
                             and _digest(m.get("content")) == digest for m in timeline):
             reason = "history_changed"
@@ -109,14 +138,31 @@ async def _snapshot(key, ids):
     async with get_db() as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN")
-        sql = ("SELECT 'private',include_group_messages FROM conversations WHERE id=?"
-               if kind == "private" else "SELECT type,include_cross_messages FROM chatroom_rooms WHERE id=?")
-        audience = await (await db.execute(sql, (scope,))).fetchone()
-        allowed = {"private"} if kind == "private" else {"group"}
-        if kind == "room" and actor == "connor":
-            allowed.add("connor_1v1")
-        if not audience or actor not in ("aion", "connor") or audience[0] not in allowed:
-            return (), {}
+        if kind == "lab":
+            raw_wid = str(scope or "").split(":", 1)[0]
+            row = await (await db.execute(
+                "SELECT persona_id, config_snapshot FROM persona_lab_windows WHERE id=?",
+                (raw_wid,),
+            )).fetchone()
+            if not row or row["persona_id"] != actor or actor not in ("aion", "connor"):
+                return (), {}
+            try:
+                snap = json.loads(row["config_snapshot"] or "{}")
+            except Exception:
+                snap = {}
+            recall_allowed = 1 if snap.get("include_memory_recall", True) else 0
+            if not recall_allowed:
+                return (), {}
+            audience = ("lab", 1)
+        else:
+            sql = ("SELECT 'private',include_group_messages FROM conversations WHERE id=?"
+                   if kind == "private" else "SELECT type,include_cross_messages FROM chatroom_rooms WHERE id=?")
+            audience = await (await db.execute(sql, (scope,))).fetchone()
+            allowed = {"private"} if kind == "private" else {"group"}
+            if kind == "room" and actor == "connor":
+                allowed.add("connor_1v1")
+            if not audience or actor not in ("aion", "connor") or audience[0] not in allowed:
+                return (), {}
         if not ids:
             return tuple(audience), {}
         # 与两个召回库的 active / 人格范围一致，不带向量和来源原文。

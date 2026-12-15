@@ -246,14 +246,19 @@ async def _generate_agent_utterance(
         round_index=round_index,
         target_rounds=target_rounds,
     )
+    agent_provider = str(auto_config.get("agent_provider") or "")
     call_meta: dict[str, Any] = {
-        "_ephemeral_session": True,
         "_sandbox_no_tools": True,
         "_source": f"persona_lab_agent:{window['persona_id']}:{window['id']}",
         "_lab_window_id": window["id"],
         "_lab_persona_id": window["persona_id"],
         "_lab_caller_role": "auto_agent",
     }
+    if agent_provider in ("codex_cli", "antigravity_cli", "antigravity_acp", "kiro_acp"):
+        # 代聊 Agent 拥有自己独立的隔离热会话，与候选模型会话完全分离
+        call_meta["_lab_session_key"] = f"plab:{window['persona_id']}:{window['id']}:auto_agent"
+    else:
+        call_meta["_ephemeral_session"] = True
     if auto_config.get("reasoning_effort"):
         call_meta["reasoning_effort"] = auto_config["reasoning_effort"]
 

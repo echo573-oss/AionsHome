@@ -255,6 +255,8 @@ class AionPersonaAdapter(PersonaAdapter):
         # 3. 资料通道（正式只读记忆召回 + 可选只读跨窗口正式背景）
         data = segments_to_messages(data_segs)
         recalled_entries: list[dict[str, Any]] = []
+        recalled_raw: list[dict[str, Any]] = []
+        surfaced_raw: list[dict[str, Any]] = []
         recall_keywords: list[str] = []
         recall_query = ""
 
@@ -301,6 +303,8 @@ class AionPersonaAdapter(PersonaAdapter):
                 if recall_query
                 else []
             )
+            surfaced_raw = [dict(m) for m in (surfaced or ()) if isinstance(m, dict)]
+            recalled_raw = [dict(m) for m in (recalled or ()) if isinstance(m, dict)]
             detail_text = ""
             if is_search_needed and recalled:
                 top_source = next((r for r in recalled if r.get("source_start_ts")), None)
@@ -323,6 +327,9 @@ class AionPersonaAdapter(PersonaAdapter):
                     )
                 msg = context_message(CTX_MEMORY, mem_block)
                 if msg:
+                    entries = [format_recalled_memories_for_prompt([m]) for m in recalled if m]
+                    if entries:
+                        msg["_recalled_memory_entries"] = entries
                     data.append(msg)
 
             recalled_entries = (
@@ -354,6 +361,8 @@ class AionPersonaAdapter(PersonaAdapter):
         return AdapterContextResult(
             messages=instructions + state + data + history,
             recalled_memories=recalled_entries,
+            recalled_raw=recalled_raw,
+            surfaced_raw=surfaced_raw,
             recall_keywords=recall_keywords,
             recall_query=recall_query,
             recall_source="main_memories",
@@ -489,6 +498,12 @@ class ConnorPersonaAdapter(PersonaAdapter):
             if related_block:
                 rel_msg = context_message(CTX_MEMORY, related_block)
                 if rel_msg:
+                    if mem_result.get("recalled_memory_entries"):
+                        rel_msg["_recalled_memory_entries"] = list(mem_result["recalled_memory_entries"])
+                    elif captured_recalled:
+                        rel_msg["_recalled_memory_entries"] = [
+                            format_recalled_memories_for_prompt([m]) for m in captured_recalled if m
+                        ]
                     data.append(rel_msg)
             recalled_entries = (
                 _summarize_recalled_entries(captured_surfaced, source_store="chatroom_surfacing")
@@ -530,6 +545,8 @@ class ConnorPersonaAdapter(PersonaAdapter):
         return AdapterContextResult(
             messages=instructions + state + data + history,
             recalled_memories=recalled_entries,
+            recalled_raw=[dict(m) for m in captured_recalled if isinstance(m, dict)],
+            surfaced_raw=[dict(m) for m in captured_surfaced if isinstance(m, dict)],
             recall_keywords=recall_keywords,
             recall_query=recall_query,
             recall_source="chatroom_memories",

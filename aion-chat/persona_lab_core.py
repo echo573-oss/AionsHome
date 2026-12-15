@@ -19,6 +19,13 @@ from typing import Any
 
 import aiosqlite
 
+import native_working_memory
+from active_memory_search import (
+    continue_memory_search,
+    extract_memory_search_requests,
+    format_memory_search_context,
+    search_actor_memories,
+)
 from ai_providers import CLI_STATUS_PREFIX, StreamActivity, stream_ai
 from config import (
     MODELS,
@@ -216,10 +223,11 @@ _INTERCEPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("activity_check", re.compile(r"\[查看动态:(\d+)\]")),
     ("video_call", re.compile(r"\[视频电话\]")),
     ("mcp_call", re.compile(r"\[MCP:([^\]]+)\]", re.IGNORECASE)),
-    ("memory_search", re.compile(r"\[SEARCH_MEMORY:([^\]]+)\]", re.IGNORECASE)),
     ("web_search", re.compile(r"\[SEARCH:([^\]]+)\]", re.IGNORECASE)),
     ("music_play", re.compile(r"\[MUSIC:([^\]]+)\]", re.IGNORECASE)),
 )
+# 支持原生热会话的 CLI / App Server / ACP Provider
+_HOT_SESSION_PROVIDERS = frozenset({"codex_cli", "antigravity_cli", "antigravity_acp", "kiro_acp"})
 _META_TAG_RE = re.compile(r"\s*<meta>.*?</meta>", re.DOTALL)
 
 
@@ -229,6 +237,8 @@ class AdapterContextResult:
     """适配器构建出的单轮模型输入与可观测只读召回结果。"""
     messages: list[dict[str, Any]]
     recalled_memories: list[dict[str, Any]] = field(default_factory=list)
+    recalled_raw: list[dict[str, Any]] = field(default_factory=list)
+    surfaced_raw: list[dict[str, Any]] = field(default_factory=list)
     recall_keywords: list[str] = field(default_factory=list)
     recall_query: str = ""
     recall_source: str = ""
@@ -809,6 +819,7 @@ async def create_lab_window(
             ),
         )
         await db.commit()
+    native_working_memory.clear("lab", f"{window_id}:candidate_model")
     return await get_lab_window(window_id)
 
 
@@ -897,6 +908,7 @@ async def update_lab_window_config(
             ),
         )
         await db.commit()
+    native_working_memory.clear("lab", f"{window_id}:candidate_model")
     return await get_lab_window(window_id)
 
 
@@ -914,6 +926,7 @@ async def rename_lab_window(window_id: str, title: str) -> dict[str, Any]:
             (clean_title[:80], now, window_id),
         )
         await db.commit()
+    native_working_memory.clear("lab", f"{window_id}:candidate_model")
     return await get_lab_window(window_id)
 
 
@@ -945,6 +958,7 @@ async def clone_lab_window(
 
 async def delete_lab_window(window_id: str) -> bool:
     cancel_lab_generation(window_id)
+    native_working_memory.clear("lab", f"{window_id}:candidate_model")
     async with get_db() as db:
         cur = await db.execute("DELETE FROM persona_lab_windows WHERE id=?", (window_id,))
         await db.execute("DELETE FROM persona_lab_messages WHERE window_id=?", (window_id,))
@@ -1153,22 +1167,33 @@ def _build_provider_call_args(
     *,
     caller_role: str = "candidate_model",
 ) -> tuple[str, dict[str, Any], float | None, int | None]:
-    """根据生效快照构造调用 stream_ai 的参数与强隔离 meta。"""
+    """根据生效快照构造调用 stream_ai 的参数与强隔离 meta。
+
+    - 支持原生热会话的 CLI / App Server / ACP：优先复用现有热会话机制，
+      按 (persona_id, window_id, caller_role) 分配独立隔离的 _lab_session_key。
+    - 普通 HTTP API：通过独立 _turn_id + _lab_window_id 复用通用 native_working_memory 滚动保留机制。
+    """
     model_key = str(snapshot.get("model_key") or "")
     caps = get_model_lab_capabilities(model_key)
     if not caps["allowed_in_lab"]:
         raise ValueError(caps["disabled_reason"] or f"模型 {model_key} 不可在测试窗口使用")
 
     supports = caps["supports"]
+    provider = caps["provider"]
+    lab_session_key = f"plab:{window['persona_id']}:{window['id']}:{caller_role}"
     meta: dict[str, Any] = {
-        # 严守红线：测试窗口使用一次性干净进程，绝不复用主聊天热会话，防止跨窗口/跨人格串线与缓存污染
-        "_ephemeral_session": True,
         "_sandbox_no_tools": True,
         "_source": f"persona_lab:{window['persona_id']}:{window['id']}:{caller_role}",
         "_lab_window_id": window["id"],
         "_lab_persona_id": window["persona_id"],
         "_lab_caller_role": caller_role,
+        "_turn_id": f"plabt_{uuid.uuid4().hex[:12]}",
     }
+    if provider in _HOT_SESSION_PROVIDERS:
+        # 复用原生热会话机制，每个实验窗口与调用角色完全独立，绝不与正式主聊天串线
+        meta["_lab_session_key"] = lab_session_key
+    else:
+        meta["_ephemeral_session"] = False
     if supports["reasoning_effort"] and snapshot.get("reasoning_effort"):
         meta["reasoning_effort"] = snapshot["reasoning_effort"]
     if supports["verbosity"] and snapshot.get("verbosity"):
@@ -1183,6 +1208,116 @@ def _build_provider_call_args(
     temperature = snapshot.get("temperature") if supports["temperature"] else None
     max_tokens = snapshot.get("max_tokens") if supports["max_tokens"] else None
     return caps["model_key"], meta, temperature, max_tokens
+
+
+def _lab_timeline_for_working_memory(lab_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": m.get("id"),
+            "sender": "assistant" if m.get("role") == "assistant" else "user",
+            "content": m.get("content", ""),
+        }
+        for m in (lab_messages or ())
+    ]
+
+
+async def _run_readonly_memory_search_followup(
+    *,
+    window: dict[str, Any],
+    snapshot: dict[str, Any],
+    base_messages: list[dict[str, Any]],
+    first_raw_text: str,
+    original_question: str,
+    model_key: str,
+    base_meta: dict[str, Any],
+    temperature: float | None,
+    max_tokens: int | None,
+    cancel_event: asyncio.Event,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """在测试窗口内执行受控的只读主动记忆搜索与二次回复（复用正式聊天机制，零写入副作用）。"""
+    _clean_first, requests = extract_memory_search_requests(first_raw_text, enabled=True)
+    if not requests:
+        return None, []
+
+    actor = str(window["persona_id"]).strip().lower()
+    if actor not in ("aion", "connor"):
+        return None, []
+
+    search_trace_entries: list[dict[str, Any]] = []
+    try:
+        results = await asyncio.wait_for(
+            search_actor_memories(actor, requests, study_audience=(actor,)),
+            timeout=30.0,
+        )
+        search_context = format_memory_search_context(results, original_question)
+        for req in requests:
+            search_trace_entries.append({
+                "id": None,
+                "store": "active_memory_search",
+                "type": "search_request",
+                "content": f"[主动搜索] {req.query}" + (f" | open={req.source_id}" if req.source_id else ""),
+                "score": None,
+                "importance": None,
+                "source_start_ts": None,
+                "source_end_ts": None,
+                "evidence_summary": f"命中 {len(results)} 条证据",
+            })
+        for r in results[:6]:
+            search_trace_entries.append({
+                "id": r.memory_id,
+                "store": f"active_memory_search:{r.store}",
+                "type": "history" if r.raw.get("history") else "memory",
+                "content": r.content,
+                "score": round(float(r.score), 4) if r.score is not None else None,
+                "importance": None,
+                "source_start_ts": r.occurred_at or None,
+                "source_end_ts": r.occurred_end or None,
+                "evidence_summary": "；".join(r.sources[:2]) if r.sources else "",
+            })
+    except Exception as exc:
+        search_context = f"本轮主动记忆搜索失败（{type(exc).__name__}）；不要补造细节，按已知内容如实回答。"
+
+    followup_messages = list(base_messages) + [
+        {"role": "assistant", "content": first_raw_text},
+        {"role": "user", "content": search_context},
+    ]
+
+    async def _generate_followup(msgs: list[dict[str, Any]]) -> str:
+        # 严格遵守红线 #3：工具二次回复走一次性干净进程（带 _parent_log_id），绝不污染热会话与工作记忆
+        followup_meta = {
+            k: v for k, v in base_meta.items()
+            if k not in ("_lab_session_key", "_working_memory_env")
+        }
+        followup_meta["_ephemeral_session"] = True
+        followup_meta["_parent_log_id"] = base_meta.get("system_log_id") or base_meta.get("_turn_id") or "plab_search"
+        parts: list[str] = []
+        async for chunk in stream_ai(
+            msgs,
+            model_key,
+            meta=followup_meta,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            cancel_event=cancel_event,
+            include_device_context=False,
+        ):
+            if cancel_event.is_set():
+                break
+            if isinstance(chunk, StreamActivity):
+                continue
+            if isinstance(chunk, str) and chunk.startswith(CLI_STATUS_PREFIX):
+                continue
+            if chunk:
+                parts.append(str(chunk))
+        return "".join(parts)
+
+    final_text = await continue_memory_search(
+        actor,
+        followup_messages,
+        _generate_followup,
+        original_question,
+        study_audience=(actor,),
+    )
+    return final_text, search_trace_entries
 
 
 async def run_lab_turn_stream(
@@ -1242,6 +1377,15 @@ async def run_lab_turn_stream(
                 effective_config=snapshot,
             )
 
+            # 复用通用召回记忆滚动保留机制（对普通 API 生效，测试窗口独立命名空间，绝不碰正式状态）
+            native_working_memory.begin(
+                call_meta,
+                model_key,
+                _lab_timeline_for_working_memory(all_msgs),
+                ctx_result.recalled_raw,
+                ctx_result.surfaced_raw,
+            )
+
             if ctx_result.recalled_memories:
                 yield {
                     "type": "recall",
@@ -1286,8 +1430,26 @@ async def run_lab_turn_stream(
             if _active_cancel_events.get(window_id) is cancel_event:
                 _active_cancel_events.pop(window_id, None)
 
-        duration_ms = round((time.monotonic() - started) * 1000)
         raw_full = "".join(raw_parts)
+        search_trace_entries: list[dict[str, Any]] = []
+        if status == "ok" and raw_full and not cancel_event.is_set():
+            followup_text, search_trace_entries = await _run_readonly_memory_search_followup(
+                window=window,
+                snapshot=snapshot,
+                base_messages=ctx_result.messages,
+                first_raw_text=raw_full,
+                original_question=query_text,
+                model_key=model_key,
+                base_meta=call_meta,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                cancel_event=cancel_event,
+            )
+            if followup_text is not None:
+                raw_full = followup_text
+                yield {"type": "status", "text": "已按只读记忆检索结果完成补充回复"}
+
+        duration_ms = round((time.monotonic() - started) * 1000)
         if status == "ok" and raw_full.startswith("[") and "错误]" in raw_full[:24]:
             status = "error"
             error_text = raw_full
@@ -1295,6 +1457,7 @@ async def run_lab_turn_stream(
         visible_text, blocked_tools = intercept_lab_tool_commands(raw_full)
         usage = extract_lab_usage(call_meta, duration_ms=duration_ms)
         reasoning_content = str(call_meta.get("reasoning_content") or "").strip() or None
+        all_recalled_records = list(ctx_result.recalled_memories) + search_trace_entries
 
         assistant_msg = None
         if visible_text or blocked_tools or status == "ok":
@@ -1307,11 +1470,14 @@ async def run_lab_turn_stream(
                     content=save_content,
                     raw_content=raw_full if raw_full != save_content else None,
                     blocked_tools=blocked_tools,
-                    recalled_memories=ctx_result.recalled_memories,
+                    recalled_memories=all_recalled_records,
                     model_key=model_key,
                     reasoning_content=reasoning_content,
                     usage=usage,
                 )
+                if status == "ok":
+                    call_meta["_msg_id"] = assistant_msg["id"]
+                    native_working_memory.commit(call_meta, save_content)
 
         log_record = await record_lab_call_log(
             window_id,
@@ -1332,7 +1498,7 @@ async def run_lab_turn_stream(
             "error": error_text,
             "message": assistant_msg,
             "blocked_tools": blocked_tools,
-            "recalled_memories": ctx_result.recalled_memories,
+            "recalled_memories": all_recalled_records,
             "usage": usage,
             "log": log_record,
         }
@@ -1343,6 +1509,7 @@ async def regenerate_lab_last_turn_stream(window_id: str) -> AsyncIterator[dict[
     window = await get_lab_window(window_id)
     if not window:
         raise KeyError(f"测试窗口不存在: {window_id}")
+    native_working_memory.clear("lab", f"{window_id}:candidate_model")
     msgs = await list_lab_messages(window_id, limit=300)
     if not msgs:
         raise ValueError("当前测试窗口还没有消息")

@@ -632,6 +632,28 @@ def _capture_openai_chunk_runtime(chunk: dict, state: dict) -> None:
             state["done"] = True
 
 
+def _apply_openai_usage_meta(meta: dict | None, u: dict | None) -> None:
+    """统一提取 OpenAI 兼容响应的 Token 与缓存命中统计；未提供缓存字段时不伪造 0。"""
+    if meta is None or not isinstance(u, dict) or not u:
+        return
+    if u.get("prompt_tokens") is not None:
+        meta["prompt_tokens"] = u.get("prompt_tokens")
+    if u.get("completion_tokens") is not None:
+        meta["completion_tokens"] = u.get("completion_tokens")
+    if u.get("total_tokens") is not None:
+        meta["total_tokens"] = u.get("total_tokens")
+    cached = u.get("prompt_cache_hit_tokens")
+    if cached is None:
+        details = u.get("prompt_tokens_details")
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            cached = details.get("cached_tokens")
+    if cached is None and u.get("cache_read_input_tokens") is not None:
+        cached = u.get("cache_read_input_tokens")
+    if cached is not None:
+        meta["cached_tokens"] = cached
+    meta["raw"] = u
+
+
 # ── 硅基流动 ──────────────────────────────────────
 @logged_ai_call("siliconflow")
 async def call_siliconflow(messages: list, model: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None):
@@ -670,11 +692,7 @@ async def call_siliconflow(messages: list, model: str, meta: dict | None = None,
                         chunk = json.loads(data)
                         _capture_openai_chunk_runtime(chunk, runtime_state)
                         if meta is not None and "usage" in chunk and chunk["usage"]:
-                            u = chunk["usage"]
-                            meta["prompt_tokens"] = u.get("prompt_tokens", 0)
-                            meta["completion_tokens"] = u.get("completion_tokens", 0)
-                            meta["total_tokens"] = u.get("total_tokens", 0)
-                            meta["raw"] = u  # 保留原始 usage 数据
+                            _apply_openai_usage_meta(meta, chunk["usage"])
                         choice = chunk["choices"][0] if chunk.get("choices") else {}
                         normal_stop_seen = normal_stop_seen or choice.get("finish_reason") == "stop"
                         delta = choice.get("delta", {})
@@ -1005,13 +1023,15 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         yield f"[自定义中转站错误] 附件处理失败：{error}"
         return
-    payload = {"model": model, "messages": api_messages, "stream": True}
+    payload = {"model": model, "messages": api_messages, "stream": True, "stream_options": {"include_usage": True}}
     if temperature is not None:
         payload["temperature"] = temperature
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     if cfg.get("use_default_reasoning_effort") is False:
-        payload["reasoning_effort"] = cfg.get("reasoning_effort", "high")
+        payload["reasoning_effort"] = (meta.get("reasoning_effort") if meta else None) or cfg.get("reasoning_effort", "high")
+    elif meta and meta.get("reasoning_effort") and cfg.get("use_default_reasoning_effort") is None:
+        payload["reasoning_effort"] = meta["reasoning_effort"]
     _record_openai_request_log(
         "custom_openai",
         model,
@@ -1024,6 +1044,7 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
         environment={
             "audio_enabled": bool(cfg.get("audio", False)),
             "video_enabled": bool(cfg.get("video", False)),
+            **((meta or {}).get("_working_memory_env") or {}),
         },
     )
     await record_sent_messages(api_messages, payload=payload)
@@ -1055,11 +1076,7 @@ async def call_custom_openai(messages: list, cfg: dict, meta: dict | None = None
                             yield data
                             return
                         if meta is not None and chunk.get("usage"):
-                            u = chunk["usage"]
-                            meta["prompt_tokens"] = u.get("prompt_tokens", 0)
-                            meta["completion_tokens"] = u.get("completion_tokens", 0)
-                            meta["total_tokens"] = u.get("total_tokens", 0)
-                            meta["raw"] = u
+                            _apply_openai_usage_meta(meta, chunk["usage"])
                         choice = chunk["choices"][0] if chunk.get("choices") else {}
                         normal_stop_seen = normal_stop_seen or choice.get("finish_reason") == "stop"
                         delta = choice.get("delta", {})
@@ -2437,8 +2454,11 @@ def _find_codex_thread_overlap(sent_fps: list[str], conv_fps: list[str]) -> int 
 
 
 def _codex_session_scope_key(meta: dict | None) -> str:
-    """提取持久化 Codex 会话与上下文缓存的隔离键，优先私有/结构化键名，再兼容旧键。"""
+    """提取持久化 Codex/CLI/ACP 会话与上下文缓存的隔离键，优先私有/结构化键名，再兼容旧键。"""
     meta = meta or {}
+    lab_session_key = meta.get("_lab_session_key")
+    if lab_session_key:
+        return str(lab_session_key)
     conv_id = meta.get("_conv_id") or meta.get("conv_id")
     if conv_id:
         return str(conv_id)
@@ -2460,11 +2480,13 @@ def _codex_session_scope_key(meta: dict | None) -> str:
 
 
 def _should_use_persistent_cli_session(meta: dict | None) -> bool:
-    """仅为主聊天/房间等有明确会话归属的交互调用启用持久化 CLI 会话与缓存复用。"""
+    """仅为主聊天/房间/独立隔离的测试窗口交互调用启用持久化 CLI 会话与缓存复用。"""
     if not isinstance(meta, dict) or not meta:
         return False
     if meta.get("_ephemeral_session") or meta.get("_parent_log_id"):
         return False
+    if str(meta.get("_lab_session_key") or "").strip():
+        return True
     if str(meta.get("_conv_id") or meta.get("conv_id") or "").strip():
         return True
     room_log = meta.get("_room_log")
@@ -3131,6 +3153,7 @@ def _build_codex_thread_resolver(
     effort: str,
     verbosity: str,
     reasoning_summary: str,
+    instructions_file: Path | None = None,
 ):
     """为符合条件的聊天对话构建同一线程增量续写解析器；不满足时返回 None 走一次性会话。"""
     return _build_cli_session_resolver(
@@ -3144,6 +3167,7 @@ def _build_codex_thread_resolver(
             "effort": effort,
             "verbosity": verbosity,
             "summary": reasoning_summary,
+            "instructions_file": str(instructions_file or _CODEX_COMPANION_INSTRUCTIONS_FILE),
         },
         allow_delta_images=True,
     )
@@ -3230,6 +3254,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     effort=baseline,
                     verbosity=verbosity_norm,
                     reasoning_summary=reasoning_summary_val,
+                    instructions_file=instructions_file,
                 )
                 if main_chat
                 else None
@@ -3887,10 +3912,23 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
         else:
             yield f"[错误] 未知 provider: {cfg.get('provider')}"
 
+    # 通用召回记忆滚动保留：除 vertex（在 _stream_gemini 内自带诊断协同）外，
+    # 其余普通 HTTP API 线路在此统一复用 native_working_memory，不再为各 Provider 重复实现。
+    general_working: dict = {}
+    if cfg["provider"] in ("gemini", "siliconflow", "aipro", "custom_openai", "302.ai", "siwc", "deepseek", "minimax"):
+        normalized, general_working = await native_working_memory.prepare(normalized, call_meta)
+        if general_working:
+            call_meta["_working_memory_env"] = general_working
+            if not await native_working_memory.still_current(call_meta, general_working["working_memory"]["entries"]):
+                yield "[模型错误] 会话、记忆或权限已改变，请重新发送。"
+                return
+
     think_filter = ThinkTagReasoningFilter(call_meta)
+    stream_ok = True
     async with aclosing(_raw_chunks()) as source:
         async for chunk in source:
             if cancel_event and cancel_event.is_set():
+                stream_ok = False
                 return
             if isinstance(chunk, StreamActivity):
                 yield chunk
@@ -3898,6 +3936,8 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
             if isinstance(chunk, str) and chunk.startswith(CLI_STATUS_PREFIX):
                 yield chunk
                 continue
+            if isinstance(chunk, str) and chunk.startswith("[") and "错误" in chunk[:24]:
+                stream_ok = False
             visible = think_filter.feed(chunk)
             if visible:
                 yield visible
@@ -3908,3 +3948,5 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
     tail = think_filter.flush()
     if tail and not (cancel_event and cancel_event.is_set()):
         yield tail
+    if general_working and stream_ok and not (cancel_event and cancel_event.is_set()) and not call_meta.get("provider_error"):
+        native_working_memory.completed(call_meta)

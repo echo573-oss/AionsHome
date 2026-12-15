@@ -248,7 +248,7 @@ class TestPersonaLabStage1(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("复古胶片相机", aion_prompt_text)
         self.assertIn("EXTRA_AION_LAB_PERSONA_MARKER", aion_prompt_text)
         self.assertEqual(aion_call["meta"].get("_codex_base_instructions_override"), "AION_CUSTOM_BASE_INSTR")
-        self.assertTrue(aion_call["meta"].get("_ephemeral_session"))
+        self.assertEqual(aion_call["meta"].get("_lab_session_key"), f"plab:aion:{win_aion['id']}:candidate_model")
         self.assertTrue(aion_call["meta"].get("_sandbox_no_tools"))
 
         # 3. 验证 Lumi 测试窗召回了 Lumi 有权访问的真实记忆，未越权读取岚记忆
