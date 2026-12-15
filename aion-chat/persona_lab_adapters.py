@@ -1,0 +1,544 @@
+"""人格测试薄适配层：接入岚私聊与 Lumi 私聊现有配置、上下文构建与只读记忆召回。
+
+未来接入其他人格只需：
+1. 继承 PersonaAdapter 实现 get_display_name / get_formal_config / build_turn_context；
+2. 调用 register_persona_adapter(...) 注册即可，共享核心与前端组件零改动。
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from typing import Any
+
+from ai_providers import _CODEX_COMPANION_INSTRUCTIONS_FILE
+from chatroom import (
+    _read_connor_persona,
+    build_surfacing_chatroom_memories,
+    fetch_chatroom_source_details,
+    get_chatroom_names,
+    load_chatroom_config,
+    recall_chatroom_memories,
+)
+from config import (
+    MODELS,
+    SETTINGS,
+    load_codex_custom_instructions,
+    load_worldbook,
+    normalize_codex_verbosity,
+    resolve_model_key,
+)
+from context_blocks import (
+    CTX_MEMORY,
+    CTX_RULES,
+    CTX_RUNTIME,
+    DATA_KINDS,
+    INSTRUCTION_KINDS,
+    STATE_KINDS,
+    ContextSegment,
+    build_persona_prefix,
+    context_message,
+    segments_to_messages,
+)
+from context_builder import (
+    _build_recall_query,
+    build_context_segments,
+    build_health_summary,
+    build_memory_blocks,
+    fetch_merged_timeline,
+    render_merged_timeline,
+    render_transcript_note,
+    split_memory_blocks,
+)
+from music_presence import build_now_playing_block
+from memory import (
+    build_surfacing_memories,
+    fetch_source_details,
+    format_recalled_memories_for_prompt,
+    instant_digest,
+    recall_memories,
+    select_recalled_memories,
+)
+from persona_lab_core import (
+    AdapterContextResult,
+    PersonaAdapter,
+    register_persona_adapter,
+)
+
+
+def _read_default_base_instructions() -> str:
+    try:
+        if _CODEX_COMPANION_INSTRUCTIONS_FILE.is_file():
+            return _CODEX_COMPANION_INSTRUCTIONS_FILE.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_default_model_for_aion() -> str:
+    raw = str(SETTINGS.get("default_model") or "").strip()
+    if raw:
+        resolved = resolve_model_key(raw)
+        if resolved in MODELS:
+            return resolved
+    for key, cfg in MODELS.items():
+        if cfg.get("provider") == "codex_cli":
+            return key
+    return next(iter(MODELS.keys()), "")
+
+
+def _resolve_default_model_for_connor() -> str:
+    cfg = load_chatroom_config()
+    raw = str(cfg.get("connor_model") or "").strip()
+    if raw:
+        resolved = resolve_model_key(raw)
+        if resolved in MODELS:
+            return resolved
+    for key, mcfg in MODELS.items():
+        if mcfg.get("provider") == "codex_cli":
+            return key
+    return _resolve_default_model_for_aion()
+
+
+def _format_lab_history_messages(
+    lab_messages: list[dict[str, Any]],
+    *,
+    ai_sender: str,
+    context_limit: int,
+) -> list[dict[str, Any]]:
+    """把当前测试窗口的隔离消息转成严格遵守 CTX_TRANSCRIPT 契约的对话列表。"""
+    window_slice = lab_messages[-max(1, int(context_limit or 30)):]
+    formatted: list[dict[str, Any]] = []
+    for msg in window_slice:
+        role = "assistant" if msg.get("role") == "assistant" else "user"
+        content = str(msg.get("content") or "")
+        if not content:
+            continue
+        formatted.append({
+            "role": role,
+            "content": content,
+            "_timeline_sender": ai_sender if role == "assistant" else "user",
+        })
+    return formatted
+
+
+def _summarize_recalled_entries(entries: list[dict[str, Any]], *, source_store: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in entries or []:
+        if not isinstance(m, dict):
+            continue
+        out.append({
+            "id": m.get("id"),
+            "store": source_store,
+            "type": m.get("type") or m.get("scope") or "",
+            "content": str(m.get("content") or ""),
+            "score": round(float(m["score"]), 4) if m.get("score") is not None else None,
+            "importance": m.get("importance"),
+            "source_start_ts": m.get("source_start_ts"),
+            "source_end_ts": m.get("source_end_ts"),
+            "evidence_summary": m.get("evidence_summary") or "",
+        })
+    return out
+
+
+def _recent_for_digest(lab_messages: list[dict[str, Any]], user_content: str) -> list[dict[str, Any]]:
+    recent = []
+    for m in lab_messages[-6:]:
+        role = "assistant" if m.get("role") == "assistant" else "user"
+        recent.append({"role": role, "content": str(m.get("content") or "")[:200]})
+    if not recent and user_content:
+        recent.append({"role": "user", "content": user_content[:200]})
+    return recent[-3:]
+
+
+def _format_cross_background_block(merged: list[dict[str, Any]], actor: str) -> str:
+    if not merged:
+        return ""
+    rendered = render_merged_timeline(
+        merged,
+        actor,
+        include_image_attachments=False,
+        include_note=False,
+    )
+    lines = []
+    for item in rendered[-12:]:
+        sender = item.get("_timeline_sender") or item.get("role") or ""
+        text = str(item.get("content") or "").strip()
+        if text:
+            lines.append(f"- [{sender}] {text[:300]}")
+    if not lines:
+        return ""
+    return "[正式历史近期背景（只读参考，不属于当前测试窗口）]\n" + "\n".join(lines)
+
+
+class AionPersonaAdapter(PersonaAdapter):
+    """接入主私聊人格（routes/chat.py 管线对应的正式配置与只读记忆召回）。"""
+
+    persona_id = "aion"
+
+    def get_display_name(self) -> str:
+        wb = load_worldbook()
+        return str(wb.get("ai_name") or "AI").strip() or "AI"
+
+    def get_formal_config(self) -> dict[str, Any]:
+        wb = load_worldbook()
+        return {
+            "persona_id": self.persona_id,
+            "display_name": self.get_display_name(),
+            "model_key": _resolve_default_model_for_aion(),
+            "persona_text": str(wb.get("ai_persona") or ""),
+            "base_instructions": _read_default_base_instructions(),
+            "reasoning_effort": str(SETTINGS.get("siwc_reasoning_effort") or "medium"),
+            "verbosity": normalize_codex_verbosity(SETTINGS.get("codex_verbosity")),
+            "temperature": None,
+            "max_tokens": None,
+            "include_memory_recall": True,
+            "include_cross_messages": False,
+            "context_limit": 30,
+        }
+
+    async def build_turn_context(
+        self,
+        *,
+        window: dict[str, Any],
+        lab_messages: list[dict[str, Any]],
+        user_content: str,
+        effective_config: dict[str, Any],
+    ) -> AdapterContextResult:
+        wb = dict(load_worldbook() or {})
+        ai_name = str(wb.get("ai_name") or "AI")
+        user_name = str(wb.get("user_name") or "用户")
+        effective_persona = str(effective_config.get("persona_text") or "")
+        model_key = str(effective_config.get("model_key") or "")
+        context_limit = int(effective_config.get("context_limit") or 30)
+
+        # 1. 指令通道：严格保持 [本地个性化指令] → [人设] → [用户信息] → [系统提示] 顺序
+        instructions = build_persona_prefix(
+            wb,
+            persona_title=f"[系统设定 - {ai_name}人设]",
+            user_title=f"[系统设定 - {user_name}信息]",
+            codex_instructions=load_codex_custom_instructions(),
+            persona_text=effective_persona,
+        )
+
+        # 复用主私聊上下文片段（只读，不传 conv_id 避免触发任何正式窗口互动状态）
+        segments, health_text, now_playing_text = await asyncio.gather(
+            build_context_segments(
+                user_name,
+                whisper_mode=False,
+                model_key=model_key,
+                profile_query=user_content,
+                profile_audience="aion",
+                include_kitchen=True,
+            ),
+            build_health_summary(),
+            build_now_playing_block(),
+        )
+        inst_segs = [s for s in segments if s.kind in INSTRUCTION_KINDS]
+        state_segs = [s for s in segments if s.kind in STATE_KINDS]
+        data_segs = [s for s in segments if s.kind in DATA_KINDS]
+
+        instructions += segments_to_messages(inst_segs)
+        extra_instructions = str(effective_config.get("extra_instructions") or "").strip()
+        if extra_instructions:
+            instructions += segments_to_messages([ContextSegment(CTX_RULES, extra_instructions)])
+
+        # 2. 状态通道
+        state = segments_to_messages(state_segs)
+        now_str = datetime.now().strftime("%Y年%m月%d日  %H:%M:%S")
+        runtime_text = f"系统当前的准确时间是 {now_str}"
+        if health_text:
+            runtime_text += health_text
+        state += segments_to_messages([ContextSegment(CTX_RUNTIME, runtime_text)])
+        if now_playing_text:
+            state += segments_to_messages([ContextSegment(CTX_RUNTIME, now_playing_text)])
+
+        # 3. 资料通道（正式只读记忆召回 + 可选只读跨窗口正式背景）
+        data = segments_to_messages(data_segs)
+        recalled_entries: list[dict[str, Any]] = []
+        recall_keywords: list[str] = []
+        recall_query = ""
+
+        if effective_config.get("include_memory_recall", True):
+            actual_recent = _recent_for_digest(lab_messages, user_content)
+            try:
+                digest_result = await instant_digest(actual_recent)
+            except Exception:
+                digest_result = {}
+            recall_keywords = list(digest_result.get("keywords") or [])
+            topic = str(digest_result.get("topic") or "")
+            is_search_needed = bool(digest_result.get("is_search_needed") or digest_result.get("require_detail"))
+            recall_query = _build_recall_query(
+                topic,
+                recall_keywords,
+                query_text=user_content,
+                recent_messages=actual_recent,
+                status=str(digest_result.get("status") or ""),
+            )
+            surfacing_topic = "" if recall_query else topic
+
+            async def _do_surfacing():
+                return await build_surfacing_memories(
+                    surfacing_topic, recall_keywords, worldbook_persona=effective_persona
+                )
+
+            async def _do_recall():
+                if recall_query:
+                    return await recall_memories(
+                        recall_query,
+                        query_keywords=recall_keywords,
+                        top_k=10,
+                        worldbook_persona=effective_persona,
+                    )
+                return [], []
+
+            (surfaced, surfaced_ids), (matched_mems, _top6) = await asyncio.gather(
+                _do_surfacing(), _do_recall()
+            )
+            recalled = (
+                select_recalled_memories(
+                    matched_mems, None, surfaced=surfaced, surfaced_ids=surfaced_ids
+                )
+                if recall_query
+                else []
+            )
+            detail_text = ""
+            if is_search_needed and recalled:
+                top_source = next((r for r in recalled if r.get("source_start_ts")), None)
+                if top_source:
+                    detail_text = await fetch_source_details([top_source], recall_keywords)
+
+            if surfaced:
+                bg_lines = format_recalled_memories_for_prompt(surfaced)
+                if bg_lines:
+                    msg = context_message(CTX_MEMORY, f"[背景记忆]\n{bg_lines}")
+                    if msg:
+                        data.append(msg)
+            if recalled:
+                mem_lines = format_recalled_memories_for_prompt(recalled)
+                mem_block = f"[相关记忆]\n你脑海中与当前话题相关的记忆：\n{mem_lines}"
+                if detail_text:
+                    mem_block += (
+                        "\n\n[记忆来源原文]\n以下是相关记忆挂载的来源原文：\n"
+                        f"{detail_text}"
+                    )
+                msg = context_message(CTX_MEMORY, mem_block)
+                if msg:
+                    data.append(msg)
+
+            recalled_entries = (
+                _summarize_recalled_entries(surfaced, source_store="main_surfacing")
+                + _summarize_recalled_entries(recalled, source_store="main_recall")
+            )
+
+        if effective_config.get("include_cross_messages", False):
+            merged = await fetch_merged_timeline(
+                "aion",
+                min(context_limit, 16),
+                include_group=True,
+                include_peer_dm=False,
+            )
+            cross_block = _format_cross_background_block(merged, "aion")
+            if cross_block:
+                msg = context_message(CTX_MEMORY, cross_block)
+                if msg:
+                    data.append(msg)
+
+        # 4. 隔离测试对话历史（严格遵守 CTX_TRANSCRIPT 唯一读法说明铁律）
+        history = _format_lab_history_messages(
+            lab_messages, ai_sender="aion", context_limit=context_limit
+        )
+        transcript_note = render_transcript_note()
+        if transcript_note is not None:
+            history.insert(0, transcript_note)
+
+        return AdapterContextResult(
+            messages=instructions + state + data + history,
+            recalled_memories=recalled_entries,
+            recall_keywords=recall_keywords,
+            recall_query=recall_query,
+            recall_source="main_memories",
+        )
+
+
+class ConnorPersonaAdapter(PersonaAdapter):
+    """接入聊天室 1v1 人格（routes/chatroom.py 管线对应的正式配置与只读记忆召回）。"""
+
+    persona_id = "connor"
+
+    def get_display_name(self) -> str:
+        _user, _aion, connor_name = get_chatroom_names()
+        return str(connor_name or "第二AI").strip() or "第二AI"
+
+    def get_formal_config(self) -> dict[str, Any]:
+        return {
+            "persona_id": self.persona_id,
+            "display_name": self.get_display_name(),
+            "model_key": _resolve_default_model_for_connor(),
+            "persona_text": str(_read_connor_persona() or ""),
+            "base_instructions": _read_default_base_instructions(),
+            "reasoning_effort": str(SETTINGS.get("siwc_reasoning_effort") or "medium"),
+            "verbosity": normalize_codex_verbosity(SETTINGS.get("codex_verbosity")),
+            "temperature": None,
+            "max_tokens": None,
+            "include_memory_recall": True,
+            "include_cross_messages": False,
+            "context_limit": 30,
+        }
+
+    async def build_turn_context(
+        self,
+        *,
+        window: dict[str, Any],
+        lab_messages: list[dict[str, Any]],
+        user_content: str,
+        effective_config: dict[str, Any],
+    ) -> AdapterContextResult:
+        wb = dict(load_worldbook() or {})
+        user_name, _ai_name, connor_name = get_chatroom_names()
+        effective_persona = str(effective_config.get("persona_text") or "")
+        context_limit = int(effective_config.get("context_limit") or 30)
+
+        # 1. 指令通道：复用 build_connor_1v1_context 的人格组装口径
+        instructions = build_persona_prefix(
+            wb,
+            persona_title=f"[系统设定 - {connor_name}人设]",
+            user_title=f"[系统设定 - {user_name}信息]",
+            persona_text=effective_persona,
+            include_system_prompt=False,
+        )
+        segments = await build_context_segments(
+            user_name,
+            who="connor",
+            whisper_mode=False,
+            include_kitchen=False,
+            profile_query=user_content,
+            profile_audience="connor",
+        )
+        state: list[dict[str, Any]] = []
+        data: list[dict[str, Any]] = []
+        for seg in segments:
+            msg = seg.to_message()
+            if msg is None:
+                continue
+            if seg.kind in INSTRUCTION_KINDS:
+                instructions.append(msg)
+            elif seg.kind in STATE_KINDS:
+                state.append(msg)
+            else:
+                data.append(msg)
+
+        extra_instructions = str(effective_config.get("extra_instructions") or "").strip()
+        if extra_instructions:
+            instructions += segments_to_messages([ContextSegment(CTX_RULES, extra_instructions)])
+
+        instructions.append({
+            "role": "system",
+            "content": "[私聊说明]\n你现在在和用户的私聊窗口中。",
+            "_ctx": CTX_RULES,
+        })
+
+        # 2. 记忆召回（严格只读 chatroom_memories，绝不越权读取主私聊 memories）
+        recalled_entries: list[dict[str, Any]] = []
+        recall_keywords: list[str] = []
+        recall_query = ""
+        captured_recalled: list[dict[str, Any]] = []
+        captured_surfaced: list[dict[str, Any]] = []
+
+        if effective_config.get("include_memory_recall", True):
+            actual_recent = _recent_for_digest(lab_messages, user_content)
+
+            async def _chatroom_recall(query: str, keywords: list[str]):
+                nonlocal recall_query, recall_keywords
+                recall_query = query
+                recall_keywords = list(keywords or [])
+                rows = await recall_chatroom_memories(
+                    query, "", "connor", keywords, top_k=10, min_results=0
+                )
+                captured_recalled.extend(rows or [])
+                return rows
+
+            async def _chatroom_surfacing(topic: str, keywords: list[str]):
+                res = await build_surfacing_chatroom_memories(topic, keywords)
+                if isinstance(res, tuple) and res:
+                    captured_surfaced.extend(res[0] or [])
+                elif isinstance(res, list):
+                    captured_surfaced.extend(res)
+                return res
+
+            async def _chatroom_source(memories: list[dict], keywords: list[str]):
+                return await fetch_chatroom_source_details(memories, keywords)
+
+            mem_result = await build_memory_blocks(
+                user_content,
+                recent_messages=actual_recent,
+                use_main_memories=False,
+                chatroom_recall_fn=_chatroom_recall,
+                chatroom_surfacing_fn=_chatroom_surfacing,
+                chatroom_source_fn=_chatroom_source,
+                always_include_recalled=True,
+            )
+            runtime_block, background_block, related_block = split_memory_blocks(mem_result)
+            if runtime_block:
+                rt_msg = context_message(CTX_RUNTIME, runtime_block)
+                if rt_msg:
+                    state.append(rt_msg)
+            if background_block:
+                bg_msg = context_message(CTX_MEMORY, background_block)
+                if bg_msg:
+                    data.append(bg_msg)
+            if related_block:
+                rel_msg = context_message(CTX_MEMORY, related_block)
+                if rel_msg:
+                    data.append(rel_msg)
+            recalled_entries = (
+                _summarize_recalled_entries(captured_surfaced, source_store="chatroom_surfacing")
+                + _summarize_recalled_entries(captured_recalled, source_store="chatroom_recall")
+            )
+        else:
+            now_str = datetime.now().strftime("%Y年%m月%d日  %H:%M:%S")
+            rt_msg = context_message(CTX_RUNTIME, f"系统当前的准确时间是 {now_str}")
+            if rt_msg:
+                state.append(rt_msg)
+
+        now_playing_text = await build_now_playing_block()
+        if now_playing_text:
+            np_msg = context_message(CTX_RUNTIME, now_playing_text)
+            if np_msg:
+                state.append(np_msg)
+
+        if effective_config.get("include_cross_messages", False):
+            merged = await fetch_merged_timeline(
+                "connor",
+                min(context_limit, 16),
+                include_group=True,
+                include_peer_dm=False,
+            )
+            cross_block = _format_cross_background_block(merged, "connor")
+            if cross_block:
+                c_msg = context_message(CTX_MEMORY, cross_block)
+                if c_msg:
+                    data.append(c_msg)
+
+        # 3. 隔离测试对话历史（严格遵守 CTX_TRANSCRIPT 唯一读法说明铁律）
+        history = _format_lab_history_messages(
+            lab_messages, ai_sender="connor", context_limit=context_limit
+        )
+        transcript_note = render_transcript_note()
+        if transcript_note is not None:
+            history.insert(0, transcript_note)
+
+        return AdapterContextResult(
+            messages=instructions + state + data + history,
+            recalled_memories=recalled_entries,
+            recall_keywords=recall_keywords,
+            recall_query=recall_query,
+            recall_source="chatroom_memories",
+        )
+
+
+def register_builtin_persona_adapters() -> None:
+    register_persona_adapter(AionPersonaAdapter())
+    register_persona_adapter(ConnorPersonaAdapter())
+
+
+register_builtin_persona_adapters()

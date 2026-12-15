@@ -1198,6 +1198,8 @@ async def init_db():
         await init_image_retries(db)
         await _ensure_memory_governance_schema(db)
         await ensure_memory_topics_schema(db)
+        from persona_lab_core import ensure_persona_lab_schema
+        await ensure_persona_lab_schema(db)
         await db.commit()
         await _stamp_schema_version(db)
 

@@ -51,6 +51,7 @@
           <div class="conv-list" id="convList"></div>
         </div>
       </section>
+      <section class="plab-sidebar-pane" id="privateLabPane"></section>
       <section class="wtoc-pane" id="privateTocPane" data-wtoc-pane="toc">
         <button type="button" class="wtoc-pane-header" data-wtoc-toggle="toc" aria-expanded="false">
           <span class="wtoc-pane-title-wrap"><span class="wtoc-pane-chevron" aria-hidden="true">▸</span><span>本窗目录</span></span>
@@ -653,5 +654,8 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/video-call.js?v=20260514-ec3e4a"></script>
 <link rel="stylesheet" href="/static/letter.css?v=20261206-ba65bf">
 <script src="/static/letter.js?v=20261206-9bd1f6"></script>
+<link rel="stylesheet" href="/static/persona-lab.css?v=20261215-dbe668">
+<script src="/static/persona-lab.js?v=20261215-a30d7d"></script>
+<script>window.PersonaLabController = window.PersonaLabUI && window.PersonaLabUI.init({personaId:'aion', sidebarPaneId:'privateLabPane', chatAreaSelector:'main.chat-area', regularListSelector:'#convList', toggleSidebarFn:()=>typeof toggleSidebar==='function'&&toggleSidebar(), closeSidebarFn:()=>typeof closeSidebar==='function'&&closeSidebar()});</script>
 </body>
 </html>

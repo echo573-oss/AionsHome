@@ -60,6 +60,7 @@
             </div>
           </div>
         </section>
+        <section class="plab-sidebar-pane" id="chatroomLabPane" data-room-surface="lumi" data-peer-hide></section>
         <section class="wtoc-pane" id="chatroomTocPane" data-wtoc-pane="toc" data-peer-hide>
           <button type="button" class="wtoc-pane-header" data-wtoc-toggle="toc" aria-expanded="false">
             <span class="wtoc-pane-title-wrap"><span class="wtoc-pane-chevron" aria-hidden="true">▸</span><span>本窗目录</span></span>
@@ -646,3 +647,6 @@
   <script src="/static/voice-call.js?v=20261203-459639"></script>
 </body>
 </html>
+  <link rel="stylesheet" href="/static/persona-lab.css?v=20261215-dbe668">
+  <script src="/static/persona-lab.js?v=20261215-a30d7d"></script>
+  <script>window.PersonaLabController = window.PersonaLabUI && window.PersonaLabUI.init({personaId:'connor', sidebarPaneId:'chatroomLabPane', chatAreaSelector:'#chatArea', regularListSelector:'#roomList', toggleSidebarFn:()=>typeof toggleSidebar==='function'&&toggleSidebar(), closeSidebarFn:()=>typeof closeSidebar==='function'&&closeSidebar()});</script>

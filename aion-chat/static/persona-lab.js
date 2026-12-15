@@ -1,0 +1,1107 @@
+/* 通用人格测试窗口共享前端组件（岚私聊与 Lumi 私聊复用同一套实现） */
+(function (root) {
+  'use strict';
+
+  const API_BASE = '/api/persona-lab';
+
+  function escapeHtml(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatUnknownMetric(value, suffix) {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) {
+      return '未知';
+    }
+    return suffix ? `${value}${suffix}` : String(value);
+  }
+
+  function formatSourceLabel(source, displayName) {
+    if (source === 'auto_agent') return '代聊 Agent';
+    if (source === 'human') return '你';
+    if (source === 'candidate_model') return displayName || '测试角色';
+    return source || '';
+  }
+
+  function formatStatusLabel(status) {
+    const map = {
+      idle: '空闲',
+      running: '自动试聊中',
+      paused: '已暂停',
+      stopped: '已停止',
+      completed: '已完成',
+      error: '异常',
+    };
+    return map[status] || status || '空闲';
+  }
+
+  function notify(msg) {
+    if (typeof root.showToast === 'function') {
+      root.showToast(msg);
+    }
+  }
+
+  async function askConfirm(message, opts) {
+    if (typeof root.aionConfirm === 'function') {
+      return !!(await root.aionConfirm(message, opts || {}));
+    }
+    return false;
+  }
+
+  async function askPrompt(message, defaultValue, opts) {
+    if (typeof root.aionPrompt === 'function') {
+      return await root.aionPrompt(message, defaultValue || '', opts || {});
+    }
+    return null;
+  }
+
+  async function apiJson(path, options) {
+    const resp = await fetch(`${API_BASE}${path}`, {
+      headers: { 'Content-Type': 'application/json', ...(options && options.headers) },
+      ...options,
+    });
+    const text = await resp.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch (_) {
+      data = { detail: text };
+    }
+    if (!resp.ok) {
+      throw new Error(data.detail || data.error || `请求失败 (${resp.status})`);
+    }
+    return data;
+  }
+
+  function parseSseBlock(rawBlock) {
+    const lines = String(rawBlock || '').split(/\r?\n/);
+    const dataLines = [];
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) return null;
+    try {
+      return JSON.parse(dataLines.join('\n'));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function createController(options) {
+    const personaId = String(options.personaId || '').trim().toLowerCase();
+    const sidebarPane = document.getElementById(options.sidebarPaneId);
+    const chatArea = document.querySelector(options.chatAreaSelector || '.chat-area');
+    if (!personaId || !sidebarPane || !chatArea) {
+      return null;
+    }
+
+    const state = {
+      personaId,
+      displayName: '',
+      formalConfig: {},
+      models: [],
+      windows: [],
+      activeWindowId: null,
+      activeWindow: null,
+      messages: [],
+      isGenerating: false,
+      menuOpen: false,
+      autoPollTimer: null,
+      streamAbort: null,
+      modalMode: null,
+    };
+
+    chatArea.classList.add('plab-host');
+
+    // ── 侧边栏折叠区 DOM ──
+    sidebarPane.innerHTML = `
+      <button type="button" class="plab-pane-header" data-plab-toggle aria-expanded="false">
+        <span class="plab-pane-title-wrap">
+          <span class="plab-pane-chevron" aria-hidden="true">▸</span>
+          <span>测试窗口</span>
+        </span>
+        <span class="plab-pane-badge" data-plab-count>0</span>
+      </button>
+      <div class="plab-pane-body" data-plab-body>
+        <button type="button" class="plab-new-btn" data-plab-new>+ 新建测试窗口</button>
+        <div class="plab-window-list" data-plab-list></div>
+      </div>
+    `;
+
+    const toggleBtn = sidebarPane.querySelector('[data-plab-toggle]');
+    const countBadge = sidebarPane.querySelector('[data-plab-count]');
+    const newBtn = sidebarPane.querySelector('[data-plab-new]');
+    const listEl = sidebarPane.querySelector('[data-plab-list]');
+
+    // ── 主区域测试聊天舞台 DOM ──
+    const stageEl = document.createElement('section');
+    stageEl.className = 'plab-stage';
+    stageEl.setAttribute('aria-label', '测试窗口聊天区');
+    stageEl.innerHTML = `
+      <header class="plab-header">
+        <button type="button" class="plab-icon-btn" data-plab-menu-sidebar title="切换侧边栏" aria-label="切换侧边栏">☰</button>
+        <button type="button" class="plab-icon-btn" data-plab-exit title="返回正式聊天" aria-label="返回正式聊天">‹</button>
+        <div class="plab-header-info">
+          <div class="plab-header-title-row">
+            <span class="plab-header-title" data-plab-title>测试窗口</span>
+            <span class="plab-mode-tag">测试沙盒</span>
+          </div>
+          <div class="plab-header-sub" data-plab-subtitle></div>
+        </div>
+        <div class="plab-header-actions">
+          <button type="button" class="plab-icon-btn" data-plab-open-config title="实验配置" aria-label="实验配置">⚙</button>
+          <button type="button" class="plab-icon-btn" data-plab-more aria-expanded="false" aria-haspopup="menu" title="更多实验操作" aria-label="更多实验操作">···</button>
+          <div class="plab-menu-popover" data-plab-popover role="menu">
+            <button type="button" class="plab-menu-item" data-plab-action="config" role="menuitem">实验配置</button>
+            <button type="button" class="plab-menu-item" data-plab-action="snapshot" role="menuitem">查看生效快照</button>
+            <button type="button" class="plab-menu-item" data-plab-action="clone" role="menuitem">复制配置新建窗口</button>
+            <button type="button" class="plab-menu-item" data-plab-action="logs" role="menuitem">调用记录与用量</button>
+            <button type="button" class="plab-menu-item" data-plab-action="auto" role="menuitem" hidden>自动试聊设置</button>
+            <div class="plab-menu-divider"></div>
+            <button type="button" class="plab-menu-item" data-plab-action="rename" role="menuitem">重命名窗口</button>
+            <button type="button" class="plab-menu-item is-danger" data-plab-action="delete" role="menuitem">删除测试窗口</button>
+          </div>
+        </div>
+      </header>
+      <div class="plab-auto-bar" data-plab-autobar>
+        <span data-plab-autobar-text></span>
+        <div class="plab-auto-bar-actions" data-plab-autobar-actions></div>
+      </div>
+      <div class="plab-messages" data-plab-messages></div>
+      <div class="plab-composer">
+        <textarea class="plab-input" data-plab-input rows="1" placeholder="在测试窗口里发消息（不会写入正式记忆）..."></textarea>
+        <button type="button" class="plab-send-btn" data-plab-send>发送</button>
+      </div>
+    `;
+    chatArea.appendChild(stageEl);
+
+    // ── 共享弹窗容器 DOM ──
+    const modalOverlay = document.createElement('div');
+    modalOverlay.className = 'plab-modal-overlay';
+    modalOverlay.innerHTML = `
+      <div class="plab-modal" role="dialog" aria-modal="true">
+        <div class="plab-modal-header">
+          <h3 class="plab-modal-title" data-plab-modal-title></h3>
+          <button type="button" class="plab-icon-btn" data-plab-modal-close aria-label="关闭">✕</button>
+        </div>
+        <div class="plab-modal-body" data-plab-modal-body></div>
+        <div class="plab-modal-footer" data-plab-modal-footer></div>
+      </div>
+    `;
+    document.body.appendChild(modalOverlay);
+
+    const titleEl = stageEl.querySelector('[data-plab-title]');
+    const subtitleEl = stageEl.querySelector('[data-plab-subtitle]');
+    const messagesEl = stageEl.querySelector('[data-plab-messages]');
+    const inputEl = stageEl.querySelector('[data-plab-input]');
+    const sendBtn = stageEl.querySelector('[data-plab-send]');
+    const moreBtn = stageEl.querySelector('[data-plab-more]');
+    const popoverEl = stageEl.querySelector('[data-plab-popover]');
+    const autoBarEl = stageEl.querySelector('[data-plab-autobar]');
+    const autoBarTextEl = stageEl.querySelector('[data-plab-autobar-text]');
+    const autoBarActionsEl = stageEl.querySelector('[data-plab-autobar-actions]');
+    const modalTitleEl = modalOverlay.querySelector('[data-plab-modal-title]');
+    const modalBodyEl = modalOverlay.querySelector('[data-plab-modal-body]');
+    const modalFooterEl = modalOverlay.querySelector('[data-plab-modal-footer]');
+
+    function closePopover() {
+      state.menuOpen = false;
+      popoverEl.classList.remove('is-open');
+      moreBtn.setAttribute('aria-expanded', 'false');
+    }
+
+    function openModal(title, bodyHtml, footerHtml) {
+      modalTitleEl.textContent = title;
+      modalBodyEl.innerHTML = bodyHtml;
+      modalFooterEl.innerHTML = footerHtml;
+      modalOverlay.classList.add('is-open');
+    }
+
+    function closeModal() {
+      state.modalMode = null;
+      modalOverlay.classList.remove('is-open');
+    }
+
+    function setSidebarPaneOpen(open) {
+      sidebarPane.classList.toggle('is-open', !!open);
+      toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+
+    function exitLabView() {
+      closePopover();
+      state.activeWindowId = null;
+      state.activeWindow = null;
+      stageEl.classList.remove('is-visible');
+      renderWindowList();
+    }
+
+    function updateSendButton() {
+      if (state.isGenerating) {
+        sendBtn.textContent = '停止';
+        sendBtn.classList.add('is-stop');
+      } else {
+        sendBtn.textContent = '发送';
+        sendBtn.classList.remove('is-stop');
+      }
+    }
+
+    function renderWindowList() {
+      countBadge.textContent = String(state.windows.length);
+      if (!state.windows.length) {
+        listEl.innerHTML = '<div class="plab-empty-hint">还没有测试窗口，点上方新建开始试聊</div>';
+        return;
+      }
+      listEl.innerHTML = state.windows
+        .map((w) => {
+          const snap = w.config_snapshot || {};
+          const activeClass = w.id === state.activeWindowId ? ' active' : '';
+          const dotClass =
+            w.status === 'running'
+              ? ' is-running'
+              : w.status === 'paused'
+              ? ' is-paused'
+              : '';
+          const subParts = [snap.model_name || snap.model_key || '未选模型'];
+          if (w.status && w.status !== 'idle') {
+            subParts.push(formatStatusLabel(w.status));
+          } else {
+            subParts.push(`${w.message_count || 0} 条消息`);
+          }
+          return `
+            <button type="button" class="plab-window-item${activeClass}" data-plab-window-id="${escapeHtml(w.id)}">
+              <span class="plab-window-main">
+                <span class="plab-window-title">${escapeHtml(w.title)}</span>
+                <span class="plab-window-sub">${escapeHtml(subParts.join(' · '))}</span>
+              </span>
+              <span class="plab-status-dot${dotClass}" aria-hidden="true"></span>
+            </button>
+          `;
+        })
+        .join('');
+    }
+
+    function renderHeader() {
+      const w = state.activeWindow;
+      if (!w) return;
+      const snap = w.config_snapshot || {};
+      titleEl.textContent = w.title || '测试窗口';
+      const bits = [
+        state.displayName || w.persona_id,
+        snap.model_name || snap.model_key || '',
+        snap.include_memory_recall === false ? '未开记忆召回' : '只读真实记忆',
+        snap.include_cross_messages ? '含近期正式背景' : '仅本窗上下文',
+      ].filter(Boolean);
+      subtitleEl.textContent = bits.join(' · ');
+    }
+
+    function buildDetailChipsHtml(msg, isLastAssistant) {
+      const chips = [];
+      const panels = [];
+      const recalled = Array.isArray(msg.recalled_memories) ? msg.recalled_memories : [];
+      const blocked = Array.isArray(msg.blocked_tools) ? msg.blocked_tools : [];
+      const usage = msg.usage || null;
+
+      if (recalled.length) {
+        const pid = `recall_${msg.id}`;
+        chips.push(`<button type="button" class="plab-detail-chip" data-plab-toggle-panel="${escapeHtml(pid)}">召回记忆 ${recalled.length} 条</button>`);
+        const lines = recalled.map((r, i) => `${i + 1}. [${r.store || r.type || '记忆'}] ${r.content || ''}`);
+        panels.push(`<div class="plab-detail-panel" data-plab-panel="${escapeHtml(pid)}">${escapeHtml(lines.join('\n\n'))}</div>`);
+      }
+
+      if (blocked.length) {
+        const pid = `blocked_${msg.id}`;
+        chips.push(`<button type="button" class="plab-detail-chip" data-plab-toggle-panel="${escapeHtml(pid)}">已拦截工具 ${blocked.length} 项</button>`);
+        const lines = blocked.map((b, i) => `${i + 1}. [${b.kind}] ${b.raw}（未执行：${b.reason || '沙盒拦截'}）`);
+        panels.push(`<div class="plab-detail-panel" data-plab-panel="${escapeHtml(pid)}">${escapeHtml(lines.join('\n'))}</div>`);
+      }
+
+      if (msg.reasoning_content) {
+        const pid = `reason_${msg.id}`;
+        chips.push(`<button type="button" class="plab-detail-chip" data-plab-toggle-panel="${escapeHtml(pid)}">思考过程</button>`);
+        panels.push(`<div class="plab-detail-panel" data-plab-panel="${escapeHtml(pid)}">${escapeHtml(msg.reasoning_content)}</div>`);
+      }
+
+      if (usage && msg.role === 'assistant') {
+        const pid = `usage_${msg.id}`;
+        const dur = formatUnknownMetric(usage.duration_ms, 'ms');
+        chips.push(`<button type="button" class="plab-detail-chip" data-plab-toggle-panel="${escapeHtml(pid)}">耗时 ${escapeHtml(dur)}</button>`);
+        const cacheLabel = usage.cache_hit === true ? '命中' : usage.cache_hit === false ? '未命中' : '未知';
+        const info = [
+          `模型：${msg.model_key || '未知'}`,
+          `输入 Token：${formatUnknownMetric(usage.input_tokens)}`,
+          `输出 Token：${formatUnknownMetric(usage.output_tokens)}`,
+          `缓存命中：${cacheLabel}（缓存 Token：${formatUnknownMetric(usage.cached_tokens)}）`,
+          `响应耗时：${dur}`,
+        ].join('\n');
+        panels.push(`<div class="plab-detail-panel" data-plab-panel="${escapeHtml(pid)}">${escapeHtml(info)}</div>`);
+      }
+
+      if (isLastAssistant && !state.isGenerating) {
+        chips.push('<button type="button" class="plab-detail-chip" data-plab-regen>重新生成</button>');
+      }
+
+      if (!chips.length) return '';
+      return `<div class="plab-msg-details">${chips.join('')}</div>${panels.join('')}`;
+    }
+
+    function renderMessages(scrollToBottom) {
+      if (!state.messages.length) {
+        messagesEl.innerHTML =
+          '<div class="plab-empty-hint">这是独立隔离的测试窗口：默认只读召回正式长期记忆，不会写入正式记忆或执行真实设备/外部动作。发一句话试试看吧。</div>';
+        return;
+      }
+      const lastAssistantIdx = state.messages.reduce(
+        (acc, item, idx) => (item.role === 'assistant' ? idx : acc),
+        -1
+      );
+      messagesEl.innerHTML = state.messages
+        .map((msg, idx) => {
+          const isUser = msg.role !== 'assistant';
+          const sourceLabel = formatSourceLabel(msg.source, state.displayName);
+          const sourceBadge =
+            msg.source === 'auto_agent'
+              ? '<span class="plab-source-badge">代聊 Agent</span>'
+              : '';
+          const detailsHtml = buildDetailChipsHtml(msg, idx === lastAssistantIdx);
+          return `
+            <article class="plab-msg-row ${isUser ? 'is-user' : 'is-assistant'}" data-plab-msg-id="${escapeHtml(msg.id || '')}">
+              <div class="plab-msg-meta">
+                <span>${escapeHtml(sourceLabel)}</span>
+                ${sourceBadge}
+              </div>
+              <div class="plab-bubble">${escapeHtml(msg.content || '')}</div>
+              ${detailsHtml}
+            </article>
+          `;
+        })
+        .join('');
+      if (scrollToBottom !== false) {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+    }
+
+    async function loadBootstrap() {
+      try {
+        const data = await apiJson('/personas');
+        state.models = Array.isArray(data.models) ? data.models : [];
+        const found = (data.personas || []).find((p) => p.persona_id === personaId);
+        if (found) {
+          state.displayName = found.display_name || personaId;
+          state.formalConfig = found.formal_config || {};
+        }
+      } catch (_) {
+        // 静默兜底，避免影响原有聊天页启动
+      }
+    }
+
+    async function refreshWindows() {
+      try {
+        const data = await apiJson(`/windows?persona_id=${encodeURIComponent(personaId)}`);
+        state.windows = Array.isArray(data.windows) ? data.windows : [];
+        if (state.activeWindowId) {
+          const matched = state.windows.find((w) => w.id === state.activeWindowId);
+          if (matched) {
+            state.activeWindow = matched;
+            renderHeader();
+          }
+        }
+        renderWindowList();
+      } catch (_) {
+        // 忽略偶发网络抖动
+      }
+    }
+
+    async function openWindow(windowId) {
+      try {
+        const [winData, msgData] = await Promise.all([
+          apiJson(`/windows/${encodeURIComponent(windowId)}`),
+          apiJson(`/windows/${encodeURIComponent(windowId)}/messages`),
+        ]);
+        state.activeWindowId = windowId;
+        state.activeWindow = winData.window;
+        if (winData.display_name) state.displayName = winData.display_name;
+        if (winData.formal_config) state.formalConfig = winData.formal_config;
+        state.messages = Array.isArray(msgData.messages) ? msgData.messages : [];
+        state.isGenerating = !!winData.window.is_generating;
+        stageEl.classList.add('is-visible');
+        renderHeader();
+        renderMessages(true);
+        renderWindowList();
+        updateSendButton();
+        if (typeof controller.onWindowOpened === 'function') {
+          controller.onWindowOpened(state.activeWindow);
+        }
+        if (typeof options.closeSidebarFn === 'function') {
+          options.closeSidebarFn();
+        }
+      } catch (err) {
+        notify(err.message || '打开测试窗口失败');
+      }
+    }
+
+    function findModelCaps(modelKey) {
+      return state.models.find((m) => m.model_key === modelKey) || null;
+    }
+
+    function openConfigModal(mode) {
+      // mode: 'create' | 'edit'
+      const isCreate = mode === 'create';
+      const w = isCreate ? null : state.activeWindow;
+      const overrides = isCreate ? {} : (w && w.config_overrides) || {};
+      const snap = isCreate ? state.formalConfig : (w && w.config_snapshot) || state.formalConfig;
+      const selectedModel = overrides.model_key || snap.model_key || (state.models.find((m) => m.allowed_in_lab) || {}).model_key || '';
+
+      const modelOptionsHtml = state.models
+        .map((m) => {
+          const sel = m.model_key === selectedModel ? ' selected' : '';
+          const dis = m.allowed_in_lab ? '' : ' disabled';
+          const suffix = m.allowed_in_lab ? ` (${m.provider})` : ` [暂不开放：${m.disabled_reason}]`;
+          return `<option value="${escapeHtml(m.model_key)}"${sel}${dis}>${escapeHtml(m.name + suffix)}</option>`;
+        })
+        .join('');
+
+      const personaMode = overrides.persona_mode || 'inherit';
+      const baseMode = overrides.base_instructions_mode || 'inherit';
+      const includeRecall = overrides.include_memory_recall !== undefined ? !!overrides.include_memory_recall : snap.include_memory_recall !== false;
+      const includeCross = overrides.include_cross_messages !== undefined ? !!overrides.include_cross_messages : !!snap.include_cross_messages;
+      const contextLimit = overrides.context_limit || snap.context_limit || 30;
+
+      const bodyHtml = `
+        <div class="plab-field">
+          <label for="plabCfgTitle">测试窗口名称</label>
+          <input id="plabCfgTitle" class="plab-control" type="text" placeholder="留空自动按模型命名" value="${escapeHtml(isCreate ? '' : (w && w.title) || '')}" ${isCreate ? '' : 'disabled'}>
+          ${isCreate ? '' : '<div class="plab-field-hint">修改名称请在顶部更多菜单中点击「重命名窗口」。</div>'}
+        </div>
+        <div class="plab-field">
+          <label for="plabCfgModel">候选模型与接入方式</label>
+          <select id="plabCfgModel" class="plab-control">${modelOptionsHtml}</select>
+          <div class="plab-field-hint" id="plabCfgModelNote"></div>
+        </div>
+        <div class="plab-field-row">
+          <div class="plab-field" data-cap-field="reasoning_effort">
+            <label for="plabCfgEffort">推理强度</label>
+            <select id="plabCfgEffort" class="plab-control">
+              <option value="">跟随正式配置</option>
+              <option value="low"${overrides.reasoning_effort === 'low' ? ' selected' : ''}>low</option>
+              <option value="medium"${overrides.reasoning_effort === 'medium' ? ' selected' : ''}>medium</option>
+              <option value="high"${overrides.reasoning_effort === 'high' ? ' selected' : ''}>high</option>
+              <option value="xhigh"${overrides.reasoning_effort === 'xhigh' ? ' selected' : ''}>xhigh</option>
+            </select>
+            <div class="plab-field-hint" data-cap-hint="reasoning_effort"></div>
+          </div>
+          <div class="plab-field" data-cap-field="verbosity">
+            <label for="plabCfgVerbosity">Verbosity</label>
+            <select id="plabCfgVerbosity" class="plab-control">
+              <option value="">跟随正式配置</option>
+              <option value="low"${overrides.verbosity === 'low' ? ' selected' : ''}>low</option>
+              <option value="medium"${overrides.verbosity === 'medium' ? ' selected' : ''}>medium</option>
+              <option value="high"${overrides.verbosity === 'high' ? ' selected' : ''}>high</option>
+            </select>
+            <div class="plab-field-hint" data-cap-hint="verbosity"></div>
+          </div>
+        </div>
+        <div class="plab-field-row">
+          <div class="plab-field" data-cap-field="temperature">
+            <label for="plabCfgTemp">Temperature (0~2)</label>
+            <input id="plabCfgTemp" class="plab-control" type="number" step="0.1" min="0" max="2" placeholder="默认" value="${overrides.temperature != null ? escapeHtml(overrides.temperature) : ''}">
+            <div class="plab-field-hint" data-cap-hint="temperature"></div>
+          </div>
+          <div class="plab-field" data-cap-field="max_tokens">
+            <label for="plabCfgMaxTokens">最大输出长度</label>
+            <input id="plabCfgMaxTokens" class="plab-control" type="number" step="128" min="64" max="65536" placeholder="默认" value="${overrides.max_tokens != null ? escapeHtml(overrides.max_tokens) : ''}">
+            <div class="plab-field-hint" data-cap-hint="max_tokens"></div>
+          </div>
+        </div>
+        <div class="plab-field">
+          <label for="plabCfgPersonaMode">人格提示词（注入人设槽位）</label>
+          <select id="plabCfgPersonaMode" class="plab-control">
+            <option value="inherit"${personaMode === 'inherit' ? ' selected' : ''}>继承正式人设</option>
+            <option value="append"${personaMode === 'append' ? ' selected' : ''}>在正式人设后追加</option>
+            <option value="replace"${personaMode === 'replace' ? ' selected' : ''}>完全替换正式人设</option>
+          </select>
+          <textarea id="plabCfgPersonaText" class="plab-textarea" placeholder="仅在选择“追加”或“替换”时生效">${escapeHtml(overrides.persona_text || '')}</textarea>
+        </div>
+        <div class="plab-field" data-cap-field="base_instructions">
+          <label for="plabCfgBaseMode">Base Instructions（独立基础指令槽位，仅 Codex 支持）</label>
+          <select id="plabCfgBaseMode" class="plab-control">
+            <option value="inherit"${baseMode === 'inherit' ? ' selected' : ''}>继承默认 Base Instructions</option>
+            <option value="append"${baseMode === 'append' ? ' selected' : ''}>在默认后追加</option>
+            <option value="replace"${baseMode === 'replace' ? ' selected' : ''}>完全替换</option>
+          </select>
+          <textarea id="plabCfgBaseText" class="plab-textarea" placeholder="仅 Codex CLI / App Server 支持独立 Base Instructions 文件覆盖">${escapeHtml(overrides.base_instructions || '')}</textarea>
+          <div class="plab-field-hint" data-cap-hint="base_instructions"></div>
+        </div>
+        <div class="plab-field">
+          <label for="plabCfgExtraRules">额外上下文规则（可选，注入规则通道）</label>
+          <textarea id="plabCfgExtraRules" class="plab-textarea" placeholder="区分于人设和 Base Instructions 的临时上下文规则">${escapeHtml(overrides.extra_instructions || '')}</textarea>
+        </div>
+        <div class="plab-switch-row">
+          <div class="plab-switch-text">
+            <span>只读召回真实长期记忆</span>
+            <small>默认开启：读取该人格有权访问的正式记忆，绝不回流</small>
+          </div>
+          <input id="plabCfgRecall" type="checkbox"${includeRecall ? ' checked' : ''}>
+        </div>
+        <div class="plab-switch-row">
+          <div class="plab-switch-text">
+            <span>附加近期正式跨窗口背景</span>
+            <small>默认关闭：避免最近几小时正式闲聊干扰控制变量</small>
+          </div>
+          <input id="plabCfgCross" type="checkbox"${includeCross ? ' checked' : ''}>
+        </div>
+        <div class="plab-field">
+          <label for="plabCfgLimit">本窗口携带历史消息条数</label>
+          <input id="plabCfgLimit" class="plab-control" type="number" min="4" max="120" value="${escapeHtml(contextLimit)}">
+        </div>
+      `;
+
+      const footerHtml = `
+        <button type="button" class="btn-cancel" data-plab-modal-cancel>取消</button>
+        <button type="button" class="btn-save" data-plab-cfg-submit>${isCreate ? '创建测试窗口' : '保存配置'}</button>
+      `;
+      state.modalMode = mode;
+      openModal(isCreate ? `新建测试窗口 · ${state.displayName || personaId}` : '实验配置', bodyHtml, footerHtml);
+
+      const modelSelect = modalBodyEl.querySelector('#plabCfgModel');
+      const modelNote = modalBodyEl.querySelector('#plabCfgModelNote');
+      const personaModeSelect = modalBodyEl.querySelector('#plabCfgPersonaMode');
+      const personaTextArea = modalBodyEl.querySelector('#plabCfgPersonaText');
+      const baseModeSelect = modalBodyEl.querySelector('#plabCfgBaseMode');
+      const baseTextArea = modalBodyEl.querySelector('#plabCfgBaseText');
+
+      function syncCapabilityFields() {
+        const caps = findModelCaps(modelSelect.value);
+        const supports = (caps && caps.supports) || {};
+        modelNote.textContent = caps ? `${caps.isolation_note || ''}` : '';
+
+        const capLabels = {
+          reasoning_effort: '当前接入方式不支持推理强度设置',
+          verbosity: '仅 Codex 支持 Verbosity',
+          temperature: '当前接入方式不支持 Temperature',
+          max_tokens: '当前接入方式不支持最大输出长度',
+          base_instructions: '当前接入方式不支持独立 Base Instructions',
+        };
+
+        Object.keys(capLabels).forEach((capKey) => {
+          const fieldEl = modalBodyEl.querySelector(`[data-cap-field="${capKey}"]`);
+          const hintEl = modalBodyEl.querySelector(`[data-cap-hint="${capKey}"]`);
+          if (!fieldEl) return;
+          const ok = !!supports[capKey];
+          fieldEl.classList.toggle('is-disabled', !ok);
+          fieldEl.querySelectorAll('input, select, textarea').forEach((ctrl) => {
+            ctrl.disabled = !ok;
+          });
+          if (hintEl) {
+            hintEl.textContent = ok ? '' : capLabels[capKey];
+          }
+        });
+
+        personaTextArea.disabled = personaModeSelect.value === 'inherit';
+        if (supports.base_instructions) {
+          baseTextArea.disabled = baseModeSelect.value === 'inherit';
+        }
+      }
+
+      modelSelect.addEventListener('change', syncCapabilityFields);
+      personaModeSelect.addEventListener('change', syncCapabilityFields);
+      baseModeSelect.addEventListener('change', syncCapabilityFields);
+      syncCapabilityFields();
+
+      const submitBtn = modalFooterEl.querySelector('[data-plab-cfg-submit]');
+      submitBtn.addEventListener('click', async () => {
+        const caps = findModelCaps(modelSelect.value);
+        const supports = (caps && caps.supports) || {};
+        const payload = {
+          model_key: modelSelect.value,
+          persona_mode: personaModeSelect.value,
+          persona_text: personaModeSelect.value === 'inherit' ? '' : personaTextArea.value,
+          extra_instructions: modalBodyEl.querySelector('#plabCfgExtraRules').value.trim(),
+          include_memory_recall: !!modalBodyEl.querySelector('#plabCfgRecall').checked,
+          include_cross_messages: !!modalBodyEl.querySelector('#plabCfgCross').checked,
+          context_limit: Number(modalBodyEl.querySelector('#plabCfgLimit').value) || 30,
+        };
+        if (supports.reasoning_effort) {
+          payload.reasoning_effort = modalBodyEl.querySelector('#plabCfgEffort').value || null;
+        }
+        if (supports.verbosity) {
+          payload.verbosity = modalBodyEl.querySelector('#plabCfgVerbosity').value || null;
+        }
+        if (supports.temperature) {
+          const rawTemp = modalBodyEl.querySelector('#plabCfgTemp').value;
+          payload.temperature = rawTemp === '' ? null : Number(rawTemp);
+        }
+        if (supports.max_tokens) {
+          const rawMax = modalBodyEl.querySelector('#plabCfgMaxTokens').value;
+          payload.max_tokens = rawMax === '' ? null : Number(rawMax);
+        }
+        if (supports.base_instructions) {
+          payload.base_instructions_mode = baseModeSelect.value;
+          payload.base_instructions = baseModeSelect.value === 'inherit' ? '' : baseTextArea.value;
+        }
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = isCreate ? '创建中…' : '保存中…';
+        try {
+          if (isCreate) {
+            const titleVal = modalBodyEl.querySelector('#plabCfgTitle').value.trim();
+            const res = await apiJson('/windows', {
+              method: 'POST',
+              body: JSON.stringify({
+                persona_id: personaId,
+                title: titleVal,
+                config_overrides: payload,
+              }),
+            });
+            closeModal();
+            setSidebarPaneOpen(true);
+            await refreshWindows();
+            await openWindow(res.window.id);
+            notify('测试窗口已创建');
+          } else {
+            const res = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/config`, {
+              method: 'PUT',
+              body: JSON.stringify({ config_overrides: payload }),
+            });
+            state.activeWindow = res.window;
+            closeModal();
+            renderHeader();
+            await refreshWindows();
+            notify('实验配置已更新');
+          }
+        } catch (err) {
+          notify(err.message || '保存失败');
+          submitBtn.disabled = false;
+          submitBtn.textContent = isCreate ? '创建测试窗口' : '保存配置';
+        }
+      });
+    }
+
+    async function openSnapshotModal() {
+      if (!state.activeWindowId) return;
+      try {
+        const data = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}`);
+        const snap = (data.window && data.window.config_snapshot) || {};
+        const pretty = JSON.stringify(snap, null, 2);
+        openModal(
+          '当前生效配置快照',
+          `<div class="plab-field-hint">此快照记录当前窗口实际下发给模型的参数与提示词配置（不含任何密钥凭据）。</div><pre class="plab-pre">${escapeHtml(pretty)}</pre>`,
+          '<button type="button" class="btn-cancel" data-plab-modal-cancel>关闭</button>'
+        );
+      } catch (err) {
+        notify(err.message || '读取配置快照失败');
+      }
+    }
+
+    async function openLogsModal() {
+      if (!state.activeWindowId) return;
+      try {
+        const data = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/logs`);
+        const summary = data.usage_summary || {};
+        const logs = Array.isArray(data.logs) ? data.logs : [];
+        const formatBucket = (label, b) => {
+          const x = b || {};
+          return `
+            <div class="plab-log-card">
+              <div class="plab-log-head">
+                <span>${escapeHtml(label)}</span>
+                <span>共 ${escapeHtml(x.calls || 0)} 次（失败 ${escapeHtml(x.error_calls || 0)}）</span>
+              </div>
+              <div>输入 Token：${escapeHtml(formatUnknownMetric(x.input_tokens))} · 输出 Token：${escapeHtml(formatUnknownMetric(x.output_tokens))} · 缓存 Token：${escapeHtml(formatUnknownMetric(x.cached_tokens))}</div>
+              <div>累计耗时：${escapeHtml(formatUnknownMetric(x.total_duration_ms, 'ms'))}</div>
+            </div>
+          `;
+        };
+        const rowsHtml = logs.length
+          ? logs
+              .map((entry) => {
+                const roleName = entry.caller_role === 'auto_agent' ? '代聊 Agent' : '候选模型';
+                const u = entry.usage || {};
+                return `
+                  <div class="plab-log-card">
+                    <div class="plab-log-head">
+                      <span>${escapeHtml(roleName)} · ${escapeHtml(entry.model_key || '未知')}</span>
+                      <span>${escapeHtml(entry.status)} · ${escapeHtml(formatUnknownMetric(entry.duration_ms, 'ms'))}</span>
+                    </div>
+                    <div>输入 ${escapeHtml(formatUnknownMetric(u.input_tokens))} / 输出 ${escapeHtml(formatUnknownMetric(u.output_tokens))} / 缓存 ${escapeHtml(formatUnknownMetric(u.cached_tokens))}</div>
+                    ${entry.error ? `<div style="color:var(--danger)">${escapeHtml(entry.error)}</div>` : ''}
+                  </div>
+                `;
+              })
+              .join('')
+          : '<div class="plab-empty-hint">暂无调用记录</div>';
+
+        openModal(
+          '调用记录与用量',
+          `${formatBucket('候选模型汇总', summary.candidate_model)}${formatBucket('代聊 Agent 汇总', summary.auto_agent)}${rowsHtml}`,
+          '<button type="button" class="btn-cancel" data-plab-modal-cancel>关闭</button>'
+        );
+      } catch (err) {
+        notify(err.message || '读取日志失败');
+      }
+    }
+
+    async function consumeSseStream(url, bodyObj, onEvent) {
+      const abortCtrl = new AbortController();
+      state.streamAbort = abortCtrl;
+      try {
+        const resp = await fetch(`${API_BASE}${url}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyObj ? JSON.stringify(bodyObj) : undefined,
+          signal: abortCtrl.signal,
+        });
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(errText || `请求失败 (${resp.status})`);
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const blocks = buffer.split(/\r?\n\r?\n/);
+          buffer = blocks.pop() || '';
+          for (const block of blocks) {
+            const parsed = parseSseBlock(block);
+            if (parsed) onEvent(parsed);
+          }
+        }
+        if (buffer.trim()) {
+          const parsed = parseSseBlock(buffer);
+          if (parsed) onEvent(parsed);
+        }
+      } finally {
+        if (state.streamAbort === abortCtrl) {
+          state.streamAbort = null;
+        }
+      }
+    }
+
+    async function sendManualMessage() {
+      if (!state.activeWindowId) return;
+      if (state.isGenerating) {
+        try {
+          await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/abort`, { method: 'POST' });
+        } catch (_) {}
+        if (state.streamAbort) state.streamAbort.abort();
+        return;
+      }
+
+      const content = inputEl.value.trim();
+      if (!content) return;
+      inputEl.value = '';
+      state.isGenerating = true;
+      updateSendButton();
+
+      const tempAssistant = {
+        id: `streaming_${Date.now()}`,
+        role: 'assistant',
+        source: 'candidate_model',
+        content: '正在生成…',
+        recalled_memories: [],
+        blocked_tools: [],
+      };
+      let assistantAppended = false;
+      let rawAcc = '';
+
+      try {
+        await consumeSseStream(
+          `/windows/${encodeURIComponent(state.activeWindowId)}/messages/stream`,
+          { content },
+          (ev) => {
+            if (ev.type === 'user_message' && ev.message) {
+              state.messages.push(ev.message);
+              if (!assistantAppended) {
+                state.messages.push(tempAssistant);
+                assistantAppended = true;
+              }
+              renderMessages(true);
+            } else if (ev.type === 'recall') {
+              tempAssistant.recalled_memories = ev.recalled_memories || [];
+            } else if (ev.type === 'status' && ev.text && !rawAcc) {
+              tempAssistant.content = ev.text;
+              renderMessages(true);
+            } else if (ev.type === 'chunk') {
+              rawAcc += ev.content || '';
+              tempAssistant.content = rawAcc;
+              renderMessages(true);
+            } else if (ev.type === 'done') {
+              if (assistantAppended) state.messages.pop();
+              if (ev.message) {
+                state.messages.push(ev.message);
+              }
+              if (ev.status === 'error' && ev.error) {
+                notify(ev.error);
+              } else if (ev.status === 'cancelled') {
+                notify('已停止生成');
+              }
+              renderMessages(true);
+            } else if (ev.type === 'error') {
+              notify(ev.error || '发送失败');
+            }
+          }
+        );
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          notify(err.message || '发送失败');
+        }
+      } finally {
+        state.isGenerating = false;
+        updateSendButton();
+        await openWindow(state.activeWindowId);
+        await refreshWindows();
+      }
+    }
+
+    async function regenerateLastReply() {
+      if (!state.activeWindowId || state.isGenerating) return;
+      state.isGenerating = true;
+      updateSendButton();
+      // 先在界面移除尾部旧回复
+      while (state.messages.length && state.messages[state.messages.length - 1].role === 'assistant') {
+        state.messages.pop();
+      }
+      const tempAssistant = {
+        id: `streaming_${Date.now()}`,
+        role: 'assistant',
+        source: 'candidate_model',
+        content: '重新生成中…',
+        recalled_memories: [],
+        blocked_tools: [],
+      };
+      state.messages.push(tempAssistant);
+      renderMessages(true);
+      let rawAcc = '';
+      try {
+        await consumeSseStream(
+          `/windows/${encodeURIComponent(state.activeWindowId)}/regenerate/stream`,
+          null,
+          (ev) => {
+            if (ev.type === 'chunk') {
+              rawAcc += ev.content || '';
+              tempAssistant.content = rawAcc;
+              renderMessages(true);
+            } else if (ev.type === 'done') {
+              state.messages.pop();
+              if (ev.message) state.messages.push(ev.message);
+              if (ev.status === 'error' && ev.error) notify(ev.error);
+              renderMessages(true);
+            } else if (ev.type === 'error') {
+              notify(ev.error || '重新生成失败');
+            }
+          }
+        );
+      } catch (err) {
+        if (err.name !== 'AbortError') notify(err.message || '重新生成失败');
+      } finally {
+        state.isGenerating = false;
+        updateSendButton();
+        await openWindow(state.activeWindowId);
+        await refreshWindows();
+      }
+    }
+
+    // ── 事件绑定 ──
+    toggleBtn.addEventListener('click', () => {
+      const next = !sidebarPane.classList.contains('is-open');
+      setSidebarPaneOpen(next);
+      if (next) refreshWindows();
+    });
+
+    newBtn.addEventListener('click', async () => {
+      if (!state.models.length) await loadBootstrap();
+      openConfigModal('create');
+    });
+
+    listEl.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-plab-window-id]');
+      if (!item) return;
+      openWindow(item.getAttribute('data-plab-window-id'));
+    });
+
+    stageEl.querySelector('[data-plab-menu-sidebar]').addEventListener('click', () => {
+      if (typeof options.toggleSidebarFn === 'function') {
+        options.toggleSidebarFn();
+      }
+    });
+
+    stageEl.querySelector('[data-plab-exit]').addEventListener('click', exitLabView);
+
+    stageEl.querySelector('[data-plab-open-config]').addEventListener('click', async () => {
+      closePopover();
+      if (!state.models.length) await loadBootstrap();
+      openConfigModal('edit');
+    });
+
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.menuOpen = !state.menuOpen;
+      popoverEl.classList.toggle('is-open', state.menuOpen);
+      moreBtn.setAttribute('aria-expanded', state.menuOpen ? 'true' : 'false');
+    });
+
+    popoverEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-plab-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-plab-action');
+      closePopover();
+      if (!state.activeWindowId) return;
+
+      if (action === 'config') {
+        if (!state.models.length) await loadBootstrap();
+        openConfigModal('edit');
+      } else if (action === 'snapshot') {
+        await openSnapshotModal();
+      } else if (action === 'clone') {
+        try {
+          const res = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/clone`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          await refreshWindows();
+          await openWindow(res.window.id);
+          notify('已按当前配置新建测试窗口');
+        } catch (err) {
+          notify(err.message || '复制配置失败');
+        }
+      } else if (action === 'logs') {
+        await openLogsModal();
+      } else if (action === 'auto' && typeof controller.openAutoChatModal === 'function') {
+        controller.openAutoChatModal();
+      } else if (action === 'rename') {
+        const nextTitle = await askPrompt('修改测试窗口名称', (state.activeWindow && state.activeWindow.title) || '');
+        if (nextTitle && nextTitle.trim()) {
+          try {
+            const res = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/title`, {
+              method: 'PUT',
+              body: JSON.stringify({ title: nextTitle.trim() }),
+            });
+            state.activeWindow = res.window;
+            renderHeader();
+            await refreshWindows();
+          } catch (err) {
+            notify(err.message || '重命名失败');
+          }
+        }
+      } else if (action === 'delete') {
+        const ok = await askConfirm('确认删除该测试窗口及其全部实验消息与日志？此操作不可撤销。', {
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}`, { method: 'DELETE' });
+          exitLabView();
+          await refreshWindows();
+          notify('测试窗口已删除');
+        } catch (err) {
+          notify(err.message || '删除失败');
+        }
+      }
+    });
+
+    messagesEl.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-plab-toggle-panel]');
+      if (chip) {
+        const pid = chip.getAttribute('data-plab-toggle-panel');
+        const panel = messagesEl.querySelector(`[data-plab-panel="${pid}"]`);
+        if (panel) panel.classList.toggle('is-open');
+        return;
+      }
+      if (e.target.closest('[data-plab-regen]')) {
+        regenerateLastReply();
+      }
+    });
+
+    sendBtn.addEventListener('click', sendManualMessage);
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        sendManualMessage();
+      }
+    });
+
+    modalOverlay.addEventListener('click', (e) => {
+      if (
+        e.target === modalOverlay ||
+        e.target.closest('[data-plab-modal-close]') ||
+        e.target.closest('[data-plab-modal-cancel]')
+      ) {
+        closeModal();
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      if (state.menuOpen && !e.target.closest('[data-plab-popover]') && !e.target.closest('[data-plab-more]')) {
+        closePopover();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (modalOverlay.classList.contains('is-open')) {
+          closeModal();
+        } else if (state.menuOpen) {
+          closePopover();
+        }
+      }
+    });
+
+    // 当用户点击普通聊天窗口列表时，自动退出测试窗口视图
+    if (options.regularListSelector) {
+      const regularList = document.querySelector(options.regularListSelector);
+      if (regularList) {
+        regularList.addEventListener('click', () => {
+          if (state.activeWindowId) exitLabView();
+        });
+      }
+    }
+
+    const controller = {
+      state,
+      elements: {
+        stageEl,
+        popoverEl,
+        autoBarEl,
+        autoBarTextEl,
+        autoBarActionsEl,
+        modalBodyEl,
+        modalFooterEl,
+      },
+      apiJson,
+      openModal,
+      closeModal,
+      openWindow,
+      refreshWindows,
+      renderHeader,
+      renderMessages,
+      renderWindowList,
+      exitLabView,
+      notify,
+      loadBootstrap,
+      onWindowOpened: null,
+      openAutoChatModal: null,
+    };
+
+    loadBootstrap().then(() => refreshWindows());
+    return controller;
+  }
+
+  root.PersonaLabUI = {
+    init: createController,
+    _helpers: {
+      escapeHtml,
+      formatUnknownMetric,
+      formatSourceLabel,
+      formatStatusLabel,
+      parseSseBlock,
+    },
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

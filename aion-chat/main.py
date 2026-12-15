@@ -422,6 +422,11 @@ async def lifespan(app: FastAPI):
     shutdown = LifespanShutdownManager()
     app.state.running_code = await asyncio.to_thread(runtime_version.capture_running_code)
     await init_db()
+    from persona_lab_core import recover_interrupted_lab_windows
+    try:
+        await recover_interrupted_lab_windows()
+    except Exception:
+        logging.getLogger(__name__).exception("Persona lab recovery skipped")
     from peer_dm import stop as stop_peer_dm
     shutdown.register_producer("peer_dm", stop_peer_dm)
     shutdown.register_dependency("archive_worker", functools.partial(stop_archive_worker, 5.0), timeout=7.0)
@@ -813,6 +818,8 @@ get_bridge_token()
 app.include_router(lounge_context_bridge_routes.router)
 from routes import openai_bridge as openai_bridge_routes
 app.include_router(openai_bridge_routes.router)
+from routes import persona_lab as persona_lab_routes
+app.include_router(persona_lab_routes.router)
 app.include_router(create_security_access_router(security_access_service))
 app.include_router(create_security_access_report_router(DATA_DIR / "security_access", BASE_DIR / "security-access-report.html"))
 

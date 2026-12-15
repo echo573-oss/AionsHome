@@ -1428,8 +1428,9 @@ async def call_gemini_cli(messages: list, model: str, meta: dict | None = None,
     # 不再需要 GeminiCliNoiseFilter 噪音过滤；result 事件自带 token 统计。
     # --approval-mode yolo 允许 CLI 自动执行文件读写和工具调用（如下载图片存盘），
     # plan 模式下非交互模式 write_file 等工具默认被拒绝。
-    # 通过前端「允许调用工具」开关控制。
-    approval = "yolo" if SETTINGS.get("gemini_cli_tools_enabled", False) else "plan"
+    # 通过前端「允许调用工具」开关控制；测试窗口沙盒强制走只读 plan 模式。
+    sandbox_no_tools = bool((meta or {}).get("_sandbox_no_tools"))
+    approval = "plan" if sandbox_no_tools else ("yolo" if SETTINGS.get("gemini_cli_tools_enabled", False) else "plan")
     cmd.extend(["--skip-trust", "--approval-mode", approval, "-o", "stream-json", "-p", " "])
     version_cmd = [*cmd[:2], "--version"] if _GEMINI_SCRIPT else [cmd[0], "--version"]
     cli_version = await get_cli_version("gemini_cli", version_cmd)
@@ -2187,6 +2188,20 @@ def _normalize_codex_reasoning_effort(effort: str | None) -> str:
     return effort_map.get(str(effort or "").strip().lower(), "medium")
 
 
+def _resolve_codex_instructions_file(meta: dict | None = None) -> Path:
+    """解析本次 Codex 调用使用的 Base Instructions 文件；允许实验沙盒传入独立覆盖文本。"""
+    override = (meta or {}).get("_codex_base_instructions_override")
+    if isinstance(override, str) and override.strip():
+        digest = hashlib.sha256(override.encode("utf-8")).hexdigest()[:16]
+        base_dir = Path(DATA_DIR) / "codex_lab_instructions"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        path = (base_dir / f"base_instructions_{digest}.md").resolve()
+        if not path.is_file():
+            path.write_text(override, encoding="utf-8")
+        return path
+    return _CODEX_COMPANION_INSTRUCTIONS_FILE
+
+
 def _build_codex_chat_command(
     node: str,
     script: str,
@@ -2198,6 +2213,7 @@ def _build_codex_chat_command(
     reasoning_summary: str | None = None,
     *,
     main_chat: bool = False,
+    instructions_file: Path | None = None,
 ) -> list[str]:
     effort_val = _normalize_codex_reasoning_effort(
         reasoning_effort if reasoning_effort is not None else SETTINGS.get("siwc_reasoning_effort")
@@ -2208,11 +2224,12 @@ def _build_codex_chat_command(
     summary_val = _codex_reasoning_summary(
         {"codex_reasoning_summary": reasoning_summary} if reasoning_summary is not None else None
     )
+    resolved_instructions_file = instructions_file or _CODEX_COMPANION_INSTRUCTIONS_FILE
     overrides = [
         f'model_verbosity="{verbosity_val}"',
         f'model_reasoning_effort="{effort_val}"',
         f'model_reasoning_summary="{summary_val}"',
-        f"model_instructions_file={json.dumps(str(_CODEX_COMPANION_INSTRUCTIONS_FILE), ensure_ascii=False)}",
+        f"model_instructions_file={json.dumps(str(resolved_instructions_file), ensure_ascii=False)}",
         f"model_catalog_json={json.dumps(str(Path(_CODEX_CHAT_HOME) / 'companion-models.json'), ensure_ascii=False)}",
         f"developer_instructions={json.dumps(_CODEX_CHAT_DEVELOPER_INSTRUCTIONS, ensure_ascii=False)}",
         "features.shell_tool=false",
@@ -3146,7 +3163,8 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         yield "[CodexCLI错误] 未找到 Codex CLI，请检查 Connor-Codex/node_modules/@openai/codex 是否已安装"
         return
 
-    if not _CODEX_COMPANION_INSTRUCTIONS_FILE.is_file():
+    instructions_file = _resolve_codex_instructions_file(meta)
+    if not instructions_file.is_file():
         yield "[CodexCLI错误] 陪伴模式基础指令文件缺失，已停止启动 Codex CLI"
         return
 
@@ -3177,6 +3195,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
             verbosity=verbosity_norm,
             reasoning_summary=reasoning_summary_val,
             main_chat=main_chat,
+            instructions_file=instructions_file,
         )
         cli_version = await get_cli_version("codex_cli", [node, get_codex_script(), "--version"])
         record_runtime_info(
@@ -3237,7 +3256,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     note_session_recall(meta, next_meta)
                     await record_cli_prompt(
                         turn_prompt,
-                        instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,
+                        instructions_file=instructions_file,
                         developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
                         images=turn_images,
                     )
@@ -3250,7 +3269,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 prompt_logged = True
                 await record_cli_prompt(
                     prompt,
-                    instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,
+                    instructions_file=instructions_file,
                     developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
                     images=image_paths,
                 )
@@ -3274,7 +3293,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
             if not prompt_logged:
                 await record_cli_prompt(
                     prompt,
-                    instructions_file=_CODEX_COMPANION_INSTRUCTIONS_FILE,
+                    instructions_file=instructions_file,
                     developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
                     images=image_paths,
                 )

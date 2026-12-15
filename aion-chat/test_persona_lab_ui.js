@@ -1,0 +1,52 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const scriptPath = path.join(__dirname, 'static', 'persona-lab.js');
+const chatHtmlPath = path.join(__dirname, 'static', 'chat.html');
+const chatroomHtmlPath = path.join(__dirname, 'static', 'chatroom.html');
+
+function loadHelpers() {
+  const sandbox = { window: {}, globalThis: {} };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(scriptPath, 'utf8'), sandbox, { filename: 'persona-lab.js' });
+  return sandbox.PersonaLabUI._helpers;
+}
+
+test('persona-lab.js 指标格式化绝不用 0 替代未知数据', () => {
+  const h = loadHelpers();
+  assert.equal(h.formatUnknownMetric(null), '未知');
+  assert.equal(h.formatUnknownMetric(undefined, 'ms'), '未知');
+  assert.equal(h.formatUnknownMetric(0, 'ms'), '0ms');
+  assert.equal(h.formatUnknownMetric(320, 'ms'), '320ms');
+});
+
+test('persona-lab.js 明确区分真人发言与代聊 Agent 来源标签', () => {
+  const h = loadHelpers();
+  assert.equal(h.formatSourceLabel('human', '岚'), '你');
+  assert.equal(h.formatSourceLabel('auto_agent', '岚'), '代聊 Agent');
+  assert.equal(h.formatSourceLabel('candidate_model', 'Lumi'), 'Lumi');
+});
+
+test('persona-lab.js SSE 数据块解析稳健', () => {
+  const h = loadHelpers();
+  const parsed = h.parseSseBlock('data: {"type":"chunk","content":"你好"}');
+  assert.equal(parsed.type, 'chunk');
+  assert.equal(parsed.content, '你好');
+  assert.equal(h.parseSseBlock('invalid'), null);
+});
+
+test('岚私聊与 Lumi 私聊均挂载同一套共享前端组件且不硬编码双份代码', () => {
+  const chatHtml = fs.readFileSync(chatHtmlPath, 'utf8');
+  const chatroomHtml = fs.readFileSync(chatroomHtmlPath, 'utf8');
+  assert.match(chatHtml, /id="privateLabPane"/);
+  assert.match(chatHtml, /persona-lab\.js\?v=/);
+  assert.match(chatHtml, /personaId:'aion'/);
+
+  assert.match(chatroomHtml, /id="chatroomLabPane"[^>]*data-room-surface="lumi"/);
+  assert.match(chatroomHtml, /persona-lab\.js\?v=/);
+  assert.match(chatroomHtml, /personaId:'connor'/);
+});
