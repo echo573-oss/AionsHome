@@ -17,6 +17,7 @@ from typing import Optional, List, Any
 
 from config import DEFAULT_MODEL, MODELS, load_worldbook, SETTINGS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, PUBLIC_DIR, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
+from config import window_effort
 from ws import manager
 from memory_observability import RecallTrace
 import native_working_memory
@@ -867,6 +868,8 @@ def _is_ai_error_text(text: str) -> bool:
 def _conversation_dict(row) -> dict:
     data = dict(row)
     data["model"] = resolve_model_key(data.get("model"))
+    data["reasoning_effort"] = window_effort("private", data["id"])
+    data["ai302_effort"] = window_effort("private", data["id"], native=True)
     raw_group = data.get("include_group_messages")
     data["include_group_messages"] = True if raw_group is None else bool(raw_group)
     return data
@@ -1552,6 +1555,7 @@ async def create_conversation(body: ConvCreate):
         await db.commit()
     conv = {
         "id": conv_id,
+        "reasoning_effort": window_effort("private", conv_id),
         "title": body.title,
         "model": model,
         "include_group_messages": include_group_messages,

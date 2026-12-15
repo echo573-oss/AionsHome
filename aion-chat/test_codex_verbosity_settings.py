@@ -106,6 +106,37 @@ class CodexVerbosityCommandAndLoggingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CodexVerbositySettingsApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reasoning_effort_persists_by_surface_and_id_without_changing_default(self):
+        import database
+        from routes import chat
+        from fastapi import HTTPException
+        await database.init_db()
+        async with database.get_db() as db:
+            for table in ("conversations", "chatroom_rooms"):
+                await db.execute(f"INSERT INTO {table}(id,title,created_at,updated_at) VALUES('effort-test','测试',1,1)")
+            await db.commit()
+        with (patch.dict(config.SETTINGS, siwc_reasoning_effort="medium", window_reasoning_efforts={}),
+              patch.object(settings_routes, "save_settings") as save):
+            for scope, value, native in [("private", "low", False), ("room", "high", False), ("room", "max", True)]:
+                await settings_routes.update_siwc_reasoning_effort(settings_routes.SiwcEffortUpdate(
+                    scope=scope, window_id="effort-test", reasoning_effort=value, native=native))
+            self.assertEqual(save.call_args.args[0]["siwc_reasoning_effort"], "medium")
+            self.assertEqual(chat._conversation_dict({"id": "effort-test"})["reasoning_effort"], "low")
+            self.assertEqual(chatroom_routes._public_chatroom_config({}, "effort-test")["reasoning_effort"], "high")
+            room = {"_room_log": {"room_id": "effort-test", "actor": "connor"}}
+            self.assertEqual(ai_providers._chat_effort(room), "high")
+            self.assertEqual(ai_providers._chat_effort(room, native=True), "max")
+            self.assertEqual(ai_providers._chat_effort({"_conv_id": "effort-test"}), "low")
+            self.assertEqual(ai_providers._chat_effort({"_conv_id": "other"}), "medium")
+            with self.assertRaises(HTTPException):
+                await settings_routes.update_siwc_reasoning_effort(settings_routes.SiwcEffortUpdate(
+                    scope="room", window_id="missing", reasoning_effort="low"))
+            save.side_effect = OSError("保存失败")
+            with self.assertRaises(OSError):
+                await settings_routes.update_siwc_reasoning_effort(settings_routes.SiwcEffortUpdate(
+                    scope="private", window_id="effort-test", reasoning_effort="high"))
+            self.assertEqual(ai_providers._chat_effort({"_conv_id": "effort-test"}), "low")
+
     async def test_settings_endpoints_read_update_and_expose_chatroom_config(self):
         stored = {}
         with (

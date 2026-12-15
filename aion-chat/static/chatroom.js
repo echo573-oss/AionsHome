@@ -5636,7 +5636,7 @@ function crCurrentSettingsConfig() {
     ambient_voice_min_chars: crAmbientMinChars,
     ambient_voice_interval_seconds: crAmbientIntervalSec,
     ambient_voice_cooldown_seconds: crAmbientCooldownSec,
-    reasoning_effort: localStorage.getItem('aion_siwc_reasoning_effort') || 'medium',
+    reasoning_effort: currentRoom?.reasoning_effort || 'medium',
     codex_verbosity: localStorage.getItem('aion_codex_verbosity') || 'high',
   };
 }
@@ -5648,7 +5648,7 @@ function crModelEffort(reset = false) {
     ? ['setConnorModel'] : ['setAionModel', 'setConnorModel'];
   const rows = ids.map(id => chatroomModels.find(m => m.key === document.getElementById(id).value));
   const native = rows.find(m => m?.provider === '302.ai');
-  const mixed = native && rows.some(m => m?.provider === 'siwc');
+  const mixed = native && rows.some(m => m && m.provider !== '302.ai');
   document.getElementById('fieldReasoningEffort').style.display = native && !mixed ? 'none' : '';
   field.style.display = native ? '' : 'none';
   const cache = document.getElementById('setFableCache');
@@ -5656,7 +5656,7 @@ function crModelEffort(reset = false) {
   document.getElementById('fieldFableCache').style.display = fable ? '' : 'none';
   if (reset || !cache.dataset.initial) cache.value = cache.dataset.initial = fable?.fable_cache || '';
   const el = document.getElementById('setAi302Effort');
-  if (reset || !el.dataset.initial) el.value = el.dataset.initial = native?.ai302_effort || '';
+  if (reset || !el.dataset.initial) el.value = el.dataset.initial = el.dataset.windowEffort || native?.ai302_effort || '';
   if (native && !el.value) el.value = el.dataset.initial = 'high';
 }
 
@@ -5679,8 +5679,8 @@ function crPopulateSettings(room, cfg = {}) {
   document.getElementById('setConnorModel').innerHTML = renderModelOptions(chatroomConnorModel);
   const effortEl = document.getElementById('setReasoningEffort');
   if (effortEl) {
-    const effort = String(cfg.reasoning_effort || localStorage.getItem('aion_siwc_reasoning_effort') || 'medium').toLowerCase();
-    effortEl.value = ['low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium';
+    const effort = String(cfg.reasoning_effort || room.reasoning_effort || 'medium').toLowerCase();
+    effortEl.value = effortEl.dataset.initial = ['low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium';
   }
   const verbosityEl = document.getElementById('setCodexVerbosity');
   if (verbosityEl) {
@@ -5699,6 +5699,7 @@ function crPopulateSettings(room, cfg = {}) {
   document.getElementById('fieldAiRounds').style.display = isConnor1v1 ? 'none' : '';
   document.getElementById('fieldReplyOrder').style.display = isConnor1v1 ? 'none' : '';
   document.getElementById('fieldAionModel').style.display = isConnor1v1 ? 'none' : '';
+  document.getElementById('setAi302Effort').dataset.windowEffort = cfg.ai302_effort || '';
   crModelEffort(true);
   document.getElementById('fieldAionVoice').style.display = isConnor1v1 ? 'none' : '';
   const crossToggle = document.getElementById('setIncludeCrossMessages');
@@ -6050,6 +6051,7 @@ async function saveSettings() {
   const nextReplyOrder = document.getElementById('setReplyOrder').value || 'random';
   const nextAionModel = document.getElementById('setAionModel')?.value || chatroomModel;
   const nextConnorModel = document.getElementById('setConnorModel')?.value || chatroomConnorModel || 'Codex';
+  const initialEffort = document.getElementById('setReasoningEffort')?.dataset.initial;
   const nextReasoningEffort = document.getElementById('fieldReasoningEffort')?.style.display === 'none'
     ? '' : document.getElementById('setReasoningEffort')?.value || '';
   const effort = document.getElementById('setAi302Effort');
@@ -6095,24 +6097,25 @@ async function saveSettings() {
 
     chatroomModel = result.config?.aion_model || nextAionModel;
     chatroomConnorModel = result.config?.connor_model || nextConnorModel;
-    if (Object.keys(next302).length) {
+    if (next302.fable_cache) {
       const response = await fetch('/api/settings', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next302),
+        body: JSON.stringify({ fable_cache: next302.fable_cache }),
       });
       if (!response.ok) throw new Error('302.AI 模型选项未保存');
       for (const row of chatroomModels) {
-        if (row.provider === '302.ai' && next302.ai302_effort) row.ai302_effort = next302.ai302_effort;
         if (row.fable_cache && next302.fable_cache) row.fable_cache = next302.fable_cache;
       }
     }
-    if (nextReasoningEffort && ['low', 'medium', 'high', 'xhigh'].includes(nextReasoningEffort)) {
-      localStorage.setItem('aion_siwc_reasoning_effort', nextReasoningEffort);
-      await fetch('/api/settings/siwc_reasoning_effort', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reasoning_effort: nextReasoningEffort }),
-      }).catch(() => {});
+    for (const [field, value] of [['reasoning_effort', nextReasoningEffort], ['ai302_effort', next302.ai302_effort]]) {
+      if (!value || (field === 'reasoning_effort' && value === initialEffort)) continue;
+      const response = await fetch('/api/settings/siwc_reasoning_effort', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'room', window_id: roomId, native: field === 'ai302_effort', reasoning_effort: value }),
+      });
+      if (!response.ok) throw new Error('推理强度未保存');
+      if (result.config) result.config[field] = value;
+      if (result.room) result.room[field] = value;
     }
     if (nextCodexVerbosity && ['low', 'medium', 'high'].includes(nextCodexVerbosity)) {
       localStorage.setItem('aion_codex_verbosity', nextCodexVerbosity);

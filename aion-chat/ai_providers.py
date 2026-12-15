@@ -61,7 +61,7 @@ import antigravity_cli
 import antigravity_acp
 import kiro_acp
 from acp_stdio import AcpProtocolError, image_label
-from config import antigravity_model_supports_audio
+from config import antigravity_model_supports_audio, window_effort
 from memory_observability import note_session_recall
 from session_cache_helpers import (
     RECALLED_MEMORY_DEDUP_WINDOW_TURNS,
@@ -3145,7 +3145,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         yield "[CodexCLI错误] 陪伴模式基础指令文件缺失，已停止启动 Codex CLI"
         return
 
-    effort = reasoning_effort or (meta.get("reasoning_effort") if meta else None) or SETTINGS.get("siwc_reasoning_effort") or "medium"
+    effort = reasoning_effort or _chat_effort(meta)
     effort_norm = _normalize_codex_reasoning_effort(effort)
     verbosity_norm = normalize_codex_verbosity(
         verbosity
@@ -3741,6 +3741,20 @@ async def call_siwc(messages: list, model: str, meta: dict | None = None,
         raise
 
 
+def _chat_effort(meta, *, native=False):
+    meta = meta or {}
+    if not native and meta.get("reasoning_effort"):
+        return meta["reasoning_effort"]
+    room = meta.get("_room_log") or {}
+    if room.get("room_id") or meta.get("_room_id"):
+        return window_effort("room", room.get("room_id") or meta["_room_id"], native=native)
+    if meta.get("_conv_id") and "_round_index" not in meta:
+        return window_effort("private", meta["_conv_id"], native=native)
+    if native:
+        return SETTINGS.get("ai302_effort", "high")
+    return SETTINGS.get("siwc_reasoning_effort") or "medium"
+
+
 async def stream_ai(messages: list, model_key: str, meta: dict | None = None, temperature: float | None = None, max_tokens: int | None = None, cancel_event=None, *, include_device_context: bool = True, request_timeout: float = 120):
     if include_device_context:
         messages = with_current_device_context(messages)
@@ -3773,6 +3787,8 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
         normalized = await _sentinel_describe_images(normalized)
         yield f"{CLI_STATUS_PREFIX}图片处理完成，正在等待模型回复..."
     call_meta = meta if meta is not None else {}
+    if cfg["provider"] in ("codex_cli", "antigravity_cli", "antigravity_acp", "kiro_acp", "vertex", "siwc"):
+        call_meta["reasoning_effort"] = _chat_effort(call_meta)
     call_meta["_model_key"] = model_key
     call_meta["_model_cfg_meta"] = {
         k: v

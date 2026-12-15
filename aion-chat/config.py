@@ -136,6 +136,14 @@ def save_settings(data: dict):
 SETTINGS = load_settings()
 
 
+def window_effort(kind, window_id, *, native=False):
+    """未设置的窗口继承原全局默认值，私聊和聊天室的同名 ID 不互通。"""
+    saved = SETTINGS.get("window_reasoning_efforts") or {}
+    prefix = "302:" if native else ""
+    default = SETTINGS.get("ai302_effort", "high") if native else SETTINGS.get("siwc_reasoning_effort", "medium")
+    return saved.get(f"{prefix}{kind}:{window_id}") or default
+
+
 def qq_social_autostart_enabled() -> bool:
     """QQ 群聊是否随小家自动启动。
 

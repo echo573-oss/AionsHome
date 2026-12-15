@@ -3627,12 +3627,14 @@ def _apply_config_update(cfg: dict, body: ConfigUpdate, *, include_models: bool 
 #  配置
 # ══════════════════════════════════════════════════
 
-def _public_chatroom_config(cfg: dict) -> dict:
+def _public_chatroom_config(cfg: dict, room_id: str = "") -> dict:
+    from config import window_effort
     from config import load_worldbook, SETTINGS, normalize_codex_verbosity
     wb = load_worldbook()
     return {
         **cfg,
-        "reasoning_effort": (SETTINGS.get("siwc_reasoning_effort") or "medium"),
+        "reasoning_effort": window_effort("room", room_id),
+        "ai302_effort": window_effort("room", room_id, native=True),
         "codex_verbosity": normalize_codex_verbosity(SETTINGS.get("codex_verbosity")),
         "connor_online": None,
         "ai_name": wb.get("ai_name", "AI"),
@@ -3783,7 +3785,7 @@ async def get_room_settings(room_id: str):
         **cfg,
         "aion_model": room["aion_model"],
         "connor_model": room["connor_model"],
-    })
+    }, room_id)
     return {"room": room, "config": public_cfg}
 
 
@@ -3831,7 +3833,7 @@ async def patch_room_settings(room_id: str, body: ChatroomSettingsUpdate):
             **cfg,
             "aion_model": room["aion_model"],
             "connor_model": room["connor_model"],
-        })
+        }, room_id)
         payload = {"room_id": room_id, "room": room, "config": public_cfg}
         sync_event = {"type": "chatroom_settings_updated", "data": payload}
         seq = await append_sync_event(db, sync_event)

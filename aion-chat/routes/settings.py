@@ -466,6 +466,9 @@ class TempUpdate(BaseModel):
     temperature: float
 
 class SiwcEffortUpdate(BaseModel):
+    native: bool = False
+    scope: Literal["private", "room"] | None = None
+    window_id: str | None = Field(None, min_length=1, max_length=200)
     reasoning_effort: str = "medium"
 
 class CodexVerbosityUpdate(BaseModel):
@@ -482,11 +485,27 @@ async def update_temperature(body: TempUpdate):
 @router.put("/api/settings/siwc_reasoning_effort")
 async def update_siwc_reasoning_effort(body: SiwcEffortUpdate):
     allowed = {"low", "medium", "high", "xhigh"}
+    if body.native:
+        allowed.add("max")
     effort = (body.reasoning_effort or "").strip().lower()
     if effort not in allowed:
         effort = "medium"
-    SETTINGS["siwc_reasoning_effort"] = effort
-    save_settings(SETTINGS)
+    if body.scope is None and body.window_id is None and not body.native:
+        changes = {"siwc_reasoning_effort": effort}
+    else:
+        if not body.scope or not body.window_id:
+            raise HTTPException(400, "缺少聊天窗口")
+        from database import get_db
+        table = "conversations" if body.scope == "private" else "chatroom_rooms"
+        async with get_db() as db:
+            if not await (await db.execute(f"SELECT 1 FROM {table} WHERE id=?", (body.window_id,))).fetchone():
+                raise HTTPException(404, "聊天窗口不存在")
+        saved = dict(SETTINGS.get("window_reasoning_efforts") or {})
+        prefix = "302:" if body.native else ""
+        saved[f"{prefix}{body.scope}:{body.window_id}"] = effort
+        changes = {"window_reasoning_efforts": saved}
+    save_settings({**SETTINGS, **changes})
+    SETTINGS.update(changes)
     return {"ok": True, "siwc_reasoning_effort": effort}
 
 
