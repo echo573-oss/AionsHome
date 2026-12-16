@@ -88,8 +88,8 @@ class CreateCampaignBody(BaseModel):
     reasoning_effort: Optional[str] = None
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
-    max_exploration_rounds: int = Field(default=4, ge=1, le=10)
-    max_total_model_calls: Optional[int] = Field(default=None, ge=1, le=200)
+    max_exploration_rounds: int = Field(default=8, ge=1, le=200)
+    max_total_model_calls: Optional[int] = Field(default=None, ge=1, le=2000)
 
 
 class ControlCampaignBody(BaseModel):

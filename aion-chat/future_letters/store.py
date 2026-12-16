@@ -117,8 +117,8 @@ CREATE TABLE IF NOT EXISTS writing_campaigns (
     max_tokens INTEGER,
     allowed_modes_json TEXT NOT NULL DEFAULT '[]',
     opportunity_count INTEGER NOT NULL DEFAULT 3,
-    max_exploration_rounds INTEGER NOT NULL DEFAULT 4,
-    max_total_model_calls INTEGER NOT NULL DEFAULT 24,
+    max_exploration_rounds INTEGER NOT NULL DEFAULT 8,
+    max_total_model_calls INTEGER NOT NULL DEFAULT 48,
     used_model_calls INTEGER NOT NULL DEFAULT 0,
     pause_reason TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
@@ -154,6 +154,12 @@ CREATE TABLE IF NOT EXISTS writing_opportunities (
 );
 CREATE INDEX IF NOT EXISTS idx_wo_campaign_seq ON writing_opportunities(campaign_id, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_wo_status ON writing_opportunities(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS writing_session_checkpoints (
+    opportunity_id TEXT PRIMARY KEY REFERENCES writing_opportunities(id) ON DELETE CASCADE,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 _IMMUTABLE_TRIGGER_SQL = """
@@ -1155,8 +1161,8 @@ class FutureLettersStore:
         reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        max_exploration_rounds: int = 4,
-        max_total_model_calls: int = 24,
+        max_exploration_rounds: int = 8,
+        max_total_model_calls: int = 48,
     ) -> dict[str, Any]:
         cid = f"flc_{uuid.uuid4().hex[:12]}"
         now_iso = utc_now_iso()
@@ -1185,8 +1191,8 @@ class FutureLettersStore:
                     max_tokens,
                     json.dumps(list(allowed_modes), ensure_ascii=False),
                     len(opportunities_spec),
-                    max(1, min(12, int(max_exploration_rounds))),
-                    max(1, min(200, int(max_total_model_calls))),
+                    max(1, int(max_exploration_rounds)),
+                    max(1, min(2000, int(max_total_model_calls))),
                     now_iso,
                     now_iso,
                 ),
@@ -1268,7 +1274,7 @@ class FutureLettersStore:
             "max_tokens": row["max_tokens"],
             "allowed_modes": _safe_json_loads(row["allowed_modes_json"], []),
             "opportunity_count": int(row["opportunity_count"] or 0),
-            "max_exploration_rounds": int(row["max_exploration_rounds"] or 4),
+            "max_exploration_rounds": int(row["max_exploration_rounds"] or 8),
             "max_total_model_calls": int(row["max_total_model_calls"] or 24),
             "used_model_calls": int(row["used_model_calls"] or 0),
             "pause_reason": row["pause_reason"] or "",
@@ -1545,3 +1551,42 @@ class FutureLettersStore:
             )
             con.commit()
         return recovered
+
+    # ── 私有会话断点（仅用于暂停后恢复，绝不对外接口暴露或导出，完成后立即清除） ──
+    def save_session_checkpoint(self, opportunity_id: str, state: dict[str, Any]) -> None:
+        now_iso = utc_now_iso()
+        blob = json.dumps(state, ensure_ascii=False)
+        with self._connect() as con:
+            con.execute(
+                """
+                INSERT INTO writing_session_checkpoints (opportunity_id, state_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(opportunity_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at
+                """,
+                (opportunity_id, blob, now_iso),
+            )
+            con.commit()
+
+    def load_session_checkpoint(self, opportunity_id: str) -> dict[str, Any] | None:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT state_json, updated_at FROM writing_session_checkpoints WHERE opportunity_id = ?",
+                (opportunity_id,),
+            ).fetchone()
+        if not row:
+            return None
+        parsed = _safe_json_loads(row["state_json"], {})
+        if not isinstance(parsed, dict) or not parsed:
+            return None
+        parsed.setdefault("updated_at", row["updated_at"])
+        return parsed
+
+    def clear_session_checkpoint(self, opportunity_id: str) -> None:
+        with self._connect() as con:
+            con.execute(
+                "DELETE FROM writing_session_checkpoints WHERE opportunity_id = ?",
+                (opportunity_id,),
+            )
+            con.commit()

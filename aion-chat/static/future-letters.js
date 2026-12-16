@@ -814,7 +814,7 @@
       opportunity_count: preset === 'first_trial' ? 3 : Number(document.getElementById('flCampCount').value || 3),
       allowed_modes: preset === 'first_trial' ? [] : checkedModes,
       reasoning_effort: document.getElementById('flCampEffort').value || null,
-      max_exploration_rounds: Number(document.getElementById('flCampRounds').value || 4),
+      max_exploration_rounds: Number(document.getElementById('flCampRounds').value || 8),
     };
     try {
       await apiJson('/api/future-letters/campaigns', {

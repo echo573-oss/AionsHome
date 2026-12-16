@@ -1685,12 +1685,14 @@ def _format_reflection_line(
     ai_name: str,
     connor_name: str,
     single_message_chars: int,
-) -> str:
+) -> tuple[str, bool]:
     content = str(msg.get("content") or "").strip()
     if not content:
-        return ""
-    if len(content) > single_message_chars:
-        content = content[:single_message_chars] + "…"
+        return "", False
+    orig_len = len(content)
+    was_truncated = orig_len > single_message_chars
+    if was_truncated:
+        content = content[:single_message_chars] + f"……（原长{orig_len}字已截断，可用open_source读全文）"
     ts_val = msg.get("created_at") or 0
     try:
         ts = datetime.fromtimestamp(float(ts_val)).strftime("%m-%d %H:%M") if ts_val else ""
@@ -1706,11 +1708,95 @@ def _format_reflection_line(
     source_id = str(msg.get("_source_id") or "").strip()
     id_part = f"[id={source_id}]" if source_id else ""
     ts_part = f"[{ts}]" if ts else ""
-    return f"{ts_part}{id_part}[{source_label}] {name}: {content}"
+    return f"{ts_part}{id_part}[{source_label}] {name}: {content}", was_truncated
+
+
+def _format_time_range(msgs: list[dict]) -> str:
+    if not msgs:
+        return ""
+    start_ts = msgs[0].get("created_at") or 0
+    end_ts = msgs[-1].get("created_at") or start_ts
+    try:
+        start_s = datetime.fromtimestamp(float(start_ts)).strftime("%m-%d %H:%M") if start_ts else ""
+        end_s = datetime.fromtimestamp(float(end_ts)).strftime("%m-%d %H:%M") if end_ts else ""
+        return f"{start_s} ~ {end_s}" if start_s and end_s else (start_s or end_s)
+    except Exception:
+        return ""
+
+
+def _pick_spaced_anchors(ids: list[str], *, stride: int = 16, max_anchors: int = 8) -> list[str]:
+    """在连续消息段内均匀采样锚点，保证首尾必含且任意位置都能被单次 open_source 覆盖。"""
+    if not ids:
+        return []
+    n = len(ids)
+    if n <= 3:
+        out: list[str] = []
+        for x in ids:
+            if x not in out:
+                out.append(x)
+        return out
+    # 计算采样步长：默认每 ~16 条取一个锚点（open_source 支持 before_n/after_n 最高各 20），并受 max_anchors 约束
+    needed_steps = max(2, (n - 1 + stride - 1) // stride)
+    count = min(max_anchors, needed_steps + 1)
+    if count <= 2:
+        idxs = [0, n - 1]
+    else:
+        idxs = [round(i * (n - 1) / (count - 1)) for i in range(count)]
+    out = []
+    for idx in idxs:
+        cid = ids[max(0, min(n - 1, idx))]
+        if cid not in out:
+            out.append(cid)
+    return out
+
+
+def _build_group_source_segments(valid_msgs: list[dict], *, gap_seconds: float = 7200.0) -> list[dict]:
+    """按 (来源类型, 窗口 ID) 与不连续时间间隔拆分段落，确保跨窗口与非连续时段都保留可达锚点。"""
+    raw_segments: list[dict] = []
+    for m in valid_msgs:
+        sid = str(m.get("_source_id") or "").strip()
+        if not sid:
+            continue
+        if ":" in sid:
+            kind = sid.split(":", 1)[0].strip().lower()
+        else:
+            kind = "chatroom" if m.get("_source") == "group" else "private"
+        win_id = str(m.get("room_id") or m.get("conv_id") or "").strip()
+        ts_val = float(m.get("created_at") or 0.0)
+        if not raw_segments:
+            raw_segments.append({"kind": kind, "window_id": win_id, "msgs": [m], "ids": [sid], "last_ts": ts_val})
+            continue
+        prev = raw_segments[-1]
+        win_changed = bool(win_id and prev["window_id"] and win_id != prev["window_id"])
+        kind_changed = kind != prev["kind"]
+        time_gap = bool(ts_val and prev["last_ts"] and abs(ts_val - prev["last_ts"]) > gap_seconds)
+        if kind_changed or win_changed or time_gap:
+            raw_segments.append({"kind": kind, "window_id": win_id, "msgs": [m], "ids": [sid], "last_ts": ts_val})
+        else:
+            prev["msgs"].append(m)
+            prev["ids"].append(sid)
+            if ts_val:
+                prev["last_ts"] = ts_val
+            if win_id and not prev["window_id"]:
+                prev["window_id"] = win_id
+
+    segments_out: list[dict] = []
+    for seg in raw_segments:
+        seg_ids = seg["ids"]
+        segments_out.append({
+            "source_kind": seg["kind"],
+            "window_id": seg["window_id"],
+            "time_range": _format_time_range(seg["msgs"]),
+            "message_count": len(seg["msgs"]),
+            "first_source_id": seg_ids[0],
+            "last_source_id": seg_ids[-1],
+            "anchor_source_ids": _pick_spaced_anchors(seg_ids),
+        })
+    return segments_out
 
 
 def _select_balanced_lines_within_budget(lines: list[str], budget: int) -> tuple[list[str], int]:
-    """在单组超预算时，均衡保留首尾两端代表消息，避免较早或较晚内容单边丢失。"""
+    """在单组超预算时，均衡保留首尾两端代表消息，避免较早或较晚内容单边丢失，并在极端紧预算下避免单行撑爆总量。"""
     if not lines:
         return [], 0
     full_len = sum(len(line) + 1 for line in lines)
@@ -1729,7 +1815,7 @@ def _select_balanced_lines_within_budget(lines: list[str], budget: int) -> tuple
     while left <= right:
         cand = lines[left] if take_left else lines[right]
         cost = len(cand) + 1
-        if used + cost <= avail or (not head and not tail):
+        if used + cost <= avail:
             if take_left:
                 head.append(cand)
                 left += 1
@@ -1737,6 +1823,14 @@ def _select_balanced_lines_within_budget(lines: list[str], budget: int) -> tuple
                 tail.append(cand)
                 right -= 1
             used += cost
+            take_left = not take_left
+        elif not head and not tail:
+            # 极端紧预算：压缩单条以保留 id 坐标与开头片段，绝不撑爆整体预算
+            keep_len = max(80, avail - 28)
+            clipped = cand[:keep_len] + "…（预算紧凑已压缩，可用open_source展开）"
+            head.append(clipped)
+            left += 1
+            used += len(clipped) + 1
             take_left = not take_left
         else:
             other = lines[right] if take_left else lines[left]
@@ -1774,7 +1868,8 @@ def build_digest_reflection_context(
     - 预算内尽量保留本轮所有分组的全部原文；
     - 超出预算时按已有记忆整理分组均衡分配预算（短分组用不完的余量分给长分组），
       单组内部均衡保留首尾，避免较早时段完全失去原文支撑；
-    - 始终返回本轮全部分组的 source_refs 坐标，供独立写信会话按需通过 open_source 展开。
+    - 始终返回本轮全部分组的 source_refs 坐标（含跨窗口/不连续分段锚点与截断消息列表），
+      供独立写信会话按需通过 open_source 展开。
     """
     max_total = max(1000, int(total_chars or DIGEST_REFLECTION_CONTEXT_BUDGET["total_chars"]))
     max_single = max(120, int(single_message_chars or DIGEST_REFLECTION_CONTEXT_BUDGET["single_message_chars"]))
@@ -1786,8 +1881,9 @@ def build_digest_reflection_context(
     for idx, grp in enumerate(groups or [], start=1):
         lines: list[str] = []
         valid_msgs: list[dict] = []
+        truncated_ids: list[str] = []
         for m in grp or []:
-            line = _format_reflection_line(
+            line, was_truncated = _format_reflection_line(
                 m,
                 user_name=user_name,
                 ai_name=ai_name,
@@ -1797,24 +1893,25 @@ def build_digest_reflection_context(
             if line:
                 lines.append(line)
                 valid_msgs.append(m)
+                if was_truncated:
+                    sid = str(m.get("_source_id") or "").strip()
+                    if sid and sid not in truncated_ids:
+                        truncated_ids.append(sid)
         if not lines:
             continue
         total_messages += len(lines)
-        start_ts = valid_msgs[0].get("created_at") or 0
-        end_ts = valid_msgs[-1].get("created_at") or start_ts
-        try:
-            start_s = datetime.fromtimestamp(float(start_ts)).strftime("%m-%d %H:%M") if start_ts else ""
-            end_s = datetime.fromtimestamp(float(end_ts)).strftime("%m-%d %H:%M") if end_ts else ""
-            time_range = f"{start_s} ~ {end_s}" if start_s and end_s else (start_s or end_s)
-        except Exception:
-            time_range = ""
+        time_range = _format_time_range(valid_msgs)
 
         ids = [str(m.get("_source_id") or "").strip() for m in valid_msgs if str(m.get("_source_id") or "").strip()]
+        segments = _build_group_source_segments(valid_msgs)
         anchors: list[str] = []
-        if ids:
-            for cand_id in (ids[0], ids[len(ids) // 2], ids[-1]):
-                if cand_id not in anchors:
-                    anchors.append(cand_id)
+        for seg in segments:
+            for cid in seg.get("anchor_source_ids") or []:
+                if cid not in anchors:
+                    anchors.append(cid)
+        if not anchors and ids:
+            anchors = _pick_spaced_anchors(ids)
+
         source_refs.append({
             "group_index": idx,
             "time_range": time_range,
@@ -1822,6 +1919,8 @@ def build_digest_reflection_context(
             "first_source_id": ids[0] if ids else "",
             "last_source_id": ids[-1] if ids else "",
             "anchor_source_ids": anchors,
+            "segments": segments,
+            "truncated_source_ids": truncated_ids,
         })
         raw_chars = sum(len(l) + 1 for l in lines)
         prepared_groups.append({
@@ -1857,7 +1956,7 @@ def build_digest_reflection_context(
     allocations: dict[int, int] = {}
     unassigned = list(range(len(prepared_groups)))
     while unassigned:
-        share = max(200, remaining_budget // len(unassigned))
+        share = max(160, remaining_budget // len(unassigned))
         settled = [i for i in unassigned if prepared_groups[i]["raw_chars"] <= share]
         if not settled:
             for i in unassigned:

@@ -56,6 +56,7 @@ class ContextBudget:
     branch_single_message_max_chars: int = 8_000
     present_total_chars: int = 12_000
     tool_result_max_chars: int = 18_000
+    session_max_chars: int = 160_000
 
 
 @dataclass(frozen=True)

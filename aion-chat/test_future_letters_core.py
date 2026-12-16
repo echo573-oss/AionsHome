@@ -1109,6 +1109,151 @@ class TestFutureLettersCoreStandalone(unittest.TestCase):
         self.assertEqual(len(opened["attachments"]), 1)
         self.assertEqual(opened["attachments"][0]["slot_key"], "leaf_1")
 
+    def test_prompt_creative_principles_and_all_mode_guidances(self):
+        from future_letters.domain import WRITING_MODES, WRITING_MODE_GUIDANCE
+        from future_letters.session_runner import _build_session_instructions
+
+        actors = [
+            {"id": "user", "display_name": "知"},
+            {"id": "aion", "display_name": "岚"},
+        ]
+        for mode in WRITING_MODES:
+            prompt = _build_session_instructions(
+                actor_id="aion",
+                actor_name="岚",
+                actors=actors,
+                writing_mode=mode,
+                allow_exploration=(mode != "quiet_solitude"),
+                river_available=False,
+                max_rounds=8,
+                prompt_hint="忽然想到一个谜题",
+            )
+            self.assertIn(WRITING_MODE_GUIDANCE[mode], prompt)
+            self.assertIn("模式只是出发点", prompt)
+            self.assertIn("不要简单复述或总结聊天内容", prompt)
+            self.assertIn("鼓励原创性与意外性", prompt)
+            self.assertIn("凡是依赖旧梗、某句话、某次争执或具体情境的信，记得给未来的知补足最低限度的前情", prompt)
+            self.assertIn('"action":"extend"', prompt)
+
+    def test_flexible_rounds_and_autonomous_extension(self):
+        """验证探索轮数突破 10 轮硬限制，且人格可在轮数将尽时通过 extend 或 need_more_rounds 自主续探。"""
+        call_count = 0
+
+        def _deep_explorer(idx, messages, locked_model_key):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                payload = {"action": "explore", "tool": "search_memory", "args": {"query": "起点"}, "need_more_rounds": True, "extra_rounds": 4}
+            elif call_count == 2:
+                payload = {"action": "extend", "extra_rounds": 4, "reason": "还想顺着这条线索继续查原文"}
+            elif call_count <= 11:
+                payload = {"action": "explore", "tool": "search_memory", "args": {"query": f"线索{call_count}"}}
+            else:
+                payload = {
+                    "action": "seal_letter",
+                    "letter": {
+                        "recipient_id": "user",
+                        "title": "漫游之后",
+                        "body": "经过 11 轮探索后的独立创作。",
+                        "unlock_mode": "free",
+                    },
+                    "continue": False,
+                }
+            return ModelInvocationResult(
+                text=json.dumps(payload, ensure_ascii=False),
+                actual_model_key=locked_model_key,
+                actual_provider="vertex",
+                actual_model_id="lan-v1",
+                confirmed_model_id="lan-v1",
+                confirmed_provider="vertex",
+                model_verification="verified",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "deep_sess", _deep_explorer)
+        sess_store = FutureLettersStore(self.root / "deep_sess")
+        opp = sess_store.create_standalone_opportunity(
+            actor_id="aion",
+            writing_mode="free_roam",
+            locked_model_key="locked-lan-v1",
+        )
+        done = asyncio.run(
+            WritingCampaignManager(sess_store, host).run_standalone_opportunity(
+                opp["id"],
+                max_exploration_rounds=6,
+            )
+        )
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(call_count, 12)
+        self.assertEqual(len(done["letter_ids"]), 1)
+
+    def test_quota_pause_and_checkpoint_resume_without_leak(self):
+        """验证额度不足触发暂停并保留私有断点，恢复后从断点续探直到封存，且完成后自动清除断点。"""
+        phase = {"step": 0}
+        seen_message_counts: list[int] = []
+
+        def _quota_then_resume(idx, messages, locked_model_key):
+            phase["step"] += 1
+            seen_message_counts.append(len(messages))
+            if phase["step"] == 1:
+                text = json.dumps({"action": "explore", "tool": "search_memory", "args": {"query": "旧日片段"}}, ensure_ascii=False)
+            elif phase["step"] == 2:
+                text = "[模型错误] 429 RESOURCE_EXHAUSTED: quota exceeded"
+            else:
+                # 恢复后应完整保留第 1 轮的探索结果上下文
+                joined = "\n".join(str(m.get("content") or "") for m in messages)
+                self.assertIn("旧日片段", joined)
+                text = json.dumps(
+                    {
+                        "action": "seal_letter",
+                        "letter": {
+                            "recipient_id": "user",
+                            "title": "断点续写之信",
+                            "body": "额度恢复后接着刚才的线索写完了这封信。",
+                            "unlock_mode": "free",
+                        },
+                        "continue": False,
+                    },
+                    ensure_ascii=False,
+                )
+            return ModelInvocationResult(
+                text=text,
+                actual_model_key=locked_model_key,
+                actual_provider="vertex",
+                actual_model_id="lan-v1",
+                confirmed_model_id="lan-v1",
+                confirmed_provider="vertex",
+                model_verification="verified",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "ckpt_sess", _quota_then_resume)
+        sess_store = FutureLettersStore(self.root / "ckpt_sess")
+        mgr = WritingCampaignManager(sess_store, host)
+        opp = sess_store.create_standalone_opportunity(
+            actor_id="aion",
+            writing_mode="free_roam",
+            locked_model_key="locked-lan-v1",
+        )
+
+        # 第一次运行：第 1 轮探索成功，第 2 轮遇 429 额度不足 -> 自动暂停并保存断点
+        paused_opp = asyncio.run(mgr.run_standalone_opportunity(opp["id"], max_exploration_rounds=8))
+        self.assertEqual(paused_opp["status"], "paused")
+        self.assertEqual(paused_opp["error_code"], "quota:exhausted")
+        self.assertIsNotNone(sess_store.load_session_checkpoint(opp["id"]))
+        # 公开 opportunity 视图绝不泄露私有探索上下文
+        self.assertNotIn("旧日片段", json.dumps(paused_opp, ensure_ascii=False))
+
+        # 第二次运行：从断点无缝续跑 -> 封存信件并清除断点
+        resumed_opp = asyncio.run(mgr.run_standalone_opportunity(opp["id"], max_exploration_rounds=8))
+        self.assertEqual(resumed_opp["status"], "completed")
+        self.assertEqual(len(resumed_opp["letter_ids"]), 1)
+        self.assertIsNone(sess_store.load_session_checkpoint(opp["id"]))
+        # 恢复轮次的消息数应大于首次初始消息数（说明携带了断点历史）
+        self.assertGreater(seen_message_counts[-1], seen_message_counts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

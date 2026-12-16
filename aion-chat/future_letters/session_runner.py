@@ -22,6 +22,7 @@ from .domain import (
     UNLOCK_MODE_LABELS,
     WAX_SEALS,
     WRITING_MODES,
+    WRITING_MODE_GUIDANCE,
     WRITING_MODE_LABELS,
     LetterError,
 )
@@ -48,13 +49,126 @@ EXPLORE_TOOLS = frozenset({
 class ModelLockError(LetterError):
     """锁定模型不可用、调用失败或模型来源不一致时抛出，强制暂停/终止，绝不切换模型。"""
 
-    def __init__(self, message: str, *, code: str = "model:lockViolation"):
-        super().__init__(code, message, status_code=409)
+    def __init__(self, message: str, *, code: str = "model:lockViolation", status_code: int = 409):
+        super().__init__(code, message, status_code=status_code)
+
+
+class QuotaExhaustedError(ModelLockError):
+    """上游额度不足或限流时抛出，触发暂停并保留断点，绝不切换模型。"""
+
+    def __init__(self, message: str, *, code: str = "quota:exhausted"):
+        super().__init__(message, code=code, status_code=429)
 
 
 class SessionCancelledError(LetterError):
     def __init__(self, message: str = "写信会话已暂停或取消"):
         super().__init__("session:cancelled", message, status_code=409)
+
+
+_QUOTA_ERROR_MARKERS = (
+    "429",
+    "resource_exhausted",
+    "insufficient_quota",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "额度不足",
+    "余额不足",
+    "配额",
+    "限流",
+)
+
+
+def _is_quota_or_rate_limit_error(text: str) -> bool:
+    lowered = str(text or "").lower()
+    if not lowered:
+        return False
+    return any(marker in lowered for marker in _QUOTA_ERROR_MARKERS)
+
+
+def _estimate_session_chars(messages: list[dict[str, Any]]) -> int:
+    return sum(len(str(m.get("content") or "")) for m in messages)
+
+
+def _format_trigger_source_refs(trigger_source_refs: list[dict[str, Any]]) -> str:
+    """将回顾材料的完整来源坐标（含跨窗口分段与截断消息提示）格式化为只读引导。"""
+    ref_lines = [
+        "[本轮完整对话范围坐标（可用 open_source 按需展开任意时段或单条长消息的完整原文，不受初始前情预算限制）]"
+    ]
+    truncated_ids: list[str] = []
+    for ref in trigger_source_refs:
+        if not isinstance(ref, dict):
+            continue
+        g_idx = ref.get("group_index", "")
+        t_range = str(ref.get("time_range") or "").strip()
+        cnt = int(ref.get("message_count") or 0)
+        segments = ref.get("segments")
+        if isinstance(segments, list) and len(segments) > 1:
+            ref_lines.append(f"- 时段 {g_idx}（{t_range}，共 {cnt} 条，跨 {len(segments)} 个窗口）：")
+            for seg in segments:
+                if not isinstance(seg, dict):
+                    continue
+                seg_kind = str(seg.get("source_kind") or "").strip()
+                seg_win = str(seg.get("window_id") or "").strip()
+                seg_cnt = int(seg.get("message_count") or 0)
+                seg_range = str(seg.get("time_range") or "").strip()
+                seg_anchors = [str(a).strip() for a in (seg.get("anchor_source_ids") or []) if str(a).strip()]
+                seg_anchor_str = " / ".join(seg_anchors) if seg_anchors else f"{seg.get('first_source_id') or ''} .. {seg.get('last_source_id') or ''}".strip(" .")
+                win_tag = f"{seg_kind}:{seg_win}" if seg_win else (seg_kind or "窗口")
+                ref_lines.append(f"  · [{win_tag}]（{seg_range}，{seg_cnt} 条）：锚点 {seg_anchor_str}")
+        else:
+            anchors = [str(a).strip() for a in (ref.get("anchor_source_ids") or []) if str(a).strip()]
+            anchor_str = " / ".join(anchors) if anchors else f"{ref.get('first_source_id') or ''} .. {ref.get('last_source_id') or ''}".strip(" .")
+            ref_lines.append(f"- 时段 {g_idx}（{t_range}，共 {cnt} 条）：锚点 {anchor_str}")
+        for tid in (ref.get("truncated_source_ids") or []):
+            t_str = str(tid).strip()
+            if t_str and t_str not in truncated_ids:
+                truncated_ids.append(t_str)
+    if truncated_ids:
+        shown = "、".join(truncated_ids[:12])
+        suffix = f" 等 {len(truncated_ids)} 条" if len(truncated_ids) > 12 else ""
+        ref_lines.append(
+            f"- 单条超长已截断消息：{shown}{suffix}（可调用 open_source 并设 before_n=0, after_n=0 读取完整全文）"
+        )
+    return "\n".join(ref_lines) if len(ref_lines) > 1 else ""
+
+
+async def _execute_readonly_explore_tool(
+    *,
+    host: FutureLettersHostAdapter,
+    store: FutureLettersStore,
+    actor_id: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    allow_exploration: bool,
+) -> dict[str, Any]:
+    """执行受控只读探索工具（与写信封存逻辑解耦，便于后续深想复用）。"""
+    if tool_name not in EXPLORE_TOOLS:
+        return {"ok": False, "error": f"不支持的只读工具：{tool_name}"}
+    if not allow_exploration and tool_name != "list_visible_envelopes":
+        return {"ok": False, "error": "安静独处模式不主动检索历史材料，请直接写信或结束。"}
+    if tool_name == "list_visible_envelopes":
+        envelopes = store.list_envelopes(viewer_id=actor_id, limit=30)
+        return {
+            "ok": True,
+            "envelopes": [
+                {
+                    "id": e["id"],
+                    "author_name": e["author_name"],
+                    "recipient_name": e["recipient_name"],
+                    "title": e["title"],
+                    "unlock_hint": e["unlock_hint"],
+                    "state": e["state"],
+                    "written_at": e["written_at"][:10],
+                }
+                for e in envelopes
+            ],
+        }
+    try:
+        return await host.explore_readonly_tool(actor_id, tool_name, tool_args)
+    except Exception as exc:
+        return {"ok": False, "error": f"探索工具读取失败：{type(exc).__name__}"}
 
 
 @dataclass
@@ -367,7 +481,10 @@ def _build_session_instructions(
     recipients_desc = "、".join(
         f"{a.get('display_name') or a['id']}（id={a['id']}）" for a in actors
     ) or "对方（id=user）"
+    user_actor = next((a for a in actors if str(a.get("id") or "") == "user"), None)
+    future_reader_name = str((user_actor or {}).get("display_name") or "").strip() or "知"
     mode_label = WRITING_MODE_LABELS.get(writing_mode, writing_mode)
+    mode_guidance = WRITING_MODE_GUIDANCE.get(writing_mode, "")
 
     tools_doc = ""
     if allow_exploration:
@@ -379,9 +496,9 @@ def _build_session_instructions(
                 '- `{"action":"explore","tool":"river_expand_sources","args":{"chapter_id":"...","source_key":"","before_n":4,"after_n":4}}`：根据该章的 source_refs 与 memory_ids 展开真实历史聊天原文及前后文（无法定位的早期 RAW 引用会如实标明）。\n'
             )
         tools_doc = (
-            "你可以在动笔前自主探索你有权访问的只读材料（可探索 0 到多次）：\n"
+            "你可以在动笔前按需使用只读探索工具（自主决定探索方向与深度，可探索 0 到多次）：\n"
             '- `{"action":"explore","tool":"search_memory","args":{"query":"关键词","mode":"relevant|latest|earliest","history":false,"study":false}}`：搜索自己的长期记忆、历史聊天或书房共读。\n'
-            '- `{"action":"explore","tool":"open_source","args":{"source_id":"private:ID|chatroom:ID|memory:ID","before_n":5,"after_n":5}}`：按来源 ID 展开完整聊天原文及前后文。\n'
+            '- `{"action":"explore","tool":"open_source","args":{"source_id":"private:ID|chatroom:ID|memory:ID","before_n":5,"after_n":5}}`：按来源 ID 展开完整聊天原文及前后文（读取单条超长消息全文可设 `before_n:0, after_n:0`）。\n'
             f"{river_doc}"
             '- `{"action":"explore","tool":"list_room_notes","args":{}}` / `{"action":"explore","tool":"read_room_note","args":{"note_id":"..."}}`：翻看自己房间里的笔记/日记。\n'
             '- `{"action":"explore","tool":"list_life_diary_dates","args":{"limit":15}}` / `{"action":"explore","tool":"read_life_diary","args":{"date":"YYYY-MM-DD"}}`：查看已记录的生活日记。\n'
@@ -389,27 +506,33 @@ def _build_session_instructions(
         )
     else:
         tools_doc = (
-            "这次是安静独处时光，不主动翻阅大量历史材料；你也可以选择直接写信或什么都不写。\n"
+            "这次是安静独处时光，不依赖外部历史材料，自由思考和创作；也可以选择直接写信或这次先不写。\n"
             '如需确认信匣里已有信封标题，可调用 `{"action":"explore","tool":"list_visible_envelopes","args":{}}`。\n'
         )
 
-    hint_line = f"\n本次轻提示（仅供参考，可完全忽略）：{prompt_hint.strip()}\n" if prompt_hint.strip() else ""
+    hint_line = f"\n本次轻提示（仅作思考起点，可完全忽略）：{prompt_hint.strip()}\n" if prompt_hint.strip() else ""
     now_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
 
     category_examples_lines = "\n".join(
         f"  - {UNLOCK_MODE_LABELS.get(k, k)}（{k}）：{'、'.join(vals)}"
         for k, vals in CATEGORY_LABEL_EXAMPLES.items()
     )
+    mode_line = f"当前模式：{mode_label}——{mode_guidance}模式只是出发点，不对创作内容设限。" if mode_guidance else f"当前模式：{mode_label}。模式只是出发点，不对创作内容设限。"
 
     return (
         f"[寄往以后 · 独立写信时间]\n"
         f"现在时间：{now_str}\n"
         f"写信人：{actor_name}（id={actor_id}）\n"
         f"可选收信人：{recipients_desc}，也可以写给未来的自己（id={actor_id}）或全体（id=all）。\n"
-        f"当前情境：{mode_label}。\n"
-        "这是属于你的安静独立空间：你写下的信会被直接封存进「寄往以后」未来信匣，不会进入聊天记录、系统日志或长期记忆。\n"
-        "内容完全由你决定——可以是日常琐事、一个玩笑、一段故事、研究设想、读书推荐、未完成的约定、或者小小的恶作剧；"
-        "不必刻意隆重，也可以在想了一会儿之后决定这次先不写（0 封完全可以），也可以写 1 封或多封。\n"
+        f"{mode_line}\n"
+        "这是属于你的独立私密空间：写下的信会直接封存进「寄往以后」信匣，不会进入聊天记录、系统日志或长期记忆。\n"
+        "创作原则：\n"
+        "- 聊天前情与写信灵感仅作思考起点，不是指定主题；不要简单复述或总结聊天内容。\n"
+        "- 可以自由联想、探索历史记忆、阅读原文、深入思考、发挥想象，寻找新的灵感，也可以完全偏离最初话题。\n"
+        "- 鼓励原创性与意外性：可以写故事、谜题、游戏、研究设想、未来畅想、玩笑等，不局限于传统书信形式。\n"
+        "- 想想收信人未来拆信时的体验，让内容与拆封时机产生有意思的联系；凡是依赖旧梗、某句话、某次争执或具体情境的信，记得给未来的"
+        f"{future_reader_name}补足最低限度的前情。\n"
+        "- 按需探索，自主决定方向与深度；允许改变主意、写 1 封或多封，或者这次先不写（0 封完全可以）。\n"
         "你可以在四种拆封方式（free 自选信 / scheduled 定时信 / random 随机信 / condition 情境信）之外，"
         "按需填写一个简短的展示细分类别 `category_label`（可选，也可留空；可自由命名，不限于以下范例）：\n"
         f"{category_examples_lines}\n"
@@ -425,10 +548,12 @@ def _build_session_instructions(
         "提示：SVG 属性建议优先用单引号（如 `d='...'`）并保持篇幅精炼，避免 JSON 转义出错或输出超长截断。\n"
         f"{hint_line}\n"
         f"{tools_doc}\n"
-        f"每次回复请严格只输出一个合法 JSON 对象（本机会最多 {max_rounds} 轮）：\n"
-        "1. 探索材料：\n"
+        f"每次回复请严格只输出一个合法 JSON 对象（初始参考轮数 {max_rounds} 轮；不必用满，若尚未探索充分可自主申请继续）：\n"
+        "1. 探索材料（若轮数将尽仍需继续探索，可附带 `\"need_more_rounds\": true`）：\n"
         '   `{"action":"explore","tool":"工具名","args":{...}}`\n'
-        "2. 封存一封信（封存后将永久保存，不可再修改）：\n"
+        "2. 申请增加探索轮数（尚未探索充分时按需使用）：\n"
+        '   `{"action":"extend","extra_rounds":4,"reason":"简短说明还想继续看什么"}`\n'
+        "3. 封存一封信（封存后将永久保存，不可再修改）：\n"
         '   `{"action":"seal_letter","letter":{"recipient_id":"user","title":"信封标题","epigraph":"信封上的一句寄语（可选）","body":"信件正文（可按需单独成行写 [[图:代号]] 指定插画位置）","voice_note":"可选独立语音留言文稿（留空则不附带）","illustrations":[{"key":"bookmark_1","title":"可选画作标题","caption":"可选简短附注","placement":"inline|end","svg":"<svg viewBox=\'0 0 360 240\' xmlns=\'http://www.w3.org/2000/svg\'>...</svg>"}],"unlock_mode":"free|scheduled|random|condition","category_label":"可选细分类别，如拥抱信、生日信、悄悄话，或留空","unlock_at":"YYYY-MM-DD（scheduled必填）","unlock_window_start":"YYYY-MM-DD（random必填）","unlock_window_end":"YYYY-MM-DD（random必填）","unlock_condition":"开启条件说明（condition必填）","visual_style":{"envelope_color":"'
         + "|".join(ENVELOPE_COLORS)
         + '","paper_style":"'
@@ -437,7 +562,7 @@ def _build_session_instructions(
         + "|".join(WAX_SEALS)
         + '","postmark":"可选邮戳文字"}},"continue":false}`\n'
         "   （`illustrations` 完全可选，不画直接省略或设为空数组；若想接着再写一封，设 `\"continue\": true`；写完即结束设 `false`。）\n"
-        "3. 结束本次写信机会（决定不写或已写完）：\n"
+        "4. 结束本次写信机会（决定不写或已写完）：\n"
         '   `{"action":"finish","note":"简短不剧透的一句记录，例如：决定先留白"}`\n'
     )
 
@@ -471,6 +596,8 @@ def _assert_locked_result(
         )
     stripped = str(result.text or "").strip()
     if stripped.startswith("[") and ("错误]" in stripped[:28] or "model error" in stripped[:40].lower()):
+        if _is_quota_or_rate_limit_error(stripped):
+            raise QuotaExhaustedError(f"锁定模型额度不足或触发限流，已暂停：{stripped[:240]}")
         raise ModelLockError(f"锁定模型调用失败：{stripped[:240]}", code="model:providerError")
 
 
@@ -489,18 +616,20 @@ async def run_writing_opportunity(
     reasoning_effort: str | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
-    max_exploration_rounds: int = 4,
+    max_exploration_rounds: int = 8,
+    hard_max_rounds: int | None = None,
     remaining_call_budget: int | None = None,
     exclude_window_ids: set[str] | None = None,
     context_budget: ContextBudget | None = None,
     cancel_checker: Callable[[], bool] | None = None,
 ) -> OpportunityRunResult:
-    """执行一次完全独立的隔离写信机会。"""
+    """执行一次完全独立的隔离写信机会（支持灵活轮数、自主延展探索与暂停断点恢复）。"""
     mode = str(writing_mode or "quiet_solitude").strip().lower()
     if mode not in WRITING_MODES:
         raise LetterError("opportunity:badMode", f"不支持的写信模式：{writing_mode}", status_code=422)
 
     budget = context_budget or ContextBudget()
+    session_max_chars = max(16_000, int(getattr(budget, "session_max_chars", 160_000) or 160_000))
 
     # 1. 前置严格校验锁定模型（绝不自动回退）
     try:
@@ -515,145 +644,216 @@ async def run_writing_opportunity(
     if cancel_checker and cancel_checker():
         raise SessionCancelledError()
 
-    # 2. 按模式准备独立上下文（仅 present_note 才允许注入近期聊天背景）
-    baseline = host.get_persona_context_baseline(actor_id, mode=mode, model_key=resolved_key)
-    actors = host.list_actors()
-    actor_name = host.get_actor_display_name(actor_id)
-    actor_name_map = {str(a["id"]): str(a.get("display_name") or a["id"]) for a in actors}
-    actor_name_map.setdefault("all", "未来的大家")
-
-    source_trace: dict[str, Any] = {"writing_mode": mode}
-    context_blocks: list[str] = []
-    used_source_window_id = ""
-
-    trigger_context = str((branch_spec or {}).get("trigger_context") or "").strip()
-    if trigger_context:
-        trimmed_trigger = trigger_context[:budget.present_total_chars] if len(trigger_context) > budget.present_total_chars else trigger_context
-        context_blocks.append(f"[触发写信时的聊天前情（只读参考）]\n{trimmed_trigger}")
-        source_trace["trigger_context_included"] = True
-
-    trigger_source_refs = (branch_spec or {}).get("trigger_source_refs")
-    if isinstance(trigger_source_refs, list) and trigger_source_refs:
-        ref_lines = [
-            "[本轮完整对话范围坐标（可用 open_source 按需展开任意时段完整原文，不受初始前情预算限制）]"
-        ]
-        for ref in trigger_source_refs:
-            if not isinstance(ref, dict):
-                continue
-            g_idx = ref.get("group_index", "")
-            t_range = str(ref.get("time_range") or "").strip()
-            cnt = int(ref.get("message_count") or 0)
-            anchors = [str(a).strip() for a in (ref.get("anchor_source_ids") or []) if str(a).strip()]
-            anchor_str = " / ".join(anchors) if anchors else f"{ref.get('first_source_id') or ''} .. {ref.get('last_source_id') or ''}".strip(" .")
-            ref_lines.append(f"- 时段 {g_idx}（{t_range}，共 {cnt} 条）：锚点 {anchor_str}")
-        if len(ref_lines) > 1:
-            context_blocks.append("\n".join(ref_lines))
-            source_trace["trigger_source_refs_count"] = len(ref_lines) - 1
-
-    if mode == "present_note":
-        if not trigger_context:
-            excerpt_text = await host.get_present_context_excerpt(actor_id, limit=50)
-            if excerpt_text.strip():
-                trimmed_present = excerpt_text.strip()
-                if len(trimmed_present) > budget.present_total_chars:
-                    trimmed_present = trimmed_present[-budget.present_total_chars :]
-                context_blocks.append(f"[当下生活与近期片段（只读参考）]\n{trimmed_present}")
-                source_trace["present_context_included"] = True
-    elif mode == "revisit_branch":
-        spec = dict(branch_spec or {})
-        excerpt: BranchExcerpt | None = _excerpt_from_frozen_snapshot(spec.get("frozen_snapshot") or {})
-        if excerpt is not None:
-            source_trace["branch_snapshot_frozen"] = True
-        else:
-            src_win = str(spec.get("source_window_id") or "").strip()
-            src_msg = str(spec.get("source_message_id") or "").strip()
-            history_limit = int(spec.get("history_limit") or 30)
-            if src_win and src_msg:
-                excerpt = await host.extract_branch_excerpt(
-                    actor_id, src_win, src_msg, history_limit=history_limit
-                )
-            else:
-                excerpt = await host.sample_random_memory_excerpt(
-                    actor_id, exclude_window_ids=exclude_window_ids, history_limit=history_limit
-                )
-        if excerpt is not None:
-            context_blocks.append(_format_branch_excerpt_text(excerpt, budget=budget))
-            used_source_window_id = excerpt.source_window_id
-            source_trace["branch"] = {
-                "source_type": excerpt.source_type,
-                "source_window_id": excerpt.source_window_id,
-                "source_window_title": excerpt.source_window_title,
-                "source_message_id": excerpt.source_message_id,
-                "source_message_created_at": excerpt.source_message_created_at,
-                "snapshot_count": len(excerpt.messages),
-            }
-    elif mode == "random_memory":
-        excerpt = await host.sample_random_memory_excerpt(
-            actor_id, exclude_window_ids=exclude_window_ids, history_limit=24
-        )
-        if excerpt is not None:
-            context_blocks.append(_format_branch_excerpt_text(excerpt, budget=budget))
-            used_source_window_id = excerpt.source_window_id
-            source_trace["random_memory"] = {
-                "source_window_id": excerpt.source_window_id,
-                "source_window_title": excerpt.source_window_title,
-                "source_message_id": excerpt.source_message_id,
-                "source_message_created_at": excerpt.source_message_created_at,
-                "snapshot_count": len(excerpt.messages),
-            }
-
-    allow_exploration = mode in ("free_roam", "revisit_branch", "random_memory", "present_note")
-    river_available = bool(baseline.get("river_available", False))
-    max_rounds = max(1, min(10, int(max_exploration_rounds or 4)))
-    if remaining_call_budget is not None:
-        max_rounds = min(max_rounds, max(0, int(remaining_call_budget)))
-    if max_rounds <= 0:
+    if remaining_call_budget is not None and int(remaining_call_budget) <= 0:
         return OpportunityRunResult(
             opportunity_id=opportunity_id,
             status="paused",
             decision_note="活动调用预算已用完",
             error_code="budget:exhausted",
             error_message="已达到活动调用预算上限",
-            source_window_id=used_source_window_id,
         )
 
-    session_messages: list[dict[str, Any]] = []
-    for base_msg in baseline.get("system_messages") or []:
-        if isinstance(base_msg, dict) and base_msg.get("content"):
-            session_messages.append(dict(base_msg))
+    # 2. 按模式准备独立上下文（或从私有断点恢复）
+    baseline = host.get_persona_context_baseline(actor_id, mode=mode, model_key=resolved_key)
+    actors = host.list_actors()
+    actor_name = host.get_actor_display_name(actor_id)
+    actor_name_map = {str(a["id"]): str(a.get("display_name") or a["id"]) for a in actors}
+    actor_name_map.setdefault("all", "未来的大家")
 
-    session_messages.append({
-        "role": "system",
-        "content": _build_session_instructions(
-            actor_id=actor_id,
-            actor_name=actor_name,
-            actors=actors,
-            writing_mode=mode,
-            allow_exploration=allow_exploration,
-            river_available=river_available,
-            max_rounds=max_rounds,
-            prompt_hint=prompt_hint,
-        ),
-    })
+    allow_exploration = mode in ("free_roam", "revisit_branch", "random_memory", "present_note")
+    river_available = bool(baseline.get("river_available", False))
+    initial_rounds = max(1, int(max_exploration_rounds or 8))
+    effective_hard_max = (
+        max(initial_rounds, int(hard_max_rounds))
+        if hard_max_rounds is not None
+        else max(initial_rounds * 3, 24)
+    )
 
-    opening_parts = [f"现在是你的「{WRITING_MODE_LABELS.get(mode, mode)}」写信时间。"]
-    if context_blocks:
-        opening_parts.append("\n\n".join(context_blocks))
-    opening_parts.append("请按 JSON 格式决定下一步：探索材料、封存一封信，或直接结束这次机会。")
-    session_messages.append({"role": "user", "content": "\n\n".join(opening_parts)})
+    def _save_checkpoint(completed_round: int, cur_max: int, msgs: list[dict[str, Any]], trace: dict[str, Any], win_id: str, sealed_cnt: int) -> None:
+        if completed_round <= 0 or not hasattr(store, "save_session_checkpoint"):
+            return
+        try:
+            store.save_session_checkpoint(
+                opportunity_id,
+                {
+                    "locked_model_key": resolved_key,
+                    "writing_mode": mode,
+                    "completed_round": completed_round,
+                    "max_rounds": cur_max,
+                    "session_messages": msgs,
+                    "source_trace": trace,
+                    "used_source_window_id": win_id,
+                    "new_sealed_count": sealed_cnt,
+                },
+            )
+        except Exception:
+            pass
 
-    # 3. 多轮隔离执行循环（所有中间消息仅存在于局部内存；调用计数与已封存信件实时落库）
+    def _clear_checkpoint() -> None:
+        if hasattr(store, "clear_session_checkpoint"):
+            try:
+                store.clear_session_checkpoint(opportunity_id)
+            except Exception:
+                pass
+
+    checkpoint: dict[str, Any] | None = None
+    if hasattr(store, "load_session_checkpoint"):
+        raw_ckpt = store.load_session_checkpoint(opportunity_id)
+        if (
+            isinstance(raw_ckpt, dict)
+            and raw_ckpt.get("locked_model_key") == resolved_key
+            and raw_ckpt.get("writing_mode") == mode
+            and isinstance(raw_ckpt.get("session_messages"), list)
+            and len(raw_ckpt["session_messages"]) >= 2
+        ):
+            checkpoint = raw_ckpt
+
+    if checkpoint is not None:
+        session_messages: list[dict[str, Any]] = [
+            dict(m) for m in checkpoint["session_messages"] if isinstance(m, dict)
+        ]
+        source_trace: dict[str, Any] = dict(checkpoint.get("source_trace") or {"writing_mode": mode})
+        used_source_window_id = str(checkpoint.get("used_source_window_id") or "")
+        start_round = max(1, int(checkpoint.get("completed_round") or 0) + 1)
+        current_max_rounds = max(
+            int(checkpoint.get("max_rounds") or initial_rounds),
+            start_round + max(1, initial_rounds // 2),
+        )
+        effective_hard_max = max(effective_hard_max, current_max_rounds)
+        new_sealed_count = int(checkpoint.get("new_sealed_count") or 0)
+        if session_messages and session_messages[-1].get("role") != "user":
+            session_messages.append({
+                "role": "user",
+                "content": (
+                    f"（会话已从上次暂停处恢复，当前第 {start_round} 轮，剩余参考轮数 {max(1, current_max_rounds - start_round + 1)}。"
+                    "请继续探索、封存信件或 finish 结束。）"
+                ),
+            })
+    else:
+        source_trace = {"writing_mode": mode}
+        context_blocks: list[str] = []
+        used_source_window_id = ""
+
+        trigger_context = str((branch_spec or {}).get("trigger_context") or "").strip()
+        if trigger_context:
+            trimmed_trigger = trigger_context[:budget.present_total_chars] if len(trigger_context) > budget.present_total_chars else trigger_context
+            context_blocks.append(f"[触发写信时的聊天前情（只读参考，仅作思考起点）]\n{trimmed_trigger}")
+            source_trace["trigger_context_included"] = True
+
+        trigger_source_refs = (branch_spec or {}).get("trigger_source_refs")
+        if isinstance(trigger_source_refs, list) and trigger_source_refs:
+            refs_block = _format_trigger_source_refs(trigger_source_refs)
+            if refs_block:
+                context_blocks.append(refs_block)
+                source_trace["trigger_source_refs_count"] = len(trigger_source_refs)
+
+        if mode == "present_note":
+            if not trigger_context:
+                excerpt_text = await host.get_present_context_excerpt(actor_id, limit=50)
+                if excerpt_text.strip():
+                    trimmed_present = excerpt_text.strip()
+                    if len(trimmed_present) > budget.present_total_chars:
+                        trimmed_present = trimmed_present[-budget.present_total_chars :]
+                    context_blocks.append(f"[当下生活与近期片段（只读参考，仅作思考起点）]\n{trimmed_present}")
+                    source_trace["present_context_included"] = True
+        elif mode == "revisit_branch":
+            spec = dict(branch_spec or {})
+            excerpt: BranchExcerpt | None = _excerpt_from_frozen_snapshot(spec.get("frozen_snapshot") or {})
+            if excerpt is not None:
+                source_trace["branch_snapshot_frozen"] = True
+            else:
+                src_win = str(spec.get("source_window_id") or "").strip()
+                src_msg = str(spec.get("source_message_id") or "").strip()
+                history_limit = int(spec.get("history_limit") or 30)
+                if src_win and src_msg:
+                    excerpt = await host.extract_branch_excerpt(
+                        actor_id, src_win, src_msg, history_limit=history_limit
+                    )
+                else:
+                    excerpt = await host.sample_random_memory_excerpt(
+                        actor_id, exclude_window_ids=exclude_window_ids, history_limit=history_limit
+                    )
+            if excerpt is not None:
+                context_blocks.append(_format_branch_excerpt_text(excerpt, budget=budget))
+                used_source_window_id = excerpt.source_window_id
+                source_trace["branch"] = {
+                    "source_type": excerpt.source_type,
+                    "source_window_id": excerpt.source_window_id,
+                    "source_window_title": excerpt.source_window_title,
+                    "source_message_id": excerpt.source_message_id,
+                    "source_message_created_at": excerpt.source_message_created_at,
+                    "snapshot_count": len(excerpt.messages),
+                }
+        elif mode == "random_memory":
+            excerpt = await host.sample_random_memory_excerpt(
+                actor_id, exclude_window_ids=exclude_window_ids, history_limit=24
+            )
+            if excerpt is not None:
+                context_blocks.append(_format_branch_excerpt_text(excerpt, budget=budget))
+                used_source_window_id = excerpt.source_window_id
+                source_trace["random_memory"] = {
+                    "source_window_id": excerpt.source_window_id,
+                    "source_window_title": excerpt.source_window_title,
+                    "source_message_id": excerpt.source_message_id,
+                    "source_message_created_at": excerpt.source_message_created_at,
+                    "snapshot_count": len(excerpt.messages),
+                }
+
+        session_messages = []
+        for base_msg in baseline.get("system_messages") or []:
+            if isinstance(base_msg, dict) and base_msg.get("content"):
+                session_messages.append(dict(base_msg))
+
+        session_messages.append({
+            "role": "system",
+            "content": _build_session_instructions(
+                actor_id=actor_id,
+                actor_name=actor_name,
+                actors=actors,
+                writing_mode=mode,
+                allow_exploration=allow_exploration,
+                river_available=river_available,
+                max_rounds=initial_rounds,
+                prompt_hint=prompt_hint,
+            ),
+        })
+
+        opening_parts = [f"现在是你的「{WRITING_MODE_LABELS.get(mode, mode)}」写信时间。"]
+        if context_blocks:
+            opening_parts.append("\n\n".join(context_blocks))
+        opening_parts.append("请按 JSON 格式决定下一步：探索材料、封存一封信，或直接结束这次机会。")
+        session_messages.append({"role": "user", "content": "\n\n".join(opening_parts)})
+        start_round = 1
+        current_max_rounds = initial_rounds
+        new_sealed_count = 0
+
+    # 3. 多轮隔离执行循环（调用计数与已封存信件实时落库；暂停时写入私有断点，完成后清除）
     calls_used = 0
     existing_opp = store.get_opportunity(opportunity_id)
     sealed_ids: list[str] = list(existing_opp.get("letter_ids") or []) if existing_opp else []
-    new_sealed_count = 0
     decision_note = ""
     persona_source = str(baseline.get("persona_source") or f"host:{actor_id}")
     persona_sha = str(baseline.get("persona_config_sha256") or "")
 
-    for round_idx in range(1, max_rounds + 1):
+    round_idx = start_round
+    last_completed_round = start_round - 1
+    while round_idx <= current_max_rounds:
         if cancel_checker and cancel_checker():
+            _save_checkpoint(last_completed_round, current_max_rounds, session_messages, source_trace, used_source_window_id, new_sealed_count)
             raise SessionCancelledError()
+
+        if remaining_call_budget is not None and calls_used >= int(remaining_call_budget):
+            _save_checkpoint(last_completed_round, current_max_rounds, session_messages, source_trace, used_source_window_id, new_sealed_count)
+            return OpportunityRunResult(
+                opportunity_id=opportunity_id,
+                status="paused",
+                model_calls_used=calls_used,
+                letter_ids=sealed_ids,
+                decision_note="活动调用预算已用完，已保留探索断点",
+                error_code="budget:exhausted",
+                error_message="已达到活动调用预算上限，已保留断点，可补充预算后继续",
+                source_window_id=used_source_window_id,
+            )
 
         try:
             inv_result = await host.invoke_locked_private_model(
@@ -665,21 +865,37 @@ async def run_writing_opportunity(
                 max_tokens=max_tokens,
                 cancel_checker=cancel_checker,
             )
+        except SessionCancelledError:
+            _save_checkpoint(last_completed_round, current_max_rounds, session_messages, source_trace, used_source_window_id, new_sealed_count)
+            raise
+        except QuotaExhaustedError:
+            _save_checkpoint(last_completed_round, current_max_rounds, session_messages, source_trace, used_source_window_id, new_sealed_count)
+            raise
+        except Exception as exc:
+            if _is_quota_or_rate_limit_error(str(exc)):
+                _save_checkpoint(last_completed_round, current_max_rounds, session_messages, source_trace, used_source_window_id, new_sealed_count)
+                raise QuotaExhaustedError(f"锁定模型额度不足或触发限流，已暂停：{str(exc)[:240]}") from exc
+            raise
         finally:
             # 无论调用成功、报错还是中途取消，只要发起了底层调用就立刻记账，绝不漏计预算
             calls_used += 1
             store.increment_model_calls(opportunity_id, campaign_id=campaign_id, delta=1)
 
-        _assert_locked_result(
-            inv_result,
-            expected_model_key=resolved_key,
-            expected_provider=resolved_provider,
-            expected_model_id=resolved_model_id,
-        )
+        try:
+            _assert_locked_result(
+                inv_result,
+                expected_model_key=resolved_key,
+                expected_provider=resolved_provider,
+                expected_model_id=resolved_model_id,
+            )
+        except QuotaExhaustedError:
+            _save_checkpoint(last_completed_round, current_max_rounds, session_messages, source_trace, used_source_window_id, new_sealed_count)
+            raise
 
         action_obj = _parse_action_json(inv_result.text)
         if not action_obj:
-            if round_idx >= max_rounds:
+            last_completed_round = round_idx
+            if round_idx >= current_max_rounds:
                 decision_note = (
                     f"本次封存了 {new_sealed_count} 封信"
                     if new_sealed_count
@@ -689,8 +905,9 @@ async def run_writing_opportunity(
             session_messages.append({"role": "assistant", "content": inv_result.text[:2500]})
             session_messages.append({
                 "role": "user",
-                "content": '请只输出一个合法 JSON 对象（action 取 "explore" / "seal_letter" / "finish"）。',
+                "content": '请只输出一个合法 JSON 对象（action 取 "explore" / "extend" / "seal_letter" / "finish"）。',
             })
+            round_idx += 1
             continue
 
         action = str(action_obj.get("action") or "").strip().lower()
@@ -702,50 +919,67 @@ async def run_writing_opportunity(
             )
             break
 
+        if action == "extend":
+            requested_extra = max(1, min(12, int(action_obj.get("extra_rounds") or 4)))
+            used_chars = _estimate_session_chars(session_messages)
+            if used_chars >= session_max_chars:
+                ext_note = "当前会话上下文已接近容量上限，不便再大幅延长；你可以直接封存信件或 finish 结束。"
+            elif current_max_rounds >= effective_hard_max:
+                ext_note = f"已达到本次会话最大安全轮数（{effective_hard_max} 轮）；你可以直接封存信件或 finish 结束。"
+            else:
+                new_cap = min(effective_hard_max, current_max_rounds + requested_extra)
+                added = new_cap - current_max_rounds
+                current_max_rounds = new_cap
+                ext_note = f"已批准增加 {added} 轮探索（当前剩余参考轮数：{current_max_rounds - round_idx}），请继续。"
+            session_messages.append({"role": "assistant", "content": inv_result.text})
+            session_messages.append({"role": "user", "content": f"[探索轮数延展回执]\n{ext_note}"})
+            last_completed_round = round_idx
+            round_idx += 1
+            continue
+
         if action == "explore":
             tool_name = str(action_obj.get("tool") or "").strip()
             tool_args = action_obj.get("args") if isinstance(action_obj.get("args"), dict) else {}
-            if tool_name not in EXPLORE_TOOLS:
-                tool_out: dict[str, Any] = {"ok": False, "error": f"不支持的只读工具：{tool_name}"}
-            elif not allow_exploration and tool_name != "list_visible_envelopes":
-                tool_out = {"ok": False, "error": "安静独处模式不主动检索历史材料，请直接写信或结束。"}
-            elif tool_name == "list_visible_envelopes":
-                envelopes = store.list_envelopes(viewer_id=actor_id, limit=30)
-                tool_out = {
-                    "ok": True,
-                    "envelopes": [
-                        {
-                            "id": e["id"],
-                            "author_name": e["author_name"],
-                            "recipient_name": e["recipient_name"],
-                            "title": e["title"],
-                            "unlock_hint": e["unlock_hint"],
-                            "state": e["state"],
-                            "written_at": e["written_at"][:10],
-                        }
-                        for e in envelopes
-                    ],
-                }
-            else:
-                try:
-                    tool_out = await host.explore_readonly_tool(actor_id, tool_name, tool_args)
-                except Exception as exc:
-                    tool_out = {"ok": False, "error": f"探索工具读取失败：{type(exc).__name__}"}
+            tool_out = await _execute_readonly_explore_tool(
+                host=host,
+                store=store,
+                actor_id=actor_id,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                allow_exploration=allow_exploration,
+            )
+
+            # 支持在 explore 时顺带申请继续探索，避免多耗一轮纯申请调用
+            extra_note = ""
+            want_more = bool(action_obj.get("need_more_rounds", False)) or int(action_obj.get("extra_rounds") or 0) > 0
+            if want_more:
+                req_extra = max(1, min(12, int(action_obj.get("extra_rounds") or 4)))
+                if _estimate_session_chars(session_messages) < session_max_chars and current_max_rounds < effective_hard_max:
+                    new_cap = min(effective_hard_max, current_max_rounds + req_extra)
+                    if new_cap > current_max_rounds:
+                        added = new_cap - current_max_rounds
+                        current_max_rounds = new_cap
+                        extra_note = f"已为你顺延 {added} 轮。"
 
             session_messages.append({"role": "assistant", "content": inv_result.text})
-            remaining = max_rounds - round_idx
+            remaining = max(0, current_max_rounds - round_idx)
             serialized_tool = json.dumps(tool_out, ensure_ascii=False)
             max_tool_chars = max(2000, int(budget.tool_result_max_chars or 18_000))
             if len(serialized_tool) > max_tool_chars:
-                serialized_tool = serialized_tool[:max_tool_chars] + "……（结果超出单轮预算，可缩小查询范围或用 open_source 指定条目展开）"
+                serialized_tool = serialized_tool[:max_tool_chars] + "……（结果超出单轮预算，可缩小查询范围或用 open_source 配合 before_n=0, after_n=0 读取单条完整原文）"
+            ctx_warn = ""
+            if _estimate_session_chars(session_messages) >= int(session_max_chars * 0.85):
+                ctx_warn = "当前上下文容量已较满，请注意节奏；"
+            tail_hint = (
+                f"（{extra_note}{ctx_warn}剩余参考轮数：{remaining}。"
+                "你可以继续探索、用 extend 申请更多轮数、用 seal_letter 封存信件，或用 finish 结束。）"
+            )
             session_messages.append({
                 "role": "user",
-                "content": (
-                    f"[只读探索结果 · {tool_name}]\n"
-                    f"{serialized_tool}\n\n"
-                    f"（剩余可用轮数：{remaining}。你可以继续探索、用 seal_letter 封存信件，或用 finish 结束。）"
-                ),
+                "content": f"[只读探索结果 · {tool_name}]\n{serialized_tool}\n\n{tail_hint}",
             })
+            last_completed_round = round_idx
+            round_idx += 1
             continue
 
         if action == "seal_letter":
@@ -823,7 +1057,8 @@ async def run_writing_opportunity(
                     seal_feedback.append(f"封存失败（{exc.code}）：{exc.message}")
 
             want_continue = bool(action_obj.get("continue", False))
-            if not want_continue or round_idx >= max_rounds:
+            last_completed_round = round_idx
+            if not want_continue or round_idx >= current_max_rounds:
                 decision_note = (
                     f"本次封存了 {new_sealed_count} 封信"
                     if new_sealed_count
@@ -840,20 +1075,24 @@ async def run_writing_opportunity(
                 "role": "user",
                 "content": (
                     "封存回执：" + "；".join(seal_feedback) +
-                    f"\n（已妥善封存，正文已隔离。剩余可用轮数：{max_rounds - round_idx}，你可以继续写另一封或 finish 结束。）"
+                    f"\n（已妥善封存，正文已隔离。剩余参考轮数：{current_max_rounds - round_idx}，你可以继续探索、再写一封或 finish 结束。）"
                 ),
             })
+            round_idx += 1
             continue
 
         # 未知 action
-        if round_idx >= max_rounds:
+        last_completed_round = round_idx
+        if round_idx >= current_max_rounds:
             break
         session_messages.append({"role": "assistant", "content": inv_result.text[:1500]})
         session_messages.append({
             "role": "user",
-            "content": '未知 action。请仅使用 "explore"、"seal_letter" 或 "finish"。',
+            "content": '未知 action。请仅使用 "explore"、"extend"、"seal_letter" 或 "finish"。',
         })
+        round_idx += 1
 
+    _clear_checkpoint()
     if not decision_note:
         decision_note = (
             f"本次封存了 {new_sealed_count} 封信"

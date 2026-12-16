@@ -41,6 +41,13 @@ WRITING_MODE_LABELS: dict[str, str] = {
     "free_roam": "自由漫游",
     "quiet_solitude": "安静独处",
 }
+WRITING_MODE_GUIDANCE: dict[str, str] = {
+    "present_note": "从此刻出发，看看这个念头会把你带到哪里。",
+    "revisit_branch": "带着今天的理解，重新走进那段曾经的生活。",
+    "random_memory": "看看偶然遇见的往事是否与此刻产生了新的联系。",
+    "free_roam": "没有预定目的地，自主探索感兴趣的内容。",
+    "quiet_solitude": "不依赖外部材料，自由思考和创作。",
+}
 
 ENVELOPE_COLORS: tuple[str, ...] = (
     "warm-cream",

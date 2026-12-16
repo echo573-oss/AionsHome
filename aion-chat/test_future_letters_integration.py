@@ -622,6 +622,7 @@ class TestFutureLettersAionsHomeIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_digest_reflection_context_balanced_groups_and_full_source_refs(self):
         import memory
         from future_letters.aionshome_adapter import maybe_trigger_digest_future_letter
+        from future_letters.aionshome_adapter import maybe_trigger_digest_future_letter
 
         # 构造 3 个时段共 45 条消息（超过旧的 30 条硬切）
         base_ts = 1700000000.0
@@ -888,6 +889,213 @@ class TestFutureLettersAionsHomeIntegration(unittest.IsolatedAsyncioTestCase):
             client.post(f"/api/future-letters/letters/{plain_lid}/open", json={"viewer_id": "user"})
             r_no_note = client.post(f"/api/future-letters/letters/{plain_lid}/audio", json={"kind": "voice_note", "viewer_id": "user"})
             self.assertEqual(r_no_note.status_code, 404)
+
+    async def test_digest_reflection_cross_window_extreme_budget_and_active_open_source(self):
+        """验证跨窗口分段锚点、极端预算不撑爆，以及人格从回顾材料主动调 open_source 读被省略早期消息与超长原文。"""
+        import memory
+        from future_letters.aionshome_adapter import maybe_trigger_digest_future_letter
+
+        base_ts = 1710000000.0
+        conv_a = "conv_fl_e2e_a"
+        room_b = "room_fl_e2e_b"
+        conv_c = "conv_fl_e2e_c"
+
+        # 1. 写入真实数据库消息（含跨窗口 + 被省略的早期私聊 + 单条超长消息）
+        early_msgs: list[dict] = []
+        long_tail = "LONG_MSG_TAIL_MARKER_999"
+        long_content = ("这是一段很长的深夜独白，" * 60) + long_tail
+        async with get_db() as db:
+            await db.execute(
+                "INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at) VALUES (?,?,?,?)",
+                (conv_a, "早期窗口A", base_ts, base_ts),
+            )
+            await db.execute(
+                "INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at) VALUES (?,?,?,?)",
+                (conv_c, "晚间窗口C", base_ts + 3600, base_ts + 3600),
+            )
+            await db.execute(
+                "INSERT OR IGNORE INTO chatroom_rooms (id, type, title, created_at, updated_at) VALUES (?,?,?, ?,?)",
+                (room_b, "group", "客厅群聊B", base_ts + 1200, base_ts + 1200),
+            )
+            for i in range(20):
+                mid = f"e2e_a_{i}"
+                ts = base_ts + i * 30
+                if i == 0:
+                    content = long_content
+                elif i == 13:
+                    content = "EARLY_SECRET_DETAIL_777：我们约定明年秋天一起去海边看灯塔。"
+                else:
+                    content = f"窗口A第{i}条日常对话：" + ("填充文本" * 18)
+                role = "user" if i % 2 == 0 else "assistant"
+                await db.execute(
+                    "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?,?,?,?,?)",
+                    (mid, conv_a, role, content, ts),
+                )
+                early_msgs.append({
+                    "id": mid,
+                    "conv_id": conv_a,
+                    "role": role,
+                    "content": content,
+                    "created_at": ts,
+                    "_source": "private",
+                    "_source_id": f"private:{mid}",
+                })
+
+            for j in range(4):
+                rmid = f"e2e_b_{j}"
+                ts = base_ts + 1200 + j * 30
+                content = f"群聊B第{j}条：大家讨论周末计划"
+                sender = "user" if j % 2 == 0 else "connor"
+                await db.execute(
+                    "INSERT INTO chatroom_messages (id, room_id, sender, content, created_at) VALUES (?,?,?,?,?)",
+                    (rmid, room_b, sender, content, ts),
+                )
+                early_msgs.append({
+                    "id": rmid,
+                    "room_id": room_b,
+                    "sender": sender,
+                    "content": content,
+                    "created_at": ts,
+                    "_source": "group",
+                    "_source_id": f"chatroom:{rmid}",
+                })
+
+            for k in range(4):
+                cmid = f"e2e_c_{k}"
+                ts = base_ts + 1800 + k * 30
+                content = f"窗口C第{k}条：临睡前道晚安"
+                role = "user" if k % 2 == 0 else "assistant"
+                await db.execute(
+                    "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?,?,?,?,?)",
+                    (cmid, conv_c, role, content, ts),
+                )
+                early_msgs.append({
+                    "id": cmid,
+                    "conv_id": conv_c,
+                    "role": role,
+                    "content": content,
+                    "created_at": ts,
+                    "_source": "private",
+                    "_source_id": f"private:{cmid}",
+                })
+            await db.commit()
+
+        # 2. 验证跨窗口分段锚点 & 单条长消息截断标记
+        tight_ctx = memory.build_digest_reflection_context(
+            [early_msgs],
+            user_name="知",
+            ai_name="岚",
+            connor_name="Lumi",
+            total_chars=1800,
+            single_message_chars=180,
+        )
+        self.assertTrue(tight_ctx["truncated"])
+        self.assertNotIn("EARLY_SECRET_DETAIL_777", tight_ctx["text"])
+        self.assertNotIn(long_tail, tight_ctx["text"])
+        self.assertIn("已截断", tight_ctx["text"])
+        ref0 = tight_ctx["source_refs"][0]
+        self.assertEqual(len(ref0["segments"]), 3)
+        self.assertIn("private:e2e_a_0", ref0["truncated_source_ids"])
+        # 跨窗口三个分段均保留可达锚点（窗口A、群聊B、窗口C）
+        all_anchors = set(ref0["anchor_source_ids"])
+        self.assertIn("private:e2e_a_0", all_anchors)
+        self.assertIn("chatroom:e2e_b_0", all_anchors)
+        self.assertIn("private:e2e_c_0", all_anchors)
+
+        # 3. 验证极端紧预算（25 个分组、每条 500 字，total_chars=2500）不会撑爆总量
+        many_groups = [
+            [{
+                "role": "user",
+                "content": f"分组{g}内容：" + ("很长的文字" * 90),
+                "created_at": base_ts + g * 10000,
+                "_source": "private",
+                "conv_id": f"conv_many_{g}",
+                "_source_id": f"private:many_{g}",
+            }]
+            for g in range(25)
+        ]
+        extreme_ctx = memory.build_digest_reflection_context(
+            many_groups,
+            user_name="知",
+            ai_name="岚",
+            connor_name="Lumi",
+            total_chars=2500,
+            single_message_chars=500,
+        )
+        # 允许少量分组标题开销，但绝不能像旧逻辑那样撑爆到 12000+ 字
+        self.assertLess(len(extreme_ctx["text"]), 5500)
+        self.assertEqual(len(extreme_ctx["source_refs"]), 25)
+
+        # 4. 真实端到端：人格从回顾材料出发，主动调用 open_source 读到被省略的早期消息与完整长消息，再封存信件
+        round_counter = {"n": 0}
+        observed_tool_results: list[str] = []
+
+        async def _fake_call_vertex(messages, model, meta, temperature=None, max_tokens=None, **kwargs):
+            round_counter["n"] += 1
+            last_user = str(messages[-1].get("content") or "")
+            if round_counter["n"] == 1:
+                self.assertIn("跨 3 个窗口", last_user)
+                self.assertIn("单条超长已截断消息", last_user)
+                yield json.dumps(
+                    {
+                        "action": "explore",
+                        "tool": "open_source",
+                        "args": {"source_id": "private:e2e_a_0", "before_n": 0, "after_n": 15},
+                    },
+                    ensure_ascii=False,
+                )
+            elif round_counter["n"] == 2:
+                observed_tool_results.append(last_user)
+                self.assertIn("EARLY_SECRET_DETAIL_777", last_user)
+                yield json.dumps(
+                    {
+                        "action": "explore",
+                        "tool": "open_source",
+                        "args": {"source_id": "private:e2e_a_0", "before_n": 0, "after_n": 0},
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                observed_tool_results.append(last_user)
+                self.assertIn(long_tail, last_user)
+                yield json.dumps(
+                    {
+                        "action": "seal_letter",
+                        "letter": {
+                            "recipient_id": "user",
+                            "title": "灯塔与深夜独白",
+                            "body": "刚才翻回原文看到了灯塔约定，也读完了那段长独白，顺着它想到一个未来的小故事。",
+                            "unlock_mode": "free",
+                        },
+                        "continue": False,
+                    },
+                    ensure_ascii=False,
+                )
+
+        fake_models = {
+            "test-e2e-open-source": {
+                "name": "Test E2E Open Source",
+                "provider": "vertex",
+                "model": "gemini-e2e-open",
+                "vision": False,
+            }
+        }
+        with patch.dict(config.MODELS, fake_models, clear=False), \
+             patch("ai_providers.MODELS", config.MODELS), \
+             patch("persona_lab_core.MODELS", config.MODELS), \
+             patch("ai_providers.call_vertex", side_effect=_fake_call_vertex):
+            done = await maybe_trigger_digest_future_letter(
+                {"future_letter": {"write": True, "inspiration": "好像早些时候聊过一个约定"}},
+                actor_id="aion",
+                model_key="test-e2e-open-source",
+                trigger_context=tight_ctx["text"],
+                trigger_source_refs=tight_ctx["source_refs"],
+                background=False,
+            )
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(round_counter["n"], 3)
+        self.assertEqual(len(done["letter_ids"]), 1)
+        self.assertEqual(len(observed_tool_results), 2)
 
 
 if __name__ == "__main__":

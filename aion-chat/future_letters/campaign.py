@@ -13,7 +13,7 @@ from typing import Any
 
 from .domain import WRITING_MODES, LetterError, utc_now_iso
 from .manifest import ContextBudget, FutureLettersHostAdapter
-from .session_runner import ModelLockError, SessionCancelledError, run_writing_opportunity
+from .session_runner import ModelLockError, QuotaExhaustedError, SessionCancelledError, run_writing_opportunity
 from .store import FutureLettersStore
 
 FIRST_TRIAL_MODES: tuple[str, ...] = ("revisit_branch", "free_roam", "quiet_solitude")
@@ -98,7 +98,7 @@ class WritingCampaignManager:
         reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        max_exploration_rounds: int = 4,
+        max_exploration_rounds: int = 8,
         max_total_model_calls: int | None = None,
     ) -> dict[str, Any]:
         """创建「写信日」草稿活动（仅校验并落库，不立即调用模型）。"""
@@ -115,11 +115,11 @@ class WritingCampaignManager:
             explicit_opportunities=explicit_opportunities,
             preset=preset,
         )
-        rounds = max(1, min(10, int(max_exploration_rounds or 4)))
+        rounds = max(1, min(200, int(max_exploration_rounds or 8)))
         budget = (
-            max(1, min(200, int(max_total_model_calls)))
+            max(1, min(2000, int(max_total_model_calls)))
             if max_total_model_calls is not None
-            else max(len(plan) * rounds, len(plan) * 2)
+            else max(len(plan) * rounds, len(plan) * 4)
         )
         return self.store.create_campaign(
             title=title or ("初次体验 · 写信日" if preset == "first_trial" else "写信日"),
@@ -227,7 +227,7 @@ class WritingCampaignManager:
             def _is_cancelled() -> bool:
                 return bool(cancel_event is not None and cancel_event.is_set())
 
-            target_statuses = {"pending", "failed"} if retry_failed else {"pending"}
+            target_statuses = {"pending", "paused", "failed"} if retry_failed else {"pending", "paused"}
             for opp in campaign["opportunities"]:
                 if opp["status"] not in target_statuses:
                     continue
@@ -266,7 +266,7 @@ class WritingCampaignManager:
                         reasoning_effort=campaign.get("reasoning_effort"),
                         temperature=campaign.get("temperature"),
                         max_tokens=campaign.get("max_tokens"),
-                        max_exploration_rounds=int(campaign.get("max_exploration_rounds") or 4),
+                        max_exploration_rounds=int(campaign.get("max_exploration_rounds") or 8),
                         remaining_call_budget=remaining_budget,
                         exclude_window_ids=used_windows,
                         context_budget=context_budget,
@@ -293,13 +293,29 @@ class WritingCampaignManager:
                 except SessionCancelledError:
                     self.store.update_opportunity_state(
                         opp["id"],
-                        status="pending",
-                        decision_note="已暂停，等待继续（此前已封存信件已安全保留）",
+                        status="paused",
+                        decision_note="已暂停并保留探索断点，等待继续（此前已封存信件已安全保留）",
                     )
                     self.store.update_campaign_state(
                         campaign_id,
                         status="paused",
-                        pause_reason="活动已暂停，可随时继续剩余机会",
+                        pause_reason="活动已暂停，可随时从断点继续剩余机会",
+                    )
+                    return self.store.get_campaign(campaign_id) or campaign
+                except QuotaExhaustedError as exc:
+                    # 额度不足或限流：暂停并保留断点，绝不切模型，恢复额度后可直接续跑
+                    self.store.update_opportunity_state(
+                        opp["id"],
+                        status="paused",
+                        decision_note="模型额度不足已自动暂停并保留断点，额度恢复后可继续",
+                        error_code=exc.code,
+                        error_message=exc.message,
+                    )
+                    self.store.update_campaign_state(
+                        campaign_id,
+                        status="paused",
+                        pause_reason=f"锁定模型额度不足已自动暂停（已保留断点，未切模型）：{exc.message}",
+                        last_error=exc.message,
                     )
                     return self.store.get_campaign(campaign_id) or campaign
                 except ModelLockError as exc:
@@ -348,10 +364,12 @@ class WritingCampaignManager:
         self,
         opportunity_id: str,
         *,
-        max_exploration_rounds: int = 4,
+        max_exploration_rounds: int = 8,
+        remaining_call_budget: int | None = None,
         context_budget: ContextBudget | None = None,
+        cancel_checker: Any = None,
     ) -> dict[str, Any]:
-        """执行单次独立的写信机会（防并发重入、增量保留已封存信件与调用预算）。"""
+        """执行单次独立的写信机会（防并发重入、增量保留已封存信件与调用预算，支持暂停断点恢复）。"""
         if opportunity_id in self._running_opportunities:
             raise LetterError("opportunity:alreadyRunning", "这次写信机会正在运行中，请勿重复触发", status_code=409)
         opp = self.store.get_opportunity(opportunity_id)
@@ -375,7 +393,9 @@ class WritingCampaignManager:
                     prompt_hint=opp.get("prompt_hint") or "",
                     branch_spec=opp.get("branch_spec") or {},
                     max_exploration_rounds=max_exploration_rounds,
+                    remaining_call_budget=remaining_call_budget,
                     context_budget=context_budget,
+                    cancel_checker=cancel_checker,
                 )
                 self.store.update_opportunity_state(
                     opportunity_id,
@@ -383,8 +403,24 @@ class WritingCampaignManager:
                     decision_note=res.decision_note,
                     error_code=res.error_code,
                     error_message=res.error_message,
-                    finished_at=utc_now_iso(),
+                    finished_at=utc_now_iso() if res.status == "completed" else None,
                 )
+            except SessionCancelledError:
+                self.store.update_opportunity_state(
+                    opportunity_id,
+                    status="paused",
+                    decision_note="已手动暂停并保留探索断点，可随时继续",
+                )
+                return self.store.get_opportunity(opportunity_id) or opp
+            except QuotaExhaustedError as exc:
+                self.store.update_opportunity_state(
+                    opportunity_id,
+                    status="paused",
+                    decision_note="模型额度不足已自动暂停并保留断点，额度恢复后可继续",
+                    error_code=exc.code,
+                    error_message=exc.message,
+                )
+                return self.store.get_opportunity(opportunity_id) or opp
             except LetterError as exc:
                 self.store.update_opportunity_state(
                     opportunity_id,
