@@ -30,6 +30,7 @@ def build_delivery_explanation(
         "user_active": "刚刚有新消息，用户正在活跃对话中，为免打扰取消主动发消息",
         "disabled": "自主唤醒已关闭，本次停止发送消息",
         "action_disabled": "对应的聊天动作开关未开启，本次没有发消息",
+        "stale_after_sleep": "电脑休眠期间唤醒已过期，未继续执行",
     }.get(skipped)
     if skip_reason:
         return skip_reason

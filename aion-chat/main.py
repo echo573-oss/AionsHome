@@ -557,6 +557,8 @@ async def lifespan(app: FastAPI):
         fund_scheduler.start()
         shutdown.register_producer("fund_scheduler", fund_scheduler.stop)
         # 自动记忆总结定时任务
+        from sleep_resume_guard import monitor_sleep_resume_loop
+        shutdown.register_task("sleep_resume_guard", asyncio.create_task(monitor_sleep_resume_loop()))
         shutdown.register_task("digest_task", asyncio.create_task(_auto_digest_loop()))
         shutdown.register_task("cr_digest_task", asyncio.create_task(_connor_1v1_auto_digest_loop()))
         shutdown.register_task("compression_task", asyncio.create_task(auto_calendar_compression_loop()))

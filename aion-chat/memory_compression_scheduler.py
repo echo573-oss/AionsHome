@@ -19,11 +19,13 @@ from memory_compression import (
     get_calendar_compression_job,
     memory_day_for_ts,
 )
+from sleep_resume_guard import cooldown_remaining, note_sleep_elapsed
 
 logger = logging.getLogger(__name__)
 RETRY_SECONDS = 30 * 60
 MAX_ATTEMPTS = 2  # initial attempt + one retry per memory day
 STARTUP_DELAY_SECONDS = 10 * 60
+RESUME_COOLDOWN_SECONDS = STARTUP_DELAY_SECONDS
 
 
 async def ensure_schedule_schema():
@@ -165,7 +167,16 @@ async def auto_calendar_compression_loop():
                     await recover_interrupted_jobs()
                     initialized = True
                     if STARTUP_DELAY_SECONDS > 0:
+                        sleep_started = time.time()
                         await asyncio.sleep(STARTUP_DELAY_SECONDS)
+                        note_sleep_elapsed(sleep_started, STARTUP_DELAY_SECONDS)
+                while True:
+                    resume_wait = cooldown_remaining(RESUME_COOLDOWN_SECONDS)
+                    if resume_wait <= 0:
+                        break
+                    sleep_started = time.time()
+                    await asyncio.sleep(resume_wait)
+                    note_sleep_elapsed(sleep_started, resume_wait)
                 await run_due_compression()
                 delay = await next_check_delay()
             except asyncio.CancelledError:
@@ -174,7 +185,9 @@ async def auto_calendar_compression_loop():
                 logger.exception("Automatic memory compression scheduler failed")
                 delay = 60  # Retry infrastructure failures without a busy loop.
             # Sleep until the next actual deadline, not a minute-by-minute DB scan.
+            sleep_started = time.time()
             await asyncio.sleep(delay)
+            note_sleep_elapsed(sleep_started, delay)
     finally:
         tasks = list(_ACTIVE_JOB_TASKS.values())
         for task in tasks:

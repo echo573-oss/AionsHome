@@ -42,6 +42,19 @@ from autonomy_state import (
 from autonomy_niches import archive_album_event, create_niche_card, recent_niche_index
 from autonomy_receipts import ACTION_NAMES, _OUTCOME_LABELS, action_deliveries, action_outcome, today_wake_context
 from autonomy_trace import append_wake_trace, build_delivery_explanation, new_trace_id
+from sleep_resume_guard import cooldown_remaining, note_sleep_elapsed, resumed_since
+
+# 休眠唤醒后比记忆压缩（10 分钟）再多错开 5 分钟，避免唤醒瞬间抢跑或与压缩撞车。
+RESUME_COOLDOWN_SECONDS = 15 * 60
+_STALE_DECISION_SECONDS = 15 * 60
+
+
+def _is_memory_compression_active() -> bool:
+    try:
+        from memory_compression import _ACTIVE_JOB_TASKS
+    except Exception:
+        return False
+    return any(not task.done() for task in list(_ACTIVE_JOB_TASKS.values()))
 
 _AUTONOMY_WAKE_INTERNAL = ContextVar("autonomy_wake_internal", default=False)
 _AUTONOMY_WAKE_MONITOR_CONTEXT = ContextVar("autonomy_wake_monitor_context", default=None)
@@ -3211,11 +3224,20 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
     action = selected["action"]
     private_action = action in {"role_chat", "seeky_interaction", "study_visit"}
     reason = "" if private_action else str(selected.get("reason") or "")
+    stale_after_sleep = (
+        not manual
+        and (resumed_since(started_at) or (time.time() - started_at) > _STALE_DECISION_SECONDS)
+    )
     wake_record["candidates"] = {
         "available": [{"action": k, "label": ACTION_DEFS.get(k, k)}
                       for k in (selected.get("available_actions") or [])],
         "filtered_out": list(selected.get("filtered_out") or []),
     }
+    if stale_after_sleep:
+        action = ""
+        private_action = False
+        reason = ""
+        selected = {**selected, "action": "", "outcome": "cancelled"}
     wake_record["decision"] = {
         "action": action,
         "action_label": ACTION_NAMES.get(action, ACTION_DEFS.get(action, action)) if action else "",
@@ -3228,7 +3250,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         )
     thought_slot: dict[str, str] = {}
     thought_token = _AUTONOMY_ACTIVITY_THOUGHT.set(thought_slot)
-    skipped = ""
+    skipped = "stale_after_sleep" if stale_after_sleep else ""
     try:
         if action == "rest":
             result = {}
@@ -3338,6 +3360,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
             "user_active": "刚有新消息，这次没有主动发消息",
             "disabled": "自主唤醒已关闭，这次没有继续行动",
             "action_disabled": "对应的聊天动作已关闭，这次没有发消息",
+            "stale_after_sleep": "电脑休眠期间唤醒已过期，未继续执行",
         }.get(skipped, "这次行动没有执行"),
         "unavailable": f"没有满足「{ACTION_NAMES.get(action, '本次行动')}」的条件",
         "interrupted": "这次行动中途结束",
@@ -3495,7 +3518,25 @@ class IdleAutonomyManager:
         task_id = f'wake_{actor}'
         while True:
             try:
+                sleep_started = time.time()
                 await asyncio.sleep(10 * 60)
+                note_sleep_elapsed(sleep_started, 10 * 60)
+                if cooldown_remaining(RESUME_COOLDOWN_SECONDS) > 0:
+                    await record_task_status(
+                        task_id,
+                        'waiting',
+                        '电脑刚从休眠唤醒，暂缓本轮自主醒来，等待网络与系统稳定。',
+                        retry='冷静期结束后自动恢复检查。',
+                    )
+                    continue
+                if _is_memory_compression_active():
+                    await record_task_status(
+                        task_id,
+                        'waiting',
+                        '记忆压缩正在进行，本轮自主醒来顺延避让。',
+                        retry='压缩完成后下一轮自动恢复检查。',
+                    )
+                    continue
                 result = await self.run_actor_once(actor, manual=False)
                 skipped, outcome = result.get('skipped'), result.get('outcome')
                 if skipped == 'disabled':
