@@ -10,6 +10,20 @@
     manual: '亲手写下',
   };
 
+  const UNLOCK_MODE_LABELS = {
+    free: '自选信',
+    scheduled: '定时信',
+    random: '随机信',
+    condition: '情境信',
+  };
+
+  const CATEGORY_EXAMPLES = {
+    condition: ['拥抱信', '想念信', '成长信', '和好信', '日常信', '庆祝信'],
+    scheduled: ['生日信', '节日信', '纪念日信', '四季信', '远期信', '约定信'],
+    random: ['惊喜信', '彩蛋信', '恶作剧信', '漂流信'],
+    free: ['悄悄话', '睡前信', '故事信', '秘密信', '未完待续'],
+  };
+
   const CAMPAIGN_STATUS_LABELS = {
     draft: '待启动',
     running: '进行中',
@@ -60,6 +74,8 @@
     const btnPrimary = (!env.is_opened && env.can_open) ? ' primary' : '';
     const btnDisabled = (!env.is_opened && !env.can_open) ? ' disabled' : '';
     const integrityWarn = env.integrity_ok === false ? ' · 校验异常' : '';
+    const displayCategory = (env.display_category || env.category_label || UNLOCK_MODE_LABELS[env.unlock_mode] || '').trim();
+    const metaParts = [displayCategory, MODE_LABELS[env.writing_mode] || ''].filter(Boolean);
 
     return `
       <article class="fl-envelope${openedCls}" data-id="${escapeHtml(env.id)}" data-color="${escapeHtml(color)}" data-wax="${escapeHtml(wax)}">
@@ -75,7 +91,7 @@
         </div>
         <div class="fl-env-hint">${escapeHtml(env.unlock_hint || '')}${escapeHtml(integrityWarn)}</div>
         <div class="fl-env-actions">
-          <span class="fl-card-meta">${escapeHtml(MODE_LABELS[env.writing_mode] || '')}</span>
+          <span class="fl-card-meta">${escapeHtml(metaParts.join(' · '))}</span>
           <button type="button" class="fl-env-btn${btnPrimary}" data-action="open-or-read" data-letter-id="${escapeHtml(env.id)}"${btnDisabled}>${escapeHtml(actionLabel)}</button>
         </div>
       </article>
@@ -88,6 +104,8 @@
     envelopeActionLabel,
     renderEnvelopeCardHtml,
     MODE_LABELS,
+    UNLOCK_MODE_LABELS,
+    CATEGORY_EXAMPLES,
   };
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exportedHelpers;
@@ -208,6 +226,8 @@
       `收信人：${letter.recipient_name || letter.recipient_id}`,
       `写于：${formatShortDate(letter.written_at)}`,
     ];
+    const readerCategory = (letter.display_category || letter.category_label || UNLOCK_MODE_LABELS[letter.unlock_mode] || '').trim();
+    if (readerCategory) metaBits.push(`类别：${readerCategory}`);
     if (letter.opened_at) metaBits.push(`拆封于：${formatShortDate(letter.opened_at)}`);
     document.getElementById('flReaderMeta').innerHTML = metaBits.map((b) => `<span>${escapeHtml(b)}</span>`).join('');
     document.getElementById('flReaderBody').textContent = letter.body || '';
@@ -292,6 +312,17 @@
     document.getElementById('flUnlockExtraScheduled').hidden = mode !== 'scheduled';
     document.getElementById('flUnlockExtraRandom').hidden = mode !== 'random';
     document.getElementById('flUnlockExtraCondition').hidden = mode !== 'condition';
+    const datalist = document.getElementById('flCategoryLabelOptions');
+    const catInput = document.getElementById('flCategoryLabelInput');
+    const examples = (metaCache && metaCache.category_label_examples && metaCache.category_label_examples[mode])
+      || CATEGORY_EXAMPLES[mode]
+      || [];
+    if (datalist) {
+      datalist.innerHTML = examples.map((item) => `<option value="${escapeHtml(item)}"></option>`).join('');
+    }
+    if (catInput && examples.length) {
+      catInput.placeholder = `例如：${examples.slice(0, 3).join('、')}（可自由命名或留空）`;
+    }
   }
 
   async function handleComposeSubmit(event) {
@@ -312,6 +343,7 @@
       unlock_window_start: mode === 'random' ? document.getElementById('flRandomStartInput').value : null,
       unlock_window_end: mode === 'random' ? document.getElementById('flRandomEndInput').value : null,
       unlock_condition: mode === 'condition' ? document.getElementById('flConditionInput').value.trim() : '',
+      category_label: (document.getElementById('flCategoryLabelInput')?.value || '').trim(),
       visual_style: {
         envelope_color: document.getElementById('flColorSelect').value,
         paper_style: document.getElementById('flPaperSelect').value,

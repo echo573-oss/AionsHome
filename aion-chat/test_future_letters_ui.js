@@ -72,3 +72,55 @@ test('persona-lab branch modal exposes future_letter target without auto-trigger
   assert.ok(plabSource.includes('future_letter'), '分支弹窗应支持分支到寄往以后');
   assert.ok(plabSource.includes("if (targetType === 'future_letter')"), '分支到寄往以后后不应自动触发模型回复');
 });
+
+test('renderEnvelopeCardHtml displays custom category_label and falls back to unlock_mode label', () => {
+  const customHtml = ui.renderEnvelopeCardHtml({
+    id: 'flt_cat_1',
+    author_id: 'aion',
+    author_name: '岚',
+    recipient_id: 'user',
+    recipient_name: '知',
+    title: '给累了的你',
+    unlock_mode: 'condition',
+    category_label: '拥抱信',
+    display_category: '拥抱信',
+    writing_mode: 'present_note',
+    is_opened: false,
+    can_open: true,
+    requires_condition_confirm: true,
+    integrity_ok: true,
+  });
+  assert.ok(customHtml.includes('拥抱信'));
+
+  const fallbackHtml = ui.renderEnvelopeCardHtml({
+    id: 'flt_cat_2',
+    author_id: 'aion',
+    author_name: '岚',
+    recipient_id: 'user',
+    recipient_name: '知',
+    title: '明年今日',
+    unlock_mode: 'scheduled',
+    category_label: '',
+    writing_mode: 'quiet_solitude',
+    is_opened: false,
+    can_open: false,
+    requires_condition_confirm: false,
+    integrity_ok: true,
+  });
+  assert.ok(fallbackHtml.includes('定时信'));
+});
+
+test('SystemNoticeUI renders clickable centered future_letter_sealed notice', () => {
+  const noticeUI = require('./static/system-notice-ui.js');
+  const msg = {
+    role: 'system',
+    content: '✉️ 岚给你寄了一封拥抱信',
+    attachments: [{ type: 'future_letter_sealed', letter_id: 'flt_1', href: '/future-letters' }],
+  };
+  assert.equal(noticeUI.isFutureLetterNotice(msg), true);
+  const html = noticeUI.renderSystemNoticeContent(msg.content, { attachments: msg.attachments });
+  assert.ok(html.includes('future-letter-sealed-link'));
+  assert.ok(html.includes('href="/future-letters"'));
+  assert.ok(html.includes('✉️ 岚给你寄了一封拥抱信'));
+  assert.ok(html.includes('SystemNoticeUI.openFutureLetters(event)'));
+});

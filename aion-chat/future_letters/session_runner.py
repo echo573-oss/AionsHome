@@ -16,8 +16,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .domain import (
+    CATEGORY_LABEL_EXAMPLES,
     ENVELOPE_COLORS,
     PAPER_STYLES,
+    UNLOCK_MODE_LABELS,
     WAX_SEALS,
     WRITING_MODES,
     WRITING_MODE_LABELS,
@@ -206,6 +208,11 @@ def _build_session_instructions(
     hint_line = f"\n本次轻提示（仅供参考，可完全忽略）：{prompt_hint.strip()}\n" if prompt_hint.strip() else ""
     now_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
 
+    category_examples_lines = "\n".join(
+        f"  - {UNLOCK_MODE_LABELS.get(k, k)}（{k}）：{'、'.join(vals)}"
+        for k, vals in CATEGORY_LABEL_EXAMPLES.items()
+    )
+
     return (
         f"[寄往以后 · 独立写信时间]\n"
         f"现在时间：{now_str}\n"
@@ -215,13 +222,16 @@ def _build_session_instructions(
         "这是属于你的安静独立空间：你写下的信会被直接封存进「寄往以后」未来信匣，不会进入聊天记录、系统日志或长期记忆。\n"
         "内容完全由你决定——可以是日常琐事、一个玩笑、一段故事、研究设想、读书推荐、未完成的约定、或者小小的恶作剧；"
         "不必刻意隆重，也可以在想了一会儿之后决定这次先不写（0 封完全可以），也可以写 1 封或多封。\n"
+        "你可以在四种拆封方式（free 自选信 / scheduled 定时信 / random 随机信 / condition 情境信）之外，"
+        "按需填写一个简短的展示细分类别 `category_label`（可选，也可留空；可自由命名，不限于以下范例）：\n"
+        f"{category_examples_lines}\n"
         f"{hint_line}\n"
         f"{tools_doc}\n"
         f"每次回复请严格只输出一个合法 JSON 对象（本机会最多 {max_rounds} 轮）：\n"
         "1. 探索材料：\n"
         '   `{"action":"explore","tool":"工具名","args":{...}}`\n'
         "2. 封存一封信（封存后将永久保存，不可再修改）：\n"
-        '   `{"action":"seal_letter","letter":{"recipient_id":"user","title":"信封标题","epigraph":"信封上的一句寄语（可选）","body":"信件正文","unlock_mode":"free|scheduled|random|condition","unlock_at":"YYYY-MM-DD（scheduled必填）","unlock_window_start":"YYYY-MM-DD（random必填）","unlock_window_end":"YYYY-MM-DD（random必填）","unlock_condition":"开启条件说明（condition必填）","visual_style":{"envelope_color":"'
+        '   `{"action":"seal_letter","letter":{"recipient_id":"user","title":"信封标题","epigraph":"信封上的一句寄语（可选）","body":"信件正文","unlock_mode":"free|scheduled|random|condition","category_label":"可选细分类别，如拥抱信、生日信、悄悄话，或留空","unlock_at":"YYYY-MM-DD（scheduled必填）","unlock_window_start":"YYYY-MM-DD（random必填）","unlock_window_end":"YYYY-MM-DD（random必填）","unlock_condition":"开启条件说明（condition必填）","visual_style":{"envelope_color":"'
         + "|".join(ENVELOPE_COLORS)
         + '","paper_style":"'
         + "|".join(PAPER_STYLES)
@@ -318,14 +328,21 @@ async def run_writing_opportunity(
     context_blocks: list[str] = []
     used_source_window_id = ""
 
+    trigger_context = str((branch_spec or {}).get("trigger_context") or "").strip()
+    if trigger_context:
+        trimmed_trigger = trigger_context[-budget.present_total_chars :] if len(trigger_context) > budget.present_total_chars else trigger_context
+        context_blocks.append(f"[触发写信时的聊天前情（只读参考）]\n{trimmed_trigger}")
+        source_trace["trigger_context_included"] = True
+
     if mode == "present_note":
-        excerpt_text = await host.get_present_context_excerpt(actor_id, limit=20)
-        if excerpt_text.strip():
-            trimmed_present = excerpt_text.strip()
-            if len(trimmed_present) > budget.present_total_chars:
-                trimmed_present = trimmed_present[-budget.present_total_chars :]
-            context_blocks.append(f"[当下生活与近期片段（只读参考）]\n{trimmed_present}")
-            source_trace["present_context_included"] = True
+        if not trigger_context:
+            excerpt_text = await host.get_present_context_excerpt(actor_id, limit=20)
+            if excerpt_text.strip():
+                trimmed_present = excerpt_text.strip()
+                if len(trimmed_present) > budget.present_total_chars:
+                    trimmed_present = trimmed_present[-budget.present_total_chars :]
+                context_blocks.append(f"[当下生活与近期片段（只读参考）]\n{trimmed_present}")
+                source_trace["present_context_included"] = True
     elif mode == "revisit_branch":
         spec = dict(branch_spec or {})
         excerpt: BranchExcerpt | None = _excerpt_from_frozen_snapshot(spec.get("frozen_snapshot") or {})
@@ -559,6 +576,7 @@ async def run_writing_opportunity(
                         unlock_window_start=item.get("unlock_window_start"),
                         unlock_window_end=item.get("unlock_window_end"),
                         unlock_condition=str(item.get("unlock_condition") or ""),
+                        category_label=str(item.get("category_label") or ""),
                         model_key=inv_result.actual_model_key,
                         model_provider=inv_result.confirmed_provider or inv_result.actual_provider or resolved_provider,
                         model_id=confirmed_or_empty_model_id,

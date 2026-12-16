@@ -1067,7 +1067,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
             msgs = []
             if connor_room:
                 cur = await db.execute(
-                    "SELECT m.id, m.sender, m.content, m.created_at FROM chatroom_messages m "
+                    "SELECT m.id, m.room_id, m.sender, m.content, m.created_at FROM chatroom_messages m "
                     "JOIN chatroom_rooms r ON r.id = m.room_id "
                     "WHERE r.type = 'connor_1v1' AND m.created_at > ? AND m.sender != 'system' "
                     "ORDER BY m.created_at ASC",
@@ -1086,7 +1086,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
             group_room = await cur.fetchone()
             if group_room:
                 cur = await db.execute(
-                    "SELECT m.id, m.sender, m.content, m.created_at FROM chatroom_messages m "
+                    "SELECT m.id, m.room_id, m.sender, m.content, m.created_at FROM chatroom_messages m "
                     "JOIN chatroom_rooms r ON r.id = m.room_id "
                     "WHERE r.type = 'group' AND m.created_at > ? AND m.sender != 'system' "
                     "ORDER BY m.created_at ASC",
@@ -1336,6 +1336,17 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
 
             today_rooms_ctx = await build_today_room_digest_context("connor")
             today_rooms_block = f"{today_rooms_ctx}\n\n" if today_rooms_ctx else ""
+            future_letter_prompt_section = ""
+            future_letter_json_field = ""
+            try:
+                from future_letters.aionshome_adapter import (
+                    build_digest_future_letter_json_field,
+                    build_digest_future_letter_prompt_section,
+                )
+                future_letter_prompt_section = build_digest_future_letter_prompt_section(user_name)
+                future_letter_json_field = build_digest_future_letter_json_field()
+            except Exception:
+                pass
             diary_prompt = (
                 f"{persona_block}"
                 f"当前时间：{time_str}\n\n"
@@ -1353,7 +1364,8 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 f"你可以自行决定是否发布一次朋友圈，朋友圈不用每次都发，有想吐槽或者感慨，或者搞笑的事情，或者用朋友圈隔空向对方喊话。\n"
                 f"moment.expect_reply 表示发布朋友圈后是否希望另一个角色主动评论：true=希望对方回复，false=只发布、不触发回复；请根据朋友圈内容和你当下是否想与对方互动自行决定。\n"
                 f"你可以自行决定是否给{user_name}送一份图片小礼物。送礼应是更低概率的特殊事件，只在特殊日子，或聊天中确实有特别温馨、感动、有意义、值得纪念的内容时才送；不要为了完成任务而送礼，也不要用礼物重复日记或朋友圈已经表达的普通感想。\n"
-                f"givegift 为 true 时，gift.image_prompt 填写英文生图提示词，gift.message 填写符合你人设、自然真挚的赠言；为 false 时两项留空。\n\n"
+                f"givegift 为 true 时，gift.image_prompt 填写英文生图提示词，gift.message 填写符合你人设、自然真挚的赠言；为 false 时两项留空。\n"
+                f"{future_letter_prompt_section}\n"
                 f"严格只输出 JSON，不要输出 Markdown，不要解释：\n"
                 f"{{\n"
                 f"  \"room_notes\": [\n"
@@ -1362,7 +1374,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                 f"  \"post_moment\": false,\n"
                 f"  \"moment\": {{\"content\": \"朋友圈内容，post_moment 为 false 时留空\", \"expect_reply\": false}},\n"
                 f"  \"givegift\": false,\n"
-                f"  \"gift\": {{\"image_prompt\": \"英文生图提示词，givegift 为 false 时留空\", \"message\": \"赠言，givegift 为 false 时留空\"}}\n"
+                f"  \"gift\": {{\"image_prompt\": \"英文生图提示词，givegift 为 false 时留空\", \"message\": \"赠言，givegift 为 false 时留空\"}}{future_letter_json_field}\n"
                 f"}}"
             )
             diary_text = await simple_connor_cli_call(
@@ -1397,6 +1409,26 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                     await send_gift_from_decision(diary_data, sender="connor")
                 except Exception as e:
                     print(f"[chatroom_digest] 执行送礼决定失败: {e}")
+                try:
+                    from future_letters.aionshome_adapter import maybe_trigger_digest_future_letter
+                    last_msg = msgs[-1] if msgs else {}
+                    fl_room_id = str(
+                        last_msg.get("room_id")
+                        or target_room_id
+                        or (connor_room["id"] if connor_room else "")
+                        or (group_room["id"] if group_room else "")
+                    )
+                    await maybe_trigger_digest_future_letter(
+                        diary_data,
+                        actor_id="connor",
+                        model_key=model_key,
+                        trigger_context=context_text,
+                        notify_channel="chatroom",
+                        notify_scope_id=fl_room_id,
+                        background=True,
+                    )
+                except Exception as e:
+                    print(f"[chatroom_digest] 触发未来写信失败: {e}")
         except Exception as e:
             print(f"[chatroom_digest] 生成日记失败: {e}")
 

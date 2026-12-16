@@ -15,9 +15,11 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from future_letters import (
+    CATEGORY_LABEL_EXAMPLES,
     ENVELOPE_COLORS,
     PAPER_STYLES,
     UNLOCK_MODES,
+    UNLOCK_MODE_LABELS,
     WAX_SEALS,
     WRITING_MODES,
     WRITING_MODE_LABELS,
@@ -30,6 +32,7 @@ from future_letters.aionshome_adapter import (
     get_campaign_manager,
     get_host,
     get_store,
+    run_opportunity_and_notify,
 )
 from local_http import require_local_request
 
@@ -51,6 +54,7 @@ class SealLetterBody(BaseModel):
     unlock_window_start: Optional[str] = None
     unlock_window_end: Optional[str] = None
     unlock_condition: str = Field(default="", max_length=300)
+    category_label: str = Field(default="", max_length=24)
     visual_style: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: Optional[str] = Field(default=None, max_length=120)
 
@@ -97,6 +101,8 @@ async def api_meta():
         "actors": host.list_actors(),
         "models": host.list_available_models(),
         "unlock_modes": list(UNLOCK_MODES),
+        "unlock_mode_labels": dict(UNLOCK_MODE_LABELS),
+        "category_label_examples": {k: list(v) for k, v in CATEGORY_LABEL_EXAMPLES.items()},
         "writing_modes": [
             {"id": m, "label": WRITING_MODE_LABELS.get(m, m)} for m in WRITING_MODES
         ],
@@ -156,6 +162,7 @@ async def api_seal_letter(body: SealLetterBody):
             unlock_window_start=body.unlock_window_start,
             unlock_window_end=body.unlock_window_end,
             unlock_condition=body.unlock_condition,
+            category_label=body.category_label,
             writing_mode="manual",
             source_trace={"origin": "human_compose"},
             idempotency_key=body.idempotency_key,
@@ -350,9 +357,10 @@ async def api_create_opportunity(body: CreateOpportunityBody):
 
 @router.post("/opportunities/{opportunity_id}/run", dependencies=[Depends(require_local_request)])
 async def api_run_opportunity(opportunity_id: str):
-    mgr = get_campaign_manager()
     try:
-        opp = await mgr.run_standalone_opportunity(opportunity_id)
+        opp = await run_opportunity_and_notify(opportunity_id, raise_on_error=True)
     except LetterError as exc:
         _raise_http(exc)
+    if not opp:
+        raise HTTPException(status_code=404, detail={"code": "opportunity:notFound", "message": "写信机会不存在"})
     return {"opportunity": opp}

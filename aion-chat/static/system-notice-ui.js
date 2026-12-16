@@ -22,6 +22,23 @@
     return false;
   }
 
+  function openFutureLetters(event) {
+    if (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const url = '/future-letters';
+    if (typeof window.openSubPage === 'function') window.openSubPage(url);
+    else if (window.parent !== window && typeof window.parent.openSubPage === 'function') window.parent.openSubPage(url);
+    else window.location.href = url;
+    return false;
+  }
+
+  function isFutureLetterNotice(message) {
+    return Array.isArray(message?.attachments)
+      && message.attachments.some(item => item && item.type === 'future_letter_sealed');
+  }
+
   // Display-only labels, matching the controller's factory mode numbering.
   const TOY_STRETCH_NAMES = ['主体关闭', '慢速旋转伸缩', '中速旋转伸缩', '三短一长', '混合变速', '单次停顿脉冲', '快速停顿脉冲', '连续短脉冲'];
   const TOY_VIBRATE_NAMES = ['震动关闭', '高频连续波', '轻柔细振波', '渐强波', '慢速起伏波', '间歇脉冲', '快速锯齿波', '中速锯齿波', '阶梯脉冲', '高速方波脉冲', '低速方波脉冲'];
@@ -78,6 +95,11 @@
     const escapeHtml = typeof options?.escapeHtml === 'function'
       ? options.escapeHtml
       : fallbackEscape;
+    const futureLetter = (options?.attachments || []).find(item => item?.type === 'future_letter_sealed');
+    if (futureLetter) {
+      const href = futureLetter.href || '/future-letters';
+      return `<a class="future-letter-sealed-link" href="${escapeHtml(href)}" onclick="return SystemNoticeUI.openFutureLetters(event)">${escapeHtml(text)}</a>`;
+    }
     const gameInvite = (options?.attachments || []).find(item => item?.type === 'mini_game_invite');
     if (gameInvite && GAME_LOBBIES.has(gameInvite.game)) {
       return `<a class="mini-game-invite" href="${GAME_LOBBIES.get(gameInvite.game)}" onclick="return SystemNoticeUI.openMiniGame(event, '${gameInvite.game}')"><span aria-hidden="true">${gameInvite.game === '桌球' ? '🎱' : gameInvite.game === '吹牛骰子' ? '🎲' : '🃏'}</span><span>${escapeHtml(gameInvite.actor_name || 'AI')}邀请你玩${escapeHtml(gameInvite.game)}</span><span class="mini-game-invite-go">进入游戏 →</span></a>`;
@@ -143,5 +165,5 @@
     return {content: content.trim(), noticeHtml};
   }
 
-  return {renderSystemNoticeContent, splitInlineToyCommands, openMiniGame};
+  return {renderSystemNoticeContent, splitInlineToyCommands, openMiniGame, openFutureLetters, isFutureLetterNotice};
 });

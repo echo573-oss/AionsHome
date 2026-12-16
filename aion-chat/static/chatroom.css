@@ -1487,6 +1487,11 @@ body[data-theme="light"] .link-preview-card:hover {
   -webkit-user-select: none;
 }
 .lounge-visit-status-line { font-size:11px; opacity:0.82; padding-top:3px; padding-bottom:3px; }
+.system-event-msg.future-letter-notice { width:100%; align-items:center; text-align:center; padding:0; margin:6px 0; }
+.system-event-msg.future-letter-notice .system-event-line { justify-content:center; width:auto; }
+.system-event-msg.future-letter-notice .system-notice-marker { display:none; }
+.future-letter-sealed-link { display:inline-flex; align-items:center; justify-content:center; padding:3px 10px; border-radius:999px; color:var(--text3); text-decoration:none; transition:background 0.18s ease, color 0.18s ease; touch-action:manipulation; }
+.future-letter-sealed-link:hover, .future-letter-sealed-link:focus-visible { background:var(--surface2); color:var(--text2); outline:none; }
 .system-event-line {
   position: relative;
   display: flex;

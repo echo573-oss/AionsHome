@@ -813,6 +813,8 @@ def _is_model_visible_timeline_message(message: dict) -> bool:
         return False
     if any(isinstance(a, dict) and a.get('type') in ('svakom_command_notice', 'ankni_command_notice') for a in attachments):
         return False
+    if any(isinstance(a, dict) and a.get('type') == 'future_letter_sealed' for a in attachments):
+        return False
     if trip_card(attachments) is not None:
         return True
     explicitly_model_visible = any(

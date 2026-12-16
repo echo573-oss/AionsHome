@@ -31,6 +31,7 @@ from .domain import (
     normalize_iso_datetime,
     parse_iso_timestamp,
     pick_random_unlock_iso,
+    sanitize_category_label,
     sanitize_visual_style,
     to_envelope_dto,
     to_opened_letter_dto,
@@ -287,6 +288,7 @@ class FutureLettersStore:
         unlock_window_start: str | None = None,
         unlock_window_end: str | None = None,
         unlock_condition: str = "",
+        category_label: str = "",
         written_at: str | None = None,
         model_key: str = "",
         model_provider: str = "",
@@ -351,6 +353,9 @@ class FutureLettersStore:
         letter_id = f"flt_{uuid.uuid4().hex[:14]}"
         clean_visual = sanitize_visual_style(visual_style)
         clean_trace = dict(source_trace or {})
+        clean_category = sanitize_category_label(category_label or clean_trace.get("category_label"))
+        if clean_category:
+            clean_trace["category_label"] = clean_category
 
         record: dict[str, Any] = {
             "id": letter_id,

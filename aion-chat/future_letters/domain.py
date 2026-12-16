@@ -15,6 +15,18 @@ from datetime import datetime, timezone
 from typing import Any
 
 UNLOCK_MODES = ("free", "scheduled", "random", "condition")
+UNLOCK_MODE_LABELS: dict[str, str] = {
+    "free": "自选信",
+    "scheduled": "定时信",
+    "random": "随机信",
+    "condition": "情境信",
+}
+CATEGORY_LABEL_EXAMPLES: dict[str, tuple[str, ...]] = {
+    "condition": ("拥抱信", "想念信", "成长信", "和好信", "日常信", "庆祝信"),
+    "scheduled": ("生日信", "节日信", "纪念日信", "四季信", "远期信", "约定信"),
+    "random": ("惊喜信", "彩蛋信", "恶作剧信", "漂流信"),
+    "free": ("悄悄话", "睡前信", "故事信", "秘密信", "未完待续"),
+}
 WRITING_MODES = (
     "present_note",
     "revisit_branch",
@@ -58,6 +70,7 @@ MAX_TITLE_CHARS = 120
 MAX_EPIGRAPH_CHARS = 300
 MAX_CONDITION_CHARS = 300
 MAX_POSTMARK_CHARS = 80
+MAX_CATEGORY_LABEL_CHARS = 24
 
 
 class LetterError(Exception):
@@ -166,6 +179,36 @@ def verify_letter_integrity(record: dict[str, Any]) -> bool:
     if not expected:
         return False
     return secrets.compare_digest(expected, compute_letter_integrity(record))
+
+
+def sanitize_category_label(raw: Any) -> str:
+    """清理可选的信件展示细分类别（开放命名，不限制为封闭枚举）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    cleaned = "".join(ch for ch in text if ch >= " " and ch != "\x7f").strip()
+    return cleaned[:MAX_CATEGORY_LABEL_CHARS]
+
+
+def resolve_display_category(unlock_mode: str, category_label: Any = "") -> str:
+    """返回面向用户展示的信件类别：优先细分类别，未填写时回退至四种底层分类。"""
+    custom = sanitize_category_label(category_label)
+    if custom:
+        return custom
+    mode = str(unlock_mode or "free").strip().lower()
+    return UNLOCK_MODE_LABELS.get(mode, "未来信")
+
+
+def format_sealed_notice_text(
+    author_name: str,
+    *,
+    unlock_mode: str,
+    category_label: Any = "",
+) -> str:
+    """生成成功封存后的聊天轻提示文案（绝不含标题、正文、解锁时间或开启条件）。"""
+    name = str(author_name or "").strip() or "AI"
+    category = resolve_display_category(unlock_mode, category_label)
+    return f"✉️ {name}给你寄了一封{category}"
 
 
 def sanitize_visual_style(raw: dict[str, Any] | None) -> dict[str, str]:
@@ -289,6 +332,11 @@ def to_envelope_dto(
 
     visual = sanitize_visual_style(record.get("visual_style"))
     source_trace = record.get("source_trace") or {}
+    category_label = sanitize_category_label(
+        record.get("category_label")
+        or (source_trace.get("category_label") if isinstance(source_trace, dict) else "")
+    )
+    display_category = resolve_display_category(mode, category_label)
     model_audit = source_trace.get("model_audit") if isinstance(source_trace, dict) else {}
     if not isinstance(model_audit, dict):
         model_audit = {}
@@ -306,6 +354,8 @@ def to_envelope_dto(
         "written_at": record.get("written_at") or "",
         "sealed_at": record.get("sealed_at") or "",
         "unlock_mode": mode,
+        "category_label": category_label,
+        "display_category": display_category,
         "unlock_at": visible_unlock_at,
         "unlock_window_start": record.get("unlock_window_start") or None,
         "unlock_window_end": record.get("unlock_window_end") or None,

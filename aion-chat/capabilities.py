@@ -142,8 +142,9 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         "future_letters",
         "寄往以后 · 未来信匣",
         "social",
-        "注入 [FUTURE_LETTER_REQUEST:简短灵感|可选模式]，让模型在聊天时可申请一次独立隔离的未来写信机会（绝不在聊天里写出正文，避免剧透或泄露）。",
+        "整理记忆时，由主模型顺便判断是否想给以后留一封信；想写时会在完全独立的私密会话里用同一主模型写完并封存，成功后在聊天中轻提示。",
         default_enabled=True,
+        runtime_note="不在日常对话提示词里占用字数，仅在记忆整理阶段由主模型自主决定，真正写信在独立私密会话中完成。",
     ),
     CapabilityDef(
         "river_digest",
@@ -860,13 +861,6 @@ async def build_capability_prompt_items(
             f"聊天真正有感触时可悄悄记一笔到「{room_title}」（每轮最多 1 条，系统会隐藏标记，**绝对不要在聊天正文剧透或提起你在写笔记**）。"
             f"status 可选 private（仅自己看）、locked（暗号页，附带 passphrase / passphrase_hint 与 readers 如 [\"user\"]）、"
             f"diary（仅向 readers 公开，动态只提示写了日记）；可设 commenters 与 response_expectation（silent / open / eager）。"
-        )
-
-    if _active("future_letters"):
-        abilities.append(
-            "[FUTURE_LETTER_REQUEST:一句话灵感|可选模式] — 当你想给未来的对方或自己留一封私密信进「寄往以后」信匣时，"
-            "用这条指令预约一次安静独立的隔离写信机会（模式可选 quiet_solitude / free_roam / present_note，可省略）。"
-            "**严禁在当前聊天中直接写出信件正文**，仅留简短灵感锚点即可，真正写信会在完全隔离的私密信匣会话中进行。"
         )
 
     if _active("memory_write"):

@@ -87,6 +87,12 @@
         </div>
 
         <label class="fl-field">
+          <span class="form-label">信件类别（可选，可自由命名）</span>
+          <input type="text" class="form-input" id="flCategoryLabelInput" name="category_label" list="flCategoryLabelOptions" maxlength="24" placeholder="例如：悄悄话、睡前信、故事信（留空则按拆封方式显示）">
+          <datalist id="flCategoryLabelOptions"></datalist>
+        </label>
+
+        <label class="fl-field">
           <span class="form-label">信封标题</span>
           <input type="text" class="form-input" id="flTitleInput" name="title" maxlength="120" required placeholder="写在信封正面的一句话">
         </label>
@@ -265,6 +271,6 @@
     </article>
   </dialog>
 
-  <script src="/static/future-letters.js?v=20261215-1cd9c4" defer></script>
+  <script src="/static/future-letters.js?v=20261216-464383" defer></script>
 </body>
 </html>

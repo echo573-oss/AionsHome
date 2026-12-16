@@ -479,6 +479,146 @@ class TestFutureLettersAionsHomeIntegration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r_csrf.status_code, 403)
 
+    async def test_digest_auto_future_letter_notice_and_context_isolation(self):
+        import capabilities
+        import context_builder
+        from future_letters.aionshome_adapter import (
+            build_digest_future_letter_json_field,
+            build_digest_future_letter_prompt_section,
+            maybe_trigger_digest_future_letter,
+        )
+
+        # 1. 不再占用日常聊天 Prompt，而是由记忆整理阶段按开关注入
+        abilities_items = await capabilities.build_capability_prompt_items(user_name="知")
+        abilities_prompt = "\n".join(abilities_items)
+        self.assertNotIn("FUTURE_LETTER_REQUEST", abilities_prompt)
+        self.assertIn("future_letter.write", build_digest_future_letter_prompt_section("知"))
+        self.assertIn('"future_letter"', build_digest_future_letter_json_field())
+
+        # 2. 记忆整理决定写信 -> 后台独立写信 -> 成功封存后插入 UI-only 轻提示且不泄露正文/标题/条件
+        secret_body = "DIGEST_SECRET_BODY_9912"
+        secret_title = "绝不提前透露的秘密标题"
+        secret_cond = "绝不提前透露的开启条件"
+
+        async def _fake_call_vertex(messages, model, meta, temperature=None, max_tokens=None, **kwargs):
+            yield json.dumps(
+                {
+                    "action": "seal_letter",
+                    "letter": {
+                        "recipient_id": "user",
+                        "title": secret_title,
+                        "body": secret_body,
+                        "unlock_mode": "condition",
+                        "unlock_condition": secret_cond,
+                        "category_label": "拥抱信",
+                    },
+                    "continue": False,
+                },
+                ensure_ascii=False,
+            )
+
+        fake_models = {
+            "test-digest-locked": {
+                "name": "Test Digest Locked",
+                "provider": "vertex",
+                "model": "gemini-digest-locked",
+                "vision": False,
+            }
+        }
+        conv_id = "conv_digest_fl_notice"
+        async with get_db() as db:
+            await db.execute(
+                "INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at) VALUES (?,?,?,?)",
+                (conv_id, "测试对话", 1700000000.0, 1700000000.0),
+            )
+            await db.commit()
+
+        broadcasts: list[dict] = []
+
+        async def _fake_broadcast(payload):
+            broadcasts.append(payload)
+
+        with patch.dict(config.MODELS, fake_models, clear=False), \
+             patch("ai_providers.MODELS", config.MODELS), \
+             patch("persona_lab_core.MODELS", config.MODELS), \
+             patch("ai_providers.call_vertex", side_effect=_fake_call_vertex), \
+             patch("ws.manager.broadcast", side_effect=_fake_broadcast):
+            done = await maybe_trigger_digest_future_letter(
+                {
+                    "future_letter": {
+                        "write": True,
+                        "inspiration": "聊到加班很辛苦，想留一封拥抱信",
+                        "writing_mode": "present_note",
+                    }
+                },
+                actor_id="aion",
+                model_key="test-digest-locked",
+                trigger_context="[22:00][私聊] 知: 今天加班好累",
+                notify_channel="private",
+                notify_scope_id=conv_id,
+                background=False,
+            )
+
+        self.assertIsNotNone(done)
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["origin"], "digest_auto")
+        self.assertEqual(len(done["letter_ids"]), 1)
+
+        # 检查聊天窗口插入的 UI-only 轻提示
+        async with get_db() as db:
+            cur = await db.execute(
+                "SELECT id, role, content, attachments FROM messages WHERE conv_id = ? AND role = 'system'",
+                (conv_id,),
+            )
+            rows = await cur.fetchall()
+        self.assertEqual(len(rows), 1)
+        _mid, role, content, raw_atts = rows[0]
+        self.assertEqual(role, "system")
+        self.assertIn("给你寄了一封拥抱信", content)
+        self.assertNotIn(secret_body, content)
+        self.assertNotIn(secret_title, content)
+        self.assertNotIn(secret_cond, content)
+        atts = json.loads(raw_atts)
+        self.assertEqual(atts[0]["type"], "future_letter_sealed")
+        self.assertEqual(atts[0]["href"], "/future-letters")
+        self.assertTrue(any(ev.get("type") == "msg_created" for ev in broadcasts))
+
+        # 确认该 UI 事件绝不进入模型上下文
+        self.assertFalse(
+            context_builder._is_model_visible_timeline_message(
+                {"sender": "system", "content": content, "attachments": atts}
+            )
+        )
+
+        # 3. 锁定模型调用失败时保留 failed 记录、不切模型、也不发送轻提示
+        async def _failing_vertex(*args, **kwargs):
+            raise RuntimeError("simulated provider outage")
+            yield ""  # pragma: no cover
+
+        before_notice_count = len(rows)
+        with patch.dict(config.MODELS, fake_models, clear=False), \
+             patch("ai_providers.MODELS", config.MODELS), \
+             patch("persona_lab_core.MODELS", config.MODELS), \
+             patch("ai_providers.call_vertex", side_effect=_failing_vertex):
+            failed_opp = await maybe_trigger_digest_future_letter(
+                {"future_letter": {"write": True, "inspiration": "断网测试"}},
+                actor_id="aion",
+                model_key="test-digest-locked",
+                notify_channel="private",
+                notify_scope_id=conv_id,
+                background=False,
+            )
+        self.assertIsNotNone(failed_opp)
+        self.assertEqual(failed_opp["status"], "failed")
+        self.assertEqual(failed_opp["locked_model_key"], "test-digest-locked")
+        async with get_db() as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) FROM messages WHERE conv_id = ? AND role = 'system'",
+                (conv_id,),
+            )
+            after_notice_count = (await cur.fetchone())[0]
+        self.assertEqual(after_notice_count, before_notice_count)
+
 
 if __name__ == "__main__":
     unittest.main()

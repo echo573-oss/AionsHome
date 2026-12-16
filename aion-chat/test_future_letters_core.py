@@ -684,6 +684,117 @@ class TestFutureLettersCoreStandalone(unittest.TestCase):
         self.assertEqual(res["opportunities"][1]["status"], "failed")
         self.assertEqual(res["opportunities"][1]["error_code"], "model:responseMismatch")
 
+    def test_category_label_open_naming_fallback_archive_and_trigger_context(self):
+        from future_letters import format_sealed_notice_text, resolve_display_category
+
+        # 1. 推荐与自定义命名 + 回退四种底层分类
+        self.assertEqual(resolve_display_category("condition", "拥抱信"), "拥抱信")
+        self.assertEqual(resolve_display_category("scheduled", "初雪纪念信"), "初雪纪念信")
+        self.assertEqual(resolve_display_category("scheduled", ""), "定时信")
+        self.assertEqual(resolve_display_category("condition", ""), "情境信")
+        self.assertEqual(resolve_display_category("random", ""), "随机信")
+        self.assertEqual(resolve_display_category("free", ""), "自选信")
+        self.assertEqual(
+            format_sealed_notice_text("岚", unlock_mode="condition", category_label="拥抱信"),
+            "✉️ 岚给你寄了一封拥抱信",
+        )
+        self.assertEqual(
+            format_sealed_notice_text("Lumi", unlock_mode="random", category_label=""),
+            "✉️ Lumi给你寄了一封随机信",
+        )
+
+        # 2. 封存、校验与导出导入完整保留 category_label，旧信无 category_label 时回退正常
+        store = FutureLettersStore(self.root / "cat_src")
+        r_custom = store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="给疲惫的你",
+            body="抱一抱。",
+            unlock_mode="condition",
+            unlock_condition="累的时候拆开",
+            category_label="拥抱信",
+        )
+        r_plain = store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="旧风格定时信",
+            body="明年见。",
+            unlock_mode="scheduled",
+            unlock_at="2030-01-01",
+        )
+        self.assertEqual(r_custom["envelope"]["category_label"], "拥抱信")
+        self.assertEqual(r_custom["envelope"]["display_category"], "拥抱信")
+        self.assertEqual(r_plain["envelope"]["category_label"], "")
+        self.assertEqual(r_plain["envelope"]["display_category"], "定时信")
+        self.assertTrue(store.check_all_integrity()["all_ok"])
+
+        archive_bytes, _ = export_archive_bytes(store)
+        dst_store = FutureLettersStore(self.root / "cat_dst")
+        rep = import_archive_bytes(dst_store, archive_bytes)
+        self.assertEqual(rep["imported"], 2)
+        self.assertEqual(rep["error_count"], 0)
+        self.assertTrue(dst_store.check_all_integrity()["all_ok"])
+        env_custom = dst_store.get_envelope(r_custom["envelope"]["id"])
+        env_plain = dst_store.get_envelope(r_plain["envelope"]["id"])
+        self.assertEqual(env_custom["category_label"], "拥抱信")
+        self.assertEqual(env_custom["display_category"], "拥抱信")
+        self.assertEqual(env_plain["category_label"], "")
+        self.assertEqual(env_plain["display_category"], "定时信")
+
+        # 3. 独立写信引擎支持接收 category_label 并注入 trigger_context 前情
+        captured_user_prompts: list[str] = []
+
+        def _responder(idx, messages, locked_model_key):
+            captured_user_prompts.append("\n".join(str(m.get("content") or "") for m in messages))
+            return ModelInvocationResult(
+                text=json.dumps(
+                    {
+                        "action": "seal_letter",
+                        "letter": {
+                            "recipient_id": "user",
+                            "title": "今夜有感",
+                            "body": "想给你留一个拥抱。",
+                            "unlock_mode": "condition",
+                            "unlock_condition": "想被抱抱的时候",
+                            "category_label": "拥抱信",
+                        },
+                        "continue": False,
+                    },
+                    ensure_ascii=False,
+                ),
+                actual_model_key=locked_model_key,
+                actual_provider="vertex",
+                actual_model_id="lan-v1",
+                confirmed_model_id="lan-v1",
+                confirmed_provider="vertex",
+                model_verification="verified",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "cat_sess", _responder)
+        sess_store = FutureLettersStore(self.root / "cat_sess")
+        opp = sess_store.create_standalone_opportunity(
+            actor_id="aion",
+            writing_mode="present_note",
+            locked_model_key="locked-lan-v1",
+            prompt_hint="刚才聊到加班很累",
+            branch_spec={"trigger_context": "[22:10][私聊] 知: 今天加班到好晚，好想被抱一下"},
+            origin="digest_auto",
+        )
+        mgr = WritingCampaignManager(sess_store, host)
+        done = asyncio.run(mgr.run_standalone_opportunity(opp["id"]))
+        self.assertEqual(done["status"], "completed")
+        self.assertIn("今天加班到好晚，好想被抱一下", captured_user_prompts[0])
+        self.assertIn("category_label", captured_user_prompts[0])
+        sealed_env = sess_store.get_envelope(done["letter_ids"][0])
+        self.assertEqual(sealed_env["category_label"], "拥抱信")
+        self.assertEqual(sealed_env["display_category"], "拥抱信")
+
 
 if __name__ == "__main__":
     unittest.main()

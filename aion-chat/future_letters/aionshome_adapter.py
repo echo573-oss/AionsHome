@@ -40,6 +40,7 @@ from database import get_db
 from system_logs import is_private_model_call, private_model_call
 
 from .campaign import WritingCampaignManager
+from .domain import format_sealed_notice_text
 from .manifest import BranchExcerpt, ModelInvocationResult
 from .session_runner import ModelLockError
 from .store import FutureLettersStore
@@ -1458,3 +1459,240 @@ async def process_formal_chat_letter_requests(
         except Exception:
             pass
     return cleaned, created
+
+
+_BACKGROUND_LETTER_TASKS: set[asyncio.Task[Any]] = set()
+_ALLOWED_DIGEST_WRITING_MODES = ("present_note", "quiet_solitude", "free_roam")
+
+
+def build_digest_future_letter_prompt_section(user_name: str) -> str:
+    """当 future_letters 能力开启时，返回附在记忆整理日记提示词里的自主写信说明。"""
+    try:
+        from capabilities import is_capability_enabled
+
+        if not is_capability_enabled("future_letters"):
+            return ""
+    except Exception:
+        return ""
+    return (
+        f"你也可以顺便决定要不要给未来的{user_name}（或未来的自己）留一封信进「寄往以后」未来信匣。"
+        "普通日常不用为了凑数硬写，只在刚才的聊天里真有感触、约定、想念或突发灵感时才把 future_letter.write 设为 true；"
+        "**严禁在这里写出信件正文**，只需在 inspiration 里留一句触发灵感或缘由，系统随后会在完全独立、无日志的私密会话里让你慢慢动笔并封存。\n"
+    )
+
+
+def build_digest_future_letter_json_field() -> str:
+    """当 future_letters 能力开启时，返回日记 JSON 模板中的 future_letter 字段片段。"""
+    try:
+        from capabilities import is_capability_enabled
+
+        if not is_capability_enabled("future_letters"):
+            return ""
+    except Exception:
+        return ""
+    return (
+        ",\n"
+        '  "future_letter": {"write": false, "inspiration": "想写信的一句话灵感或缘由，write 为 false 时留空", '
+        '"writing_mode": "present_note"}'
+    )
+
+
+async def publish_future_letter_sealed_notice(
+    envelope: dict[str, Any],
+    *,
+    channel: str,
+    scope_id: str,
+) -> dict[str, Any] | None:
+    """在触发写信的聊天窗口插入一条低调的 UI-only 成功封存轻提示并广播。
+
+    硬边界：
+    - 仅在成功封存后调用；绝不写入信件标题、正文、具体解锁时间或开启条件。
+    - 作为 role/sender='system' + type='future_letter_sealed' 的 UI 事件保存，不进入模型上下文、摘要或记忆。
+    """
+    target_channel = str(channel or "").strip().lower()
+    target_scope = str(scope_id or "").strip()
+    if target_channel not in ("private", "chatroom") or not target_scope:
+        return None
+    recipient = str(envelope.get("mapped_recipient_id") or envelope.get("recipient_id") or "user").strip().lower()
+    if recipient not in ("user", "all"):
+        return None
+
+    author_id = str(envelope.get("author_id") or "").strip()
+    author_name = str(envelope.get("author_name") or author_id or "AI").strip()
+    unlock_mode = str(envelope.get("unlock_mode") or "free").strip().lower()
+    category_label = str(envelope.get("category_label") or "").strip()
+    display_category = str(envelope.get("display_category") or "").strip()
+    content = format_sealed_notice_text(
+        author_name,
+        unlock_mode=unlock_mode,
+        category_label=category_label,
+    )
+    attachments = [
+        {
+            "type": "future_letter_sealed",
+            "letter_id": str(envelope.get("id") or ""),
+            "author_id": author_id,
+            "author_name": author_name,
+            "unlock_mode": unlock_mode,
+            "category_label": category_label,
+            "display_category": display_category,
+            "href": "/future-letters",
+        }
+    ]
+    att_json = json.dumps(attachments, ensure_ascii=False)
+    created_at = time.time()
+
+    if target_channel == "private":
+        msg_id = f"msg_{time.time_ns()}_fl_sealed"
+        async with get_db() as db:
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
+                (msg_id, target_scope, "system", content, created_at, att_json),
+            )
+            await db.commit()
+        msg = {
+            "id": msg_id,
+            "conv_id": target_scope,
+            "role": "system",
+            "content": content,
+            "created_at": created_at,
+            "attachments": attachments,
+        }
+        try:
+            from ws import manager
+
+            await manager.broadcast({"type": "msg_created", "data": msg})
+        except Exception:
+            pass
+        return msg
+
+    msg_id = f"cm_{time.time_ns()}_fl_sealed"
+    async with get_db() as db:
+        await db.execute(
+            "INSERT INTO chatroom_messages (id, room_id, sender, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
+            (msg_id, target_scope, "system", content, created_at, att_json),
+        )
+        await db.commit()
+    msg = {
+        "id": msg_id,
+        "room_id": target_scope,
+        "sender": "system",
+        "content": content,
+        "created_at": created_at,
+        "attachments": attachments,
+    }
+    try:
+        from sync_events import broadcast_synced
+        from ws import manager
+
+        await broadcast_synced(manager, {"type": "chatroom_msg_created", "data": msg})
+    except Exception:
+        pass
+    return msg
+
+
+async def run_opportunity_and_notify(
+    opportunity_id: str,
+    *,
+    raise_on_error: bool = False,
+) -> dict[str, Any] | None:
+    """后台执行单次独立写信机会；若新封存了写给用户的信，则在原聊天窗口插入轻提示。"""
+    store = get_store()
+    before_opp = await asyncio.to_thread(store.get_opportunity, opportunity_id)
+    if not before_opp:
+        return None
+    before_ids = set(before_opp.get("letter_ids") or [])
+    branch_spec = dict(before_opp.get("branch_spec") or {})
+    notify_channel = str(branch_spec.get("notify_channel") or "").strip().lower()
+    notify_scope_id = str(branch_spec.get("notify_scope_id") or "").strip()
+
+    mgr = get_campaign_manager()
+    try:
+        done_opp = await mgr.run_standalone_opportunity(opportunity_id)
+    except Exception as exc:
+        print(f"[future_letters] 自主写信执行失败（已保留待重试记录，未切模型）opp={opportunity_id}: {type(exc).__name__}: {exc}")
+        if raise_on_error:
+            raise
+        return await asyncio.to_thread(store.get_opportunity, opportunity_id)
+
+    after_ids = [lid for lid in (done_opp.get("letter_ids") or []) if lid not in before_ids]
+    if after_ids and notify_channel and notify_scope_id:
+        for lid in after_ids:
+            try:
+                env = await asyncio.to_thread(store.get_envelope, lid, viewer_id="user")
+                await publish_future_letter_sealed_notice(
+                    env,
+                    channel=notify_channel,
+                    scope_id=notify_scope_id,
+                )
+            except Exception as exc:
+                print(f"[future_letters] 发送封存轻提示失败 letter={lid}: {type(exc).__name__}: {exc}")
+    return done_opp
+
+
+async def maybe_trigger_digest_future_letter(
+    diary_data: dict[str, Any] | None,
+    *,
+    actor_id: str,
+    model_key: str,
+    trigger_context: str = "",
+    notify_channel: str = "",
+    notify_scope_id: str = "",
+    background: bool = True,
+) -> dict[str, Any] | None:
+    """在记忆整理阶段根据模型自主决定创建独立写信机会，并立即后台执行。"""
+    if not isinstance(diary_data, dict):
+        return None
+    try:
+        from capabilities import is_capability_enabled
+
+        if not is_capability_enabled("future_letters"):
+            return None
+    except Exception:
+        return None
+
+    raw_fl = diary_data.get("future_letter")
+    if not isinstance(raw_fl, dict) or not bool(raw_fl.get("write")):
+        return None
+
+    pid = str(actor_id or "aion").strip().lower() or "aion"
+    inspiration = str(raw_fl.get("inspiration") or raw_fl.get("hint") or "").strip()[:240]
+    mode = str(raw_fl.get("writing_mode") or "present_note").strip().lower()
+    if mode not in _ALLOWED_DIGEST_WRITING_MODES:
+        mode = "present_note"
+
+    locked_model = str(model_key or "").strip()
+    if not locked_model:
+        for actor in get_host().list_actors():
+            if actor["id"] == pid:
+                locked_model = str(actor.get("default_model_key") or "").strip()
+                break
+
+    branch_spec: dict[str, Any] = {}
+    if trigger_context and str(trigger_context).strip():
+        branch_spec["trigger_context"] = str(trigger_context).strip()[-6000:]
+    if notify_channel in ("private", "chatroom") and str(notify_scope_id or "").strip():
+        branch_spec["notify_channel"] = notify_channel
+        branch_spec["notify_scope_id"] = str(notify_scope_id).strip()
+
+    store = get_store()
+    opp = await asyncio.to_thread(
+        store.create_standalone_opportunity,
+        actor_id=pid,
+        writing_mode=mode,
+        locked_model_key=locked_model,
+        prompt_hint=inspiration,
+        branch_spec=branch_spec,
+        origin="digest_auto",
+    )
+
+    if background:
+        task = asyncio.create_task(
+            run_opportunity_and_notify(opp["id"], raise_on_error=False),
+            name=f"future_letters_digest_auto:{opp['id']}",
+        )
+        _BACKGROUND_LETTER_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_LETTER_TASKS.discard)
+        return opp
+
+    return await run_opportunity_and_notify(opp["id"], raise_on_error=False)
