@@ -279,14 +279,15 @@ class AionsHomeFutureLettersHost:
             "river_available": river_available,
         }
 
-    async def get_present_context_excerpt(self, actor_id: str, *, limit: int = 20) -> str:
+    async def get_present_context_excerpt(self, actor_id: str, *, limit: int = 50) -> str:
         """仅用于「当下随笔」：按较宽裕的预算保留完整近期消息，不激进截断。"""
         pid = str(actor_id or "").strip().lower()
         if pid not in ("aion", "connor"):
             return ""
+        effective_limit = max(4, min(50, int(limit or 50)))
         merged = await fetch_merged_timeline(
             pid,
-            max(4, min(30, int(limit or 20))),
+            effective_limit,
             include_group=True,
             include_peer_dm=False,
         )
@@ -299,7 +300,7 @@ class AionsHomeFutureLettersHost:
             include_note=False,
         )
         lines: list[str] = []
-        for item in rendered[-limit:]:
+        for item in rendered[-effective_limit:]:
             sender = item.get("_timeline_sender") or item.get("role") or ""
             text = _clean_chat_text(str(item.get("content") or ""), role=sender)
             if text:
@@ -1500,8 +1501,10 @@ def queue_formal_chat_writing_request(
     *,
     actor_id: str,
     prompt_hint: str = "",
-    writing_mode: str = "quiet_solitude",
+    writing_mode: str = "present_note",
     source_window_id: str = "",
+    notify_channel: str = "",
+    locked_model_key: str = "",
 ) -> dict[str, Any]:
     """供正式私聊/聊天室调用：只登记一次隔离写信申请，不接收、不记录任何信件正文。"""
     from .domain import WRITING_MODES
@@ -1509,21 +1512,27 @@ def queue_formal_chat_writing_request(
     pid = str(actor_id or "").strip().lower()
     if pid not in ("aion", "connor"):
         raise ValueError(f"不支持的写信人格：{actor_id}")
-    mode = str(writing_mode or "quiet_solitude").strip().lower()
+    mode = str(writing_mode or "present_note").strip().lower()
     if mode not in WRITING_MODES:
-        mode = "quiet_solitude"
-    host = get_host()
-    default_model = ""
-    for actor in host.list_actors():
-        if actor["id"] == pid:
-            default_model = str(actor.get("default_model_key") or "")
-            break
+        mode = "present_note"
+    locked = str(locked_model_key or "").strip()
+    if not locked:
+        host = get_host()
+        for actor in host.list_actors():
+            if actor["id"] == pid:
+                locked = str(actor.get("default_model_key") or "")
+                break
     store = get_store()
-    branch_spec = {"source_window_id": source_window_id} if source_window_id else {}
+    branch_spec: dict[str, Any] = {}
+    if source_window_id:
+        branch_spec["source_window_id"] = source_window_id
+    if notify_channel in ("private", "chatroom") and source_window_id:
+        branch_spec["notify_channel"] = notify_channel
+        branch_spec["notify_scope_id"] = source_window_id
     return store.create_standalone_opportunity(
         actor_id=pid,
         writing_mode=mode,
-        locked_model_key=default_model,
+        locked_model_key=locked,
         prompt_hint=str(prompt_hint or "").strip()[:240],
         branch_spec=branch_spec,
         origin="formal_chat_request",
@@ -1541,10 +1550,15 @@ async def process_formal_chat_letter_requests(
     *,
     actor: str,
     source_window_id: str = "",
+    notify_channel: str = "",
+    locked_model_key: str = "",
+    auto_run: bool = False,
+    background: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """在正式私聊/聊天室中解析无正文的隔离写信申请指令并剥离标记（每轮最多 1 条）。
 
-    硬边界：正式聊天通道严禁承载信件正文，仅登记一条简短灵感提示进入独立写信队列。
+    硬边界：正式聊天通道严禁承载信件正文，仅登记一条简短灵感提示进入独立写信队列；
+    auto_run=True 时自动在后台拉起独立私密写信会话并在封存成功后回发轻提示。
     """
     raw = str(text or "")
     matches = _FORMAL_CHAT_LETTER_REQ_RE.findall(raw)
@@ -1564,7 +1578,7 @@ async def process_formal_chat_letter_requests(
     if first:
         parts = [p.strip() for p in re.split(r"[|｜]", first, maxsplit=1)]
         hint = parts[0][:240]
-        mode = parts[1].lower() if len(parts) > 1 and parts[1] else "quiet_solitude"
+        mode = parts[1].lower() if len(parts) > 1 and parts[1] else "present_note"
         try:
             opp = await asyncio.to_thread(
                 queue_formal_chat_writing_request,
@@ -1572,7 +1586,21 @@ async def process_formal_chat_letter_requests(
                 prompt_hint=hint,
                 writing_mode=mode,
                 source_window_id=source_window_id,
+                notify_channel=notify_channel,
+                locked_model_key=locked_model_key,
             )
+            if auto_run:
+                if background:
+                    task = asyncio.create_task(
+                        run_opportunity_and_notify(opp["id"], raise_on_error=False),
+                        name=f"future_letters_chat_auto:{opp['id']}",
+                    )
+                    _BACKGROUND_LETTER_TASKS.add(task)
+                    task.add_done_callback(_BACKGROUND_LETTER_TASKS.discard)
+                else:
+                    done = await run_opportunity_and_notify(opp["id"], raise_on_error=False)
+                    if done:
+                        opp = done
             created.append(opp)
         except Exception:
             pass

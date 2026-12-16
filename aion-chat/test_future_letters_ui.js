@@ -125,6 +125,16 @@ test('SystemNoticeUI renders clickable centered future_letter_sealed notice', ()
   assert.ok(html.includes('SystemNoticeUI.openFutureLetters(event)'));
 });
 
+test('chat and chatroom plus-menu expose write-letter prompt button', () => {
+  const noticeUI = require('./static/system-notice-ui.js');
+  const chatHtml = fs.readFileSync(path.join(__dirname, 'static', 'chat.html'), 'utf8');
+  const chatroomHtml = fs.readFileSync(path.join(__dirname, 'static', 'chatroom.html'), 'utf8');
+
+  assert.ok(noticeUI.FUTURE_LETTER_CHAT_PROMPT.includes('[FUTURE_LETTER_REQUEST:'));
+  assert.ok(chatHtml.includes('insertFutureLetterPrompt()'));
+  assert.ok(chatroomHtml.includes('crInsertFutureLetterPrompt()'));
+});
+
 test('reader audio helpers render dual-track buttons, loading state, and audio players without exposing scripts', () => {
   const aiLetter = {
     id: 'flt_audio_1',

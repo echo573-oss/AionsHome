@@ -358,7 +358,7 @@ async def run_writing_opportunity(
 
     if mode == "present_note":
         if not trigger_context:
-            excerpt_text = await host.get_present_context_excerpt(actor_id, limit=20)
+            excerpt_text = await host.get_present_context_excerpt(actor_id, limit=50)
             if excerpt_text.strip():
                 trimmed_present = excerpt_text.strip()
                 if len(trimmed_present) > budget.present_total_chars:

@@ -6124,6 +6124,16 @@ function togglePlusMenu() {
 function closePlusMenu() {
   $('plusMenu').classList.remove('show');
 }
+function insertFutureLetterPrompt() {
+  const input = $('input');
+  const promptText = window.SystemNoticeUI?.FUTURE_LETTER_CHAT_PROMPT || '';
+  if (!input || !promptText) return;
+  const existing = String(input.value || '').trim();
+  input.value = existing ? `${existing}\n${promptText}` : promptText;
+  if (typeof autoResize === 'function') autoResize(input);
+  if (typeof _updateSendBtnState === 'function') _updateSendBtnState();
+  input.focus();
+}
 document.addEventListener('click', e => {
   const wrap = document.querySelector('.plus-menu-wrap');
   const menu = $('plusMenu');

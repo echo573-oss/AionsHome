@@ -7822,6 +7822,15 @@ function crTogglePlusMenu() {
 function crClosePlusMenu() {
   document.getElementById('crPlusMenu').classList.remove('show');
 }
+function crInsertFutureLetterPrompt() {
+  const input = document.getElementById('input');
+  const promptText = window.SystemNoticeUI?.FUTURE_LETTER_CHAT_PROMPT || '';
+  if (!input || !promptText) return;
+  const existing = String(input.value || '').trim();
+  input.value = existing ? `${existing}\n${promptText}` : promptText;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+}
 document.addEventListener('click', e => {
   const wrap = document.querySelector('.plus-menu-wrap');
   const menu = document.getElementById('crPlusMenu');

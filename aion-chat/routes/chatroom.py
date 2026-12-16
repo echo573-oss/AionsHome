@@ -1167,7 +1167,11 @@ async def _process_chatroom_commands(
     try:
         from future_letters.aionshome_adapter import process_formal_chat_letter_requests
         full_text, _ = await process_formal_chat_letter_requests(
-            full_text, actor=_rn_actor, source_window_id=str(room_id or "")
+            full_text,
+            actor=_rn_actor,
+            source_window_id=str(room_id or ""),
+            notify_channel="chatroom",
+            auto_run=True,
         )
     except ImportError:
         pass

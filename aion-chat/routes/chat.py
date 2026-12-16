@@ -2399,7 +2399,11 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             try:
                 from future_letters.aionshome_adapter import process_formal_chat_letter_requests
                 full_text, _ = await process_formal_chat_letter_requests(
-                    full_text, actor="aion", source_window_id=str(conv_id or "")
+                    full_text,
+                    actor="aion",
+                    source_window_id=str(conv_id or ""),
+                    notify_channel="private",
+                    auto_run=True,
                 )
             except ImportError:
                 pass
@@ -3225,7 +3229,11 @@ async def send_message(conv_id: str, body: MsgCreate):
             try:
                 from future_letters.aionshome_adapter import process_formal_chat_letter_requests
                 full_text, _ = await process_formal_chat_letter_requests(
-                    full_text, actor="aion", source_window_id=str(conv_id or "")
+                    full_text,
+                    actor="aion",
+                    source_window_id=str(conv_id or ""),
+                    notify_channel="private",
+                    auto_run=True,
                 )
             except ImportError:
                 pass
@@ -5548,7 +5556,11 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             try:
                 from future_letters.aionshome_adapter import process_formal_chat_letter_requests
                 full_text, _ = await process_formal_chat_letter_requests(
-                    full_text, actor="aion", source_window_id=str(conv_id or "")
+                    full_text,
+                    actor="aion",
+                    source_window_id=str(conv_id or ""),
+                    notify_channel="private",
+                    auto_run=True,
                 )
             except ImportError:
                 pass

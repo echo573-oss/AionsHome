@@ -724,6 +724,69 @@ class TestFutureLettersAionsHomeIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("chatroom:g2_0", seen_prompts[0])
         self.assertIn("private:g3_24", seen_prompts[0])
 
+    async def test_formal_chat_request_auto_run_seals_and_notifies(self):
+        conv_id = "conv_chat_auto_fl"
+        async with get_db() as db:
+            await db.execute(
+                "INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at) VALUES (?,?,?,?)",
+                (conv_id, "聊中口令测试", 1700000000.0, 1700000000.0),
+            )
+            await db.commit()
+
+        async def _fake_call_vertex(messages, model, meta, temperature=None, max_tokens=None, **kwargs):
+            yield json.dumps(
+                {
+                    "action": "seal_letter",
+                    "letter": {
+                        "recipient_id": "user",
+                        "title": "聊中即兴信",
+                        "body": "CHAT_AUTO_SECRET_BODY_551",
+                        "unlock_mode": "free",
+                        "category_label": "悄悄话",
+                    },
+                    "continue": False,
+                },
+                ensure_ascii=False,
+            )
+
+        fake_models = {
+            "test-chat-auto-locked": {
+                "name": "Test Chat Auto Locked",
+                "provider": "vertex",
+                "model": "gemini-chat-auto",
+                "vision": False,
+            }
+        }
+        with patch.dict(config.MODELS, fake_models, clear=False), \
+             patch("ai_providers.MODELS", config.MODELS), \
+             patch("persona_lab_core.MODELS", config.MODELS), \
+             patch("ai_providers.call_vertex", side_effect=_fake_call_vertex):
+            cleaned, created = await process_formal_chat_letter_requests(
+                "好呀，我去写。[FUTURE_LETTER_REQUEST:刚才聊到星星很有感触]",
+                actor="aion",
+                source_window_id=conv_id,
+                notify_channel="private",
+                locked_model_key="test-chat-auto-locked",
+                auto_run=True,
+                background=False,
+            )
+
+        self.assertEqual(cleaned, "好呀，我去写。")
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["writing_mode"], "present_note")
+        self.assertEqual(created[0]["status"], "completed")
+        self.assertEqual(len(created[0]["letter_ids"]), 1)
+
+        async with get_db() as db:
+            cur = await db.execute(
+                "SELECT content FROM messages WHERE conv_id = ? AND role = 'system'",
+                (conv_id,),
+            )
+            rows = await cur.fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("给你寄了一封悄悄话", rows[0][0])
+        self.assertNotIn("CHAT_AUTO_SECRET_BODY_551", rows[0][0])
+
     async def test_on_demand_letter_audio_routes_body_and_voice_note(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient

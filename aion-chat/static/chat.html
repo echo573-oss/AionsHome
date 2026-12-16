@@ -389,7 +389,10 @@
             <div class="plus-menu-item" onclick="closePlusMenu();window.AionRps?.start()"><span class="pm-icon">✊</span>猜拳</div>
             <div class="plus-menu-item" onclick="closePlusMenu();if(typeof videoCall!=='undefined')videoCall.userInitiate()"><span class="pm-icon">📹</span>视频通话</div>
             <div class="plus-menu-item" onclick="closePlusMenu();if(window.VoiceCall)VoiceCall.openPrivate()"><span class="pm-icon">◉</span>语音通话</div>
-            <div class="plus-menu-item" onclick="closePlusMenu();toggleVoiceMode()"><span class="pm-icon">🎤</span>语音消息</div>            <div class="plus-menu-item" onclick="closePlusMenu();openTransferDialog()"><span class="pm-icon">💰</span>转账</div>          </div>
+            <div class="plus-menu-item" onclick="closePlusMenu();toggleVoiceMode()"><span class="pm-icon">🎤</span>语音消息</div>
+            <div class="plus-menu-item" onclick="closePlusMenu();openTransferDialog()"><span class="pm-icon">💰</span>转账</div>
+            <div class="plus-menu-item" onclick="closePlusMenu();insertFutureLetterPrompt()"><span class="pm-icon">✉️</span>写信</div>
+          </div>
         </div>
         <input type="file" id="fileInput" accept="image/*,video/*,.md,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleFileSelect(this)">
         <textarea id="input" rows="1" placeholder="输入消息..." onkeydown="handleKey(event)" oninput="autoResize(this); _updateSendBtnState()"></textarea>
@@ -583,7 +586,7 @@ window.AionSubPageNavigation = (() => {
 <link rel="stylesheet" href="/static/composition-cards.css?v=20261106-4350c0">
 <script src="/static/composition-cache.js?v=20261106-02dade"></script>
   <script src="/static/composition-cards.js?v=20261106-8407ba"></script>
-<script src="/static/system-notice-ui.js?v=20261216-93246b"></script>
+<script src="/static/system-notice-ui.js?v=20261216-c2c119"></script>
 <link rel="stylesheet" href="/static/game-invites.css?v=20261021-246f2a">
 <link rel="stylesheet" href="/billiards-assets/result-card.css?v=20261031-crown-top">
 <script src="/billiards-assets/result-card.js?v=20261030-neon"></script>
@@ -623,7 +626,7 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/recall-verdict.js?v=20261128-a1da63"></script>
 <script src="/static/xhs-share-card.js?v=20261203-0dbef4"></script>
 <script src="/static/chat-marginalia.js?v=20261205-fd0070"></script>
-<script src="/static/chat.js?v=20261216-965dac"></script>
+<script src="/static/chat.js?v=20261216-7c92b6"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'private', scope_id:window.getCurrentConversationId?.() || ''}));</script>

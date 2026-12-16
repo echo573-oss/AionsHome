@@ -22,6 +22,11 @@
     return false;
   }
 
+  const FUTURE_LETTER_CHAT_PROMPT =
+    '如果你现在想给以后的我留一封信放进「寄往以后」信匣，不要在聊天里直接写正文，' +
+    '只要在回复末尾附上一句 [FUTURE_LETTER_REQUEST:你想写这封信的一句话灵感或缘由] 就行。' +
+    '系统会帮你打开完全独立、不进聊天记录的私密写信空间，由你自己决定信件内容、类别和拆封方式并火漆封存。';
+
   function openFutureLetters(event) {
     if (event) {
       event.preventDefault();
@@ -165,5 +170,5 @@
     return {content: content.trim(), noticeHtml};
   }
 
-  return {renderSystemNoticeContent, splitInlineToyCommands, openMiniGame, openFutureLetters, isFutureLetterNotice};
+  return {renderSystemNoticeContent, splitInlineToyCommands, openMiniGame, openFutureLetters, isFutureLetterNotice, FUTURE_LETTER_CHAT_PROMPT};
 });
