@@ -82,6 +82,12 @@ FUTURE_LETTER_REQUEST_CMD_PATTERN = re.compile(
     r'[\[［【]\s*FUTURE_LETTER_REQUEST\s*[：:]\s*[^\]］】]*[\]］】]', re.I
 )
 
+from document_attachments import (
+    DOC_READ_CMD_PATTERN,
+    format_timeline_document_ref,
+    is_document_attachment,
+)
+
 # 所有需要从 AI 回复中剥离的工具指令正则列表（TTS、保存时统一清理）
 _ALL_CMD_PATTERNS = [
     MUSIC_CMD_PATTERN, MOMENT_CMD_PATTERN, MEMORY_CMD_PATTERN, WISH_CMD_PATTERN,
@@ -92,6 +98,7 @@ _ALL_CMD_PATTERNS = [
     WECHAT_MESSAGE_PATTERN, WEB_SEARCH_CMD_PATTERN, WEB_EXTRACT_CMD_PATTERN, WEATHER_CMD_PATTERN,
     APP_COMMAND_PATTERN, MEMORY_SEARCH_CMD_PATTERN, PAT_COMMAND_PATTERN, RPS_COMMAND_PATTERN, GAME_COMMAND_PATTERN,
     KITCHEN_MENU_CMD_PATTERN, KITCHEN_CMD_PATTERN, ROOM_NOTE_CMD_PATTERN, FUTURE_LETTER_REQUEST_CMD_PATTERN,
+    DOC_READ_CMD_PATTERN,
 ]
 
 def extract_image_command(text: str) -> tuple[str, str, bool]:
@@ -1210,6 +1217,13 @@ def render_merged_timeline(
                        if isinstance(a, dict) and a.get('type') == 'rps_context' and a.get('content')]
         if rps_context:
             content = (content + '\n[随本条消息同步的猜拳信息]\n' + '\n'.join(rps_context)).strip()
+        doc_refs = [
+            format_timeline_document_ref(a)
+            for a in message_attachments
+            if is_document_attachment(a)
+        ]
+        if doc_refs:
+            content = (content + '\n' + '\n'.join(doc_refs)).strip()
         from expressive_voice import transcript_for_context
         voice_transcript = transcript_for_context(message_attachments)
         if voice_transcript:
@@ -1279,15 +1293,20 @@ def render_merged_timeline(
         # API roles are all user here; retain the real speaker for attachment lifetime.
         entry = {"role": role, "content": content, "_timeline_sender": msg["sender"]}
 
-        # ── 附件：普通对话保留最近两轮用户图片；后台唤醒可完全关闭历史图片 ──
+        # ── 附件：普通对话保留最近两轮用户图片；后台唤醒可完全关闭历史图片；文档附件走独立资料块与按需工具 ──
+        non_doc_attachments = [
+            attachment
+            for attachment in message_attachments
+            if not is_document_attachment(attachment)
+        ]
         attachments = []
         if idx == last_user_idx:
             attachments = (
-                message_attachments
+                non_doc_attachments
                 if include_image_attachments
                 else [
                     attachment
-                    for attachment in message_attachments
+                    for attachment in non_doc_attachments
                     if not _is_timeline_image_attachment(attachment)
                 ]
             )
@@ -1298,7 +1317,7 @@ def render_merged_timeline(
         ):
             attachments = [
                 attachment
-                for attachment in message_attachments
+                for attachment in non_doc_attachments
                 if _is_timeline_image_attachment(attachment)
             ]
         if attachments:

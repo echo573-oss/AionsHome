@@ -1623,6 +1623,7 @@ async def build_aion_group_context(
     include_cross_messages: bool | None = None,
     toc_refresh_out: dict | None = None,
     voice_runtime_text: str = "",
+    model_key: str = "",
 ) -> list[dict]:
     """为 Aion 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。"""
@@ -1740,6 +1741,21 @@ async def build_aion_group_context(
         include_image_attachments=include_image_attachments,
         include_note=False,
     )
+    from document_attachments import build_document_context_messages
+    latest_user_text = next(
+        (str(m.get("content") or "") for m in reversed(merged) if m.get("sender") == "user"),
+        "",
+    )
+    existing_chars = sum(len(str(m.get("content") or "")) for m in (*instructions, *state, *data, *timeline_history))
+    doc_messages = build_document_context_messages(
+        merged,
+        model_key=model_key,
+        existing_context_chars=existing_chars,
+        latest_user_text=latest_user_text,
+        scope_key=f"room:{room_id}:aion",
+    )
+    if doc_messages:
+        data.extend(doc_messages)
     if transcript_note is not None:
         timeline_history.insert(0, transcript_note)
     # 指令 → 状态 → 资料 → 真实对话——各家 API 都能先收到系统指令
@@ -1776,6 +1792,7 @@ async def build_connor_group_context(
     toc_refresh_out: dict | None = None,
     recall_trace=None,
     voice_runtime_text: str = "",
+    model_key: str = "",
 ) -> list[dict]:
     """为 Connor 在群聊中构建完整上下文（含系统能力、记忆召回、时间感知）。
     room_messages 仅用于提取 recent_for_digest，实际消息历史由统一时间线构建。
@@ -1914,6 +1931,21 @@ async def build_connor_group_context(
         include_image_attachments=include_image_attachments,
         include_note=False,
     )
+    from document_attachments import build_document_context_messages
+    latest_user_text = next(
+        (str(m.get("content") or "") for m in reversed(merged) if m.get("sender") == "user"),
+        "",
+    )
+    existing_chars = sum(len(str(m.get("content") or "")) for m in (*instructions, *state, *data, *timeline_history))
+    doc_messages = build_document_context_messages(
+        merged,
+        model_key=model_key,
+        existing_context_chars=existing_chars,
+        latest_user_text=latest_user_text,
+        scope_key=f"room:{room_id}:connor",
+    )
+    if doc_messages:
+        data.extend(doc_messages)
     if transcript_note is not None:
         timeline_history.insert(0, transcript_note)
     history = instructions + state + data + timeline_history
@@ -1950,6 +1982,7 @@ async def build_connor_1v1_context(
     toc_refresh_out: dict | None = None,
     recall_trace=None,
     voice_runtime_text: str = "",
+    model_key: str = "",
 ) -> tuple[list[dict], dict]:
     """为 Connor 1v1 聊天构建 messages 列表（含本地路由、背景浮现、原文追溯、附件图片）。
     返回 (messages, digest_result)。"""
@@ -2094,6 +2127,21 @@ async def build_connor_1v1_context(
         include_image_attachments=include_image_attachments,
         include_note=False,
     )
+    from document_attachments import build_document_context_messages
+    latest_user_text = next(
+        (str(m.get("content") or "") for m in reversed(merged) if m.get("sender") == "user"),
+        "",
+    )
+    existing_chars = sum(len(str(m.get("content") or "")) for m in (*instructions, *state, *data, *timeline_history))
+    doc_messages = build_document_context_messages(
+        merged,
+        model_key=model_key,
+        existing_context_chars=existing_chars,
+        latest_user_text=latest_user_text,
+        scope_key=f"room:{room_id}:connor",
+    )
+    if doc_messages:
+        data.extend(doc_messages)
     if transcript_note is not None:
         timeline_history.insert(0, transcript_note)
     messages = instructions + state + data + timeline_history

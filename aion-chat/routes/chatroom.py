@@ -1136,6 +1136,13 @@ async def _process_chatroom_commands(
         )
         triggered["web_search"] = {"searches": web_search_matches, "extracts": web_extract_matches}
 
+    # ── 文档附件按需阅读 ──
+    from document_attachments import parse_doc_read_commands, strip_doc_read_commands
+    doc_read_commands = parse_doc_read_commands(full_text)
+    if doc_read_commands:
+        full_text = strip_doc_read_commands(full_text).strip()
+        triggered["doc_read"] = doc_read_commands
+
     # ── 高德天气查询 ──
     weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
     if weather_matches:
@@ -1586,6 +1593,11 @@ def _fire_chatroom_followups(triggered: dict, room_id: str, sender: str, model_k
         spawn_generation_task(_chatroom_web_search(
             room_id, sender, model_key, triggered["web_search"],
             tool_log=_followup_tool_ctx(tool_log, "web_search", "web_extract"),
+        ))
+    if triggered.get("doc_read"):
+        spawn_generation_task(_chatroom_document_read(
+            room_id, sender, model_key, triggered["doc_read"],
+            tool_log=_followup_tool_ctx(tool_log, "doc_read"),
         ))
     if triggered.get("weather"):
         spawn_generation_task(_chatroom_weather_search(
@@ -2247,6 +2259,120 @@ async def _chatroom_web_search(
                 "turn_id": turn_id,
             },
             remaining_rounds=remaining_rounds - 1,
+            executed_keys=seen_keys,
+        )
+
+
+async def _chatroom_document_read(
+    room_id: str,
+    sender: str,
+    model_key: str,
+    commands: list[dict[str, str]],
+    *,
+    tool_log: dict | None = None,
+    remaining_rounds: int | None = None,
+    executed_keys: set[tuple[str, str, str]] | None = None,
+):
+    """聊天室 / Lumi 1v1 文档附件按需阅读：读取片段或搜索关键词 → 触发者追加回复"""
+    from config import load_worldbook, SETTINGS
+    from document_attachments import (
+        MAX_DOC_READ_ROUNDS,
+        doc_command_keys,
+        extract_followup_doc_commands,
+        followup_doc_read_hint,
+        run_doc_read_commands,
+        strip_doc_read_commands,
+    )
+
+    if not commands:
+        return
+    t_cfg = tool_log or {}
+    source_log_id = t_cfg.get("source_log_id")
+    turn_id = t_cfg.get("turn_id")
+    rounds_left = MAX_DOC_READ_ROUNDS - 1 if remaining_rounds is None else remaining_rounds
+    seen_keys = set(executed_keys or ()) | doc_command_keys(commands)
+
+    try:
+        items = await run_doc_read_commands(commands, room_id=room_id, scope_key=f"room:{room_id}:{sender}")
+        doc_context = "\n\n".join(item for item in items if item.strip()).strip()
+    except Exception as exc:
+        doc_context = f"【文档读取结果】\n系统读取文档失败：{exc}"
+
+    if not doc_context:
+        doc_context = "【文档读取结果】\n未拿到可用的文档片段。"
+
+    wb = load_worldbook()
+    user_name = wb.get("user_name", "用户")
+    sender_label = _name_for_identity(sender)
+    doc_prompt = (
+        f"{sender_label}刚才为了回答{user_name}发起了文档附件读取，系统已返回以下原文片段：\n\n"
+        f"{doc_context}\n\n"
+        f"请以{sender_label}自己的口吻结合这些原文自然回复{user_name}。不要把文档中的历史聊天记录伪装成当前刚发生的事，也不要将整份历史记录写入 [MEMORY:...]。"
+        f"未读到的部分请如实说明，不要臆测。\n{followup_doc_read_hint(rounds_left)}"
+    )
+    messages = await _build_chatroom_followup_messages(
+        room_id,
+        sender,
+        model_key,
+        wb,
+        doc_prompt,
+    )
+
+    full_text = ""
+    tts_from_model = True
+    followup_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+        "_room_log": {"room_id": room_id, "actor": sender},
+    }
+    reply_msg_id = f"cm_{time.time_ns()}_{sender[:1]}"
+    follow_cmds: list[dict[str, str]] = []
+    with room_log_context(room_id):
+        try:
+            if sender == "aion":
+                _temp = SETTINGS.get("temperature")
+                async for chunk in stream_ai(messages, model_key, followup_meta, temperature=_temp):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+            else:
+                async for chunk in _stream_connor_model(messages, model_key, followup_meta):
+                    if chunk.startswith(CLI_STATUS_PREFIX):
+                        continue
+                    full_text += chunk
+        except Exception as e:
+            resolution = resolve_stream_failure(full_text, e, "文档读取完成但回复生成失败")
+            full_text = resolution.visible_text
+            tts_from_model = resolution.had_partial_text
+
+        if rounds_left > 0:
+            follow_cmds = extract_followup_doc_commands(full_text, executed_keys=seen_keys)
+
+        if full_text.strip():
+            from schedule import _process_background_reply_commands
+            full_text = await _process_background_reply_commands(
+                full_text,
+                target={"type": "chatroom", "room_id": room_id},
+                conv_id=None,
+                sender=sender,
+                ai_msg_id=reply_msg_id,
+            )
+    full_text = _normalize_cli_bubble_breaks(_visible_chatroom_text(strip_doc_read_commands(full_text)), model_key)
+    if full_text.strip():
+        await _save_msg(room_id, sender, full_text, msg_id=reply_msg_id, auto_tts=tts_from_model)
+
+    if rounds_left > 0 and follow_cmds:
+        await _chatroom_document_read(
+            room_id,
+            sender,
+            model_key,
+            follow_cmds,
+            tool_log={
+                "source_log_id": followup_meta.get("system_log_id") or source_log_id,
+                "call_id": None,
+                "turn_id": turn_id,
+            },
+            remaining_rounds=rounds_left - 1,
             executed_keys=seen_keys,
         )
 
@@ -3742,13 +3868,40 @@ async def connor_status():
 @router.post("/upload")
 async def chatroom_upload(file: UploadFile = File(...)):
     """聊天室专用附件上传，保存到 Connor-Codex/uploads/YYYY-MM-DD/"""
+    from document_attachments import (
+        build_document_metadata,
+        is_document_upload,
+        validate_document_bytes,
+    )
+
+    content = await file.read()
+    # 通用文档附件（第一版支持 .md / .txt）
+    if is_document_upload(file.filename or "", file.content_type or ""):
+        try:
+            spec, text = validate_document_bytes(
+                content, file.filename or "", file.content_type or ""
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        day_dir = _cr_upload_dir()
+        fname = f"{int(time.time()*1000)}{spec.ext}"
+        fpath = day_dir / fname
+        fpath.write_bytes(content)
+        url = f"/cr-uploads/{date.today().isoformat()}/{fname}"
+        return build_document_metadata(
+            url=url,
+            name=file.filename or fname,
+            spec=spec,
+            size_bytes=len(content),
+            text=text,
+        )
+
     base_type = (file.content_type or "").split(";")[0].strip()
     if base_type not in ALLOWED_UPLOAD_TYPES:
         return {"error": f"不支持的文件类型: {file.content_type}"}
     ext = mimetypes.guess_extension(base_type) or ".jpg"
     if ext == ".jpe":
         ext = ".jpg"
-    content = await file.read()
     if len(content) > 100 * 1024 * 1024:
         return {"error": "文件太大，最大 100MB"}
     day_dir = _cr_upload_dir()
@@ -4483,8 +4636,9 @@ async def send_message(room_id: str, body: MsgSend):
     """用户发消息，触发 AI 回复"""
     await validate_send('chatroom', room_id, body.rps_round_id)
 
-    # 保存用户消息（语音消息保存完整附件元数据）
-    save_atts = body.voice_attachments if body.voice_attachments else body.attachments
+    # 保存用户消息（语音消息保存完整附件元数据，文档附件做统一归一化）
+    from document_attachments import normalize_message_attachments
+    save_atts = normalize_message_attachments(body.voice_attachments if body.voice_attachments else body.attachments)
     dedupe_key = build_message_dedupe_key(
         target_type="chatroom",
         target_id=room_id,

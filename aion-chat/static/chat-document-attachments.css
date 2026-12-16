@@ -1,0 +1,284 @@
+/* 聊天文档附件（发送前轻量卡片、消息卡片、拖放提示、原文查看弹窗） */
+
+.preview-item.doc-preview-item {
+  width: auto;
+  min-width: 170px;
+  max-width: 240px;
+  height: auto;
+  min-height: 54px;
+  padding: 8px 28px 8px 10px;
+  border-radius: 12px;
+  background: var(--glass-panel, var(--surface2, rgba(255, 255, 255, 0.08)));
+  border: 1px solid var(--border-strong, var(--border, rgba(255, 255, 255, 0.14)));
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  position: relative;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.doc-preview-badge,
+.doc-card-badge {
+  flex: 0 0 auto;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent, #e07a9a) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #e07a9a) 32%, transparent);
+  color: var(--accent, #e07a9a);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-transform: uppercase;
+}
+
+.doc-preview-meta,
+.doc-card-body {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.doc-preview-name,
+.doc-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, inherit);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+}
+
+.doc-preview-sub,
+.doc-card-sub {
+  font-size: 11.5px;
+  color: var(--text2, var(--text3, currentColor));
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
+}
+
+/* 消息气泡内文档卡片 */
+.chat-doc-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  min-width: 210px;
+  max-width: 320px;
+  padding: 10px 13px;
+  margin-top: 4px;
+  border-radius: 13px;
+  background: var(--glass-panel, var(--surface2, rgba(255, 255, 255, 0.08)));
+  border: 1px solid var(--border-strong, var(--border, rgba(255, 255, 255, 0.14)));
+  color: var(--text, inherit);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+  box-sizing: border-box;
+  font: inherit;
+}
+
+.chat-doc-card:hover {
+  border-color: color-mix(in srgb, var(--accent, #e07a9a) 48%, var(--border, transparent));
+}
+
+.chat-doc-card:active {
+  transform: scale(0.985);
+}
+
+.chat-doc-card:focus-visible {
+  outline: 2px solid var(--accent, #e07a9a);
+  outline-offset: 2px;
+}
+
+.doc-card-chevron {
+  flex: 0 0 auto;
+  font-size: 14px;
+  color: var(--text3, var(--text2, currentColor));
+  opacity: 0.7;
+}
+
+/* 拖入文件提示覆盖层 */
+.chat-doc-drop-active {
+  position: relative;
+}
+
+.chat-doc-drop-active::after {
+  content: "松开即可添加附件（支持图片、视频及 .md / .txt 文档）";
+  position: fixed;
+  inset: 16px;
+  z-index: 950;
+  border-radius: 18px;
+  border: 2px dashed var(--accent, #e07a9a);
+  background: color-mix(in srgb, var(--bg, #161822) 78%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: var(--text, inherit);
+  font-size: 15px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  text-align: center;
+  padding: 20px;
+}
+
+/* 原文查看弹窗 */
+.doc-viewer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(10, 12, 20, 0.56);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.doc-viewer-dialog {
+  width: min(760px, 100%);
+  max-height: min(84vh, 760px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: var(--glass-popup, var(--surface, #1e202c));
+  border: 1px solid var(--border-strong, var(--border, rgba(255, 255, 255, 0.14)));
+  box-shadow: var(--glass-shadow, 0 18px 48px rgba(0, 0, 0, 0.35));
+  color: var(--text, inherit);
+  overflow: hidden;
+}
+
+.doc-viewer-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+}
+
+.doc-viewer-title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.doc-viewer-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text, inherit);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doc-viewer-meta {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text2, var(--text3, currentColor));
+}
+
+.doc-viewer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.doc-viewer-download,
+.doc-viewer-close {
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  background: var(--surface2, rgba(255, 255, 255, 0.06));
+  color: var(--text, inherit);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.doc-viewer-close {
+  padding: 0;
+  font-size: 18px;
+}
+
+.doc-viewer-download:hover,
+.doc-viewer-close:hover {
+  border-color: color-mix(in srgb, var(--accent, #e07a9a) 50%, var(--border, transparent));
+}
+
+.doc-viewer-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 16px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+  -webkit-overflow-scrolling: touch;
+}
+
+.doc-viewer-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text, inherit);
+}
+
+.doc-viewer-status {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--text2, currentColor);
+}
+
+@media (max-width: 768px) {
+  .chat-doc-card {
+    max-width: 100%;
+    min-height: 52px;
+  }
+
+  .doc-viewer-overlay {
+    padding: 0;
+    align-items: flex-end;
+  }
+
+  .doc-viewer-dialog {
+    width: 100%;
+    max-height: 88vh;
+    border-radius: 18px 18px 0 0;
+  }
+
+  .doc-viewer-download,
+  .doc-viewer-close {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-doc-card {
+    transition: none;
+  }
+}

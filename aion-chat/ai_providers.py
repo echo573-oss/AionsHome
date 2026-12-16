@@ -527,6 +527,9 @@ def build_multimodal_messages(history: list, *, include_audio: bool = False, inc
                 parts.append({"type": "text", "text": m["content"]})
             has_file_parts = False
             for att in attachments:
+                from document_attachments import is_document_attachment
+                if is_document_attachment(att):
+                    continue
                 fpath = _resolve_attachment_path(att)
                 if fpath and fpath.exists():
                     mime = _attachment_mime_type(att, fpath)
@@ -580,6 +583,9 @@ def build_gemini_contents(history: list, *, include_audio: bool = False):
             parts.append({"text": m["content"]})
         if attachments and m["role"] == "user":
             for att in attachments:
+                from document_attachments import is_document_attachment
+                if is_document_attachment(att):
+                    continue
                 fpath = _resolve_attachment_path(att)
                 if fpath and fpath.exists():
                     mime = _attachment_mime_type(att, fpath)
@@ -2789,8 +2795,12 @@ def _classify_slow_context_slot(message: dict) -> tuple[str | None, str, bool]:
     elif kind == CTX_MEMORY and clean_body.startswith("[本窗口前情目录]"):
         slot = "window_toc"
     elif kind == CTX_EXTERNAL:
+        from document_attachments import classify_document_context_slot
         first_line = clean_body.splitlines()[0] if clean_body else ""
-        if (
+        doc_slot = classify_document_context_slot(clean_body)
+        if doc_slot:
+            slot = doc_slot
+        elif (
             clean_body.startswith("以下是基于近期聊天记录整理的")
             and "的近期生活与待办，供参考。" in first_line
         ):

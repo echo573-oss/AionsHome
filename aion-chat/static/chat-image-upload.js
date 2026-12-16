@@ -51,9 +51,10 @@
   }
 
   async function add(endpoint, file, attachments, render) {
+    const isMedia = String(file.type || '').startsWith('image/') || String(file.type || '').startsWith('video/');
     const item = {
-      type: file.type, name: file.name, uploading: true,
-      status: '处理中…', previewUrl: URL.createObjectURL(file),
+      type: file.type, name: file.name, size: file.size || 0, uploading: true,
+      status: '处理中…', previewUrl: isMedia ? URL.createObjectURL(file) : '',
       controller: new AbortController(),
     };
     attachments.push(item);

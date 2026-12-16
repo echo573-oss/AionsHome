@@ -427,6 +427,7 @@ async def _build_private_context_messages(
     query_text: str = "",
     extra_rules: tuple = (),
     voice_runtime_text: str = "",
+    merged_timeline: list | None = None,
 ) -> list:
     """构建主私聊的上下文消息（不含人设与真实对话）。
 
@@ -489,6 +490,18 @@ async def _build_private_context_messages(
         messages += segments_to_messages([ContextSegment(CTX_RUNTIME, voice_runtime_text)])
 
     messages += segments_to_messages(data)
+    if merged_timeline:
+        from document_attachments import build_document_context_messages
+        existing_chars = sum(len(str(m.get("content") or "")) for m in messages)
+        doc_messages = build_document_context_messages(
+            merged_timeline,
+            model_key=model_key,
+            existing_context_chars=existing_chars,
+            latest_user_text=query_text,
+            scope_key=f"private:{conv_id}" if conv_id else "private",
+        )
+        if doc_messages:
+            messages += doc_messages
     return messages
 
 router = APIRouter()
@@ -2055,6 +2068,7 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
         whisper_mode=body.whisper_mode,
         conv_id=conv_id,
         query_text=body.content,
+        merged_timeline=merged,
     )
     history[cap_idx:cap_idx] = context_messages
     inject_offset = len(context_messages)
@@ -2334,6 +2348,10 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             web_extract_matches = WEB_EXTRACT_CMD_PATTERN.findall(full_text)
             if web_search_matches or web_extract_matches:
                 full_text = clean_web_command_text(full_text)
+            from document_attachments import parse_doc_read_commands, strip_doc_read_commands
+            doc_read_commands = parse_doc_read_commands(full_text)
+            if doc_read_commands:
+                full_text = strip_doc_read_commands(full_text).strip()
             weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
             if weather_matches:
                 full_text = WEATHER_CMD_PATTERN.sub("", full_text).strip()
@@ -2553,6 +2571,15 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                     profile_query=body.content,
                 ))
 
+            if doc_read_commands:
+                spawn_generation_task(perform_document_read_check(
+                    conv_id, model_key, doc_read_commands,
+                    source_log_id=_src_log_id,
+                    turn_id=turn_id,
+                    whisper_mode=body.whisper_mode,
+                    profile_query=body.content,
+                ))
+
             if weather_matches:
                 weather_data = {'type': 'weather_search', 'conv_id': conv_id, 'cities': weather_matches, 'msg_id': ai_msg_id}
                 await _q.put(weather_data)
@@ -2677,7 +2704,9 @@ async def send_message(conv_id: str, body: MsgCreate):
         body.content = user_msg["content"]
         duplicate_msg = None
     else:
-        user_atts = await fill_shared_preview(body.content, await _with_link_previews(body.content, body.attachments))
+        from document_attachments import normalize_message_attachments
+        normalized_atts = normalize_message_attachments(body.attachments)
+        user_atts = await fill_shared_preview(body.content, await _with_link_previews(body.content, normalized_atts))
         if body.theater_session_id:
             user_atts.append({'type':'kitchen_excluded'})
         att_json = json.dumps(user_atts, ensure_ascii=False) if user_atts else "[]"
@@ -2840,6 +2869,7 @@ async def send_message(conv_id: str, body: MsgCreate):
         query_text=body.content,
         extra_rules=(theater_block,) if theater_block else (),
         voice_runtime_text=voice_runtime_text,
+        merged_timeline=merged,
     )
     history[cap_idx:cap_idx] = context_messages
     inject_offset = len(context_messages)
@@ -3141,6 +3171,10 @@ async def send_message(conv_id: str, body: MsgCreate):
             web_extract_matches = WEB_EXTRACT_CMD_PATTERN.findall(full_text)
             if web_search_matches or web_extract_matches:
                 full_text = clean_web_command_text(full_text)
+            from document_attachments import parse_doc_read_commands, strip_doc_read_commands
+            doc_read_commands = parse_doc_read_commands(full_text)
+            if doc_read_commands:
+                full_text = strip_doc_read_commands(full_text).strip()
             weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
             if weather_matches:
                 full_text = WEATHER_CMD_PATTERN.sub("", full_text).strip()
@@ -3405,6 +3439,15 @@ async def send_message(conv_id: str, body: MsgCreate):
                     conv_id, model_key, web_search_matches, web_extract_matches,
                     source_log_id=_src_log_id,
                     call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
+                    turn_id=turn_id,
+                    whisper_mode=body.whisper_mode,
+                    profile_query=body.content,
+                ))
+
+            if doc_read_commands:
+                spawn_generation_task(perform_document_read_check(
+                    conv_id, model_key, doc_read_commands,
+                    source_log_id=_src_log_id,
                     turn_id=turn_id,
                     whisper_mode=body.whisper_mode,
                     profile_query=body.content,
@@ -4472,6 +4515,141 @@ async def perform_web_search_check(
         )
 
 
+async def perform_document_read_check(
+    conv_id: str,
+    model_key: str,
+    commands: list[dict[str, str]],
+    *,
+    source_log_id: str | None = None,
+    turn_id: str | None = None,
+    remaining_rounds: int | None = None,
+    executed_keys: set[tuple[str, str, str]] | None = None,
+    whisper_mode: bool = False,
+    profile_query: str = "",
+):
+    from document_attachments import (
+        DocReadCommandStreamFilter,
+        MAX_DOC_READ_ROUNDS,
+        doc_command_keys,
+        extract_followup_doc_commands,
+        followup_doc_read_hint,
+        run_doc_read_commands,
+        strip_doc_read_commands,
+    )
+
+    if not commands:
+        return
+    rounds_left = MAX_DOC_READ_ROUNDS - 1 if remaining_rounds is None else remaining_rounds
+    seen_keys = set(executed_keys or ()) | doc_command_keys(commands)
+
+    try:
+        items = await run_doc_read_commands(commands, conv_id=conv_id, scope_key=f"private:{conv_id}")
+        doc_context = "\n\n".join(item for item in items if item.strip()).strip()
+    except Exception as exc:
+        doc_context = f"【文档读取结果】\n系统读取文档失败：{exc}"
+
+    if not doc_context:
+        doc_context = "【文档读取结果】\n未拿到可用的文档片段。"
+
+    wb = load_worldbook()
+    user_name = wb.get("user_name", "用户")
+    doc_prompt = (
+        f"你刚才为了回答{user_name}发起了文档附件读取，系统已返回以下原文片段：\n\n"
+        f"{doc_context}\n\n"
+        f"请结合这些原文自然回复{user_name}。不要把文档中的历史聊天记录伪装成当前刚发生的事，也不要将整份历史记录写入 [MEMORY:...]。"
+        f"未读到的部分请如实说明，不要臆测。\n{followup_doc_read_hint(rounds_left)}"
+    )
+    messages = await _build_private_followup_messages(
+        conv_id,
+        model_key,
+        wb,
+        doc_prompt,
+        whisper_mode=whisper_mode,
+        profile_query=profile_query,
+    )
+
+    msg_id = f"msg_{int(time.time()*1000)}_doc_reply"
+    doc_tts = None
+    if manager.any_tts_enabled():
+        tts_voice = manager.get_tts_voice()
+        if tts_voice:
+            doc_tts = TTSStreamer(msg_id, tts_voice, manager)
+
+    full_text = ""
+    doc_filter = DocReadCommandStreamFilter()
+    followup_usage_meta: dict = {
+        "_parent_log_id": source_log_id,
+        "_turn_id": turn_id,
+        "_msg_id": msg_id,
+        "_conv_id": conv_id,
+    }
+    try:
+        _temp = SETTINGS.get("temperature")
+        async for chunk in stream_ai(messages, model_key, followup_usage_meta, temperature=_temp):
+            if chunk.startswith(CLI_STATUS_PREFIX):
+                continue
+            full_text += chunk
+            visible_chunk = doc_filter.feed(chunk)
+            if doc_tts and visible_chunk:
+                doc_tts.feed(visible_chunk)
+        visible_tail = doc_filter.flush()
+        if doc_tts and visible_tail:
+            doc_tts.feed(visible_tail)
+    except Exception as e:
+        resolution = resolve_stream_failure(full_text, e, "文档读取完成但回复生成失败")
+        full_text = resolution.visible_text
+
+    follow_cmds = (
+        extract_followup_doc_commands(full_text, executed_keys=seen_keys)
+        if rounds_left > 0
+        else []
+    )
+    if full_text.strip():
+        from schedule import _process_background_reply_commands
+        full_text = await _process_background_reply_commands(
+            full_text,
+            target={"type": "private"},
+            conv_id=conv_id,
+            sender="aion",
+            ai_msg_id=msg_id,
+        )
+        full_text = _visible_ai_text(strip_doc_read_commands(full_text))
+
+    if full_text.strip():
+        now = time.time()
+        reply_atts = await with_band_vibration_attachment(msg_id, [])
+        att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
+        async with get_db() as db:
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
+                (msg_id, conv_id, "assistant", full_text, now, att_json),
+            )
+            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+            await db.commit()
+
+        ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now, "attachments": reply_atts}
+        await manager.broadcast({"type": "msg_created", "data": ai_msg})
+        if doc_tts:
+            try:
+                await doc_tts.flush()
+            except Exception:
+                pass
+        await export_conversation(conv_id)
+
+    if rounds_left > 0 and follow_cmds:
+        await perform_document_read_check(
+            conv_id,
+            model_key,
+            follow_cmds,
+            source_log_id=followup_usage_meta.get("system_log_id") or source_log_id,
+            turn_id=turn_id,
+            remaining_rounds=rounds_left - 1,
+            executed_keys=seen_keys,
+            whisper_mode=whisper_mode,
+            profile_query=profile_query,
+        )
+
+
 async def _weather_sys_msg(conv_id: str, cities: list[str], *, after_msg_id: str | None = None):
     wb = load_worldbook()
     ai_name = wb.get("ai_name", "AI")
@@ -5021,6 +5199,7 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
         whisper_mode=whisper_mode,
         conv_id=conv_id,
         query_text=latest_user_query_text,
+        merged_timeline=merged,
     )
     history[cap_idx:cap_idx] = context_messages
     inject_offset = len(context_messages)
@@ -5315,6 +5494,10 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             web_extract_matches = WEB_EXTRACT_CMD_PATTERN.findall(full_text)
             if web_search_matches or web_extract_matches:
                 full_text = clean_web_command_text(full_text)
+            from document_attachments import parse_doc_read_commands, strip_doc_read_commands
+            doc_read_commands = parse_doc_read_commands(full_text)
+            if doc_read_commands:
+                full_text = strip_doc_read_commands(full_text).strip()
             weather_matches = WEATHER_CMD_PATTERN.findall(full_text)
             if weather_matches:
                 full_text = WEATHER_CMD_PATTERN.sub("", full_text).strip()
@@ -5531,6 +5714,15 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                     conv_id, model_key, web_search_matches, web_extract_matches,
                     source_log_id=_src_log_id,
                     call_id=_call_map.get("web_search") or _call_map.get("web_extract"),
+                    turn_id=turn_id,
+                    whisper_mode=whisper_mode,
+                    profile_query=latest_user_query_text,
+                ))
+
+            if doc_read_commands:
+                spawn_generation_task(perform_document_read_check(
+                    conv_id, model_key, doc_read_commands,
+                    source_log_id=_src_log_id,
                     turn_id=turn_id,
                     whisper_mode=whisper_mode,
                     profile_query=latest_user_query_text,

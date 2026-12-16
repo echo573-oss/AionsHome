@@ -155,6 +155,33 @@ def parse_chat_file(content: str):
 # ── 上传 ──────────────────────────────────────────
 @router.post("/api/upload")
 async def upload_file(file: UploadFile = File(...)):
+    from document_attachments import (
+        build_document_metadata,
+        is_document_upload,
+        validate_document_bytes,
+    )
+
+    content = await file.read()
+    # 通用文档附件（第一版支持 .md / .txt）
+    if is_document_upload(file.filename or "", file.content_type or ""):
+        try:
+            spec, text = validate_document_bytes(
+                content, file.filename or "", file.content_type or ""
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        fname = f"{int(time.time()*1000)}{spec.ext}"
+        fpath = UPLOADS_DIR / fname
+        fpath.write_bytes(content)
+        url = f"/uploads/{fname}"
+        return build_document_metadata(
+            url=url,
+            name=file.filename or fname,
+            spec=spec,
+            size_bytes=len(content),
+            text=text,
+        )
+
     # 浏览器可能附带 codec 参数，如 audio/webm;codecs=opus，取分号前部分比较
     base_type = (file.content_type or "").split(";")[0].strip()
     if base_type not in ALLOWED_TYPES:
@@ -163,12 +190,41 @@ async def upload_file(file: UploadFile = File(...)):
     if ext == '.jpe': ext = '.jpg'
     fname = f"{int(time.time()*1000)}{ext}"
     fpath = UPLOADS_DIR / fname
-    content = await file.read()
     if len(content) > 100 * 1024 * 1024:
         return {"error": "文件太大，最大 100MB"}
     fpath.write_bytes(content)
     url = f"/uploads/{fname}"
     return {"url": url, "type": file.content_type, "name": file.filename}
+
+
+@router.get("/api/documents/content")
+async def read_document_attachment_content(url: str, name: str = ""):
+    """按站内相对 URL 安全读取已上传文档原文，供聊天界面点击查看原文使用。"""
+    from document_attachments import (
+        build_document_metadata,
+        extract_document_text,
+        get_document_format,
+        resolve_document_path,
+    )
+
+    fpath = resolve_document_path(url)
+    if fpath is None or not fpath.is_file():
+        raise HTTPException(404, "文档不存在或无法访问")
+    spec = get_document_format(name or fpath.name)
+    if spec is None:
+        raise HTTPException(400, "不支持的文档格式")
+    try:
+        text = extract_document_text(fpath)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    meta = build_document_metadata(
+        url=url.split("?", 1)[0].strip(),
+        name=name or fpath.name,
+        spec=spec,
+        size_bytes=fpath.stat().st_size,
+        text=text,
+    )
+    return {**meta, "content": text}
 
 
 # ── 文件列表 / 读取 / 保存 ────────────────────────

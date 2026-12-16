@@ -5298,7 +5298,9 @@ composer.addEventListener('submit', async (e) => {
   inputEl.value = '';
   resizeInput();
 
-  const attachments = pendingAttachments.map(a => a.url);
+  const attachments = window.ChatDocumentAttachments
+    ? window.ChatDocumentAttachments.serializePending(pendingAttachments)
+    : pendingAttachments.map(a => a.url);
   pendingAttachments.forEach(a => ChatImageUpload.release(a));
   pendingAttachments = [];
   renderPreview();
@@ -7627,6 +7629,8 @@ function renderAttachments(atts, options = {}) {
       </div>`;
       if (item.transcript) html += `<div class="vb-transcript">${esc(item.transcript)}</div>`;
       html += '</div>';
+    } else if (window.ChatDocumentAttachments?.isDocumentItem(item)) {
+      html += window.ChatDocumentAttachments.renderMessageCard(item);
     } else if (url) {
       if (/\.(mp4|webm|mov)(?:[?#].*)?$/i.test(url)) {
         html += `<video src="${esc(url)}" controls preload="metadata" playsinline></video>`;
@@ -7662,6 +7666,9 @@ function renderPreview() {
   if (!pendingAttachments.length) { area.className = 'preview-area'; area.innerHTML = ''; return; }
   area.className = 'preview-area has-files';
   area.innerHTML = pendingAttachments.map((a, i) => {
+    if (window.ChatDocumentAttachments?.isDocumentItem(a)) {
+      return window.ChatDocumentAttachments.renderPendingCard(a, i, 'removeChatroomAttachment');
+    }
     const isVideo = String(a.type || '').startsWith('video/') || /\.(mp4|webm|mov)(?:[?#].*)?$/i.test(a.url || '');
     const src = esc(a.previewUrl || a.url || '');
     const media = isVideo
@@ -7694,6 +7701,20 @@ function closeImageViewer() {
 document.getElementById('fileInput').addEventListener('change', function() {
   handleChatroomFileSelect(this);
 });
+
+// 拖入附件上传（图片/视频/文档）
+window.ChatDocumentAttachments?.bindDropZone(
+  document.querySelector('.main') || document.body,
+  async (files) => {
+    for (const file of files) {
+      try {
+        await ChatImageUpload.add(`${API}/upload`, file, pendingAttachments, renderPreview);
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+  }
+);
 
 // 粘贴图片
 inputEl.addEventListener('paste', async (e) => {

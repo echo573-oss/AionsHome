@@ -4568,7 +4568,9 @@ async function send() {
   _showStopBtn();
   input.value = "";
   autoResize(input);
-  const attachments = pendingAttachments.map(a => a.url);
+  const attachments = window.ChatDocumentAttachments
+    ? window.ChatDocumentAttachments.serializePending(pendingAttachments)
+    : pendingAttachments.map(a => a.url);
   pendingAttachments.forEach(a => ChatImageUpload.release(a));
   pendingAttachments = [];
   renderPreview();
@@ -6021,6 +6023,8 @@ function renderAttachments(atts) {
         voiceHtml += `<div class="voice-transcript">${escHtml(transcript)}</div>`;
       }
       voiceHtml += `</div>`;
+    } else if (window.ChatDocumentAttachments?.isDocumentItem(item)) {
+      mediaHtml += window.ChatDocumentAttachments.renderMessageCard(item);
     } else {
       const url = typeof item === 'string' ? item : (item && item.url ? item.url : '');
       if (/\.(mp4|webm|mov)$/i.test(url)) mediaHtml += `<video src="${escHtml(url)}" controls preload="metadata"></video>`;
@@ -6050,7 +6054,7 @@ async function handleFileSelect(input) {
   }
 }
 
-// 粘贴图片到输入框
+// 粘贴图片与拖入附件到聊天窗口
 document.addEventListener('DOMContentLoaded', () => {
   const input = $('input');
   if (input) input.addEventListener('paste', async (e) => {
@@ -6063,19 +6067,30 @@ document.addEventListener('DOMContentLoaded', () => {
       catch (err) { (typeof aionAlert === 'function' ? aionAlert : alert)(err.message); }
     }
   });
+  const dropTarget = document.querySelector('main.chat-area') || document.body;
+  window.ChatDocumentAttachments?.bindDropZone(dropTarget, async (files) => {
+    for (const file of files) {
+      try { await ChatImageUpload.add('/api/upload', file, pendingAttachments, renderPreview); }
+      catch (err) { (typeof aionAlert === 'function' ? aionAlert : alert)(err.message); }
+    }
+  });
 });
 
 function renderPreview() {
   const area = $('previewArea');
-  if (!pendingAttachments.length) { area.className = 'preview-area'; area.innerHTML = ''; return; }
+  if (!pendingAttachments.length) { area.className = 'preview-area'; area.innerHTML = ''; _updateSendBtnState(); return; }
   area.className = 'preview-area has-files';
   area.innerHTML = pendingAttachments.map((a, i) => {
+    if (window.ChatDocumentAttachments?.isDocumentItem(a)) {
+      return window.ChatDocumentAttachments.renderPendingCard(a, i, 'removeAttachment');
+    }
     const isVid = a.type && a.type.startsWith('video/');
     const src = escHtml(a.previewUrl || a.url || '');
     const media = isVid ? `<video src="${src}" muted></video>` : `<img src="${src}">`;
     const status = a.uploading ? `<span style="position:absolute;bottom:0;left:0;right:0;background:#000a;color:white;font-size:11px;text-align:center" role="status">${escHtml(a.status)}</span>` : '';
     return `<div class="preview-item">${media}${status}<button class="preview-remove" onclick="removeAttachment(${i})">✕</button></div>`;
   }).join('');
+  _updateSendBtnState();
 }
 
 function removeAttachment(i) {

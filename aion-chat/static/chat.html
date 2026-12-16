@@ -30,6 +30,7 @@
 <script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
 <link rel="stylesheet" href="/static/chat-day-glass.css?v=20261203-d7eaf6">
 <link rel="stylesheet" href="/static/chat-marginalia.css?v=20261205-63e0eb">
+<link rel="stylesheet" href="/static/chat-document-attachments.css?v=20261216-036b0d">
 <script src="/static/skin-loader.js?v=20261114-83815b"></script>
 </head>
 <body data-theme="dark">
@@ -390,7 +391,7 @@
             <div class="plus-menu-item" onclick="closePlusMenu();if(window.VoiceCall)VoiceCall.openPrivate()"><span class="pm-icon">◉</span>语音通话</div>
             <div class="plus-menu-item" onclick="closePlusMenu();toggleVoiceMode()"><span class="pm-icon">🎤</span>语音消息</div>            <div class="plus-menu-item" onclick="closePlusMenu();openTransferDialog()"><span class="pm-icon">💰</span>转账</div>          </div>
         </div>
-        <input type="file" id="fileInput" accept="image/*,video/*" multiple style="display:none" onchange="handleFileSelect(this)">
+        <input type="file" id="fileInput" accept="image/*,video/*,.md,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleFileSelect(this)">
         <textarea id="input" rows="1" placeholder="输入消息..." onkeydown="handleKey(event)" oninput="autoResize(this); _updateSendBtnState()"></textarea>
         <button class="send-btn" id="sendBtn" aria-label="发送" onclick="handleSendBtn()" disabled>➤</button>
       </div>
@@ -600,7 +601,8 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/tts-voices.js?v=20261212-31bad1"></script>
 <script src="/static/chat-font-size.js?v=20260914-367399"></script>
 <script src="/static/ai-message-editor.js?v=20260920-d1bf5a"></script>
-<script src="/static/chat-image-upload.js?v=20260926-211e2e"></script>
+<script src="/static/chat-image-upload.js?v=20261216-4686ab"></script>
+<script src="/static/chat-document-attachments.js?v=20261216-0edc0b"></script>
 <script src="/static/chat-image-preview.js?v=20261025-76a9f5"></script>
 <link rel="stylesheet" href="/static/expressive-voice.css?v=20261204-4413dc">
 <script src="/static/voice-favorite-action.js?v=20261204-75fb78"></script>
@@ -621,7 +623,7 @@ window.AionSubPageNavigation = (() => {
 <script src="/static/recall-verdict.js?v=20261128-a1da63"></script>
 <script src="/static/xhs-share-card.js?v=20261203-0dbef4"></script>
 <script src="/static/chat-marginalia.js?v=20261205-fd0070"></script>
-<script src="/static/chat.js?v=20261215-72978b"></script>
+<script src="/static/chat.js?v=20261216-7cbade"></script>
 <link rel="stylesheet" href="/static/mcp-approval.css?v=20261108-db64ee">
 <script src="/static/mcp-approval.js?v=20261108-603740"></script>
 <script>window.McpApprovalUI.start(() => ({scope_type:'private', scope_id:window.getCurrentConversationId?.() || ''}));</script>
