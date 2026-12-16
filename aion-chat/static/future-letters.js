@@ -98,11 +98,62 @@
     `;
   }
 
+  function canSynthesizeLetterAudio(letter) {
+    if (!letter) return false;
+    const author = String(letter.mapped_author_id || letter.author_id || '').trim().toLowerCase();
+    return author === 'aion' || author === 'connor';
+  }
+
+  function renderBodyAudioHtml(letter, state) {
+    if (!canSynthesizeLetterAudio(letter)) return '';
+    const authorName = escapeHtml(letter.author_name || letter.author_id || 'TA');
+    const audioInfo = (letter.audio && letter.audio.body) || {};
+    const loading = Boolean(state && state.loading);
+    if (audioInfo.ready && audioInfo.url) {
+      return `
+        <div class="fl-audio-ready-row">
+          <span class="fl-audio-label">${authorName}朗读这封信</span>
+          <audio class="fl-audio-player" data-audio-kind="body" controls preload="none" src="${escapeHtml(audioInfo.url)}"></audio>
+        </div>
+      `;
+    }
+    const label = loading ? '正在生成语音…' : `听${authorName}读这封信`;
+    return `
+      <button type="button" class="fl-audio-btn" data-audio-generate="body"${loading ? ' disabled' : ''}>${label}</button>
+    `;
+  }
+
+  function renderVoiceNoteCardHtml(letter, state) {
+    const noteInfo = (letter && letter.audio && letter.audio.voice_note) || {};
+    if (!noteInfo.has_script) return '';
+    const authorName = escapeHtml(letter.author_name || letter.author_id || 'TA');
+    const loading = Boolean(state && state.loading);
+    if (noteInfo.ready && noteInfo.url) {
+      return `
+        <div class="fl-voice-note-head">
+          <span class="fl-voice-note-title">${authorName}留下的语音留言</span>
+          <span class="fl-voice-note-hint">已保存，可随时重听</span>
+        </div>
+        <audio class="fl-audio-player" data-audio-kind="voice_note" controls preload="none" src="${escapeHtml(noteInfo.url)}"></audio>
+      `;
+    }
+    const label = loading ? '正在生成语音…' : '生成并收听语音留言';
+    return `
+      <div class="fl-voice-note-head">
+        <span class="fl-voice-note-title">${authorName}留下的语音留言</span>
+        <button type="button" class="fl-audio-btn" data-audio-generate="voice_note"${loading ? ' disabled' : ''}>${label}</button>
+      </div>
+    `;
+  }
+
   // 供 Node 单测直接导入验证纯渲染与文案逻辑
   const exportedHelpers = {
     formatShortDate,
     envelopeActionLabel,
     renderEnvelopeCardHtml,
+    canSynthesizeLetterAudio,
+    renderBodyAudioHtml,
+    renderVoiceNoteCardHtml,
     MODE_LABELS,
     UNLOCK_MODE_LABELS,
     CATEGORY_EXAMPLES,
@@ -120,6 +171,78 @@
   let currentEnvelopes = [];
   let activeOpenedLetter = null;
   let pendingIdempotencyKey = '';
+  const audioGenerating = { body: false, voice_note: false };
+
+  function stopReaderAudios(exceptEl) {
+    const dialog = document.getElementById('flReaderDialog');
+    if (!dialog) return;
+    dialog.querySelectorAll('audio.fl-audio-player').forEach((el) => {
+      if (exceptEl && el === exceptEl) return;
+      try {
+        el.pause();
+      } catch (_) {}
+    });
+  }
+
+  function renderReaderAudioControls() {
+    const bodyBox = document.getElementById('flReaderBodyAudio');
+    const noteBox = document.getElementById('flReaderVoiceNote');
+    if (!bodyBox || !noteBox) return;
+    if (!activeOpenedLetter) {
+      bodyBox.hidden = true;
+      bodyBox.innerHTML = '';
+      noteBox.hidden = true;
+      noteBox.innerHTML = '';
+      return;
+    }
+    const bodyHtml = renderBodyAudioHtml(activeOpenedLetter, { loading: audioGenerating.body });
+    bodyBox.hidden = !bodyHtml;
+    bodyBox.innerHTML = bodyHtml;
+
+    const noteHtml = renderVoiceNoteCardHtml(activeOpenedLetter, { loading: audioGenerating.voice_note });
+    noteBox.hidden = !noteHtml;
+    noteBox.innerHTML = noteHtml;
+  }
+
+  async function handleGenerateLetterAudio(kind) {
+    if (!activeOpenedLetter || (kind !== 'body' && kind !== 'voice_note')) return;
+    if (audioGenerating[kind]) return;
+    const letterId = activeOpenedLetter.id;
+    audioGenerating[kind] = true;
+    renderReaderAudioControls();
+    try {
+      const data = await apiJson(`/api/future-letters/letters/${encodeURIComponent(letterId)}/audio`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, viewer_id: 'user' }),
+      });
+      if (!activeOpenedLetter || activeOpenedLetter.id !== letterId) return;
+      if (!activeOpenedLetter.audio) {
+        activeOpenedLetter.audio = {
+          body: { ready: false, url: null },
+          voice_note: { has_script: false, ready: false, url: null },
+        };
+      }
+      activeOpenedLetter.audio[kind] = Object.assign({}, activeOpenedLetter.audio[kind] || {}, {
+        ready: true,
+        url: data.url,
+      });
+      audioGenerating[kind] = false;
+      renderReaderAudioControls();
+      const player = document.querySelector(`#flReaderDialog audio[data-audio-kind="${kind}"]`);
+      if (player) {
+        stopReaderAudios(player);
+        player.play().catch(() => {});
+      }
+    } catch (err) {
+      toast(err.message || '语音生成失败');
+    } finally {
+      if (audioGenerating[kind]) {
+        audioGenerating[kind] = false;
+        renderReaderAudioControls();
+      }
+    }
+  }
 
   function newIdempotencyKey() {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') {
@@ -209,6 +332,9 @@
   }
 
   function openReaderDialog(letter) {
+    stopReaderAudios();
+    audioGenerating.body = false;
+    audioGenerating.voice_note = false;
     activeOpenedLetter = letter;
     const dialog = document.getElementById('flReaderDialog');
     const paper = document.getElementById('flReaderPaper');
@@ -231,6 +357,7 @@
     if (letter.opened_at) metaBits.push(`拆封于：${formatShortDate(letter.opened_at)}`);
     document.getElementById('flReaderMeta').innerHTML = metaBits.map((b) => `<span>${escapeHtml(b)}</span>`).join('');
     document.getElementById('flReaderBody').textContent = letter.body || '';
+    renderReaderAudioControls();
 
     const attBox = document.getElementById('flReaderAttachments');
     const atts = Array.isArray(letter.attachments) ? letter.attachments : [];
@@ -665,7 +792,22 @@
     document.getElementById('flIntegrityBtn').addEventListener('click', handleCheckIntegrity);
     document.getElementById('flImportForm').addEventListener('submit', handleImportSubmit);
 
+    const readerDialog = document.getElementById('flReaderDialog');
+    readerDialog.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-audio-generate]');
+      if (btn) handleGenerateLetterAudio(btn.dataset.audioGenerate);
+    });
+    readerDialog.addEventListener('play', (e) => {
+      if (e.target && e.target.matches && e.target.matches('audio.fl-audio-player')) {
+        stopReaderAudios(e.target);
+      }
+    }, true);
+    readerDialog.addEventListener('close', () => {
+      stopReaderAudios();
+    });
+
     document.getElementById('flCloseReaderBtn').addEventListener('click', () => {
+      stopReaderAudios();
       const dialog = document.getElementById('flReaderDialog');
       if (typeof dialog.close === 'function') dialog.close();
       else dialog.removeAttribute('open');

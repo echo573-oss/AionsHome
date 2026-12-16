@@ -40,7 +40,7 @@ from database import get_db
 from system_logs import is_private_model_call, private_model_call
 
 from .campaign import WritingCampaignManager
-from .domain import format_sealed_notice_text
+from .domain import LetterError, format_sealed_notice_text
 from .manifest import BranchExcerpt, ModelInvocationResult
 from .session_runner import ModelLockError
 from .store import FutureLettersStore
@@ -1265,6 +1265,124 @@ class AionsHomeFutureLettersHost:
             private_isolated=True,
             ephemeral_session=bool(call_meta.get("_ephemeral_session") is True),
         )
+
+    async def synthesize_letter_audio(
+        self,
+        *,
+        actor_id: str,
+        kind: str,
+        text: str,
+        output_path: Path,
+    ) -> dict[str, Any]:
+        """按需复用小家现有普通 TTS 与主动语音能力合成信件音频（仅在用户主动点击后调用）。"""
+        sender = str(actor_id or "").strip().lower()
+        if sender not in ("aion", "connor"):
+            raise LetterError(
+                "audio:unsupportedAuthor",
+                "当前仅支持为岚或 Lumi 写的信生成语音",
+                status_code=400,
+            )
+
+        clean_kind = str(kind or "").strip().lower()
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            raise LetterError("audio:empty", "语音内容为空，无法生成", status_code=400)
+
+        from chatroom import load_chatroom_config
+
+        cfg = load_chatroom_config()
+        label = "岚" if sender == "aion" else str(cfg.get("connor_name") or "Lumi")
+
+        if clean_kind == "body":
+            voice_key = "tts_aion_voice" if sender == "aion" else "tts_connor_voice"
+            voice = str(cfg.get(voice_key) or "").strip()
+            if not voice:
+                raise LetterError(
+                    "audio:unconfigured",
+                    f"尚未配置 {label} 的朗读音色，请先在设置中配置",
+                    status_code=400,
+                )
+            from tts import synthesize_text_to_mp3
+
+            safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", output_path.stem)[:48] or "future_letter"
+            try:
+                result = await synthesize_text_to_mp3(
+                    clean_text,
+                    voice,
+                    output_path,
+                    min_chars=240,
+                    max_chars=480,
+                    concurrency=3,
+                    segment_prefix=safe_prefix,
+                    cleanup_segments=True,
+                )
+            except ValueError as exc:
+                raise LetterError("audio:badInput", str(exc), status_code=400) from exc
+            except Exception as exc:
+                output_path.unlink(missing_ok=True)
+                raise LetterError("audio:synthFailed", f"语音合成失败：{exc}", status_code=502) from exc
+            return {"provider": "tts", "voice_id": voice, **(result if isinstance(result, dict) else {})}
+
+        if clean_kind == "voice_note":
+            import elevenlabs_tts
+            import expressive_voice
+            from config import get_key
+
+            directed = clean_text.translate(expressive_voice.BRACKETS).strip()
+            spoken = re.sub(r"\[[^\[\]]*\]", "", directed).strip()
+            if not spoken or "[" in spoken or "]" in spoken:
+                raise LetterError(
+                    "audio:badScript",
+                    "这段语音留言缺少有效台词或表演指导括号未配对，无法合成",
+                    status_code=400,
+                )
+
+            prov = expressive_voice.provider()
+            if prov == expressive_voice.PROVIDER_MINIMAX:
+                voice_id = expressive_voice.voice_for(sender)
+                if not get_key("minimax") or not voice_id:
+                    raise LetterError(
+                        "audio:unconfigured",
+                        f"尚未配置 {label} 的 MiniMax 主动语音 Key 或音色",
+                        status_code=400,
+                    )
+                from tts import _request_minimax_tts_audio, minimax_tts_model
+
+                model = minimax_tts_model()
+                script, emotion = expressive_voice.translate_minimax_directives(directed, model=model)
+                if not script:
+                    raise LetterError("audio:badScript", "语音留言台词为空，无法合成", status_code=400)
+                try:
+                    audio_bytes = await _request_minimax_tts_audio(script, voice_id, emotion=emotion)
+                except Exception as exc:
+                    raise LetterError("audio:synthFailed", f"语音留言合成失败：{exc}", status_code=502) from exc
+                if not audio_bytes:
+                    raise LetterError("audio:synthFailed", "MiniMax 语音合成失败，请检查 Key、音色与额度", status_code=502)
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(audio_bytes)
+                return {"provider": prov, "voice_id": voice_id, "model": model}
+
+            voice_id = elevenlabs_tts.voice_for(sender)
+            if not get_key("elevenlabs") or not voice_id:
+                raise LetterError(
+                    "audio:unconfigured",
+                    f"尚未配置 {label} 的 ElevenLabs 音色或 API Key",
+                    status_code=400,
+                )
+            model = elevenlabs_tts.model_for(expressive=True)
+            try:
+                audio_bytes = await elevenlabs_tts.request_audio(directed, voice_id, model=model)
+            except (ValueError, elevenlabs_tts.ElevenLabsError) as exc:
+                raise LetterError("audio:synthFailed", str(exc), status_code=502) from exc
+            except Exception as exc:
+                raise LetterError("audio:synthFailed", f"语音留言合成失败：{exc}", status_code=502) from exc
+            if not audio_bytes:
+                raise LetterError("audio:synthFailed", "ElevenLabs 语音合成返回为空", status_code=502)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(audio_bytes)
+            return {"provider": expressive_voice.PROVIDER_ELEVENLABS, "voice_id": voice_id, "model": model}
+
+        raise LetterError("audio:badKind", f"不支持的语音类型：{kind}", status_code=422)
 
 
 def _snapshot_to_excerpt(snap: BranchSnapshot) -> BranchExcerpt:

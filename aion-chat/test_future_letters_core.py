@@ -795,6 +795,122 @@ class TestFutureLettersCoreStandalone(unittest.TestCase):
         self.assertEqual(sealed_env["category_label"], "拥抱信")
         self.assertEqual(sealed_env["display_category"], "拥抱信")
 
+    def test_voice_note_immutability_gating_and_archive_migration(self):
+        # 1. 封存带语音留言的定时信（未到期/未拆封前严格隔离）
+        res = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="留给你的一段话",
+            body="纸上的正文只有安静的文字。",
+            voice_note_script="[语音][轻笑]这句只说给你听。[/语音]",
+            unlock_mode="free",
+        )
+        env = res["envelope"]
+        lid = env["id"]
+        self.assertNotIn("voice_note_script", env)
+        self.assertNotIn("只说给你听", json.dumps(env, ensure_ascii=False))
+        self.assertEqual(env["attachment_count"], 0)
+
+        # 未拆封严禁读取语音素材、保存或读取音频
+        with self.assertRaises(LetterError) as ctx:
+            self.store.get_opened_letter_voice_source(lid, "body", viewer_id="user")
+        self.assertEqual(ctx.exception.status_code, 423)
+        with self.assertRaises(LetterError) as ctx2:
+            self.store.save_letter_audio(lid, "voice_note", b"ID3-fake", viewer_id="user")
+        self.assertEqual(ctx2.exception.status_code, 423)
+
+        # 数据库触发器禁止篡改 voice_note_script
+        con = sqlite3.connect(str(self.store.db_path))
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute("UPDATE future_letters SET voice_note_script = '篡改' WHERE id = ?", (lid,))
+                con.commit()
+        finally:
+            con.close()
+
+        # 2. 拆封后默认不暴露带标记的语音文稿，且尚未生成音频
+        opened = self.store.open_letter(lid, viewer_id="user")
+        self.assertNotIn("voice_note_script", opened)
+        self.assertNotIn("[轻笑]", json.dumps(opened, ensure_ascii=False))
+        self.assertTrue(opened["audio"]["voice_note"]["has_script"])
+        self.assertFalse(opened["audio"]["voice_note"]["ready"])
+        self.assertFalse(opened["audio"]["body"]["ready"])
+
+        # 读取语音素材自动剥离外层 [语音]...[/语音]，保留内部表演指导
+        note_src = self.store.get_opened_letter_voice_source(lid, "voice_note", viewer_id="user")
+        self.assertEqual(note_src["text"], "[轻笑]这句只说给你听。")
+        body_src = self.store.get_opened_letter_voice_source(lid, "body", viewer_id="user")
+        self.assertIn("留给你的一段话", body_src["text"])
+        self.assertIn("纸上的正文只有安静的文字。", body_src["text"])
+
+        # 3. 保存两类按需音频资产，不污染普通附件，不破坏原文完整性
+        self.store.save_letter_audio(lid, "body", b"ID3-body-mp3", viewer_id="user")
+        self.store.save_letter_audio(lid, "voice_note", b"ID3-note-mp3", viewer_id="user")
+        reread = self.store.read_opened_letter(lid, viewer_id="user")
+        self.assertEqual(reread["attachments"], [])
+        self.assertEqual(reread["attachment_count"], 0)
+        self.assertTrue(reread["audio"]["body"]["ready"])
+        self.assertTrue(reread["audio"]["voice_note"]["ready"])
+        self.assertTrue(self.store.check_all_integrity()["all_ok"])
+
+        # 4. 便携归档导出与空白库导入：语音文稿与已生成音频均完整迁移
+        zip_bytes, _manifest = export_archive_bytes(self.store)
+        target_store = FutureLettersStore(self.root / "migrated_voice")
+        imp = import_archive_bytes(target_store, zip_bytes)
+        self.assertEqual(imp["imported"], 1)
+        self.assertTrue(target_store.check_all_integrity()["all_ok"])
+        mig_letter = target_store.read_opened_letter(lid, viewer_id="user")
+        self.assertTrue(mig_letter["audio"]["body"]["ready"])
+        self.assertTrue(mig_letter["audio"]["voice_note"]["ready"])
+        p_body, _ = target_store.get_opened_letter_audio(lid, "body", viewer_id="user")
+        p_note, _ = target_store.get_opened_letter_audio(lid, "voice_note", viewer_id="user")
+        self.assertEqual(p_body.read_bytes(), b"ID3-body-mp3")
+        self.assertEqual(p_note.read_bytes(), b"ID3-note-mp3")
+
+        # 5. 独立写信会话解析 voice_note 且不自动生成音频
+        def _voice_responder(idx, messages, locked_model_key):
+            return ModelInvocationResult(
+                text=json.dumps(
+                    {
+                        "action": "seal_letter",
+                        "letter": {
+                            "recipient_id": "user",
+                            "title": "晚安小信",
+                            "body": "正文很安静。",
+                            "voice_note": "[轻声]睡个好觉呀。",
+                            "unlock_mode": "free",
+                        },
+                        "continue": False,
+                    },
+                    ensure_ascii=False,
+                ),
+                actual_model_key=locked_model_key,
+                actual_provider="vertex",
+                actual_model_id="lan-v1",
+                confirmed_model_id="lan-v1",
+                confirmed_provider="vertex",
+                model_verification="verified",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "voice_sess", _voice_responder)
+        sess_store = FutureLettersStore(self.root / "voice_sess")
+        opp = sess_store.create_standalone_opportunity(
+            actor_id="aion",
+            writing_mode="quiet_solitude",
+            locked_model_key="locked-lan-v1",
+        )
+        done = asyncio.run(WritingCampaignManager(sess_store, host).run_standalone_opportunity(opp["id"]))
+        self.assertEqual(done["status"], "completed")
+        new_lid = done["letter_ids"][0]
+        opened_new = sess_store.open_letter(new_lid, viewer_id="user")
+        self.assertTrue(opened_new["audio"]["voice_note"]["has_script"])
+        self.assertFalse(opened_new["audio"]["voice_note"]["ready"])
+        self.assertFalse(opened_new["audio"]["body"]["ready"])
+
 
 if __name__ == "__main__":
     unittest.main()

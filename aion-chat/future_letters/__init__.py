@@ -1,6 +1,7 @@
 """「寄往以后」——可独立迁移的时间胶囊与未来信匣模块。"""
 from .manifest import MODULE_MANIFEST, get_module_manifest
 from .domain import (
+    AUDIO_KINDS,
     CATEGORY_LABEL_EXAMPLES,
     ENVELOPE_COLORS,
     PAPER_STYLES,
@@ -15,6 +16,7 @@ from .domain import (
     format_sealed_notice_text,
     resolve_display_category,
     sanitize_category_label,
+    sanitize_voice_note_script,
     verify_letter_integrity,
 )
 from .store import FutureLettersStore
@@ -22,6 +24,7 @@ from .transfer import ARCHIVE_FORMAT, export_archive_bytes, import_archive_bytes
 
 __all__ = [
     "ARCHIVE_FORMAT",
+    "AUDIO_KINDS",
     "CATEGORY_LABEL_EXAMPLES",
     "ENVELOPE_COLORS",
     "FutureLettersStore",
@@ -41,5 +44,6 @@ __all__ = [
     "import_archive_bytes",
     "resolve_display_category",
     "sanitize_category_label",
+    "sanitize_voice_note_script",
     "verify_letter_integrity",
 ]

@@ -514,6 +514,91 @@
   gap: 6px 14px;
 }
 
+.fl-body-audio-bar {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.fl-audio-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.fl-audio-btn:hover:not(:disabled) {
+  border-color: var(--accent, var(--text2));
+}
+
+.fl-audio-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.fl-audio-ready-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  width: 100%;
+}
+
+.fl-audio-label {
+  font-size: 12px;
+  color: var(--text2);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.fl-audio-player {
+  flex: 1 1 220px;
+  width: 100%;
+  max-width: 100%;
+  height: 36px;
+}
+
+.fl-voice-note-card {
+  margin: 4px 0 16px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fl-voice-note-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fl-voice-note-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.fl-voice-note-hint {
+  font-size: 12px;
+  color: var(--text2);
+}
+
 .fl-letter-body {
   font-size: 15px;
   line-height: 1.9;

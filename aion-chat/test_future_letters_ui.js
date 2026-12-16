@@ -124,3 +124,55 @@ test('SystemNoticeUI renders clickable centered future_letter_sealed notice', ()
   assert.ok(html.includes('✉️ 岚给你寄了一封拥抱信'));
   assert.ok(html.includes('SystemNoticeUI.openFutureLetters(event)'));
 });
+
+test('reader audio helpers render dual-track buttons, loading state, and audio players without exposing scripts', () => {
+  const aiLetter = {
+    id: 'flt_audio_1',
+    author_id: 'aion',
+    author_name: '岚',
+    audio: {
+      body: { ready: false, url: null },
+      voice_note: { has_script: true, ready: false, url: null },
+    },
+  };
+  assert.equal(ui.canSynthesizeLetterAudio(aiLetter), true);
+  assert.equal(ui.canSynthesizeLetterAudio({ author_id: 'user' }), false);
+
+  const bodyIdle = ui.renderBodyAudioHtml(aiLetter, { loading: false });
+  assert.ok(bodyIdle.includes('听岚读这封信'));
+  assert.ok(bodyIdle.includes('data-audio-generate="body"'));
+
+  const bodyLoading = ui.renderBodyAudioHtml(aiLetter, { loading: true });
+  assert.ok(bodyLoading.includes('正在生成语音…'));
+  assert.ok(bodyLoading.includes('disabled'));
+
+  const bodyReady = ui.renderBodyAudioHtml({
+    ...aiLetter,
+    audio: { body: { ready: true, url: '/api/future-letters/letters/flt_audio_1/audio/body?viewer_id=user' } },
+  });
+  assert.ok(bodyReady.includes('<audio'));
+  assert.ok(bodyReady.includes('controls'));
+
+  const noteIdle = ui.renderVoiceNoteCardHtml(aiLetter, { loading: false });
+  assert.ok(noteIdle.includes('岚留下的语音留言'));
+  assert.ok(noteIdle.includes('data-audio-generate="voice_note"'));
+
+  const noteReady = ui.renderVoiceNoteCardHtml({
+    ...aiLetter,
+    audio: {
+      voice_note: {
+        has_script: true,
+        ready: true,
+        url: '/api/future-letters/letters/flt_audio_1/audio/voice_note?viewer_id=user',
+      },
+    },
+  });
+  assert.ok(noteReady.includes('<audio'));
+  assert.ok(noteReady.includes('data-audio-kind="voice_note"'));
+
+  const noNote = ui.renderVoiceNoteCardHtml({
+    ...aiLetter,
+    audio: { voice_note: { has_script: false, ready: false, url: null } },
+  });
+  assert.equal(noNote, '');
+});

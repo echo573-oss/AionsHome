@@ -225,13 +225,17 @@ def _build_session_instructions(
         "你可以在四种拆封方式（free 自选信 / scheduled 定时信 / random 随机信 / condition 情境信）之外，"
         "按需填写一个简短的展示细分类别 `category_label`（可选，也可留空；可自由命名，不限于以下范例）：\n"
         f"{category_examples_lines}\n"
+        "可选语音留言：如果有特别想亲口说给收信人听的话，可以在 `letter` 里附带一个独立的 `voice_note` 字段（可留空，不强制每封信提供）。"
+        "语音留言内容可以独立于正文，不必重复信件正文；拆封后由收信人主动点击才生成音频。"
+        "在 `voice_note` 中可在中文方括号 [] 内自由写表演指导（如 `[轻笑]`、`[轻叹]`、`[放慢语速]`），自然说话无需标签；"
+        "请勿把任何情绪或表演标记混入信件正文 `body`。\n"
         f"{hint_line}\n"
         f"{tools_doc}\n"
         f"每次回复请严格只输出一个合法 JSON 对象（本机会最多 {max_rounds} 轮）：\n"
         "1. 探索材料：\n"
         '   `{"action":"explore","tool":"工具名","args":{...}}`\n'
         "2. 封存一封信（封存后将永久保存，不可再修改）：\n"
-        '   `{"action":"seal_letter","letter":{"recipient_id":"user","title":"信封标题","epigraph":"信封上的一句寄语（可选）","body":"信件正文","unlock_mode":"free|scheduled|random|condition","category_label":"可选细分类别，如拥抱信、生日信、悄悄话，或留空","unlock_at":"YYYY-MM-DD（scheduled必填）","unlock_window_start":"YYYY-MM-DD（random必填）","unlock_window_end":"YYYY-MM-DD（random必填）","unlock_condition":"开启条件说明（condition必填）","visual_style":{"envelope_color":"'
+        '   `{"action":"seal_letter","letter":{"recipient_id":"user","title":"信封标题","epigraph":"信封上的一句寄语（可选）","body":"信件正文","voice_note":"可选独立语音留言文稿（留空则不附带）","unlock_mode":"free|scheduled|random|condition","category_label":"可选细分类别，如拥抱信、生日信、悄悄话，或留空","unlock_at":"YYYY-MM-DD（scheduled必填）","unlock_window_start":"YYYY-MM-DD（random必填）","unlock_window_end":"YYYY-MM-DD（random必填）","unlock_condition":"开启条件说明（condition必填）","visual_style":{"envelope_color":"'
         + "|".join(ENVELOPE_COLORS)
         + '","paper_style":"'
         + "|".join(PAPER_STYLES)
@@ -588,6 +592,7 @@ async def run_writing_opportunity(
                         title=str(item.get("title") or "寄往以后的一封信"),
                         epigraph=str(item.get("epigraph") or ""),
                         body=str(item.get("body") or ""),
+                        voice_note_script=str(item.get("voice_note") or item.get("voice_note_script") or ""),
                         visual_style=item.get("visual_style") if isinstance(item.get("visual_style"), dict) else None,
                         unlock_mode=str(item.get("unlock_mode") or "free"),
                         unlock_at=item.get("unlock_at"),

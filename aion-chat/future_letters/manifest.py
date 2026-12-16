@@ -28,6 +28,7 @@ MODULE_MANIFEST: dict[str, Any] = {
         "writing_day_campaign",
         "portable_archive_export_import",
         "formal_chat_writing_intent_bridge",
+        "on_demand_letter_audio",
     ],
     "host_ports_required": [
         "data_dir",
@@ -35,6 +36,7 @@ MODULE_MANIFEST: dict[str, Any] = {
         "private_model_invoker",
         "readonly_context_explorer",
         "history_branch_reader",
+        "on_demand_tts",
     ],
     "isolation_guarantees": [
         "sealed_body_never_returned_in_list_or_envelope",
@@ -156,6 +158,16 @@ class FutureLettersHostAdapter(Protocol):
         cancel_checker: Callable[[], bool] | None = None,
     ) -> ModelInvocationResult:
         """在私密隔离上下文中调用严格锁定的模型；失败或模型漂移必须抛异常，绝不静默切换。"""
+
+    async def synthesize_letter_audio(
+        self,
+        *,
+        actor_id: str,
+        kind: str,
+        text: str,
+        output_path: Path,
+    ) -> dict[str, Any]:
+        """按需合成已拆封信件的全文朗读（body）或专属语音留言（voice_note）MP3 到 output_path。"""
 
 
 def get_module_manifest() -> dict[str, Any]:

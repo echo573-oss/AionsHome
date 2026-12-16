@@ -724,6 +724,108 @@ class TestFutureLettersAionsHomeIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("chatroom:g2_0", seen_prompts[0])
         self.assertIn("private:g3_24", seen_prompts[0])
 
+    async def test_on_demand_letter_audio_routes_body_and_voice_note(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routes.future_letters import router as fl_router
+
+        app = FastAPI()
+        app.include_router(fl_router)
+
+        store = get_store()
+        sealed = store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="给未来的早安",
+            body="今天阳光很好，记得吃早饭。",
+            voice_note_script="[轻笑]起床啦，早安。",
+            unlock_mode="free",
+        )
+        lid = sealed["envelope"]["id"]
+
+        plain = store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="无语音留言的信",
+            body="这封信只有文字。",
+            unlock_mode="free",
+        )
+        plain_lid = plain["envelope"]["id"]
+
+        tts_calls = []
+        el_calls = []
+
+        async def _fake_synth(text, voice, out_path, **_kwargs):
+            tts_calls.append((text, voice))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"ID3-BODY-MP3")
+            return {"segments": 1, "bytes": 12}
+
+        async def _fake_el(text, voice_id, model=None):
+            el_calls.append((text, voice_id, model))
+            return b"ID3-NOTE-MP3"
+
+        client = TestClient(app)
+        with patch("chatroom.load_chatroom_config", return_value={"tts_aion_voice": "voice_lan_tts", "connor_name": "Lumi"}), \
+             patch("tts.synthesize_text_to_mp3", side_effect=_fake_synth), \
+             patch("expressive_voice.provider", return_value="elevenlabs"), \
+             patch("elevenlabs_tts.voice_for", return_value="el_voice_lan"), \
+             patch("elevenlabs_tts.model_for", return_value="eleven_v3"), \
+             patch("elevenlabs_tts.request_audio", side_effect=_fake_el), \
+             patch("config.get_key", return_value="fake-el-key"):
+            # 1. 未拆封禁止调用语音生成或读取
+            r_locked = client.post(f"/api/future-letters/letters/{lid}/audio", json={"kind": "body", "viewer_id": "user"})
+            self.assertEqual(r_locked.status_code, 423)
+            self.assertEqual(len(tts_calls), 0)
+
+            # 2. 拆封但不自动生成语音
+            r_open = client.post(f"/api/future-letters/letters/{lid}/open", json={"viewer_id": "user"})
+            self.assertEqual(r_open.status_code, 200)
+            self.assertEqual(len(tts_calls), 0)
+            self.assertEqual(len(el_calls), 0)
+
+            # 3. 按需生成全文朗读 + 二次命中缓存不重复扣费
+            r_body1 = client.post(f"/api/future-letters/letters/{lid}/audio", json={"kind": "body", "viewer_id": "user"})
+            self.assertEqual(r_body1.status_code, 200)
+            self.assertFalse(r_body1.json()["cached"])
+            self.assertEqual(len(tts_calls), 1)
+            self.assertEqual(tts_calls[0][1], "voice_lan_tts")
+
+            r_body2 = client.post(f"/api/future-letters/letters/{lid}/audio", json={"kind": "body", "viewer_id": "user"})
+            self.assertEqual(r_body2.status_code, 200)
+            self.assertTrue(r_body2.json()["cached"])
+            self.assertEqual(len(tts_calls), 1)
+
+            r_get_body = client.get(f"/api/future-letters/letters/{lid}/audio/body?viewer_id=user")
+            self.assertEqual(r_get_body.status_code, 200)
+            self.assertEqual(r_get_body.content, b"ID3-BODY-MP3")
+
+            # 4. 按需生成专属语音留言 + 二次命中缓存
+            r_note1 = client.post(f"/api/future-letters/letters/{lid}/audio", json={"kind": "voice_note", "viewer_id": "user"})
+            self.assertEqual(r_note1.status_code, 200)
+            self.assertFalse(r_note1.json()["cached"])
+            self.assertEqual(len(el_calls), 1)
+            self.assertEqual(el_calls[0][0], "[轻笑]起床啦，早安。")
+            self.assertEqual(el_calls[0][1], "el_voice_lan")
+
+            r_note2 = client.post(f"/api/future-letters/letters/{lid}/audio", json={"kind": "voice_note", "viewer_id": "user"})
+            self.assertEqual(r_note2.status_code, 200)
+            self.assertTrue(r_note2.json()["cached"])
+            self.assertEqual(len(el_calls), 1)
+
+            r_get_note = client.get(f"/api/future-letters/letters/{lid}/audio/voice_note?viewer_id=user")
+            self.assertEqual(r_get_note.status_code, 200)
+            self.assertEqual(r_get_note.content, b"ID3-NOTE-MP3")
+
+            # 5. 无语音留言的信件拆封后请求 voice_note 返回 404
+            client.post(f"/api/future-letters/letters/{plain_lid}/open", json={"viewer_id": "user"})
+            r_no_note = client.post(f"/api/future-letters/letters/{plain_lid}/audio", json={"kind": "voice_note", "viewer_id": "user"})
+            self.assertEqual(r_no_note.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .domain import (
+    AUDIO_FILENAMES,
+    AUDIO_KINDS,
     MAX_BODY_CHARS,
     MAX_CONDITION_CHARS,
     MAX_EPIGRAPH_CHARS,
@@ -33,6 +35,7 @@ from .domain import (
     pick_random_unlock_iso,
     sanitize_category_label,
     sanitize_visual_style,
+    sanitize_voice_note_script,
     to_envelope_dto,
     to_opened_letter_dto,
     utc_now_iso,
@@ -57,6 +60,7 @@ CREATE TABLE IF NOT EXISTS future_letters (
     title TEXT NOT NULL,
     epigraph TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL,
+    voice_note_script TEXT NOT NULL DEFAULT '',
     visual_style_json TEXT NOT NULL DEFAULT '{}',
     unlock_mode TEXT NOT NULL,
     unlock_at TEXT,
@@ -84,32 +88,6 @@ CREATE INDEX IF NOT EXISTS idx_fl_author_sealed
     ON future_letters(author_id, sealed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_fl_campaign
     ON future_letters(campaign_id, opportunity_id);
-
--- 不可变封存硬保护：封存后禁止任何代码路径改写原文、历史作者、封存条件或校验和
-CREATE TRIGGER IF NOT EXISTS trg_future_letters_immutable
-BEFORE UPDATE ON future_letters
-WHEN
-    NEW.id != OLD.id OR
-    NEW.author_id != OLD.author_id OR
-    NEW.recipient_id != OLD.recipient_id OR
-    NEW.title != OLD.title OR
-    NEW.epigraph != OLD.epigraph OR
-    NEW.body != OLD.body OR
-    NEW.unlock_mode != OLD.unlock_mode OR
-    COALESCE(NEW.unlock_at, '') != COALESCE(OLD.unlock_at, '') OR
-    COALESCE(NEW.unlock_window_start, '') != COALESCE(OLD.unlock_window_start, '') OR
-    COALESCE(NEW.unlock_window_end, '') != COALESCE(OLD.unlock_window_end, '') OR
-    NEW.unlock_condition != OLD.unlock_condition OR
-    NEW.written_at != OLD.written_at OR
-    NEW.sealed_at != OLD.sealed_at OR
-    NEW.model_key != OLD.model_key OR
-    NEW.model_provider != OLD.model_provider OR
-    NEW.model_id != OLD.model_id OR
-    NEW.integrity_sha256 != OLD.integrity_sha256 OR
-    (OLD.opened_at IS NOT NULL AND NEW.opened_at != OLD.opened_at)
-BEGIN
-    SELECT RAISE(ABORT, 'letter:immutable');
-END;
 
 CREATE TABLE IF NOT EXISTS future_letter_attachments (
     id TEXT PRIMARY KEY,
@@ -175,6 +153,38 @@ CREATE INDEX IF NOT EXISTS idx_wo_campaign_seq ON writing_opportunities(campaign
 CREATE INDEX IF NOT EXISTS idx_wo_status ON writing_opportunities(status, created_at DESC);
 """
 
+_IMMUTABLE_TRIGGER_SQL = """
+-- 不可变封存硬保护：封存后禁止任何代码路径改写原文、语音文稿、历史作者、封存条件或校验和
+DROP TRIGGER IF EXISTS trg_future_letters_immutable;
+CREATE TRIGGER trg_future_letters_immutable
+BEFORE UPDATE ON future_letters
+WHEN
+    NEW.id != OLD.id OR
+    NEW.author_id != OLD.author_id OR
+    NEW.recipient_id != OLD.recipient_id OR
+    NEW.title != OLD.title OR
+    NEW.epigraph != OLD.epigraph OR
+    NEW.body != OLD.body OR
+    COALESCE(NEW.voice_note_script, '') != COALESCE(OLD.voice_note_script, '') OR
+    NEW.unlock_mode != OLD.unlock_mode OR
+    COALESCE(NEW.unlock_at, '') != COALESCE(OLD.unlock_at, '') OR
+    COALESCE(NEW.unlock_window_start, '') != COALESCE(OLD.unlock_window_start, '') OR
+    COALESCE(NEW.unlock_window_end, '') != COALESCE(OLD.unlock_window_end, '') OR
+    NEW.unlock_condition != OLD.unlock_condition OR
+    NEW.written_at != OLD.written_at OR
+    NEW.sealed_at != OLD.sealed_at OR
+    NEW.model_key != OLD.model_key OR
+    NEW.model_provider != OLD.model_provider OR
+    NEW.model_id != OLD.model_id OR
+    NEW.integrity_sha256 != OLD.integrity_sha256 OR
+    (OLD.opened_at IS NOT NULL AND NEW.opened_at != OLD.opened_at)
+BEGIN
+    SELECT RAISE(ABORT, 'letter:immutable');
+END;
+"""
+
+_NON_AUDIO_ATT_FILTER = "filename NOT IN ('__voice_body__.mp3', '__voice_note__.mp3')"
+
 
 def _safe_json_loads(raw: Any, default: Any) -> Any:
     if isinstance(raw, (dict, list)):
@@ -215,10 +225,15 @@ class FutureLettersStore:
             con = sqlite3.connect(str(self.db_path), timeout=15)
             try:
                 con.executescript(_SCHEMA_SQL)
-                try:
-                    con.execute("ALTER TABLE writing_opportunities ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
-                except sqlite3.OperationalError:
-                    pass
+                for alter_sql in (
+                    "ALTER TABLE writing_opportunities ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE future_letters ADD COLUMN voice_note_script TEXT NOT NULL DEFAULT ''",
+                ):
+                    try:
+                        con.execute(alter_sql)
+                    except sqlite3.OperationalError:
+                        pass
+                con.executescript(_IMMUTABLE_TRIGGER_SQL)
                 con.commit()
             finally:
                 con.close()
@@ -249,6 +264,7 @@ class FutureLettersStore:
             "title": row["title"],
             "epigraph": row["epigraph"],
             "body": row["body"],
+            "voice_note_script": row["voice_note_script"] if "voice_note_script" in row.keys() else "",
             "visual_style": _safe_json_loads(row["visual_style_json"], {}),
             "unlock_mode": row["unlock_mode"],
             "unlock_at": row["unlock_at"],
@@ -282,6 +298,7 @@ class FutureLettersStore:
         title: str,
         body: str,
         epigraph: str = "",
+        voice_note_script: str = "",
         visual_style: dict[str, Any] | None = None,
         unlock_mode: str = "free",
         unlock_at: str | None = None,
@@ -325,6 +342,7 @@ class FutureLettersStore:
 
         clean_title = str(title or "").strip()[:MAX_TITLE_CHARS] or "寄往以后的一封信"
         clean_epigraph = str(epigraph or "").strip()[:MAX_EPIGRAPH_CHARS]
+        clean_voice_note = sanitize_voice_note_script(voice_note_script)
         mode = str(unlock_mode or "free").strip().lower()
         if mode not in UNLOCK_MODES:
             raise LetterError("letter:badUnlockMode", f"不支持的拆封方式：{unlock_mode}", status_code=422)
@@ -369,6 +387,7 @@ class FutureLettersStore:
             "title": clean_title,
             "epigraph": clean_epigraph,
             "body": clean_body,
+            "voice_note_script": clean_voice_note,
             "visual_style": clean_visual,
             "unlock_mode": mode,
             "unlock_at": final_unlock_at,
@@ -419,12 +438,12 @@ class FutureLettersStore:
                         INSERT INTO future_letters (
                             id, idempotency_key, author_id, author_name, mapped_author_id,
                             recipient_id, recipient_name, mapped_recipient_id,
-                            title, epigraph, body, visual_style_json,
+                            title, epigraph, body, voice_note_script, visual_style_json,
                             unlock_mode, unlock_at, unlock_window_start, unlock_window_end, unlock_condition,
                             written_at, sealed_at, opened_at, opened_by,
                             model_key, model_provider, model_id, persona_source,
                             writing_mode, campaign_id, opportunity_id, source_trace_json, integrity_sha256
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             record["id"],
@@ -438,6 +457,7 @@ class FutureLettersStore:
                             record["title"],
                             record["epigraph"],
                             record["body"],
+                            record["voice_note_script"],
                             json.dumps(record["visual_style"], ensure_ascii=False),
                             record["unlock_mode"],
                             record["unlock_at"],
@@ -493,8 +513,8 @@ class FutureLettersStore:
     def _get_record_by_idempotency(self, idempotency_key: str) -> dict[str, Any] | None:
         with self._connect() as con:
             row = con.execute(
-                """
-                SELECT l.*, (SELECT COUNT(*) FROM future_letter_attachments a WHERE a.letter_id = l.id) AS att_cnt
+                f"""
+                SELECT l.*, (SELECT COUNT(*) FROM future_letter_attachments a WHERE a.letter_id = l.id AND {_NON_AUDIO_ATT_FILTER}) AS att_cnt
                 FROM future_letters l
                 WHERE l.idempotency_key = ?
                 """,
@@ -507,8 +527,8 @@ class FutureLettersStore:
     def _get_record_by_id(self, letter_id: str) -> dict[str, Any] | None:
         with self._connect() as con:
             row = con.execute(
-                """
-                SELECT l.*, (SELECT COUNT(*) FROM future_letter_attachments a WHERE a.letter_id = l.id) AS att_cnt
+                f"""
+                SELECT l.*, (SELECT COUNT(*) FROM future_letter_attachments a WHERE a.letter_id = l.id AND {_NON_AUDIO_ATT_FILTER}) AS att_cnt
                 FROM future_letters l
                 WHERE l.id = ?
                 """,
@@ -542,7 +562,7 @@ class FutureLettersStore:
         with self._connect() as con:
             rows = con.execute(
                 f"""
-                SELECT l.*, (SELECT COUNT(*) FROM future_letter_attachments a WHERE a.letter_id = l.id) AS att_cnt
+                SELECT l.*, (SELECT COUNT(*) FROM future_letter_attachments a WHERE a.letter_id = l.id AND {_NON_AUDIO_ATT_FILTER}) AS att_cnt
                 FROM future_letters l
                 {where_sql}
                 ORDER BY l.sealed_at DESC, l.rowid DESC
@@ -613,7 +633,14 @@ class FutureLettersStore:
             assert record is not None
 
         attachments = self._list_attachments_raw(letter_id)
-        return to_opened_letter_dto(record, attachments=attachments, now_ts=now_ts, viewer_id=viewer_id)
+        audio_state = self._build_audio_state(letter_id, record, viewer_id=viewer_id)
+        return to_opened_letter_dto(
+            record,
+            attachments=attachments,
+            audio_state=audio_state,
+            now_ts=now_ts,
+            viewer_id=viewer_id,
+        )
 
     def read_opened_letter(
         self,
@@ -632,15 +659,22 @@ class FutureLettersStore:
         if not record.get("opened_at"):
             raise LetterError("letter:notOpened", "这封信尚未拆封，请先主动拆开。", status_code=423)
         attachments = self._list_attachments_raw(letter_id)
-        return to_opened_letter_dto(record, attachments=attachments, now_ts=now_ts, viewer_id=viewer_id)
+        audio_state = self._build_audio_state(letter_id, record, viewer_id=viewer_id)
+        return to_opened_letter_dto(
+            record,
+            attachments=attachments,
+            audio_state=audio_state,
+            now_ts=now_ts,
+            viewer_id=viewer_id,
+        )
 
     def _list_attachments_raw(self, letter_id: str) -> list[dict[str, Any]]:
         with self._connect() as con:
             rows = con.execute(
-                """
+                f"""
                 SELECT id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, created_at
                 FROM future_letter_attachments
-                WHERE letter_id = ?
+                WHERE letter_id = ? AND {_NON_AUDIO_ATT_FILTER}
                 ORDER BY created_at ASC, rowid ASC
                 """,
                 (letter_id,),
@@ -657,6 +691,186 @@ class FutureLettersStore:
             }
             for r in rows
         ]
+
+    # ── 按需语音附属资产（不改原始信件行，随附件目录与 ZIP 归档完整迁移） ──
+    def _validate_audio_kind(self, kind: str) -> str:
+        clean = str(kind or "").strip().lower()
+        if clean not in AUDIO_KINDS:
+            raise LetterError("audio:badKind", f"不支持的语音类型：{kind}", status_code=422)
+        return clean
+
+    def _require_opened_record(self, letter_id: str, *, viewer_id: str = "user") -> dict[str, Any]:
+        record = self._get_record_by_id(letter_id)
+        if not record:
+            raise LetterError("letter:notFound", "信件不存在", status_code=404)
+        effective_recipient = str(record.get("mapped_recipient_id") or record.get("recipient_id") or "")
+        if effective_recipient != "all" and viewer_id != effective_recipient:
+            raise LetterError("letter:forbidden", "无权访问这封信的语音", status_code=403)
+        if not record.get("opened_at"):
+            raise LetterError("letter:notOpened", "信件尚未拆封，禁止生成或收听语音", status_code=423)
+        return record
+
+    def _find_audio_attachment(self, letter_id: str, kind: str) -> tuple[Path, dict[str, Any]] | None:
+        clean_kind = self._validate_audio_kind(kind)
+        target_name = AUDIO_FILENAMES[clean_kind]
+        with self._connect() as con:
+            row = con.execute(
+                """
+                SELECT * FROM future_letter_attachments
+                WHERE letter_id = ? AND filename = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (letter_id, target_name),
+            ).fetchone()
+        if not row:
+            return None
+        target = (self.attachments_dir / row["rel_path"]).resolve()
+        root = self.attachments_dir.resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            return None
+        return target, dict(row)
+
+    def _build_audio_state(
+        self,
+        letter_id: str,
+        record: dict[str, Any],
+        *,
+        viewer_id: str = "user",
+    ) -> dict[str, Any]:
+        has_voice_note = bool(str(record.get("voice_note_script") or "").strip())
+        body_ready = self._find_audio_attachment(letter_id, "body") is not None
+        note_ready = has_voice_note and self._find_audio_attachment(letter_id, "voice_note") is not None
+        qs = f"?viewer_id={viewer_id}" if viewer_id else ""
+        return {
+            "body": {
+                "ready": body_ready,
+                "url": f"/api/future-letters/letters/{letter_id}/audio/body{qs}" if body_ready else None,
+            },
+            "voice_note": {
+                "has_script": has_voice_note,
+                "ready": note_ready,
+                "url": f"/api/future-letters/letters/{letter_id}/audio/voice_note{qs}" if note_ready else None,
+            },
+        }
+
+    def get_opened_letter_voice_source(
+        self,
+        letter_id: str,
+        kind: str,
+        *,
+        viewer_id: str = "user",
+    ) -> dict[str, Any]:
+        """受拆封门禁保护的语音合成素材读取（未拆封返回 423）。"""
+        clean_kind = self._validate_audio_kind(kind)
+        record = self._require_opened_record(letter_id, viewer_id=viewer_id)
+        if clean_kind == "body":
+            title = str(record.get("title") or "").strip()
+            body = str(record.get("body") or "").strip()
+            text = "\n\n".join(part for part in (title, body) if part)
+            if not text:
+                raise LetterError("audio:empty", "信件正文为空，无法生成语音", status_code=422)
+        else:
+            text = str(record.get("voice_note_script") or "").strip()
+            if not text:
+                raise LetterError("audio:noVoiceNote", "这封信没有附带语音留言", status_code=404)
+        return {
+            "letter_id": letter_id,
+            "kind": clean_kind,
+            "author_id": str(record.get("mapped_author_id") or record.get("author_id") or ""),
+            "original_author_id": str(record.get("author_id") or ""),
+            "author_name": str(record.get("author_name") or record.get("author_id") or ""),
+            "text": text,
+        }
+
+    def find_opened_letter_audio(
+        self,
+        letter_id: str,
+        kind: str,
+        *,
+        viewer_id: str = "user",
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """受拆封门禁保护的已缓存音频查询（未生成返回 None）。"""
+        clean_kind = self._validate_audio_kind(kind)
+        self._require_opened_record(letter_id, viewer_id=viewer_id)
+        return self._find_audio_attachment(letter_id, clean_kind)
+
+    def get_opened_letter_audio(
+        self,
+        letter_id: str,
+        kind: str,
+        *,
+        viewer_id: str = "user",
+    ) -> tuple[Path, dict[str, Any]]:
+        """受拆封门禁保护的音频文件读取（未拆封 423，未生成 404）。"""
+        found = self.find_opened_letter_audio(letter_id, kind, viewer_id=viewer_id)
+        if not found:
+            raise LetterError("audio:notFound", "尚未生成该信件语音", status_code=404)
+        return found
+
+    def save_letter_audio(
+        self,
+        letter_id: str,
+        kind: str,
+        audio_bytes: bytes,
+        *,
+        viewer_id: str = "user",
+    ) -> tuple[Path, dict[str, Any]]:
+        """将已拆封信件按需生成的 MP3 持久化为附属资产（不改原始信件行）。"""
+        clean_kind = self._validate_audio_kind(kind)
+        record = self._require_opened_record(letter_id, viewer_id=viewer_id)
+        if clean_kind == "voice_note" and not str(record.get("voice_note_script") or "").strip():
+            raise LetterError("audio:noVoiceNote", "这封信没有附带语音留言", status_code=404)
+        if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
+            raise LetterError("audio:empty", "生成的音频内容为空", status_code=502)
+
+        existing = self._find_audio_attachment(letter_id, clean_kind)
+        if existing:
+            return existing
+
+        fname = AUDIO_FILENAMES[clean_kind]
+        att_id = f"flaud_{uuid.uuid4().hex[:12]}"
+        raw = bytes(audio_bytes)
+        sha = hashlib.sha256(raw).hexdigest()
+        rel_path = f"{letter_id}/{att_id}_{fname}"
+        dest = self.attachments_dir / letter_id / f"{att_id}_{fname}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = utc_now_iso()
+
+        tmp_dest = dest.with_suffix(".mp3.tmp")
+        try:
+            tmp_dest.write_bytes(raw)
+            tmp_dest.replace(dest)
+            with self._connect() as con:
+                con.execute(
+                    "DELETE FROM future_letter_attachments WHERE letter_id = ? AND filename = ?",
+                    (letter_id, fname),
+                )
+                con.execute(
+                    """
+                    INSERT INTO future_letter_attachments
+                        (id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, created_at)
+                    VALUES (?, ?, ?, 'audio/mpeg', ?, ?, ?, ?)
+                    """,
+                    (att_id, letter_id, fname, len(raw), sha, rel_path, now_iso),
+                )
+                con.commit()
+        except Exception:
+            tmp_dest.unlink(missing_ok=True)
+            dest.unlink(missing_ok=True)
+            raise
+
+        meta = {
+            "id": att_id,
+            "letter_id": letter_id,
+            "filename": fname,
+            "mime_type": "audio/mpeg",
+            "size_bytes": len(raw),
+            "sha256": sha,
+            "rel_path": rel_path,
+            "created_at": now_iso,
+        }
+        return dest, meta
 
     def get_opened_attachment_file(
         self,
@@ -792,12 +1006,12 @@ class FutureLettersStore:
                     INSERT INTO future_letters (
                         id, idempotency_key, author_id, author_name, mapped_author_id,
                         recipient_id, recipient_name, mapped_recipient_id,
-                        title, epigraph, body, visual_style_json,
+                        title, epigraph, body, voice_note_script, visual_style_json,
                         unlock_mode, unlock_at, unlock_window_start, unlock_window_end, unlock_condition,
                         written_at, sealed_at, opened_at, opened_by,
                         model_key, model_provider, model_id, persona_source,
                         writing_mode, campaign_id, opportunity_id, source_trace_json, integrity_sha256
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record["id"],
@@ -811,6 +1025,7 @@ class FutureLettersStore:
                         str(record.get("title") or "寄往以后的一封信"),
                         str(record.get("epigraph") or ""),
                         str(record.get("body") or ""),
+                        str(record.get("voice_note_script") or ""),
                         json.dumps(sanitize_visual_style(record.get("visual_style")), ensure_ascii=False),
                         str(record["unlock_mode"]),
                         record.get("unlock_at"),

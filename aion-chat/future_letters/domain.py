@@ -71,6 +71,14 @@ MAX_EPIGRAPH_CHARS = 300
 MAX_CONDITION_CHARS = 300
 MAX_POSTMARK_CHARS = 80
 MAX_CATEGORY_LABEL_CHARS = 24
+MAX_VOICE_NOTE_CHARS = 4_000
+
+AUDIO_KINDS: tuple[str, ...] = ("body", "voice_note")
+AUDIO_FILENAMES: dict[str, str] = {
+    "body": "__voice_body__.mp3",
+    "voice_note": "__voice_note__.mp3",
+}
+INTERNAL_AUDIO_FILENAMES: frozenset[str] = frozenset(AUDIO_FILENAMES.values())
 
 
 class LetterError(Exception):
@@ -170,6 +178,9 @@ def compute_letter_integrity(record: dict[str, Any]) -> str:
         "model_id": str(record.get("model_id") or ""),
         "model_provider": str(record.get("model_provider") or ""),
     }
+    voice_note = str(record.get("voice_note_script") or "")
+    if voice_note:
+        canonical_payload["voice_note_script"] = voice_note
     blob = json.dumps(canonical_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
@@ -179,6 +190,18 @@ def verify_letter_integrity(record: dict[str, Any]) -> bool:
     if not expected:
         return False
     return secrets.compare_digest(expected, compute_letter_integrity(record))
+
+
+def sanitize_voice_note_script(raw: Any) -> str:
+    """清理可选的独立语音留言文稿（剥离外层 [语音]...[/语音] 包裹，保留内部表演标记）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("[语音]") and text.endswith("[/语音]"):
+        text = text[len("[语音]") : -len("[/语音]")].strip()
+    elif text.startswith("【语音】") and text.endswith("【/语音】"):
+        text = text[len("【语音】") : -len("【/语音】")].strip()
+    return text[:MAX_VOICE_NOTE_CHARS]
 
 
 def sanitize_category_label(raw: Any) -> str:
@@ -387,6 +410,7 @@ def to_opened_letter_dto(
     record: dict[str, Any],
     *,
     attachments: list[dict[str, Any]] | None = None,
+    audio_state: dict[str, Any] | None = None,
     now_ts: float | None = None,
     viewer_id: str = "user",
 ) -> dict[str, Any]:
@@ -398,4 +422,13 @@ def to_opened_letter_dto(
     envelope["char_count"] = len(envelope["body"])
     envelope["integrity_sha256"] = str(record.get("integrity_sha256") or "")
     envelope["attachments"] = list(attachments or [])
+    has_voice_note = bool(str(record.get("voice_note_script") or "").strip())
+    default_audio = {
+        "body": {"ready": False, "url": None},
+        "voice_note": {"has_script": has_voice_note, "ready": False, "url": None},
+    }
+    if isinstance(audio_state, dict):
+        envelope["audio"] = audio_state
+    else:
+        envelope["audio"] = default_audio
     return envelope

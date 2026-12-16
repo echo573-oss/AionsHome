@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import uuid
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -37,6 +39,12 @@ from future_letters.aionshome_adapter import (
 from local_http import require_local_request
 
 router = APIRouter(prefix="/api/future-letters", tags=["future-letters"])
+_audio_synth_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _audio_url(letter_id: str, kind: str, viewer_id: str = "user") -> str:
+    qs = f"?viewer_id={viewer_id}" if viewer_id else ""
+    return f"/api/future-letters/letters/{letter_id}/audio/{kind}{qs}"
 
 
 def _raise_http(exc: LetterError) -> None:
@@ -62,6 +70,11 @@ class SealLetterBody(BaseModel):
 class OpenLetterBody(BaseModel):
     viewer_id: str = Field(default="user", min_length=1, max_length=64)
     confirm_condition: bool = Field(default=False)
+
+
+class GenerateLetterAudioBody(BaseModel):
+    kind: str = Field(default="body", min_length=1, max_length=32)
+    viewer_id: str = Field(default="user", min_length=1, max_length=64)
 
 
 class CreateCampaignBody(BaseModel):
@@ -204,6 +217,82 @@ async def api_read_opened_letter(letter_id: str, viewer_id: str = Query(default=
     except LetterError as exc:
         _raise_http(exc)
     return {"letter": letter}
+
+
+@router.post("/letters/{letter_id}/audio")
+async def api_generate_letter_audio(letter_id: str, body: GenerateLetterAudioBody):
+    """按需为已拆封信件生成普通全文朗读（body）或专属语音留言（voice_note）。"""
+    store = get_store()
+    host = get_host()
+    viewer_id = body.viewer_id
+    try:
+        src = store.get_opened_letter_voice_source(letter_id, body.kind, viewer_id=viewer_id)
+    except LetterError as exc:
+        _raise_http(exc)
+
+    kind = src["kind"]
+    url = _audio_url(letter_id, kind, viewer_id)
+    try:
+        existing = store.find_opened_letter_audio(letter_id, kind, viewer_id=viewer_id)
+    except LetterError as exc:
+        _raise_http(exc)
+    if existing is not None:
+        return {"ok": True, "cached": True, "kind": kind, "url": url}
+
+    lock = _audio_synth_locks.setdefault((letter_id, kind), asyncio.Lock())
+    async with lock:
+        try:
+            existing = store.find_opened_letter_audio(letter_id, kind, viewer_id=viewer_id)
+        except LetterError as exc:
+            _raise_http(exc)
+        if existing is not None:
+            return {"ok": True, "cached": True, "kind": kind, "url": url}
+
+        tmp_dir = store.attachments_dir / "_tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = tmp_dir / f"{letter_id}_{kind}_{uuid.uuid4().hex[:8]}.mp3"
+        try:
+            synth_meta = await host.synthesize_letter_audio(
+                actor_id=src["author_id"] or src["original_author_id"],
+                kind=kind,
+                text=src["text"],
+                output_path=tmp_path,
+            )
+            if not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
+                raise LetterError("audio:empty", "语音生成结果为空", status_code=502)
+            store.save_letter_audio(letter_id, kind, tmp_path.read_bytes(), viewer_id=viewer_id)
+        except LetterError as exc:
+            _raise_http(exc)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    return {
+        "ok": True,
+        "cached": False,
+        "kind": kind,
+        "url": url,
+        **(synth_meta if isinstance(synth_meta, dict) else {}),
+    }
+
+
+@router.head("/letters/{letter_id}/audio/{kind}")
+@router.get("/letters/{letter_id}/audio/{kind}")
+async def api_get_letter_audio(
+    letter_id: str,
+    kind: str,
+    viewer_id: str = Query(default="user"),
+):
+    store = get_store()
+    try:
+        path, meta = store.get_opened_letter_audio(letter_id, kind, viewer_id=viewer_id)
+    except LetterError as exc:
+        _raise_http(exc)
+    return FileResponse(
+        path,
+        media_type=meta.get("mime_type") or "audio/mpeg",
+        filename=f"{letter_id}_{kind}.mp3",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.get("/letters/{letter_id}/attachments/{attachment_id}")
