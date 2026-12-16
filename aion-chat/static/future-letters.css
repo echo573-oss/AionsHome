@@ -569,6 +569,13 @@
   height: 36px;
 }
 
+.fl-voice-note-card[hidden],
+.fl-letter-gallery[hidden],
+.fl-letter-attachments[hidden],
+.fl-body-audio-bar[hidden] {
+  display: none;
+}
+
 .fl-voice-note-card {
   margin: 4px 0 16px;
   padding: 14px 16px;
@@ -602,10 +609,228 @@
 .fl-letter-body {
   font-size: 15px;
   line-height: 1.9;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   min-height: 120px;
   padding: 4px 0 16px;
+}
+
+.fl-body-segment {
+  white-space: pre-wrap;
+}
+
+/* 随信插画（融入信纸与手账风格） */
+.fl-illus-card {
+  position: relative;
+  margin: 18px auto;
+  padding: 16px 14px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  background: color-mix(in srgb, var(--surface2) 52%, var(--surface));
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.06);
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.fl-illus-card::before {
+  content: "";
+  position: absolute;
+  top: -7px;
+  left: 50%;
+  transform: translateX(-50%) rotate(-1.2deg);
+  width: 58px;
+  height: 14px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent, #c48b6c) 24%, var(--surface2));
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  pointer-events: none;
+}
+
+.fl-illus-trigger {
+  display: block;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  border-radius: 8px;
+  overflow: hidden;
+  touch-action: manipulation;
+}
+
+.fl-illus-trigger:focus-visible {
+  outline: 2px solid var(--accent, var(--text));
+  outline-offset: 3px;
+}
+
+.fl-illus-img {
+  display: block;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  max-height: 460px;
+  margin: 0 auto;
+  border-radius: 6px;
+  transition: transform 0.2s ease;
+}
+
+.fl-illus-trigger:hover .fl-illus-img {
+  transform: scale(1.01);
+}
+
+.fl-illus-fallback {
+  padding: 18px 12px;
+  font-size: 13px;
+  color: var(--text2);
+  text-align: center;
+}
+
+.fl-illus-figcaption {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+}
+
+.fl-illus-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.fl-illus-caption {
+  font-size: 12px;
+  color: var(--text2);
+  line-height: 1.5;
+}
+
+.fl-letter-gallery {
+  border-top: 1px dashed var(--border);
+  padding: 16px 0 8px;
+  margin-bottom: 12px;
+}
+
+.fl-gallery-label {
+  font-size: 12px;
+  color: var(--text2);
+  letter-spacing: 0.04em;
+  margin: 0 0 12px;
+  text-align: center;
+}
+
+.fl-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.fl-gallery-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.fl-gallery-grid .fl-illus-card {
+  margin: 4px 0 0;
+  width: 100%;
+}
+
+/* 插画放大灯箱 */
+.fl-lightbox-dialog {
+  width: min(920px, calc(100vw - 24px));
+  max-height: calc(100vh - 28px);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
+}
+
+.fl-lightbox-dialog::backdrop {
+  background: rgba(12, 15, 22, 0.72);
+  backdrop-filter: blur(6px);
+}
+
+.fl-lightbox-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 28px);
+}
+
+.fl-lightbox-stage {
+  flex: 1 1 auto;
+  min-height: 200px;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: color-mix(in srgb, var(--surface2) 65%, var(--bg));
+}
+
+.fl-lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 160px);
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+}
+
+.fl-lightbox-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 18px calc(12px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.fl-lightbox-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fl-lightbox-title {
+  font-size: 14px;
+  color: var(--text);
+}
+
+.fl-lightbox-caption {
+  font-size: 12px;
+  color: var(--text2);
+}
+
+.fl-lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.fl-lightbox-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  min-height: 38px;
+  padding: 0 14px;
+}
+
+.fl-lightbox-actions .btn-save {
+  min-height: 38px;
+  padding: 0 18px;
 }
 
 .fl-letter-attachments {
@@ -645,13 +870,26 @@
   .fl-letter-paper {
     padding: 20px 16px 18px;
   }
+  .fl-illus-card {
+    padding: 14px 10px 10px;
+  }
+  .fl-illus-img {
+    max-height: 380px;
+  }
+  .fl-lightbox-stage {
+    padding: 12px;
+  }
+  .fl-lightbox-bar {
+    padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .fl-envelope,
   .fl-tab,
   .fl-icon-btn,
-  .fl-btn-secondary {
+  .fl-btn-secondary,
+  .fl-illus-img {
     transition: none;
   }
 }

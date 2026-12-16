@@ -26,10 +26,12 @@ from .domain import (
     MAX_CONDITION_CHARS,
     MAX_EPIGRAPH_CHARS,
     MAX_TITLE_CHARS,
+    RAW_ARCHIVE_FILENAME_PREFIX,
     UNLOCK_MODES,
     LetterError,
     compute_letter_integrity,
     evaluate_unlock_state,
+    is_internal_attachment_filename,
     normalize_iso_datetime,
     parse_iso_timestamp,
     pick_random_unlock_iso,
@@ -97,6 +99,7 @@ CREATE TABLE IF NOT EXISTS future_letter_attachments (
     size_bytes INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
     rel_path TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_fla_letter ON future_letter_attachments(letter_id);
@@ -183,7 +186,10 @@ BEGIN
 END;
 """
 
-_NON_AUDIO_ATT_FILTER = "filename NOT IN ('__voice_body__.mp3', '__voice_note__.mp3')"
+_NON_AUDIO_ATT_FILTER = (
+    "filename NOT IN ('__voice_body__.mp3', '__voice_note__.mp3') "
+    f"AND filename NOT LIKE '{RAW_ARCHIVE_FILENAME_PREFIX}%'"
+)
 
 
 def _safe_json_loads(raw: Any, default: Any) -> Any:
@@ -228,6 +234,7 @@ class FutureLettersStore:
                 for alter_sql in (
                     "ALTER TABLE writing_opportunities ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE future_letters ADD COLUMN voice_note_script TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE future_letter_attachments ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'",
                 ):
                     try:
                         con.execute(alter_sql)
@@ -407,29 +414,53 @@ class FutureLettersStore:
             "opportunity_id": str(opportunity_id or "").strip() or None,
             "source_trace": clean_trace,
         }
-        record["integrity_sha256"] = compute_letter_integrity(record)
-
         saved_attachment_rows: list[tuple[Any, ...]] = []
+        sealed_att_digests: list[dict[str, str]] = []
+        public_att_count = 0
         written_files: list[Path] = []
         try:
             for item in attachments or []:
                 raw_bytes = item.get("data")
                 if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
                     continue
-                att_id = f"fla_{uuid.uuid4().hex[:12]}"
+                att_id = str(item.get("id") or "").strip() or f"fla_{uuid.uuid4().hex[:12]}"
                 fname = _sanitize_filename(str(item.get("filename") or "attachment.bin"))
                 mime = str(item.get("mime_type") or "").strip() or (
                     mimetypes.guess_type(fname)[0] or "application/octet-stream"
                 )
+                att_meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
                 sha = hashlib.sha256(raw_bytes).hexdigest()
                 rel_path = f"{letter_id}/{att_id}_{fname}"
                 dest = self.attachments_dir / letter_id / f"{att_id}_{fname}"
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(bytes(raw_bytes))
                 written_files.append(dest)
+                is_internal = is_internal_attachment_filename(fname) or str(att_meta.get("role") or "") == "raw_archive"
+                if not is_internal:
+                    public_att_count += 1
+                sealed_att_digests.append({
+                    "id": att_id,
+                    "sha256": sha,
+                    "role": "raw_archive" if is_internal else "public",
+                })
                 saved_attachment_rows.append(
-                    (att_id, letter_id, fname, mime, len(raw_bytes), sha, rel_path, now_iso)
+                    (
+                        att_id,
+                        letter_id,
+                        fname,
+                        mime,
+                        len(raw_bytes),
+                        sha,
+                        rel_path,
+                        json.dumps(att_meta, ensure_ascii=False),
+                        now_iso,
+                    )
                 )
+
+            if sealed_att_digests:
+                clean_trace["sealed_attachments"] = sealed_att_digests
+            record["source_trace"] = clean_trace
+            record["integrity_sha256"] = compute_letter_integrity(record)
 
             with self._connect() as con:
                 try:
@@ -481,8 +512,8 @@ class FutureLettersStore:
                         con.executemany(
                             """
                             INSERT INTO future_letter_attachments
-                                (id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                (id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, meta_json, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             saved_attachment_rows,
                         )
@@ -504,7 +535,7 @@ class FutureLettersStore:
                 fp.unlink(missing_ok=True)
             raise
 
-        record["attachment_count"] = len(saved_attachment_rows)
+        record["attachment_count"] = public_att_count
         return {
             "envelope": to_envelope_dto(record, viewer_id=viewer_id),
             "deduplicated": False,
@@ -672,15 +703,19 @@ class FutureLettersStore:
         with self._connect() as con:
             rows = con.execute(
                 f"""
-                SELECT id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, created_at
+                SELECT id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, meta_json, created_at
                 FROM future_letter_attachments
                 WHERE letter_id = ? AND {_NON_AUDIO_ATT_FILTER}
                 ORDER BY created_at ASC, rowid ASC
                 """,
                 (letter_id,),
             ).fetchall()
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            meta = _safe_json_loads(r["meta_json"] if "meta_json" in r.keys() else "{}", {})
+            if str(meta.get("role") or "") == "raw_archive":
+                continue
+            item: dict[str, Any] = {
                 "id": r["id"],
                 "letter_id": r["letter_id"],
                 "filename": r["filename"],
@@ -688,9 +723,18 @@ class FutureLettersStore:
                 "size_bytes": int(r["size_bytes"] or 0),
                 "sha256": r["sha256"],
                 "created_at": r["created_at"],
+                "kind": str(meta.get("kind") or ("image" if str(r["mime_type"] or "").startswith("image/") else "file")),
+                "media_format": str(meta.get("media_format") or ""),
+                "slot_key": str(meta.get("slot_key") or ""),
+                "title": str(meta.get("title") or ""),
+                "caption": str(meta.get("caption") or ""),
+                "placement": str(meta.get("placement") or "end"),
+                "width": meta.get("width"),
+                "height": meta.get("height"),
+                "meta": meta,
             }
-            for r in rows
-        ]
+            out.append(item)
+        return out
 
     # ── 按需语音附属资产（不改原始信件行，随附件目录与 ZIP 归档完整迁移） ──
     def _validate_audio_kind(self, kind: str) -> str:
@@ -895,6 +939,9 @@ class FutureLettersStore:
             ).fetchone()
         if not row:
             raise LetterError("letter:attachmentNotFound", "附件不存在", status_code=404)
+        row_meta = _safe_json_loads(row["meta_json"] if "meta_json" in row.keys() else "{}", {})
+        if is_internal_attachment_filename(row["filename"]) or str(row_meta.get("role") or "") == "raw_archive":
+            raise LetterError("letter:attachmentNotFound", "附件不存在", status_code=404)
         target = (self.attachments_dir / row["rel_path"]).resolve()
         root = self.attachments_dir.resolve()
         if not target.is_relative_to(root) or not target.is_file():
@@ -918,15 +965,44 @@ class FutureLettersStore:
         }
 
     def check_all_integrity(self) -> dict[str, Any]:
-        """全量校验库中信件原文完整性（不返回任何正文，仅返回统计与异常 ID）。"""
+        """全量校验库中信件原文与封存附件完整性（不返回任何正文，仅返回统计与异常 ID）。"""
         with self._connect() as con:
             rows = con.execute("SELECT * FROM future_letters ORDER BY sealed_at ASC").fetchall()
+            att_rows = con.execute("SELECT * FROM future_letter_attachments").fetchall()
+        att_by_letter: dict[str, dict[str, dict[str, Any]]] = {}
+        for a in att_rows:
+            att_by_letter.setdefault(a["letter_id"], {})[a["id"]] = dict(a)
+        root = self.attachments_dir.resolve()
         total = len(rows)
         corrupted: list[str] = []
         for row in rows:
             rec = self._row_to_record(row)
             if not verify_letter_integrity(rec):
                 corrupted.append(rec["id"])
+                continue
+            sealed_atts = (rec.get("source_trace") or {}).get("sealed_attachments")
+            if isinstance(sealed_atts, list) and sealed_atts:
+                letter_atts = att_by_letter.get(rec["id"], {})
+                att_ok = True
+                for expected in sealed_atts:
+                    if not isinstance(expected, dict):
+                        continue
+                    att_id = str(expected.get("id") or "")
+                    exp_sha = str(expected.get("sha256") or "").lower()
+                    att_row = letter_atts.get(att_id)
+                    if not att_row or not exp_sha:
+                        att_ok = False
+                        break
+                    target = (self.attachments_dir / str(att_row.get("rel_path") or "")).resolve()
+                    if not target.is_relative_to(root) or not target.is_file():
+                        att_ok = False
+                        break
+                    actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                    if actual_sha != exp_sha:
+                        att_ok = False
+                        break
+                if not att_ok:
+                    corrupted.append(rec["id"])
         return {
             "total": total,
             "ok_count": total - len(corrupted),
@@ -988,6 +1064,7 @@ class FutureLettersStore:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(data_bytes)
                     written_files.append(dest)
+                    att_meta = meta.get("meta") if isinstance(meta.get("meta"), dict) else {}
                     att_rows_to_insert.append(
                         (
                             att_id,
@@ -997,6 +1074,7 @@ class FutureLettersStore:
                             len(data_bytes),
                             actual_sha,
                             rel_path,
+                            json.dumps(att_meta, ensure_ascii=False),
                             str(meta.get("created_at") or record.get("sealed_at") or utc_now_iso()),
                         )
                     )
@@ -1051,8 +1129,8 @@ class FutureLettersStore:
                     con.executemany(
                         """
                         INSERT INTO future_letter_attachments
-                            (id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            (id, letter_id, filename, mime_type, size_bytes, sha256, rel_path, meta_json, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         att_rows_to_insert,
                     )

@@ -6,7 +6,7 @@
 <title>寄往以后 · 未来信匣</title>
 <link rel="stylesheet" href="/static/common.css?v=20260514-077017">
 <link rel="stylesheet" href="/static/aion-dialog.css?v=20261203-9174f4">
-<link rel="stylesheet" href="/static/future-letters.css?v=20261216-d61fa4">
+<link rel="stylesheet" href="/static/future-letters.css?v=20261216-20e499">
 <script src="/static/common.js?v=20261126-8eea75"></script>
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
@@ -261,6 +261,7 @@
         <div class="fl-body-audio-bar" id="flReaderBodyAudio" hidden></div>
       </header>
       <div class="fl-letter-body" id="flReaderBody"></div>
+      <section class="fl-letter-gallery" id="flReaderIllustrations" hidden aria-label="随信插画"></section>
       <section class="fl-voice-note-card" id="flReaderVoiceNote" hidden aria-label="语音留言"></section>
       <div class="fl-letter-attachments" id="flReaderAttachments" hidden></div>
       <footer class="fl-letter-foot">
@@ -273,6 +274,25 @@
     </article>
   </dialog>
 
-  <script src="/static/future-letters.js?v=20261216-4da816" defer></script>
+  <!-- 插画放大预览灯箱 -->
+  <dialog class="fl-lightbox-dialog" id="flLightboxDialog" aria-labelledby="flLightboxTitle">
+    <div class="fl-lightbox-shell">
+      <div class="fl-lightbox-stage" id="flLightboxStage">
+        <img class="fl-lightbox-img" id="flLightboxImg" alt="">
+      </div>
+      <footer class="fl-lightbox-bar">
+        <div class="fl-lightbox-meta">
+          <strong class="fl-lightbox-title" id="flLightboxTitle"></strong>
+          <span class="fl-lightbox-caption" id="flLightboxCaption"></span>
+        </div>
+        <div class="fl-lightbox-actions">
+          <a class="fl-btn-secondary fl-lightbox-download" id="flLightboxDownloadBtn" href="#" download>保存原图</a>
+          <button type="button" class="btn-save" id="flCloseLightboxBtn">关闭</button>
+        </div>
+      </footer>
+    </div>
+  </dialog>
+
+  <script src="/static/future-letters.js?v=20261216-aa6478" defer></script>
 </body>
 </html>

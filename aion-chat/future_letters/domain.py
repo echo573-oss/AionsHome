@@ -79,6 +79,26 @@ AUDIO_FILENAMES: dict[str, str] = {
     "voice_note": "__voice_note__.mp3",
 }
 INTERNAL_AUDIO_FILENAMES: frozenset[str] = frozenset(AUDIO_FILENAMES.values())
+RAW_ARCHIVE_FILENAME_PREFIX = "__raw_archive__"
+MAX_ILLUSTRATIONS_PER_LETTER = 6
+MAX_ILLUSTRATION_TITLE_CHARS = 80
+MAX_ILLUSTRATION_CAPTION_CHARS = 240
+MAX_SLOT_KEY_CHARS = 48
+ATTACHMENT_KINDS: tuple[str, ...] = (
+    "illustration",
+    "image",
+    "history_image",
+    "deferred_image",
+    "file",
+)
+
+
+def is_internal_attachment_filename(filename: str | None) -> bool:
+    """判断附件是否为内部受保护文件（音频缓存或原始创作源码档案），禁止通过公开附件接口直接提供。"""
+    name = str(filename or "").strip()
+    if not name:
+        return False
+    return name in INTERNAL_AUDIO_FILENAMES or name.startswith(RAW_ARCHIVE_FILENAME_PREFIX)
 
 
 class LetterError(Exception):
@@ -181,6 +201,21 @@ def compute_letter_integrity(record: dict[str, Any]) -> str:
     voice_note = str(record.get("voice_note_script") or "")
     if voice_note:
         canonical_payload["voice_note_script"] = voice_note
+    source_trace = record.get("source_trace")
+    if isinstance(source_trace, dict):
+        sealed_atts = source_trace.get("sealed_attachments")
+        if isinstance(sealed_atts, list) and sealed_atts:
+            normalized_digests = [
+                {
+                    "id": str(item.get("id") or ""),
+                    "sha256": str(item.get("sha256") or "").lower(),
+                    "role": str(item.get("role") or "public"),
+                }
+                for item in sealed_atts
+                if isinstance(item, dict) and str(item.get("sha256") or "").strip()
+            ]
+            if normalized_digests:
+                canonical_payload["sealed_attachments"] = normalized_digests
     blob = json.dumps(canonical_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 

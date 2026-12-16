@@ -186,3 +186,55 @@ test('reader audio helpers render dual-track buttons, loading state, and audio p
   });
   assert.equal(noNote, '');
 });
+
+
+test('renderLetterContentParts embeds inline illustrations, groups end gifts, and uses img instead of inline svg', () => {
+  const letter = {
+    id: 'flt_svg_ui_1',
+    body: '第一段文字。\n\n[[图:botanical_1]]\n\n中间还有一段。\n\n[[图:missing_key]]\n\n结尾一段。',
+    attachments: [
+      {
+        id: 'fla_1',
+        filename: 'botanical_1.svg',
+        mime_type: 'image/svg+xml',
+        kind: 'illustration',
+        slot_key: 'botanical_1',
+        title: '银杏标本',
+        caption: '秋日午后拾得',
+        placement: 'inline',
+      },
+      {
+        id: 'fla_2',
+        filename: 'bookmark.svg',
+        mime_type: 'image/svg+xml',
+        kind: 'illustration',
+        slot_key: 'bookmark_end',
+        title: '复古书签',
+        caption: '夹在书页里',
+        placement: 'end',
+      },
+    ],
+  };
+
+  const parts = ui.renderLetterContentParts(letter, { viewerId: 'user' });
+  assert.equal(parts.visualCount, 2);
+  assert.equal(parts.inlineCount, 1);
+  assert.equal(parts.endCount, 1);
+  // 正文内嵌第一幅插画，且通过安全 <img> 渲染，不内联 <svg> DOM
+  assert.ok(parts.bodyHtml.includes('fl-illus-card is-inline'));
+  assert.ok(parts.bodyHtml.includes('<img class="fl-illus-img"'));
+  assert.ok(!parts.bodyHtml.includes('<svg'));
+  assert.ok(parts.bodyHtml.includes('银杏标本'));
+  // 缺失占位符静默忽略，不露出原始标记
+  assert.ok(!parts.bodyHtml.includes('missing_key'));
+  // 信末独立陈列复古书签
+  assert.ok(parts.endIllustrationsHtml.includes('复古书签'));
+  assert.ok(parts.endIllustrationsHtml.includes('fla_2'));
+  assert.equal(parts.otherAttachmentsHtml, '');
+
+  // 复制正文清理占位符
+  const cleaned = ui.stripMediaPlaceholders(letter.body);
+  assert.ok(!cleaned.includes('[[图:'));
+  assert.ok(cleaned.includes('第一段文字。'));
+  assert.ok(cleaned.includes('结尾一段。'));
+});

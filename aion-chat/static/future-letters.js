@@ -146,6 +146,114 @@
     `;
   }
 
+  const MEDIA_PLACEHOLDER_RE = /\[\[\s*(?:图|插画|附件|图片|media|image|illustration|attachment)\s*[:：]\s*([^\[\]\r\n]+?)\s*\]\]/gi;
+
+  function isVisualAttachment(att) {
+    if (!att || typeof att !== 'object') return false;
+    const mime = String(att.mime_type || '').toLowerCase();
+    const kind = String(att.kind || (att.meta && att.meta.kind) || '').toLowerCase();
+    return mime.startsWith('image/') || kind === 'illustration' || kind === 'image' || kind === 'history_image';
+  }
+
+  function buildAttachmentUrl(letterId, attachmentId, opts) {
+    const viewer = (opts && opts.viewerId) || 'user';
+    const base = `/api/future-letters/letters/${encodeURIComponent(letterId)}/attachments/${encodeURIComponent(attachmentId)}?viewer_id=${encodeURIComponent(viewer)}`;
+    return (opts && opts.download) ? `${base}&download=1` : base;
+  }
+
+  function stripMediaPlaceholders(body) {
+    return String(body || '')
+      .replace(MEDIA_PLACEHOLDER_RE, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function renderIllustrationCardHtml(letterId, att, opts) {
+    const url = buildAttachmentUrl(letterId, att.id, opts);
+    const title = String(att.title || (att.meta && att.meta.title) || '').trim();
+    const caption = String(att.caption || (att.meta && att.meta.caption) || '').trim();
+    const altText = title || caption || att.filename || '随信插画';
+    const inlineCls = (opts && opts.inline) ? ' is-inline' : '';
+    const captionHtml = (title || caption)
+      ? `<figcaption class="fl-illus-figcaption">${title ? `<span class="fl-illus-title">${escapeHtml(title)}</span>` : ''}${caption ? `<span class="fl-illus-caption">${escapeHtml(caption)}</span>` : ''}</figcaption>`
+      : '';
+    return `
+      <figure class="fl-illus-card${inlineCls}" data-attachment-id="${escapeHtml(att.id)}">
+        <button type="button" class="fl-illus-trigger" data-lightbox-att="${escapeHtml(att.id)}" aria-label="放大查看：${escapeHtml(altText)}">
+          <img class="fl-illus-img" src="${escapeHtml(url)}" alt="${escapeHtml(altText)}" loading="lazy" decoding="async">
+        </button>
+        ${captionHtml}
+      </figure>
+    `;
+  }
+
+  function renderLetterContentParts(letter, opts) {
+    const letterId = String((letter && letter.id) || '');
+    const body = String((letter && letter.body) || '');
+    const allAtts = Array.isArray(letter && letter.attachments) ? letter.attachments : [];
+    const visualAtts = allAtts.filter(isVisualAttachment);
+    const otherAtts = allAtts.filter((a) => !isVisualAttachment(a));
+
+    const byKey = new Map();
+    visualAtts.forEach((att) => {
+      const slotKey = String(att.slot_key || (att.meta && att.meta.slot_key) || '').trim();
+      if (slotKey) byKey.set(slotKey.toLowerCase(), att);
+      if (att.id) byKey.set(String(att.id).toLowerCase(), att);
+    });
+
+    const usedInlineIds = new Set();
+    const bodyParts = [];
+    let lastIndex = 0;
+    MEDIA_PLACEHOLDER_RE.lastIndex = 0;
+    let match;
+    while ((match = MEDIA_PLACEHOLDER_RE.exec(body)) !== null) {
+      const before = body.slice(lastIndex, match.index);
+      if (before) {
+        bodyParts.push(`<div class="fl-body-segment">${escapeHtml(before)}</div>`);
+      }
+      const key = String(match[1] || '').trim().toLowerCase();
+      const targetAtt = byKey.get(key);
+      if (targetAtt && String(targetAtt.placement || 'inline').toLowerCase() !== 'end') {
+        usedInlineIds.add(targetAtt.id);
+        bodyParts.push(renderIllustrationCardHtml(letterId, targetAtt, Object.assign({}, opts, { inline: true })));
+      }
+      lastIndex = match.index + match[0].length;
+    }
+    const tail = body.slice(lastIndex);
+    if (tail || !bodyParts.length) {
+      bodyParts.push(`<div class="fl-body-segment">${escapeHtml(tail)}</div>`);
+    }
+
+    const endVisualAtts = visualAtts.filter((att) => !usedInlineIds.has(att.id));
+    let endIllustrationsHtml = '';
+    if (endVisualAtts.length) {
+      const singleCls = endVisualAtts.length === 1 ? ' is-single' : '';
+      const heading = endVisualAtts.length === 1 ? '随信附赠的小画' : '随信附赠的插画';
+      endIllustrationsHtml = `
+        <p class="fl-gallery-label">${heading}</p>
+        <div class="fl-gallery-grid${singleCls}">
+          ${endVisualAtts.map((att) => renderIllustrationCardHtml(letterId, att, Object.assign({}, opts, { inline: false }))).join('')}
+        </div>
+      `;
+    }
+
+    let otherAttachmentsHtml = '';
+    if (otherAtts.length) {
+      otherAttachmentsHtml = '<strong>附件：</strong>' + otherAtts.map((a) => (
+        `<a href="${escapeHtml(buildAttachmentUrl(letterId, a.id, opts))}" target="_blank" rel="noopener">${escapeHtml(a.filename)}</a>`
+      )).join(' · ');
+    }
+
+    return {
+      bodyHtml: bodyParts.join(''),
+      endIllustrationsHtml,
+      otherAttachmentsHtml,
+      visualCount: visualAtts.length,
+      inlineCount: usedInlineIds.size,
+      endCount: endVisualAtts.length,
+    };
+  }
+
   // 供 Node 单测直接导入验证纯渲染与文案逻辑
   const exportedHelpers = {
     formatShortDate,
@@ -154,6 +262,11 @@
     canSynthesizeLetterAudio,
     renderBodyAudioHtml,
     renderVoiceNoteCardHtml,
+    isVisualAttachment,
+    buildAttachmentUrl,
+    stripMediaPlaceholders,
+    renderIllustrationCardHtml,
+    renderLetterContentParts,
     MODE_LABELS,
     UNLOCK_MODE_LABELS,
     CATEGORY_EXAMPLES,
@@ -356,16 +469,21 @@
     if (readerCategory) metaBits.push(`类别：${readerCategory}`);
     if (letter.opened_at) metaBits.push(`拆封于：${formatShortDate(letter.opened_at)}`);
     document.getElementById('flReaderMeta').innerHTML = metaBits.map((b) => `<span>${escapeHtml(b)}</span>`).join('');
-    document.getElementById('flReaderBody').textContent = letter.body || '';
+    const contentParts = renderLetterContentParts(letter, { viewerId: 'user' });
+    const bodyEl = document.getElementById('flReaderBody');
+    bodyEl.innerHTML = contentParts.bodyHtml;
+    const illusBox = document.getElementById('flReaderIllustrations');
+    if (illusBox) {
+      illusBox.hidden = !contentParts.endIllustrationsHtml;
+      illusBox.innerHTML = contentParts.endIllustrationsHtml;
+    }
+    bindIllustrationErrorFallbacks(dialog);
     renderReaderAudioControls();
 
     const attBox = document.getElementById('flReaderAttachments');
-    const atts = Array.isArray(letter.attachments) ? letter.attachments : [];
-    if (atts.length) {
+    if (contentParts.otherAttachmentsHtml) {
       attBox.hidden = false;
-      attBox.innerHTML = '<strong>附件：</strong>' + atts.map((a) => (
-        `<a href="/api/future-letters/letters/${encodeURIComponent(letter.id)}/attachments/${encodeURIComponent(a.id)}?viewer_id=user" target="_blank" rel="noopener">${escapeHtml(a.filename)}</a>`
-      )).join(' · ');
+      attBox.innerHTML = contentParts.otherAttachmentsHtml;
     } else {
       attBox.hidden = true;
       attBox.innerHTML = '';
@@ -390,6 +508,63 @@
       dialog.showModal();
     } else {
       dialog.setAttribute('open', 'open');
+    }
+  }
+
+  function bindIllustrationErrorFallbacks(container) {
+    if (!container) return;
+    container.querySelectorAll('img.fl-illus-img').forEach((img) => {
+      img.addEventListener('error', () => {
+        const trigger = img.closest('.fl-illus-trigger');
+        if (!trigger) return;
+        trigger.outerHTML = '<div class="fl-illus-fallback">这幅随信插画暂时无法显示，不影响信件正文阅读。</div>';
+      }, { once: true });
+    });
+  }
+
+  function openLightboxByAttachmentId(attachmentId) {
+    if (!activeOpenedLetter || !attachmentId) return;
+    const atts = Array.isArray(activeOpenedLetter.attachments) ? activeOpenedLetter.attachments : [];
+    const att = atts.find((item) => item && item.id === attachmentId);
+    if (!att) return;
+    const dialog = document.getElementById('flLightboxDialog');
+    const imgEl = document.getElementById('flLightboxImg');
+    const titleEl = document.getElementById('flLightboxTitle');
+    const captionEl = document.getElementById('flLightboxCaption');
+    const dlBtn = document.getElementById('flLightboxDownloadBtn');
+    if (!dialog || !imgEl) return;
+
+    const viewUrl = buildAttachmentUrl(activeOpenedLetter.id, att.id, { viewerId: 'user' });
+    const dlUrl = buildAttachmentUrl(activeOpenedLetter.id, att.id, { viewerId: 'user', download: true });
+    const title = String(att.title || (att.meta && att.meta.title) || att.filename || '随信插画').trim();
+    const caption = String(att.caption || (att.meta && att.meta.caption) || '').trim();
+
+    imgEl.src = viewUrl;
+    imgEl.alt = title;
+    if (titleEl) titleEl.textContent = title;
+    if (captionEl) {
+      captionEl.textContent = caption;
+      captionEl.hidden = !caption;
+    }
+    if (dlBtn) {
+      dlBtn.href = dlUrl;
+      dlBtn.setAttribute('download', att.filename || 'illustration.svg');
+    }
+
+    if (typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    } else {
+      dialog.setAttribute('open', 'open');
+    }
+  }
+
+  function closeLightboxDialog() {
+    const dialog = document.getElementById('flLightboxDialog');
+    if (!dialog) return;
+    if (typeof dialog.close === 'function' && dialog.open) {
+      dialog.close();
+    } else {
+      dialog.removeAttribute('open');
     }
   }
 
@@ -794,9 +969,28 @@
 
     const readerDialog = document.getElementById('flReaderDialog');
     readerDialog.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-audio-generate]');
-      if (btn) handleGenerateLetterAudio(btn.dataset.audioGenerate);
+      const audioBtn = e.target.closest('[data-audio-generate]');
+      if (audioBtn) {
+        handleGenerateLetterAudio(audioBtn.dataset.audioGenerate);
+        return;
+      }
+      const lightboxBtn = e.target.closest('[data-lightbox-att]');
+      if (lightboxBtn) {
+        openLightboxByAttachmentId(lightboxBtn.dataset.lightboxAtt);
+      }
     });
+    const lightboxDialog = document.getElementById('flLightboxDialog');
+    if (lightboxDialog) {
+      lightboxDialog.addEventListener('click', (e) => {
+        if (e.target === lightboxDialog) {
+          closeLightboxDialog();
+        }
+      });
+    }
+    const closeLightboxBtn = document.getElementById('flCloseLightboxBtn');
+    if (closeLightboxBtn) {
+      closeLightboxBtn.addEventListener('click', closeLightboxDialog);
+    }
     readerDialog.addEventListener('play', (e) => {
       if (e.target && e.target.matches && e.target.matches('audio.fl-audio-player')) {
         stopReaderAudios(e.target);
@@ -814,7 +1008,8 @@
     });
     document.getElementById('flCopyLetterBtn').addEventListener('click', async () => {
       if (!activeOpenedLetter) return;
-      const text = `《${activeOpenedLetter.title}》\n\n${activeOpenedLetter.body}`;
+      const cleanBody = stripMediaPlaceholders(activeOpenedLetter.body || '');
+      const text = `《${activeOpenedLetter.title}》\n\n${cleanBody}`;
       try {
         await navigator.clipboard.writeText(text);
         toast('已复制正文，你可以自由决定是否分享');

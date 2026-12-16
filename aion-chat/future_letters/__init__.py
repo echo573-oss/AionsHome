@@ -20,6 +20,11 @@ from .domain import (
     verify_letter_integrity,
 )
 from .store import FutureLettersStore
+from .svg_sanitizer import (
+    SanitizedSvgResult,
+    build_svg_illustration_attachments,
+    sanitize_svg_illustration,
+)
 from .transfer import ARCHIVE_FORMAT, export_archive_bytes, import_archive_bytes
 
 __all__ = [
@@ -31,11 +36,13 @@ __all__ = [
     "LetterError",
     "MODULE_MANIFEST",
     "PAPER_STYLES",
+    "SanitizedSvgResult",
     "UNLOCK_MODES",
     "UNLOCK_MODE_LABELS",
     "WAX_SEALS",
     "WRITING_MODES",
     "WRITING_MODE_LABELS",
+    "build_svg_illustration_attachments",
     "compute_letter_integrity",
     "evaluate_unlock_state",
     "export_archive_bytes",
@@ -44,6 +51,7 @@ __all__ = [
     "import_archive_bytes",
     "resolve_display_category",
     "sanitize_category_label",
+    "sanitize_svg_illustration",
     "sanitize_voice_note_script",
     "verify_letter_integrity",
 ]

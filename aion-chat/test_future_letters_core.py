@@ -911,6 +911,204 @@ class TestFutureLettersCoreStandalone(unittest.TestCase):
         self.assertFalse(opened_new["audio"]["voice_note"]["ready"])
         self.assertFalse(opened_new["audio"]["body"]["ready"])
 
+    def test_svg_sanitizer_preserves_artistry_and_strips_threats(self):
+        from future_letters.svg_sanitizer import sanitize_svg_illustration
+
+        rich_and_unsafe = """<!DOCTYPE svg [<!ENTITY xxe "evil">]>
+        <svg viewBox="0 0 360 240" onload="alert(1)" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+          <defs>
+            <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#f6e7d8"/>
+              <stop offset="100%" stop-color="#d4a373" stop-opacity="0.9"/>
+            </linearGradient>
+            <filter id="glow"><feGaussianBlur stdDeviation="2.5"/><feDropShadow dx="1" dy="2" stdDeviation="2"/></filter>
+            <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+              <path d="M16 0L0 0 0 16" fill="none" stroke="#c8b6a6" stroke-width="0.6"/>
+            </pattern>
+            <clipPath id="frame"><rect x="10" y="10" width="340" height="220" rx="12"/></clipPath>
+            <mask id="fadeMask"><rect width="360" height="240" fill="#fff"/></mask>
+            <symbol id="star" viewBox="0 0 10 10"><circle cx="5" cy="5" r="3" fill="#fff"/></symbol>
+            <style>
+              @import url("https://evil.example/a.css");
+              .leaf { fill: url(#sky); opacity: 0.92; }
+              .bad { background-image: url("https://evil.example/x.png"); }
+            </style>
+          </defs>
+          <script>alert('xss')</script>
+          <foreignObject width="100" height="100"><div>bad</div></foreignObject>
+          <image href="https://evil.example/leak.png" width="20" height="20"/>
+          <g clip-path="url(#frame)" mask="url(#fadeMask)" filter="url(#glow)">
+            <rect width="360" height="240" fill="url(#grid)" onclick="steal()"/>
+            <path class="leaf" d="M60 180 C90 120 140 90 200 60" stroke="#4a6b53" stroke-width="2" fill="none"/>
+            <use xlink:href="#star" x="40" y="30" width="12" height="12"/>
+            <use href="https://evil.example/s.svg#x" x="10" y="10"/>
+            <text x="180" y="210" text-anchor="middle" font-size="14">秋日标本</text>
+          </g>
+        </svg>"""
+        res = sanitize_svg_illustration(rich_and_unsafe)
+        svg = res.sanitized_svg
+        # 保留艺术表现力
+        self.assertIn("linearGradient", svg)
+        self.assertIn("feGaussianBlur", svg)
+        self.assertIn("feDropShadow", svg)
+        self.assertIn("pattern", svg)
+        self.assertIn("clipPath", svg)
+        self.assertIn("mask", svg)
+        self.assertIn("symbol", svg)
+        self.assertIn("#star", svg)
+        self.assertIn("秋日标本", svg)
+        self.assertEqual(res.width, 360.0)
+        self.assertEqual(res.height, 240.0)
+        # 剥离全部危险内容
+        self.assertNotIn("<script", svg.lower())
+        self.assertNotIn("foreignobject", svg.lower())
+        self.assertNotIn("onload", svg.lower())
+        self.assertNotIn("onclick", svg.lower())
+        self.assertNotIn("evil.example", svg.lower())
+        self.assertNotIn("@import", svg.lower())
+        self.assertNotIn("<!ENTITY", svg)
+
+    def test_svg_illustration_archive_isolation_integrity_and_migration(self):
+        from future_letters.svg_sanitizer import build_svg_illustration_attachments
+
+        raw_svg = (
+            "<svg viewBox='0 0 240 480' xmlns='http://www.w3.org/2000/svg'>"
+            "<script>bad()</script>"
+            "<rect x='12' y='12' width='216' height='456' rx='14' fill='#f4ead5' stroke='#8a6f4d'/>"
+            "<text x='120' y='240' text-anchor='middle'>复古书签</text>"
+            "</svg>"
+        )
+        atts, warns = build_svg_illustration_attachments([
+            {
+                "key": "bookmark_1",
+                "title": "秋日银杏书签",
+                "caption": "夹在信末的小礼物",
+                "placement": "end",
+                "svg": raw_svg,
+            },
+            {
+                "key": "broken_one",
+                "title": "残缺图",
+                "svg": "<svg><path d='M0 0'",
+            },
+        ])
+        # 成功的一幅生成公开清洗版 + 内部原始档案版，残缺的一幅安全跳过
+        self.assertEqual(len(atts), 2)
+        self.assertTrue(any("sanitize_failed" in w for w in warns))
+
+        res = self.store.seal_letter(
+            author_id="aion",
+            author_name="岚",
+            recipient_id="user",
+            recipient_name="知",
+            title="带书签的信",
+            body="这是一封带随信插画的信。",
+            unlock_mode="free",
+            attachments=atts,
+        )
+        env = res["envelope"]
+        lid = env["id"]
+        # 公开附件计数只计对外展示版（1），不计原始内部档案
+        self.assertEqual(env["attachment_count"], 1)
+        self.assertNotIn("秋日银杏书签", json.dumps(env, ensure_ascii=False))
+        self.assertNotIn("<svg", json.dumps(env, ensure_ascii=False))
+
+        pub_id = atts[0]["id"]
+        raw_id = atts[1]["id"]
+        # 未拆封严禁访问附件
+        with self.assertRaises(LetterError) as ctx_locked:
+            self.store.get_opened_attachment_file(lid, pub_id, viewer_id="user")
+        self.assertEqual(ctx_locked.exception.status_code, 423)
+
+        opened = self.store.open_letter(lid, viewer_id="user")
+        self.assertEqual(len(opened["attachments"]), 1)
+        pub_att = opened["attachments"][0]
+        self.assertEqual(pub_att["slot_key"], "bookmark_1")
+        self.assertEqual(pub_att["title"], "秋日银杏书签")
+        self.assertEqual(pub_att["placement"], "end")
+
+        # 公开附件返回安全清洗版（不含 script）
+        pub_path, _ = self.store.get_opened_attachment_file(lid, pub_id, viewer_id="user")
+        pub_text = pub_path.read_text(encoding="utf-8")
+        self.assertIn("复古书签", pub_text)
+        self.assertNotIn("<script", pub_text.lower())
+
+        # 原始未清洗源码档案绝不通过公开附件接口对外提供
+        with self.assertRaises(LetterError) as ctx_raw:
+            self.store.get_opened_attachment_file(lid, raw_id, viewer_id="user")
+        self.assertEqual(ctx_raw.exception.status_code, 404)
+
+        # 完整性校验通过，并覆盖磁盘上的公开版与原始档案版
+        self.assertTrue(self.store.check_all_integrity()["all_ok"])
+
+        # 导出与导入迁移：公开清洗版与内部原始源码档案均完整带走且通过校验
+        zip_bytes, _manifest = export_archive_bytes(self.store)
+        migrated_store = FutureLettersStore(self.root / "migrated_svg")
+        imp = import_archive_bytes(migrated_store, zip_bytes)
+        self.assertEqual(imp["imported"], 1)
+        self.assertTrue(migrated_store.check_all_integrity()["all_ok"])
+        mig_letter = migrated_store.read_opened_letter(lid, viewer_id="user")
+        self.assertEqual(len(mig_letter["attachments"]), 1)
+        self.assertEqual(mig_letter["attachments"][0]["slot_key"], "bookmark_1")
+        # 迁移后原始档案依然存在于归档记录中且受保护不可直接读取
+        raw_records = migrated_store.iter_raw_records_for_archive()
+        self.assertEqual(len(raw_records[0][1]), 2)
+        with self.assertRaises(LetterError):
+            migrated_store.get_opened_attachment_file(lid, raw_id, viewer_id="user")
+
+        # 篡改磁盘上原始源码档案应触发完整性校验报警
+        raw_att_row = [a for a in raw_records[0][1] if a["id"] == raw_id][0]
+        raw_disk_path = migrated_store.attachments_dir / raw_att_row["rel_path"]
+        raw_disk_path.write_text("<svg>tampered</svg>", encoding="utf-8")
+        check_after = migrated_store.check_all_integrity()
+        self.assertFalse(check_after["all_ok"])
+        self.assertIn(lid, check_after["corrupted_ids"])
+
+    def test_truncated_svg_json_still_saves_letter_and_complete_illustrations(self):
+        # 模拟复杂 SVG 超长导致输出被截断：第一幅完整，第二幅被截断且整个 JSON 未闭合
+        truncated_output = (
+            '{"action":"seal_letter","letter":{'
+            '"recipient_id":"user",'
+            '"title":"窗台上的银杏叶",'
+            '"epigraph":"别急，慢慢看",'
+            '"body":"第一段文字。\\n\\n[[图:leaf_1]]\\n\\n第二段文字，即使后面画太长截断了也不该丢信。",'
+            '"unlock_mode":"free",'
+            '"visual_style":{"envelope_color":"sage-mist","paper_style":"botanical-edge","wax_seal":"pine-wax"},'
+            '"illustrations":['
+            '{"key":"leaf_1","title":"银杏叶","placement":"inline","svg":"<svg viewBox=\'0 0 200 200\' xmlns=\'http://www.w3.org/2000/svg\'><circle cx=\'100\' cy=\'100\' r=\'60\' fill=\'#e6b85c\'/></svg>"},'
+            '{"key":"cut_off","title":"画了一半的地图","placement":"end","svg":"<svg viewBox=\'0 0 400 400\'><path d=\'M10 10 L200 200'
+        )
+
+        def _truncated_responder(idx, messages, locked_model_key):
+            return ModelInvocationResult(
+                text=truncated_output,
+                actual_model_key=locked_model_key,
+                actual_provider="vertex",
+                actual_model_id="lan-v1",
+                confirmed_model_id="lan-v1",
+                confirmed_provider="vertex",
+                model_verification="verified",
+                private_isolated=True,
+                ephemeral_session=True,
+            )
+
+        host = _FakeHost(self.root / "trunc_sess", _truncated_responder)
+        sess_store = FutureLettersStore(self.root / "trunc_sess")
+        opp = sess_store.create_standalone_opportunity(
+            actor_id="aion",
+            writing_mode="quiet_solitude",
+            locked_model_key="locked-lan-v1",
+        )
+        done = asyncio.run(WritingCampaignManager(sess_store, host).run_standalone_opportunity(opp["id"]))
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(len(done["letter_ids"]), 1)
+        opened = sess_store.open_letter(done["letter_ids"][0], viewer_id="user")
+        self.assertEqual(opened["title"], "窗台上的银杏叶")
+        self.assertIn("第二段文字", opened["body"])
+        # 完整的第一幅插画被抢救保留，截断的第二幅被安全丢弃
+        self.assertEqual(len(opened["attachments"]), 1)
+        self.assertEqual(opened["attachments"][0]["slot_key"], "leaf_1")
+
 
 if __name__ == "__main__":
     unittest.main()

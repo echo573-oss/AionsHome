@@ -300,17 +300,29 @@ async def api_get_attachment(
     letter_id: str,
     attachment_id: str,
     viewer_id: str = Query(default="user"),
+    download: bool = Query(default=False),
 ):
     store = get_store()
     try:
         path, meta = store.get_opened_attachment_file(letter_id, attachment_id, viewer_id=viewer_id)
     except LetterError as exc:
         _raise_http(exc)
+    media_type = str(meta.get("mime_type") or "application/octet-stream")
+    headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+    if media_type.lower().startswith("image/svg"):
+        headers["Content-Security-Policy"] = "default-src 'none'; img-src 'none'; style-src 'unsafe-inline'; sandbox"
+    fname = meta.get("filename") or path.name
+    if download:
+        return FileResponse(
+            path,
+            media_type=media_type,
+            filename=fname,
+            headers=headers,
+        )
     return FileResponse(
         path,
-        media_type=meta.get("mime_type") or "application/octet-stream",
-        filename=meta.get("filename") or path.name,
-        headers={"X-Content-Type-Options": "nosniff"},
+        media_type=media_type,
+        headers=headers,
     )
 
 

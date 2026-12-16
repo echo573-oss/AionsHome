@@ -27,6 +27,7 @@ from .domain import (
 )
 from .manifest import BranchExcerpt, ContextBudget, FutureLettersHostAdapter, ModelInvocationResult
 from .store import FutureLettersStore
+from .svg_sanitizer import build_svg_illustration_attachments, extract_svg_fragment
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
@@ -70,6 +71,193 @@ class OpportunityRunResult:
     source_window_id: str = ""
 
 
+def _extract_json_string_field(text: str, field_name: str) -> str | None:
+    """从可能被截断或尾部损坏的 JSON 文本中提取单个字符串字段的值。"""
+    pattern = re.compile(rf'"{re.escape(field_name)}"\s*:\s*"')
+    match = pattern.search(text)
+    if not match:
+        return None
+    i = match.end()
+    n = len(text)
+    buf: list[str] = []
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                break
+            nxt = text[i + 1]
+            if nxt in ('"', "\\", "/"):
+                buf.append(nxt)
+                i += 2
+            elif nxt == "n":
+                buf.append("\n")
+                i += 2
+            elif nxt == "r":
+                buf.append("\r")
+                i += 2
+            elif nxt == "t":
+                buf.append("\t")
+                i += 2
+            elif nxt == "b":
+                buf.append("\b")
+                i += 2
+            elif nxt == "f":
+                buf.append("\f")
+                i += 2
+            elif nxt == "u" and i + 6 <= n:
+                hex_part = text[i + 2 : i + 6]
+                try:
+                    buf.append(chr(int(hex_part, 16)))
+                    i += 6
+                except ValueError:
+                    buf.append(nxt)
+                    i += 2
+            else:
+                buf.append(nxt)
+                i += 2
+        elif ch == '"':
+            return "".join(buf)
+        else:
+            buf.append(ch)
+            i += 1
+    return None
+
+
+def _extract_json_object_field(text: str, field_name: str) -> dict[str, Any] | None:
+    """从可能损坏的 JSON 文本中提取一个已完整闭合的扁平对象字段（如 visual_style）。"""
+    pattern = re.compile(rf'"{re.escape(field_name)}"\s*:\s*\{{')
+    match = pattern.search(text)
+    if not match:
+        return None
+    start = match.end() - 1
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    parsed = json.loads(text[start : idx + 1])
+                    return parsed if isinstance(parsed, dict) else None
+                except Exception:
+                    return None
+    return None
+
+
+def _recover_complete_illustrations(text: str) -> list[dict[str, Any]]:
+    """尽力从截断/损坏的 JSON 中抢救已经完整闭合的插画对象，残缺的直接丢弃。"""
+    m = re.search(r'"illustrations"\s*:\s*\[', text)
+    if not m:
+        return []
+    sub = text[m.end() :]
+    recovered: list[dict[str, Any]] = []
+    # 按完整对象块扫描
+    idx = 0
+    n = len(sub)
+    while idx < n:
+        obj_start = sub.find("{", idx)
+        if obj_start == -1:
+            break
+        depth = 0
+        in_str = False
+        escaped = False
+        obj_end = -1
+        for pos in range(obj_start, n):
+            ch = sub[pos]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    obj_end = pos
+                    break
+        if obj_end == -1:
+            # 尾部截断：若这个残缺块里恰好包含已完整闭合的 <svg>...</svg>，仍可跳过不阻断
+            break
+        chunk = sub[obj_start : obj_end + 1]
+        idx = obj_end + 1
+        try:
+            item = json.loads(chunk)
+            if isinstance(item, dict) and extract_svg_fragment(str(item.get("svg") or "")):
+                recovered.append(item)
+                continue
+        except Exception:
+            pass
+        # 如果对象块内 SVG 双引号未转义导致 json.loads 失败，尝试直接抽出完整 <svg>...</svg>
+        svg_frag = extract_svg_fragment(chunk.replace('\\"', '"').replace("\\n", "\n"))
+        if svg_frag:
+            recovered.append({
+                "key": _extract_json_string_field(chunk, "key") or _extract_json_string_field(chunk, "id") or "",
+                "title": _extract_json_string_field(chunk, "title") or "",
+                "caption": _extract_json_string_field(chunk, "caption") or "",
+                "placement": _extract_json_string_field(chunk, "placement") or "inline",
+                "svg": svg_frag,
+            })
+    return recovered
+
+
+def _recover_truncated_seal_letter(raw_text: str) -> dict[str, Any] | None:
+    """当复杂 SVG 导致输出被截断或 JSON 损坏时，尽力抢救 seal_letter 正文，绝不丢失整封信。"""
+    if not re.search(r'"action"\s*:\s*"seal_letter"', raw_text):
+        return None
+    body = _extract_json_string_field(raw_text, "body")
+    if not body or not body.strip():
+        return None
+    letter: dict[str, Any] = {
+        "recipient_id": _extract_json_string_field(raw_text, "recipient_id") or "user",
+        "title": _extract_json_string_field(raw_text, "title") or "寄往以后的一封信",
+        "epigraph": _extract_json_string_field(raw_text, "epigraph") or "",
+        "body": body,
+        "voice_note": (
+            _extract_json_string_field(raw_text, "voice_note")
+            or _extract_json_string_field(raw_text, "voice_note_script")
+            or ""
+        ),
+        "unlock_mode": _extract_json_string_field(raw_text, "unlock_mode") or "free",
+        "category_label": _extract_json_string_field(raw_text, "category_label") or "",
+        "unlock_at": _extract_json_string_field(raw_text, "unlock_at"),
+        "unlock_window_start": _extract_json_string_field(raw_text, "unlock_window_start"),
+        "unlock_window_end": _extract_json_string_field(raw_text, "unlock_window_end"),
+        "unlock_condition": _extract_json_string_field(raw_text, "unlock_condition") or "",
+    }
+    vs = _extract_json_object_field(raw_text, "visual_style")
+    if vs:
+        letter["visual_style"] = vs
+    illustrations = _recover_complete_illustrations(raw_text)
+    if illustrations:
+        letter["illustrations"] = illustrations
+    return {
+        "action": "seal_letter",
+        "letter": letter,
+        "continue": False,
+        "_recovered_from_truncated_json": True,
+    }
+
+
 def _parse_action_json(raw_text: str) -> dict[str, Any] | None:
     text = str(raw_text or "").strip()
     if not text:
@@ -92,7 +280,7 @@ def _parse_action_json(raw_text: str) -> dict[str, Any] | None:
                 return parsed
         except Exception:
             continue
-    return None
+    return _recover_truncated_seal_letter(text)
 
 
 def _excerpt_from_frozen_snapshot(raw: dict[str, Any]) -> BranchExcerpt | None:
@@ -229,20 +417,26 @@ def _build_session_instructions(
         "语音留言内容可以独立于正文，不必重复信件正文；拆封后由收信人主动点击才生成音频。"
         "在 `voice_note` 中可在中文方括号 [] 内自由写表演指导（如 `[轻笑]`、`[轻叹]`、`[放慢语速]`），自然说话无需标签；"
         "请勿把任何情绪或表演标记混入信件正文 `body`。\n"
+        "可选随信插画：你可以为信件创作 SVG 插画，例如明信片、植物插画、书签、藏书票、纪念邮票、手绘地图、小漫画、谜题或抽象艺术。"
+        "可以结合信件内容设计，也可以独立创作一件送给收信人的小礼物；保持创作自由，不限定题材、画风和形式，不要求每封信都附带插画。\n"
+        "如需附带插画，在 `letter` 中增加可选数组 `illustrations`，每项含 `key`（简短代号）、`title`（可选标题）、`caption`（可选附注）、"
+        "`placement`（`inline` 嵌入正文或 `end` 放在信末）和 `svg`（完整闭合的 `<svg viewBox='...'>...</svg>` 源码，支持路径、渐变、滤镜/阴影/柔光、透明度、图层、文字、纹样、遮罩和内部复用，禁止脚本与外部链接）。"
+        "若希望插画出现在正文指定位置，可在 `body` 对应位置单独写一行 `[[图:代号]]`；未写占位符或设为 `end` 的插画会自动作为随信小礼物陈列在信末。"
+        "提示：SVG 属性建议优先用单引号（如 `d='...'`）并保持篇幅精炼，避免 JSON 转义出错或输出超长截断。\n"
         f"{hint_line}\n"
         f"{tools_doc}\n"
         f"每次回复请严格只输出一个合法 JSON 对象（本机会最多 {max_rounds} 轮）：\n"
         "1. 探索材料：\n"
         '   `{"action":"explore","tool":"工具名","args":{...}}`\n'
         "2. 封存一封信（封存后将永久保存，不可再修改）：\n"
-        '   `{"action":"seal_letter","letter":{"recipient_id":"user","title":"信封标题","epigraph":"信封上的一句寄语（可选）","body":"信件正文","voice_note":"可选独立语音留言文稿（留空则不附带）","unlock_mode":"free|scheduled|random|condition","category_label":"可选细分类别，如拥抱信、生日信、悄悄话，或留空","unlock_at":"YYYY-MM-DD（scheduled必填）","unlock_window_start":"YYYY-MM-DD（random必填）","unlock_window_end":"YYYY-MM-DD（random必填）","unlock_condition":"开启条件说明（condition必填）","visual_style":{"envelope_color":"'
+        '   `{"action":"seal_letter","letter":{"recipient_id":"user","title":"信封标题","epigraph":"信封上的一句寄语（可选）","body":"信件正文（可按需单独成行写 [[图:代号]] 指定插画位置）","voice_note":"可选独立语音留言文稿（留空则不附带）","illustrations":[{"key":"bookmark_1","title":"可选画作标题","caption":"可选简短附注","placement":"inline|end","svg":"<svg viewBox=\'0 0 360 240\' xmlns=\'http://www.w3.org/2000/svg\'>...</svg>"}],"unlock_mode":"free|scheduled|random|condition","category_label":"可选细分类别，如拥抱信、生日信、悄悄话，或留空","unlock_at":"YYYY-MM-DD（scheduled必填）","unlock_window_start":"YYYY-MM-DD（random必填）","unlock_window_end":"YYYY-MM-DD（random必填）","unlock_condition":"开启条件说明（condition必填）","visual_style":{"envelope_color":"'
         + "|".join(ENVELOPE_COLORS)
         + '","paper_style":"'
         + "|".join(PAPER_STYLES)
         + '","wax_seal":"'
         + "|".join(WAX_SEALS)
         + '","postmark":"可选邮戳文字"}},"continue":false}`\n'
-        "   （若想接着再写一封，设 `\"continue\": true`；写完即结束设 `false`。）\n"
+        "   （`illustrations` 完全可选，不画直接省略或设为空数组；若想接着再写一封，设 `\"continue\": true`；写完即结束设 `false`。）\n"
         "3. 结束本次写信机会（决定不写或已写完）：\n"
         '   `{"action":"finish","note":"简短不剧透的一句记录，例如：决定先留白"}`\n'
     )
@@ -583,6 +777,14 @@ async def run_writing_opportunity(
                 }
                 # model_id 列仅记录上游实际确认值（未回报时如实留空，避免将配置表 ID 伪装为供应商返回）
                 confirmed_or_empty_model_id = str(inv_result.confirmed_model_id or "")
+                raw_illus = item.get("illustrations")
+                if raw_illus is None and isinstance(item.get("svg"), str) and item.get("svg").strip():
+                    raw_illus = [{"key": "illus_1", "svg": item.get("svg")}]
+                illus_attachments, illus_warnings = build_svg_illustration_attachments(raw_illus)
+                if action_obj.get("_recovered_from_truncated_json"):
+                    illus_warnings.append("recovered_from_truncated_json")
+                if illus_warnings:
+                    letter_trace["illustration_warnings"] = illus_warnings[:12]
                 try:
                     sealed = store.seal_letter(
                         author_id=actor_id,
@@ -609,6 +811,7 @@ async def run_writing_opportunity(
                         opportunity_id=opportunity_id,
                         source_trace=letter_trace,
                         idempotency_key=idem_key,
+                        attachments=illus_attachments or None,
                         viewer_id=actor_id,
                     )
                     env = sealed["envelope"]

@@ -56,12 +56,24 @@ def export_archive_bytes(store: FutureLettersStore) -> tuple[bytes, dict[str, An
                 continue
             raw_bytes = file_path.read_bytes()
             zip_rel = f"attachments/{_safe_zip_segment(rec['id'])}/{_safe_zip_segment(att['id'])}_{_safe_zip_segment(att['filename'])}"
+            raw_meta = att.get("meta_json")
+            parsed_meta: dict[str, Any] = {}
+            if isinstance(raw_meta, dict):
+                parsed_meta = raw_meta
+            elif isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    loaded = json.loads(raw_meta)
+                    if isinstance(loaded, dict):
+                        parsed_meta = loaded
+                except Exception:
+                    parsed_meta = {}
             att_info = {
                 "id": att["id"],
                 "filename": att["filename"],
                 "mime_type": att["mime_type"],
                 "size_bytes": len(raw_bytes),
                 "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "meta": parsed_meta,
                 "created_at": att["created_at"],
                 "archive_path": zip_rel,
             }
