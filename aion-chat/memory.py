@@ -1671,6 +1671,223 @@ async def _generate_digest_diary(
     }
 
 
+DIGEST_REFLECTION_CONTEXT_BUDGET: dict[str, int] = {
+    "total_chars": 12_000,
+    "single_message_chars": 800,
+    "future_letter_trigger_chars": 12_000,
+}
+
+
+def _format_reflection_line(
+    msg: dict,
+    *,
+    user_name: str,
+    ai_name: str,
+    connor_name: str,
+    single_message_chars: int,
+) -> str:
+    content = str(msg.get("content") or "").strip()
+    if not content:
+        return ""
+    if len(content) > single_message_chars:
+        content = content[:single_message_chars] + "…"
+    ts_val = msg.get("created_at") or 0
+    try:
+        ts = datetime.fromtimestamp(float(ts_val)).strftime("%m-%d %H:%M") if ts_val else ""
+    except Exception:
+        ts = ""
+    src = msg.get("_source", "private")
+    sender = msg.get("sender")
+    if sender:
+        name = {"user": user_name, "aion": ai_name, "connor": connor_name}.get(sender, sender)
+    else:
+        name = user_name if msg.get("role") == "user" else ai_name
+    source_label = "群聊" if src == "group" else "私聊"
+    source_id = str(msg.get("_source_id") or "").strip()
+    id_part = f"[id={source_id}]" if source_id else ""
+    ts_part = f"[{ts}]" if ts else ""
+    return f"{ts_part}{id_part}[{source_label}] {name}: {content}"
+
+
+def _select_balanced_lines_within_budget(lines: list[str], budget: int) -> tuple[list[str], int]:
+    """在单组超预算时，均衡保留首尾两端代表消息，避免较早或较晚内容单边丢失。"""
+    if not lines:
+        return [], 0
+    full_len = sum(len(line) + 1 for line in lines)
+    if full_len <= budget:
+        return list(lines), 0
+
+    omission_reserve = 48
+    avail = max(120, budget - omission_reserve)
+    head: list[str] = []
+    tail: list[str] = []
+    left = 0
+    right = len(lines) - 1
+    used = 0
+    take_left = True
+
+    while left <= right:
+        cand = lines[left] if take_left else lines[right]
+        cost = len(cand) + 1
+        if used + cost <= avail or (not head and not tail):
+            if take_left:
+                head.append(cand)
+                left += 1
+            else:
+                tail.append(cand)
+                right -= 1
+            used += cost
+            take_left = not take_left
+        else:
+            other = lines[right] if take_left else lines[left]
+            other_cost = len(other) + 1
+            if left != right and used + other_cost <= avail:
+                if take_left:
+                    tail.append(other)
+                    right -= 1
+                else:
+                    head.append(other)
+                    left += 1
+                used += other_cost
+                continue
+            break
+
+    omitted = max(0, right - left + 1)
+    result = list(head)
+    if omitted > 0:
+        result.append(f"…（本时段略去 {omitted} 条，可按相邻 id 展开完整原文）…")
+    result.extend(reversed(tail))
+    return result, omitted
+
+
+def build_digest_reflection_context(
+    groups: list[list[dict]],
+    *,
+    user_name: str,
+    ai_name: str,
+    connor_name: str,
+    total_chars: int | None = None,
+    single_message_chars: int | None = None,
+) -> dict:
+    """构建回忆/日记/朋友圈/送礼/写信共享的本轮对话回顾上下文与完整来源坐标。
+
+    - 预算内尽量保留本轮所有分组的全部原文；
+    - 超出预算时按已有记忆整理分组均衡分配预算（短分组用不完的余量分给长分组），
+      单组内部均衡保留首尾，避免较早时段完全失去原文支撑；
+    - 始终返回本轮全部分组的 source_refs 坐标，供独立写信会话按需通过 open_source 展开。
+    """
+    max_total = max(1000, int(total_chars or DIGEST_REFLECTION_CONTEXT_BUDGET["total_chars"]))
+    max_single = max(120, int(single_message_chars or DIGEST_REFLECTION_CONTEXT_BUDGET["single_message_chars"]))
+
+    prepared_groups: list[dict] = []
+    source_refs: list[dict] = []
+    total_messages = 0
+
+    for idx, grp in enumerate(groups or [], start=1):
+        lines: list[str] = []
+        valid_msgs: list[dict] = []
+        for m in grp or []:
+            line = _format_reflection_line(
+                m,
+                user_name=user_name,
+                ai_name=ai_name,
+                connor_name=connor_name,
+                single_message_chars=max_single,
+            )
+            if line:
+                lines.append(line)
+                valid_msgs.append(m)
+        if not lines:
+            continue
+        total_messages += len(lines)
+        start_ts = valid_msgs[0].get("created_at") or 0
+        end_ts = valid_msgs[-1].get("created_at") or start_ts
+        try:
+            start_s = datetime.fromtimestamp(float(start_ts)).strftime("%m-%d %H:%M") if start_ts else ""
+            end_s = datetime.fromtimestamp(float(end_ts)).strftime("%m-%d %H:%M") if end_ts else ""
+            time_range = f"{start_s} ~ {end_s}" if start_s and end_s else (start_s or end_s)
+        except Exception:
+            time_range = ""
+
+        ids = [str(m.get("_source_id") or "").strip() for m in valid_msgs if str(m.get("_source_id") or "").strip()]
+        anchors: list[str] = []
+        if ids:
+            for cand_id in (ids[0], ids[len(ids) // 2], ids[-1]):
+                if cand_id not in anchors:
+                    anchors.append(cand_id)
+        source_refs.append({
+            "group_index": idx,
+            "time_range": time_range,
+            "message_count": len(valid_msgs),
+            "first_source_id": ids[0] if ids else "",
+            "last_source_id": ids[-1] if ids else "",
+            "anchor_source_ids": anchors,
+        })
+        raw_chars = sum(len(l) + 1 for l in lines)
+        prepared_groups.append({
+            "index": idx,
+            "time_range": time_range,
+            "lines": lines,
+            "raw_chars": raw_chars,
+        })
+
+    if not prepared_groups:
+        return {
+            "text": "",
+            "source_refs": [],
+            "total_messages": 0,
+            "included_messages": 0,
+            "truncated": False,
+        }
+
+    total_raw_chars = sum(g["raw_chars"] for g in prepared_groups)
+    if total_raw_chars <= max_total:
+        chunks = ["\n".join(g["lines"]) for g in prepared_groups]
+        return {
+            "text": "\n\n".join(chunks),
+            "source_refs": source_refs,
+            "total_messages": total_messages,
+            "included_messages": total_messages,
+            "truncated": False,
+        }
+
+    # 超预算：按分组水漫式均衡分配预算（短分组不浪费，长分组均分余量）
+    header_overhead = len(prepared_groups) * 32
+    remaining_budget = max(600, max_total - header_overhead)
+    allocations: dict[int, int] = {}
+    unassigned = list(range(len(prepared_groups)))
+    while unassigned:
+        share = max(200, remaining_budget // len(unassigned))
+        settled = [i for i in unassigned if prepared_groups[i]["raw_chars"] <= share]
+        if not settled:
+            for i in unassigned:
+                allocations[i] = share
+            break
+        for i in settled:
+            allocations[i] = prepared_groups[i]["raw_chars"]
+            remaining_budget = max(0, remaining_budget - prepared_groups[i]["raw_chars"])
+            unassigned.remove(i)
+
+    sections: list[str] = []
+    included_messages = 0
+    any_omitted = False
+    for i, g in enumerate(prepared_groups):
+        chosen, omitted = _select_balanced_lines_within_budget(g["lines"], allocations.get(i, 400))
+        included_messages += len(g["lines"]) - omitted
+        if omitted > 0:
+            any_omitted = True
+        header = f"── 时段 {g['index']}（{g['time_range']}，共 {len(g['lines'])} 条）──" if len(prepared_groups) > 1 else ""
+        sections.append((header + "\n" if header else "") + "\n".join(chosen))
+
+    return {
+        "text": "\n\n".join(sections),
+        "source_refs": source_refs,
+        "total_messages": total_messages,
+        "included_messages": included_messages,
+        "truncated": any_omitted,
+    }
+
+
 async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force_river: bool = False) -> dict:
     """
     核心总结逻辑，manual_digest 和 auto_digest 共用。
@@ -1989,33 +2206,21 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
         "moment_published": False,
         "message": "本轮没有新记忆，不生成日记",
     }
+    reflection_ctx: dict | None = None
     if model_failure_detected:
         diary_generation["message"] = "记忆总结模型调用失败，本轮已熔断后续模型调用"
     elif digest_incomplete:
         diary_generation["message"] = "记忆总结未完整完成，本轮不生成日记"
     elif total_new > 0 and all_summaries:
         try:
-            # 使用本轮已合并排序的新消息，避免把总结产物或旧私聊尾巴重新喂给模型。
-            context_msgs = [
-                {"role": m["role"], "content": m["content"][:300]}
-                for m in new_msgs[-30:]
-                if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
-            ]
             connor_name = _connor_display_name()
-            context_lines = []
-            for m in new_msgs[-30:]:
-                content = (m.get("content") or "").strip()
-                if not content:
-                    continue
-                ts = datetime.fromtimestamp(m["created_at"]).strftime("%m-%d %H:%M")
-                src = m.get("_source", "private")
-                if src == "group":
-                    name = {"user": user_name, "aion": ai_name, "connor": connor_name}.get(m.get("sender"), m.get("sender", ""))
-                else:
-                    name = user_name if m.get("role") == "user" else ai_name
-                source_label = "群聊" if src == "group" else "私聊"
-                context_lines.append(f"[{ts}][{source_label}] {name}: {content[:300]}")
-            context_text = "\n".join(context_lines)
+            reflection_ctx = build_digest_reflection_context(
+                groups,
+                user_name=user_name,
+                ai_name=ai_name,
+                connor_name=connor_name,
+            )
+            context_text = reflection_ctx["text"]
             summaries_text = "\n".join(f"- {s}" for s in all_summaries)
             time_str = datetime.now().strftime("%Y年%m月%d日 %A %H:%M:%S")
             from rooms import apply_digest_room_notes, build_today_room_digest_context
@@ -2066,7 +2271,7 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
                 f"  \"gift\": {{\"image_prompt\": \"英文生图提示词，givegift 为 false 时留空\", \"message\": \"赠言，givegift 为 false 时留空\"}}{future_letter_json_field}\n"
                 f"}}"
             )
-            diary_messages = context_msgs + [{"role": "user", "content": diary_prompt}]
+            diary_messages = [{"role": "user", "content": diary_prompt}]
             diary_data, diary_generation = await _generate_digest_diary(diary_messages, model_key)
 
             from diary import normalize_diary_payload, publish_ai_moment
@@ -2110,6 +2315,7 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
                         actor_id="aion",
                         model_key=model_key,
                         trigger_context=context_text,
+                        trigger_source_refs=reflection_ctx["source_refs"] if reflection_ctx else None,
                         notify_channel=fl_channel,
                         notify_scope_id=fl_scope,
                         background=True,
@@ -2137,16 +2343,14 @@ async def _do_digest(min_messages: int = 0, allow_ai_wishes: bool = False, force
     ai_wish_created = False
     if allow_ai_wishes and total_new > 0 and all_summaries and followup_model_calls_allowed and not digest_incomplete:
         try:
-            if not context_msgs:
-                context_msgs = [
-                    {"role": m["role"], "content": m["content"][:300]}
-                    for m in new_msgs[-30:]
-                    if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
-                ]
-            context_text = "\n".join(
-                f"{item.get('role', 'message')}: {str(item.get('content') or '')[:300]}"
-                for item in context_msgs[-30:]
-            )
+            if reflection_ctx is None:
+                reflection_ctx = build_digest_reflection_context(
+                    groups,
+                    user_name=user_name,
+                    ai_name=ai_name,
+                    connor_name=_connor_display_name(),
+                )
+            context_text = reflection_ctx["text"]
 
             async def _generate_wish_text(prompt: str):
                 return await simple_ai_call(

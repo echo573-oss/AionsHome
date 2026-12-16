@@ -1636,6 +1636,7 @@ async def maybe_trigger_digest_future_letter(
     actor_id: str,
     model_key: str,
     trigger_context: str = "",
+    trigger_source_refs: list[dict[str, Any]] | None = None,
     notify_channel: str = "",
     notify_scope_id: str = "",
     background: bool = True,
@@ -1668,9 +1669,17 @@ async def maybe_trigger_digest_future_letter(
                 locked_model = str(actor.get("default_model_key") or "").strip()
                 break
 
+    try:
+        from memory import DIGEST_REFLECTION_CONTEXT_BUDGET
+        trigger_limit = int(DIGEST_REFLECTION_CONTEXT_BUDGET.get("future_letter_trigger_chars", 12_000))
+    except Exception:
+        trigger_limit = 12_000
+
     branch_spec: dict[str, Any] = {}
     if trigger_context and str(trigger_context).strip():
-        branch_spec["trigger_context"] = str(trigger_context).strip()[-6000:]
+        branch_spec["trigger_context"] = str(trigger_context).strip()[:trigger_limit]
+    if isinstance(trigger_source_refs, list) and trigger_source_refs:
+        branch_spec["trigger_source_refs"] = [dict(r) for r in trigger_source_refs if isinstance(r, dict)]
     if notify_channel in ("private", "chatroom") and str(notify_scope_id or "").strip():
         branch_spec["notify_channel"] = notify_channel
         branch_spec["notify_scope_id"] = str(notify_scope_id).strip()

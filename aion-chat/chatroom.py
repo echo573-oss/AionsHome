@@ -1317,20 +1317,19 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
 
     # ── 总结完成后：生成日记；可选发布朋友圈 ──
     target_room_id = connor_room["id"] if connor_room else (group_room["id"] if group_room else None)
+    reflection_ctx = None
     if all_summaries and not digest_incomplete:
         try:
+            from memory import build_digest_reflection_context
             connor_persona = _read_connor_persona()
             summaries_text = "\n".join(f"- {s}" for s in all_summaries)
-            context_lines = []
-            for m in msgs[-30:]:
-                content = (m.get("content") or "").strip()
-                if not content:
-                    continue
-                source_label = "群聊" if m.get("_source") == "group" else "私聊"
-                ts = time.strftime("%m-%d %H:%M", time.localtime(m["created_at"]))
-                name = {"user": user_name, "aion": ai_name, "connor": connor_name}.get(m["sender"], m["sender"])
-                context_lines.append(f"[{ts}][{source_label}] {name}: {content[:300]}")
-            context_text = "\n".join(context_lines)
+            reflection_ctx = build_digest_reflection_context(
+                groups,
+                user_name=user_name,
+                ai_name=ai_name,
+                connor_name=connor_name,
+            )
+            context_text = reflection_ctx["text"]
             time_str = time.strftime("%Y年%m月%d日 %A %H:%M:%S", time.localtime())
             from rooms import apply_digest_room_notes, build_today_room_digest_context
 
@@ -1423,6 +1422,7 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
                         actor_id="connor",
                         model_key=model_key,
                         trigger_context=context_text,
+                        trigger_source_refs=reflection_ctx["source_refs"] if reflection_ctx else None,
                         notify_channel="chatroom",
                         notify_scope_id=fl_room_id,
                         background=True,
@@ -1435,16 +1435,15 @@ async def digest_chatroom(room_id: str = None, model_key: str = None, allow_ai_w
     ai_wish_created = False
     if allow_ai_wishes and total_new > 0 and all_summaries and not digest_incomplete:
         try:
-            wish_context_lines = []
-            for m in msgs[-30:]:
-                content = (m.get("content") or "").strip()
-                if not content:
-                    continue
-                source_label = "群聊" if m.get("_source") == "group" else "私聊"
-                ts = time.strftime("%m-%d %H:%M", time.localtime(m["created_at"]))
-                name = {"user": user_name, "aion": ai_name, "connor": connor_name}.get(m["sender"], m["sender"])
-                wish_context_lines.append(f"[{ts}][{source_label}] {name}: {content[:300]}")
-            context_text = "\n".join(wish_context_lines)
+            if reflection_ctx is None:
+                from memory import build_digest_reflection_context
+                reflection_ctx = build_digest_reflection_context(
+                    groups,
+                    user_name=user_name,
+                    ai_name=ai_name,
+                    connor_name=connor_name,
+                )
+            context_text = reflection_ctx["text"]
 
             async def _generate_wish_text(prompt: str):
                 return await simple_connor_cli_call(

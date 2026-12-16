@@ -330,9 +330,27 @@ async def run_writing_opportunity(
 
     trigger_context = str((branch_spec or {}).get("trigger_context") or "").strip()
     if trigger_context:
-        trimmed_trigger = trigger_context[-budget.present_total_chars :] if len(trigger_context) > budget.present_total_chars else trigger_context
+        trimmed_trigger = trigger_context[:budget.present_total_chars] if len(trigger_context) > budget.present_total_chars else trigger_context
         context_blocks.append(f"[触发写信时的聊天前情（只读参考）]\n{trimmed_trigger}")
         source_trace["trigger_context_included"] = True
+
+    trigger_source_refs = (branch_spec or {}).get("trigger_source_refs")
+    if isinstance(trigger_source_refs, list) and trigger_source_refs:
+        ref_lines = [
+            "[本轮完整对话范围坐标（可用 open_source 按需展开任意时段完整原文，不受初始前情预算限制）]"
+        ]
+        for ref in trigger_source_refs:
+            if not isinstance(ref, dict):
+                continue
+            g_idx = ref.get("group_index", "")
+            t_range = str(ref.get("time_range") or "").strip()
+            cnt = int(ref.get("message_count") or 0)
+            anchors = [str(a).strip() for a in (ref.get("anchor_source_ids") or []) if str(a).strip()]
+            anchor_str = " / ".join(anchors) if anchors else f"{ref.get('first_source_id') or ''} .. {ref.get('last_source_id') or ''}".strip(" .")
+            ref_lines.append(f"- 时段 {g_idx}（{t_range}，共 {cnt} 条）：锚点 {anchor_str}")
+        if len(ref_lines) > 1:
+            context_blocks.append("\n".join(ref_lines))
+            source_trace["trigger_source_refs_count"] = len(ref_lines) - 1
 
     if mode == "present_note":
         if not trigger_context:

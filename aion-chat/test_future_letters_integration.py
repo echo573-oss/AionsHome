@@ -619,6 +619,111 @@ class TestFutureLettersAionsHomeIntegration(unittest.IsolatedAsyncioTestCase):
             after_notice_count = (await cur.fetchone())[0]
         self.assertEqual(after_notice_count, before_notice_count)
 
+    async def test_digest_reflection_context_balanced_groups_and_full_source_refs(self):
+        import memory
+        from future_letters.aionshome_adapter import maybe_trigger_digest_future_letter
+
+        # 构造 3 个时段共 45 条消息（超过旧的 30 条硬切）
+        base_ts = 1700000000.0
+        group1 = [
+            {
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": f"早期重要约定第{i}条：" + ("很长的细节内容" * 18),
+                "created_at": base_ts + i * 60,
+                "_source": "private",
+                "_source_id": f"private:g1_{i}",
+            }
+            for i in range(15)
+        ]
+        group2 = [
+            {
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": f"中午短聊第{i}条",
+                "created_at": base_ts + 7200 + i * 60,
+                "_source": "group",
+                "sender": "user" if i % 2 == 0 else "connor",
+                "_source_id": f"chatroom:g2_{i}",
+            }
+            for i in range(5)
+        ]
+        group3 = [
+            {
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": f"晚间闲聊第{i}条：" + ("日常琐事填充" * 20),
+                "created_at": base_ts + 14400 + i * 60,
+                "_source": "private",
+                "_source_id": f"private:g3_{i}",
+            }
+            for i in range(25)
+        ]
+
+        # 1. 预算充足时：保留全部 45 条原文，不再死切最近 30 条
+        full_ctx = memory.build_digest_reflection_context(
+            [group1, group2, group3],
+            user_name="知",
+            ai_name="岚",
+            connor_name="Lumi",
+            total_chars=20_000,
+        )
+        self.assertFalse(full_ctx["truncated"])
+        self.assertEqual(full_ctx["total_messages"], 45)
+        self.assertEqual(full_ctx["included_messages"], 45)
+        self.assertIn("早期重要约定第0条", full_ctx["text"])
+        self.assertIn("晚间闲聊第24条", full_ctx["text"])
+        self.assertEqual(len(full_ctx["source_refs"]), 3)
+
+        # 2. 超出预算时：按分组均衡保留，早期时段绝不被晚间闲聊挤掉，且保留全部 3 组完整坐标
+        tight_ctx = memory.build_digest_reflection_context(
+            [group1, group2, group3],
+            user_name="知",
+            ai_name="岚",
+            connor_name="Lumi",
+            total_chars=2200,
+            single_message_chars=160,
+        )
+        self.assertTrue(tight_ctx["truncated"])
+        self.assertIn("早期重要约定第0条", tight_ctx["text"])
+        self.assertIn("中午短聊第0条", tight_ctx["text"])
+        self.assertIn("晚间闲聊第24条", tight_ctx["text"])
+        self.assertEqual(len(tight_ctx["source_refs"]), 3)
+        self.assertEqual(tight_ctx["source_refs"][0]["first_source_id"], "private:g1_0")
+        self.assertEqual(tight_ctx["source_refs"][0]["last_source_id"], "private:g1_14")
+        self.assertEqual(tight_ctx["source_refs"][1]["first_source_id"], "chatroom:g2_0")
+
+        # 3. 独立写信会话能收到全部时段坐标，供 open_source 按需展开任意早期原文
+        seen_prompts: list[str] = []
+
+        async def _fake_call_vertex(messages, model, meta, temperature=None, max_tokens=None, **kwargs):
+            seen_prompts.append("\n".join(str(m.get("content") or "") for m in messages))
+            yield json.dumps({"action": "finish", "note": "先留白"}, ensure_ascii=False)
+
+        fake_models = {
+            "test-refs-locked": {
+                "name": "Test Refs Locked",
+                "provider": "vertex",
+                "model": "gemini-refs-locked",
+                "vision": False,
+            }
+        }
+        with patch.dict(config.MODELS, fake_models, clear=False), \
+             patch("ai_providers.MODELS", config.MODELS), \
+             patch("persona_lab_core.MODELS", config.MODELS), \
+             patch("ai_providers.call_vertex", side_effect=_fake_call_vertex):
+            done = await maybe_trigger_digest_future_letter(
+                {"future_letter": {"write": True, "inspiration": "想起早上的约定"}},
+                actor_id="aion",
+                model_key="test-refs-locked",
+                trigger_context=tight_ctx["text"],
+                trigger_source_refs=tight_ctx["source_refs"],
+                background=False,
+            )
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn("本轮完整对话范围坐标", seen_prompts[0])
+        self.assertIn("private:g1_0", seen_prompts[0])
+        self.assertIn("chatroom:g2_0", seen_prompts[0])
+        self.assertIn("private:g3_24", seen_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
