@@ -53,47 +53,72 @@
       .replace(/'/g, '&#39;');
   }
 
+  // 对应 future-art 图集顺序，仅匹配装饰，不限制分类。
+  const motifs = [
+    /想念|思念|拥抱|和好|粉花|情书/,
+    /成长|四季|森林|蕨|春天/,
+    /惊喜|彩蛋|恶作剧|庆祝|麦穗|生日/,
+    /日常|漂流|勿忘我|故事|远方/,
+    /悄悄|秘密|睡前|夜|紫藤/,
+    /满天星|纪念|约定|重逢|祝福/,
+  ];
+
+  function envelopeMotif(env) {
+    const match = motifs.findIndex(pattern => pattern.test(env.category_label || ''));
+    if (match >= 0) return match;
+    let hash = 0;
+    for (const ch of String(env.id)) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+    return hash % motifs.length;
+  }
+
   function envelopeActionLabel(env) {
-    if (env.is_opened) return '重新展信';
-    if (!env.can_open) return '静候拆封';
-    if (env.requires_condition_confirm) return '确认情境并拆封';
-    return '拆开这封信';
+    if (env.is_opened) return '重读';
+    if (env.can_open) return '拆信';
+    if (env.state === 'sealed') return env.unlock_mode === 'random' ? '待到来' : '未到期';
+    return '仅收信人可拆';
   }
 
   function renderEnvelopeCardHtml(env) {
-    const visual = env.visual_style || {};
-    const color = visual.envelope_color || 'warm-cream';
-    const wax = visual.wax_seal || 'crimson-wax';
-    const postmark = visual.postmark || (formatShortDate(env.written_at) ? `${formatShortDate(env.written_at)} · 封存` : '未来信匣');
-    const waxChar = env.is_opened ? '启' : '封';
+    const motif = envelopeMotif(env);
+    const postmark = (env.visual_style || {}).postmark || formatShortDate(env.written_at);
     const openedCls = env.is_opened ? ' is-opened' : '';
     const epigraphHtml = env.epigraph
       ? `<p class="fl-env-epigraph">${escapeHtml(env.epigraph)}</p>`
       : '';
     const actionLabel = envelopeActionLabel(env);
     const btnPrimary = (!env.is_opened && env.can_open) ? ' primary' : '';
-    const btnDisabled = (!env.is_opened && !env.can_open) ? ' disabled' : '';
+    const hint = env.is_opened ? '已拆'
+      : env.unlock_mode === 'condition' ? (env.unlock_condition || '由收信人判断是否开启')
+      : env.state === 'ready' ? ({ free: '随时可拆', scheduled: '已到拆封日', random: '随机来信已抵达' }[env.unlock_mode] || env.unlock_hint)
+      : (env.unlock_hint || '').replace('静候到来', '等待到来');
     const integrityWarn = env.integrity_ok === false ? ' · 校验异常' : '';
     const displayCategory = (env.display_category || env.category_label || UNLOCK_MODE_LABELS[env.unlock_mode] || '').trim();
     const sourceBadge = (env.source_badge || (env.is_reunion_letter ? '重逢来信' : '')).trim();
-    const metaParts = [sourceBadge, displayCategory, MODE_LABELS[env.writing_mode] || ''].filter(Boolean);
+    const mode = (UNLOCK_MODE_LABELS[env.unlock_mode] || '').slice(0, -1);
+    const badge = displayCategory.includes(mode) ? displayCategory : displayCategory + ' · ' + mode;
+    const metaParts = [...new Set([sourceBadge, postmark, MODE_LABELS[env.writing_mode]])]
+      .filter(part => part && part !== displayCategory && part !== badge && part !== hint);
 
     return `
-      <article class="fl-envelope${openedCls}" data-id="${escapeHtml(env.id)}" data-color="${escapeHtml(color)}" data-wax="${escapeHtml(wax)}">
+      <article class="fl-envelope${openedCls}" data-id="${escapeHtml(env.id)}" data-motif="${motif}">
         <div class="fl-env-top">
-          <span class="fl-postmark">${escapeHtml(postmark)}</span>
-          <span class="fl-wax-badge" aria-hidden="true">${waxChar}</span>
+          <span class="fl-postmark">${escapeHtml(badge)}</span>
+          <span class="fl-wax-badge" aria-hidden="true"></span>
         </div>
         <h3 class="fl-env-title">${escapeHtml(env.title || '无题信笺')}</h3>
-        ${epigraphHtml}
-        <div class="fl-env-route">
-          <span>写信：${escapeHtml(env.author_name || env.author_id)}</span>
-          <span>收信：${escapeHtml(env.recipient_name || env.recipient_id)}</span>
+        <div class="fl-env-details">
+          ${epigraphHtml}
+          <div class="fl-env-route">
+            <span>${escapeHtml(env.author_name || env.author_id)}</span> →
+            <span>${escapeHtml(env.recipient_name || env.recipient_id)}</span>
+          </div>
+          <div class="fl-env-hint">${escapeHtml(hint || '')}${escapeHtml(integrityWarn)}</div>
         </div>
-        <div class="fl-env-hint">${escapeHtml(env.unlock_hint || '')}${escapeHtml(integrityWarn)}</div>
         <div class="fl-env-actions">
           <span class="fl-card-meta">${escapeHtml(metaParts.join(' · '))}</span>
-          <button type="button" class="fl-env-btn${btnPrimary}" data-action="open-or-read" data-letter-id="${escapeHtml(env.id)}"${btnDisabled}>${escapeHtml(actionLabel)}</button>
+          ${env.is_opened || env.can_open
+            ? `<button type="button" class="fl-env-btn${btnPrimary}" data-action="open-or-read" data-letter-id="${escapeHtml(env.id)}">${actionLabel}</button>`
+            : `<span class="fl-locked">${actionLabel}</span>`}
         </div>
       </article>
     `;
@@ -416,9 +441,17 @@
     if (!el || !summary) return;
     const parts = [`共 ${summary.total || 0} 封信`];
     if (summary.ready_to_open) parts.push(`${summary.ready_to_open} 封待拆`);
-    if (summary.sealed_waiting) parts.push(`${summary.sealed_waiting} 封静候中`);
-    if (summary.opened) parts.push(`${summary.opened} 封已读`);
+    if (summary.condition_waiting) parts.push(`${summary.condition_waiting} 封情境信`);
+    if (summary.sealed_waiting) parts.push(`${summary.sealed_waiting} 封待到期`);
+    if (summary.opened) parts.push(`${summary.opened} 封已拆`);
     el.textContent = parts.join(' · ');
+    for (const chip of document.querySelectorAll('.fl-chip[data-state]')) {
+      const state = chip.dataset.state;
+      if (state === 'all') continue;
+      const count = currentEnvelopes.filter(e => e.state === state).length;
+      chip.dataset.label ||= chip.textContent;
+      chip.textContent = chip.dataset.label + (count ? ` (${count})` : '');
+    }
   }
 
   function renderEnvelopes() {
@@ -462,8 +495,7 @@
     epiEl.hidden = !letter.epigraph;
 
     const metaBits = [
-      `写信人：${letter.author_name || letter.author_id}`,
-      `收信人：${letter.recipient_name || letter.recipient_id}`,
+      `${letter.author_name || letter.author_id} → ${letter.recipient_name || letter.recipient_id}`,
       `写于：${formatShortDate(letter.written_at)}`,
     ];
     const readerCategory = (letter.display_category || letter.category_label || UNLOCK_MODE_LABELS[letter.unlock_mode] || '').trim();

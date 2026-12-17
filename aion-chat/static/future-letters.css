@@ -1,7 +1,7 @@
 /* 寄往以后 · 未来信匣样式（沿用 common.css 语义变量，支持浅色/深色与 375px 窄屏） */
 
 .fl-page {
-  background: var(--bg);
+  --mail-gap: 6px;
   color: var(--text);
 }
 
@@ -14,21 +14,6 @@
   flex-direction: column;
   min-width: 0;
   flex: 1;
-}
-
-.fl-title-group h1 {
-  font-size: 17px;
-  font-weight: 650;
-  margin: 0;
-  line-height: 1.25;
-}
-
-.fl-subtitle {
-  font-size: 12px;
-  color: var(--text2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .fl-icon-btn,
@@ -54,9 +39,7 @@
 .fl-tabs {
   display: flex;
   gap: 6px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
+  border-bottom: 1px solid var(--rim);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -67,23 +50,11 @@
 
 .fl-tab {
   min-height: 40px;
-  padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid transparent;
   background: transparent;
-  color: var(--text2);
-  font-size: 14px;
   white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
   transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
-}
-
-.fl-tab.active {
-  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
-  color: var(--accent);
-  font-weight: 600;
 }
 
 .fl-main {
@@ -101,185 +72,223 @@
 }
 
 .fl-chip {
-  min-height: 36px;
   padding: 6px 13px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text2);
   font-size: 13px;
   cursor: pointer;
   touch-action: manipulation;
 }
 
-.fl-chip.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+@font-face {
+  font-family: MailSong;
+  src: url("letter/song.woff2") format("woff2");
+  font-display: swap;
 }
 
-/* 实体纸感信封网格 */
+.fl-page {
+  --ink: #39291e;
+  --muted: #594939;
+  --rim: #70543335;
+  --cream: #fbf5eb;
+  --seal: #994f46;
+  max-width: 860px;
+  background: #e6e6d9 url("future-art/garden.webp") center / 100% 100% no-repeat fixed;
+}
+
+.fl-page :is(.fl-topbar, .fl-tabs, #flPanelMailbox),
+.fl-page :is(.fl-topbar, .fl-tabs, #flPanelMailbox) button {
+  font-family: MailSong, SimSun, serif;
+  color: var(--ink);
+}
+
+.fl-page .fl-topbar {
+  background: transparent;
+  border: 0;
+  backdrop-filter: none;
+  padding: 18px 16px 6px;
+}
+
+.fl-title-group h1 {
+  font-size: clamp(22px, 4vw, 32px);
+  letter-spacing: .08em;
+}
+
+.fl-title-group .fl-subtitle {
+  margin-top: 5px;
+  font-size: clamp(11px, 2vw, 15px);
+  color: var(--muted);
+  white-space: normal;
+}
+
+.fl-page .fl-tabs {
+  background: transparent;
+  padding: 0 16px;
+  flex-shrink: 0;
+}
+
+.fl-tabs .fl-tab {
+  border: none;
+  border-radius: 0;
+  font-size: clamp(14px, 2.5vw, 18px);
+  padding: 8px clamp(8px, 2vw, 22px);
+}
+
+.fl-tabs .fl-tab.active {
+  background: transparent;
+  color: #904b29;
+  box-shadow: inset 0 -3px #985834;
+}
+
+.fl-topbar .fl-icon-btn, .fl-filter-row .fl-chip, .fl-env-btn {
+  background: linear-gradient(#fbf7efeb, #efe7d9ed);
+  border: 1px solid var(--rim);
+  border-radius: 30px;
+  box-shadow: 0 2px 4px #54391124;
+  min-height: 36px;
+  cursor: pointer;
+}
+
+@media (min-width: 601px) {
+  .fl-filter-row .fl-chip, .fl-topbar .fl-icon-btn { font-size: 15px; padding-inline: 19px; }
+}
+
+.fl-topbar .fl-icon-btn::before { content: '↻ '; font-family: sans-serif; }
+#flPanelMailbox .fl-chip.active {
+  background: linear-gradient(150deg,#a99d66,#706b36);
+  color: white;
+}
+
 .fl-envelope-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
 .fl-envelope {
-  --env-bg: var(--surface);
-  --env-edge: var(--border);
-  --env-ink: var(--text);
-  --env-sub: var(--text2);
-  --wax-bg: #a93b3b;
+  --tint: #a44936;
+  --plant: 0% 0%;
+  --wax-x: 0%;
+  --wax-y: 0%;
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 18px 18px 16px;
-  border-radius: 14px;
-  border: 1px solid var(--env-edge);
-  background:
-    linear-gradient(155deg, color-mix(in srgb, var(--env-bg) 96%, #fff 4%), var(--env-bg));
-  color: var(--env-ink);
-  box-shadow: 0 4px 14px color-mix(in srgb, #000 8%, transparent);
-  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+  gap: var(--mail-gap);
+  min-width: 0;
+  min-height: clamp(222px, 34vw, 280px);
+  padding: 4.5% 6.5%;
+  container-type: inline-size;
+  border-image: url("future-art/paper.webp") 150 24 32 fill / clamp(32px, 7vw, 56px) 6px 10px;
+  filter: drop-shadow(0 4px 5px #48351d30);
+  font-size: clamp(13px, 1.9vw, 16px);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
-.fl-envelope::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 5px;
-  border-radius: 14px 14px 0 0;
-  background: color-mix(in srgb, var(--wax-bg) 55%, transparent);
-  opacity: 0.65;
-}
+/* 花枝图集 3×2；火漆 4×3，每套依次为完整、破裂。 */
+.fl-envelope[data-motif="1"] { --plant: 50% 0%; --wax-x: 66.6667%; --tint: #526636; }
+.fl-envelope[data-motif="2"] { --plant: 100% 0%; --wax-y: 50%; --tint: #986129; }
+.fl-envelope[data-motif="3"] { --plant: 0% 100%; --wax-x: 66.6667%; --wax-y: 50%; --tint: #476583; }
+.fl-envelope[data-motif="4"] { --plant: 50% 100%; --wax-y: 100%; --tint: #765077; }
+.fl-envelope[data-motif="5"] { --plant: 100% 100%; --wax-x: 66.6667%; --wax-y: 100%; --tint: #875338; }
 
-.fl-envelope:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 20px color-mix(in srgb, #000 12%, transparent);
-}
-
-/* 信封色系（浅色与深色均保持可读对比度） */
-.fl-envelope[data-color="warm-cream"] { --env-bg: color-mix(in srgb, var(--surface) 88%, #efe2c8 12%); }
-.fl-envelope[data-color="sage-mist"]  { --env-bg: color-mix(in srgb, var(--surface) 86%, #bdd0c0 14%); }
-.fl-envelope[data-color="slate-blue"] { --env-bg: color-mix(in srgb, var(--surface) 86%, #b5c7d9 14%); }
-.fl-envelope[data-color="ochre-linen"]{ --env-bg: color-mix(in srgb, var(--surface) 86%, #dfbe95 14%); }
-.fl-envelope[data-color="rose-clay"]  { --env-bg: color-mix(in srgb, var(--surface) 86%, #dfb8b8 14%); }
-.fl-envelope[data-color="night-ink"]  { --env-bg: color-mix(in srgb, var(--surface) 82%, #4a5a7a 18%); }
-
-/* 封蜡色系 */
-.fl-envelope[data-wax="crimson-wax"] { --wax-bg: #a33a3a; }
-.fl-envelope[data-wax="pine-wax"]    { --wax-bg: #3b6b52; }
-.fl-envelope[data-wax="amber-wax"]   { --wax-bg: #a66c2a; }
-.fl-envelope[data-wax="indigo-wax"]  { --wax-bg: #3f5282; }
-.fl-envelope[data-wax="silver-wax"]  { --wax-bg: #717c8c; }
-
-.fl-env-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--env-sub);
-}
-
+.fl-env-top { padding-right: 16%; }
 .fl-postmark {
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px dashed color-mix(in srgb, var(--env-sub) 45%, transparent);
-  max-width: 60%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: inline-block;
+  background: color-mix(in srgb, var(--tint) 7%, var(--cream));
+  color: color-mix(in srgb, var(--tint) 70%, var(--ink));
+  border: 1px solid color-mix(in srgb, var(--tint) 26%, transparent);
+  border-radius: 16px;
+  font-size: .9em;
+  padding: 2px .9em;
 }
 
 .fl-wax-badge {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--wax-bg) 72%, #fff 28%), var(--wax-bg));
-  color: #fff;
-  font-size: 12px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  box-shadow: inset 0 -2px 4px rgba(0, 0, 0, 0.25), 0 2px 5px rgba(0, 0, 0, 0.16);
+  position: absolute;
+  right: 6%;
+  top: 17px;
+  width: 11.5%;
+  aspect-ratio: 1.125;
+  background: url("future-art/wax.webp") var(--wax-x) var(--wax-y) / 400% 300%;
+  filter: saturate(.72) drop-shadow(0 2px 1px #532e2150);
 }
 
-.fl-envelope.is-opened .fl-wax-badge {
-  opacity: 0.55;
-  border: 1px dashed rgba(255, 255, 255, 0.65);
-}
+.is-opened .fl-wax-badge { background-position-x: calc(var(--wax-x) + 33.3333%); }
 
-.fl-env-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 650;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-
-.fl-env-epigraph {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--env-sub);
-  overflow-wrap: anywhere;
-}
-
-.fl-env-route {
-  font-size: 12px;
-  color: var(--env-sub);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-}
-
+.fl-env-title { margin: 3% 0 0; font-size: 1.19em; line-height: 1.4; }
+.fl-env-details { position: relative; display: flex; flex-direction: column; gap: var(--mail-gap); flex: 1; min-height: 30cqw; }
+.fl-env-epigraph, .fl-env-route { margin: 0 22% 0 0; }
+.fl-env-route { margin-top: auto; }
 .fl-env-hint {
-  font-size: 12px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--bg) 65%, transparent);
-  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
-  color: var(--env-sub);
+  position: relative;
+  width: 76%;
+  padding: .35em .7em;
+  font-size: .89em;
+  isolation: isolate;
+}
+
+.fl-env-hint::before {
+  content: "";
+  position: absolute;
+  inset: -12px 0;
+  z-index: -1;
+  border-image: url("future-art/strip.webp") 38% 3% 38% fill / 15px 8px;
+  filter: saturate(.55) brightness(1.055) drop-shadow(0 2px 2px #66482526);
+  opacity: .75;
 }
 
 .fl-env-actions {
-  margin-top: auto;
-  padding-top: 6px;
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px;
+  min-height: 38px;
+  margin-top: 3px;
 }
 
+.fl-env-details::before {
+  content: "";
+  position: absolute;
+  right: -3%;
+  bottom: 0;
+  width: 21%;
+  aspect-ratio: .74;
+  background: url("future-art/flora.webp") var(--plant) / 300% 200%;
+  filter: drop-shadow(1px 2px 2px #613d2226);
+  pointer-events: none;
+}
+
+.fl-env-actions .fl-card-meta, .fl-locked { color: var(--muted); font-size: .88em; }
+.fl-locked { flex-shrink: 0; }
 .fl-env-btn {
-  min-height: 40px;
-  padding: 8px 14px;
   border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface2);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 550;
-  cursor: pointer;
-  touch-action: manipulation;
+  min-width: 27%;
+  font-size: 1em;
+  flex-shrink: 0;
 }
 
-.fl-env-btn.primary {
-  background: var(--wax-bg);
-  border-color: var(--wax-bg);
-  color: #fff;
+#flPanelMailbox .fl-env-btn.primary {
+  background: linear-gradient(160deg, #b86e63, var(--seal));
+  color: white;
 }
 
-.fl-env-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+.fl-page button:is(.fl-env-btn,.fl-chip,.fl-icon-btn):hover { filter: brightness(.95); }
+
+@media (max-width: 600px) {
+  .fl-filter-row { gap: 4px; margin-bottom: 10px; }
+  .fl-filter-row .fl-chip { padding: 4px 1.4vw; font-size: 12px; }
+  .fl-envelope-grid { gap: 6px; }
+  .fl-envelope { padding: 12px 10px; --mail-gap: 5px; gap: var(--mail-gap); font-size: 12px; border-image-width: 30px 4px 8px; }
+  .fl-postmark { padding: 2px 6px; }
+  .fl-env-title { font-size: 14px; text-wrap: balance; }
+  .fl-env-top { padding-right: 26px; }
+  .fl-env-epigraph { margin-right: 0; text-wrap: pretty; }
+  .fl-env-route { margin-right: 24%; }
+  .fl-env-details::before { max-height: 46px; max-width: 36px; }
+  .fl-env-hint { width: 76%; font-size: 12px; padding: 4px; }
+  .fl-env-btn { min-width: 52px; font-size: 13px; }
+  .fl-wax-badge { width: 22px; top: 12px; right: 8px; }
+  .fl-env-actions .fl-card-meta { font-size: 11px; text-wrap: balance; }
+  .fl-topbar .fl-icon-btn { padding: 4px 8px; }
 }
 
 /* 表单与面板容器 */
@@ -862,11 +871,9 @@
 
 @media (max-width: 520px) {
   .fl-main {
-    padding: 12px 12px calc(28px + env(safe-area-inset-bottom, 0px));
+    padding: 12px 8px calc(28px + env(safe-area-inset-bottom, 0px));
   }
-  .fl-envelope-grid {
-    grid-template-columns: 1fr;
-  }
+
   .fl-letter-paper {
     padding: 20px 16px 18px;
   }

@@ -34,22 +34,37 @@ test('renderEnvelopeCardHtml hides body, renders visual traits, and escapes XSS'
   assert.ok(!html.includes('SHOULD_NEVER_RENDER_ON_ENVELOPE'));
   assert.ok(!html.includes('<script>'));
   assert.ok(html.includes('&lt;script&gt;'));
-  assert.ok(html.includes('data-color="sage-mist"'));
-  assert.ok(html.includes('data-wax="pine-wax"'));
+  assert.match(html, /data-motif="[0-5]"/);
+  assert.ok(!html.includes('open-or-read'));
   assert.ok(html.includes('冬夜窗边'));
-  assert.ok(html.includes('disabled'));
+  assert.equal(ui.envelopeActionLabel({state:'sealed', unlock_mode:'scheduled'}), '未到期');
+  assert.equal(ui.envelopeActionLabel({state:'sealed', unlock_mode:'random'}), '待到来');
+});
+
+test('按分类匹配六种装饰，开放分类按 ID 稳定分配', () => {
+  const render = (category_label, is_opened) => ui.renderEnvelopeCardHtml({id:'abc', category_label, is_opened});
+  ['想念','成长','惊喜','日常','秘密','约定'].forEach((label, i) => {
+    const opened = render(label, true);
+    assert.ok(opened.includes('is-opened'));
+    for (const html of [opened, render(label, false)]) {
+      assert.ok(html.includes(`data-motif="${i}"`));
+      assert.equal(html.split(label).length, 2);
+    }
+  });
+  const motif = label => render(label, false).match(/data-motif="(\d)"/)[1];
+  assert.equal(motif('纸飞机'), motif('小石头'));
 });
 
 test('envelopeActionLabel distinguishes opened, condition, ready, and sealed states', () => {
-  assert.equal(ui.envelopeActionLabel({ is_opened: true, can_open: true }), '重新展信');
-  assert.equal(ui.envelopeActionLabel({ is_opened: false, can_open: false }), '静候拆封');
+  assert.equal(ui.envelopeActionLabel({ is_opened: true, can_open: true }), '重读');
+  assert.equal(ui.envelopeActionLabel({ is_opened: false, can_open: false }), '仅收信人可拆');
   assert.equal(
     ui.envelopeActionLabel({ is_opened: false, can_open: true, requires_condition_confirm: true }),
-    '确认情境并拆封'
+    '拆信'
   );
   assert.equal(
     ui.envelopeActionLabel({ is_opened: false, can_open: true, requires_condition_confirm: false }),
-    '拆开这封信'
+    '拆信'
   );
 });
 

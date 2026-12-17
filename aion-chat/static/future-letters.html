@@ -6,7 +6,7 @@
 <title>寄往以后 · 未来信匣</title>
 <link rel="stylesheet" href="/static/common.css?v=20260514-077017">
 <link rel="stylesheet" href="/static/aion-dialog.css?v=20261203-9174f4">
-<link rel="stylesheet" href="/static/future-letters.css?v=20261217-8f6bf8">
+<link rel="stylesheet" href="/static/future-letters.css?v=20261217-9aa82d">
 <script src="/static/common.js?v=20261126-8eea75"></script>
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
@@ -23,9 +23,9 @@
 
   <nav class="fl-tabs" role="tablist" aria-label="未来信匣分区">
     <button type="button" class="fl-tab active" role="tab" aria-selected="true" data-tab="mailbox">信匣</button>
-    <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="compose">写一封信</button>
+    <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="compose">写信</button>
     <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="campaigns">写信日</button>
-    <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="backup">带走与校验</button>
+    <button type="button" class="fl-tab" role="tab" aria-selected="false" data-tab="backup">导入导出</button>
   </nav>
 
   <main class="page-content fl-main">
@@ -33,15 +33,15 @@
     <section class="fl-panel" id="flPanelMailbox" data-panel="mailbox">
       <div class="fl-filter-row" role="group" aria-label="按信件状态筛选">
         <button type="button" class="fl-chip active" data-state="all">全部</button>
-        <button type="button" class="fl-chip" data-state="ready">等待拆封</button>
+        <button type="button" class="fl-chip" data-state="ready">待拆</button>
         <button type="button" class="fl-chip" data-state="condition_waiting">情境信</button>
-        <button type="button" class="fl-chip" data-state="sealed">静候到来</button>
-        <button type="button" class="fl-chip" data-state="opened">已拆封</button>
+        <button type="button" class="fl-chip" data-state="sealed">待到期</button>
+        <button type="button" class="fl-chip" data-state="opened">已拆</button>
       </div>
       <div class="fl-envelope-grid" id="flEnvelopeGrid" aria-live="polite"></div>
     </section>
 
-    <!-- 2. 写一封信（本人亲手封存） -->
+    <!-- 2. 写信（本人亲手封存） -->
     <section class="fl-panel" id="flPanelCompose" data-panel="compose" hidden>
       <form class="fl-sheet" id="flComposeForm">
         <h2 class="fl-section-title">亲手封存一封信</h2>
@@ -294,6 +294,6 @@
     </div>
   </dialog>
 
-  <script src="/static/future-letters.js?v=20261217-5b3084" defer></script>
+  <script src="/static/future-letters.js?v=20261217-cb461d" defer></script>
 </body>
 </html>
