@@ -45,6 +45,21 @@ class TestChatSvgAttachments(unittest.TestCase):
         self.assertIn("http://www.w3.org/2000/svg", saved_text)
         self.assertIn("<circle", saved_text)
 
+    def test_strips_locked_size_inline_style_from_root_svg(self):
+        styled_svg = (
+            '<svg viewBox="0 0 360 240" width="360" height="240" '
+            'style="width: 320px; height: 210px; display: block; margin: 8px 0;">'
+            '<rect width="360" height="240" fill="#eee"/>'
+            "</svg>"
+        )
+        _, urls = chat_svg_attachments.extract_svg_attachments(styled_svg)
+        self.assertEqual(len(urls), 1)
+        saved_text = (config.UPLOADS_DIR / urls[0].split("/")[-1]).read_text(encoding="utf-8")
+        root_tag = saved_text[: saved_text.find(">") + 1]
+        self.assertNotIn("320px", root_tag)
+        self.assertNotIn("210px", root_tag)
+        self.assertIn("display: block", root_tag)
+
     def test_same_svg_is_idempotent(self):
         _, urls1 = chat_svg_attachments.extract_svg_attachments(f"```svg\n{SIMPLE_SVG}\n```")
         _, urls2 = chat_svg_attachments.extract_svg_attachments(f"```SVG\n{SIMPLE_SVG}\n```")

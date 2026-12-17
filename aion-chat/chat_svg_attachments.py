@@ -27,9 +27,43 @@ _TOKEN_RE = re.compile(
 )
 
 
+_ROOT_SVG_OPEN_RE = re.compile(r"^<svg\b[^>]*>", re.IGNORECASE)
+_ROOT_STYLE_ATTR_RE = re.compile(r'\s+style\s*=\s*(["\'])(.*?)\1', re.IGNORECASE | re.DOTALL)
+_LOCKED_SIZE_STYLE_PROPS = frozenset({"width", "height", "max-width", "max-height", "margin"})
+
+
+def _strip_root_fixed_size_style(sanitized_svg: str) -> str:
+    """移除根 <svg> 内联 style 里写死的固定宽高，避免大图查看器放大受限或发糊。"""
+    open_match = _ROOT_SVG_OPEN_RE.match(sanitized_svg)
+    if not open_match:
+        return sanitized_svg
+    open_tag = open_match.group(0)
+
+    def _clean_style(match: re.Match[str]) -> str:
+        quote, raw_style = match.group(1), match.group(2)
+        kept = []
+        for decl in raw_style.split(";"):
+            part = decl.strip()
+            if not part or ":" not in part:
+                continue
+            prop = part.split(":", 1)[0].strip().lower()
+            if prop in _LOCKED_SIZE_STYLE_PROPS:
+                continue
+            kept.append(part)
+        if not kept:
+            return ""
+        return f" style={quote}{'; '.join(kept)}{quote}"
+
+    new_open = _ROOT_STYLE_ATTR_RE.sub(_clean_style, open_tag, count=1)
+    if new_open == open_tag:
+        return sanitized_svg
+    return new_open + sanitized_svg[open_match.end():]
+
+
 def _save_sanitized_svg(sanitized_svg: str) -> str:
     """将已清洗的 SVG 写入当前 UPLOADS_DIR 并返回 /uploads/... URL。"""
-    payload = sanitized_svg.encode("utf-8")
+    normalized_svg = _strip_root_fixed_size_style(sanitized_svg)
+    payload = normalized_svg.encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()[:12]
     filename = f"svg_{digest}.svg"
     uploads_dir = config.UPLOADS_DIR

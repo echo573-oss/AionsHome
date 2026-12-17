@@ -131,7 +131,9 @@
       onLongPress: options.onLongPress ? () => options.onLongPress(urls[current]) : undefined,
     });
     function show() {
-      gestures.reset(); error.hidden = true; img.style.visibility = ''; img.src = urls[current];
+      gestures.reset(); error.hidden = true; img.style.visibility = '';
+      img.classList.toggle('is-svg', /\.svg(?:$|[?#])/i.test(String(urls[current] || '')));
+      img.src = urls[current];
       count.textContent = `${current+1} / ${urls.length}`;
       prev.hidden = next.hidden = urls.length<2; prev.disabled = current===0; next.disabled = current===urls.length-1;
     }

@@ -22,6 +22,7 @@
 .aion-image-viewer { position:fixed; inset:0; z-index:10000; background:#08090bf5; color:white; isolation:isolate; }
 .aion-image-stage { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none; }
 .aion-image-stage img { display:block; width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; transform-origin:center; -webkit-user-drag:none; -webkit-touch-callout:none; will-change:transform; }
+.aion-image-stage img.is-svg { width:min(92vw,1200px); height:min(84vh,900px); will-change:auto; }
 .aion-viewer-controls { position:absolute; inset:0; pointer-events:none; }
 .aion-viewer-controls button { pointer-events:auto; min-width:44px; min-height:44px; border:1px solid #ffffff26; border-radius:24px; padding:8px 14px; color:#fff; background:#303238b8; font:inherit; cursor:pointer; touch-action:manipulation; }
 .aion-viewer-controls button:disabled { opacity:.3; cursor:default; }

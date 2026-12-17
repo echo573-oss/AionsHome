@@ -21,3 +21,12 @@ test('ChatImagePreview keeps thumbnail behavior for raster chat images', () => {
   assert.match(attrs, /width="120" height="90"/);
   assert.doesNotMatch(attrs, /class="chat-svg-img"/);
 });
+
+test('image-viewer marks SVG images with is-svg class for full-viewport vector rendering', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const js = fs.readFileSync(path.join(__dirname, 'static', 'image-viewer.js'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, 'static', 'image-viewer.css'), 'utf8');
+  assert.match(js, /img\.classList\.toggle\('is-svg'/);
+  assert.match(css, /\.aion-image-stage img\.is-svg[\s\S]*will-change:\s*auto/);
+});
