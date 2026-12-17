@@ -18,6 +18,7 @@ SAFE_LIVE_MAX_PENDING_COMMAND_CHARS = 512
 SAFE_LIVE_MAX_LONG_COMMAND_CHARS = 4_096
 # Control blocks (e.g. song lyrics) retain their existing separate budget.
 SAFE_LIVE_MAX_CHARS = 10_000
+SAFE_LIVE_MAX_SVG_CHARS = 32_000
 SAFE_LIVE_MAX_VISIBLE_CHARS = 5_000
 SAFE_LIVE_TOTAL_TIMEOUT = 900.0
 SAFE_LIVE_IDLE_TIMEOUT = 300.0
@@ -88,10 +89,30 @@ def has_provider_error_marker(text: str) -> bool:
     return bool(_PROVIDER_ERROR_MARKER.search(text or ""))
 
 
+_SVG_BLOCK_MASK_RE = re.compile(
+    r"(?P<fence>(?P<mark>`{3,}|~{3,})[ \t]*svg[ \t]*\r?\n[\s\S]*?(?:\r?\n?[ \t]*(?P=mark)[ \t]*(?=\r?\n|$)|$))"
+    r"|<svg(?:\s|>)[\s\S]*?(?:</svg>|$)",
+    re.IGNORECASE,
+)
+_SVG_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})[ \t]*svg[ \t]*\r?\n", re.IGNORECASE)
+_SVG_FENCE_PARTIAL_RE = re.compile(
+    r"^(?:`{1,2}|~{1,2}|(?:`{3,}|~{3,})[ \t]*(?:s(?:v(?:g[ \t]*\r?)?)?)?)$",
+    re.IGNORECASE,
+)
+_RAW_SVG_OPEN_RE = re.compile(r"^<svg(?:\s|>)", re.IGNORECASE)
+
+
 def _mask_composition_angles(text: str) -> str:
-    # Mini-notation uses <c4 g4>; these characters belong to a hidden score.
-    return re.sub(r'\[COMPOSE\][\s\S]*?(?:\[/COMPOSE\]|$)',
-                  lambda match: ' ' * len(match[0]), text, flags=re.I)
+    # Mini-notation uses <c4 g4>; SVG blocks use <svg>/<path>/... and are extracted into attachments.
+    masked = re.sub(
+        r'\[COMPOSE\][\s\S]*?(?:\[/COMPOSE\]|$)',
+        lambda match: ' ' * len(match[0]),
+        text,
+        flags=re.I,
+    )
+    if "<svg" in masked.lower() or "```" in masked or "~~~" in masked:
+        masked = _SVG_BLOCK_MASK_RE.sub(lambda match: ' ' * len(match[0]), masked)
+    return masked
 
 
 def _looks_unsafe_protocol(text: str, *, angle_text: str | None = None) -> bool:
@@ -141,7 +162,13 @@ class SafeLiveStreamGuard:
         if has_provider_error_marker(candidate):
             self._stop("transport")
             return ""
-        remaining = SAFE_LIVE_MAX_CHARS - self._committed_chars
+        combined = self._committed_raw + candidate
+        max_chars = (
+            SAFE_LIVE_MAX_SVG_CHARS
+            if ("<svg" in combined.lower() or _SVG_BLOCK_MASK_RE.search(combined))
+            else SAFE_LIVE_MAX_CHARS
+        )
+        remaining = max_chars - self._committed_chars
         over_limit = len(candidate) > remaining
         candidate = candidate[:remaining]
         angle_candidate = _mask_composition_angles(self._committed_raw + candidate)[self._committed_chars:]
@@ -202,6 +229,7 @@ class KnownCommandStreamFilter:
         self._active_chars = 0
         self._active_tail = ""
         self._active_limit = SAFE_LIVE_MAX_PENDING_COMMAND_CHARS
+        self._consume_open_len = 0
         self.stop_reason: str | None = None
 
     @staticmethod
@@ -216,10 +244,29 @@ class KnownCommandStreamFilter:
 
     @staticmethod
     def _find_start(text: str) -> int:
-        positions = [pos for token in ("[", "［", "【", "<") if (pos := text.find(token)) >= 0]
+        positions = [pos for token in ("[", "［", "【", "<", "`", "~") if (pos := text.find(token)) >= 0]
         return min(positions) if positions else -1
 
     def _start_if_known_or_partial(self, candidate: str) -> tuple[bool, bool]:
+        self._consume_open_len = 0
+        if candidate[0] in ("`", "~"):
+            fence_open = _SVG_FENCE_OPEN_RE.match(candidate)
+            if fence_open:
+                self._close_token = fence_open.group(1)
+                self._active_limit = SAFE_LIVE_MAX_SVG_CHARS
+                self._consume_open_len = fence_open.end()
+                return True, False
+            if _SVG_FENCE_PARTIAL_RE.fullmatch(candidate):
+                return False, True
+            return False, False
+        if candidate[0] == "<":
+            if _RAW_SVG_OPEN_RE.match(candidate):
+                self._close_token = "</SVG>"
+                self._active_limit = SAFE_LIVE_MAX_SVG_CHARS
+                return True, False
+            upper_head = candidate.upper()
+            if len(candidate) <= 4 and "<SVG".startswith(upper_head):
+                return False, True
         # Wait for the character after 语音 to distinguish a block from the legacy
         # one-bracket command, even when the model emits one character at a time.
         voice_prefix = candidate[:4].translate(BRACKETS)
@@ -329,6 +376,9 @@ class KnownCommandStreamFilter:
 
             known, partial = self._start_if_known_or_partial(buf)
             if known:
+                if self._consume_open_len:
+                    buf = buf[self._consume_open_len:]
+                    self._consume_open_len = 0
                 self._active_chars = 0
                 continue
             if partial:
@@ -348,6 +398,8 @@ class KnownCommandStreamFilter:
         pending = self._pending
         self._pending = ""
         if pending:
+            if pending[0] in ("`", "~"):
+                return pending, None
             _known, partial = self._start_if_known_or_partial(pending)
             if partial or self._close_token:
                 self.stop_reason = "quality"

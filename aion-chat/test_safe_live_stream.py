@@ -259,6 +259,43 @@ class ConsumeSafeLiveStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.committed_text, "正文")
         self.assertEqual("".join(visible), "正文")
 
+    async def test_fenced_and_raw_svg_stream_pass_hidden_and_keep_raw_for_extraction(self):
+        long_path = "M0 0 " + "L10 10 " * 120
+        fenced_svg = (
+            '```svg\n'
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 190">\n'
+            f'  <defs><radialGradient id="g" cx="35%" cy="35%" r="65%"><stop offset="0%" stop-color="#fff"/></radialGradient></defs>\n'
+            f'  <path d="{long_path}" fill="none" stroke="#333"/>\n'
+            '</svg>\n'
+            '```'
+        )
+        raw_svg = (
+            '<svg viewBox="0 0 260 190" width="260" height="190" xmlns="http://www.w3.org/2000/svg">'
+            f'<defs><radialGradient id="ballGrad" cx="35%"></radialGradient></defs><path d="{long_path}"/>'
+            '</svg>'
+        )
+        for label, block in (("fenced", fenced_svg), ("raw", raw_svg)):
+            with self.subTest(label=label):
+                full = f"给你画了个小玩意儿：\n\n{block}\n\n喜欢吗~"
+                chunks = [full[i:i + 17] for i in range(0, len(full), 17)]
+                visible = []
+                result = await consume_safe_live_stream(_Chunks(chunks), visible.append)
+
+                self.assertIsNone(result.stop_reason)
+                self.assertEqual(result.committed_text, full)
+                shown = "".join(visible)
+                self.assertIn("给你画了个小玩意儿：", shown)
+                self.assertIn("喜欢吗~", shown)
+                self.assertNotIn("<svg", shown)
+                self.assertNotIn("radialGradient", shown)
+
+    async def test_trailing_tilde_and_non_svg_code_fence_remain_visible(self):
+        text = "晚安呀~\n```python\nprint(1)\n```\n明天见~~"
+        visible = []
+        result = await consume_safe_live_stream(_Chunks(list(text)), visible.append)
+        self.assertIsNone(result.stop_reason)
+        self.assertEqual("".join(visible), text)
+
 
 if __name__ == "__main__":
     unittest.main()
