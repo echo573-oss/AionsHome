@@ -1,0 +1,45 @@
+@font-face {
+  font-family: MailSong;
+  src: url("runtime/song.woff2") format("woff2");
+  font-display: swap;
+}
+
+[data-mail-art] {
+  --ink: #39291e;
+  --muted: #594939;
+  --rim: #70543335;
+  --cream: #fbf5eb;
+  --seal: #994f46;
+  background: #e6e6d9 url("./runtime/garden.webp") center / 100% 100% no-repeat fixed;
+}
+
+/* 图片地址直接在本文件解析，搬迁时无需替换前缀。 */
+.mail-paper {
+  border-image: url("./runtime/paper.webp") 150 24 32 fill / var(--paper-edge, 54px 9px 14px);
+}
+.mail-strip::before {
+  border-image: url("./runtime/strip.webp") 38% 3% 38% fill / 15px 8px;
+}
+.mail-wax, .mail-seal::after {
+  background: url("./runtime/wax.webp") var(--wax-x) var(--wax-y) / 400% 300%;
+}
+.mail-wax.mail-broken, .mail-seal.mail-broken::after {
+  background-position-x: calc(var(--wax-x) + 33.3333%);
+}
+.mail-flora, .mail-sprig::before, .mail-leaf::after {
+  background: url("./runtime/flora.webp") var(--plant) / 300% 200%;
+}
+
+[data-mail-art] [data-motif] {
+  --plant: 0% 0%;
+  --wax-x: 0%;
+  --wax-y: 0%;
+  --tint: #a44936;
+}
+
+/* 花枝图集 3×2；火漆 4×3，每套依次为完整、破裂。 */
+[data-mail-art] [data-motif="1"] { --plant: 50% 0%; --wax-x: 66.6667%; --tint: #526636; }
+[data-mail-art] [data-motif="2"] { --plant: 100% 0%; --wax-y: 50%; --tint: #986129; }
+[data-mail-art] [data-motif="3"] { --plant: 0% 100%; --wax-x: 66.6667%; --wax-y: 50%; --tint: #476583; }
+[data-mail-art] [data-motif="4"] { --plant: 50% 100%; --wax-y: 100%; --tint: #765077; }
+[data-mail-art] [data-motif="5"] { --plant: 100% 100%; --wax-x: 66.6667%; --wax-y: 100%; --tint: #875338; }

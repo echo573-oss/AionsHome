@@ -53,23 +53,8 @@
       .replace(/'/g, '&#39;');
   }
 
-  // 对应 future-art 图集顺序，仅匹配装饰，不限制分类。
-  const motifs = [
-    /想念|思念|拥抱|和好|粉花|情书/,
-    /成长|四季|森林|蕨|春天/,
-    /惊喜|彩蛋|恶作剧|庆祝|麦穗|生日/,
-    /日常|漂流|勿忘我|故事|远方/,
-    /悄悄|秘密|睡前|夜|紫藤/,
-    /满天星|纪念|约定|重逢|祝福/,
-  ];
-
-  function envelopeMotif(env) {
-    const match = motifs.findIndex(pattern => pattern.test(env.category_label || ''));
-    if (match >= 0) return match;
-    let hash = 0;
-    for (const ch of String(env.id)) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
-    return hash % motifs.length;
-  }
+  const selectMotif = typeof module !== 'undefined' && module.exports
+    ? require('./future-art/motifs.js') : root.selectMailMotif;
 
   function envelopeActionLabel(env) {
     if (env.is_opened) return '重读';
@@ -79,7 +64,7 @@
   }
 
   function renderEnvelopeCardHtml(env) {
-    const motif = envelopeMotif(env);
+    const motif = selectMotif(env.category_label, env.id);
     const postmark = (env.visual_style || {}).postmark || formatShortDate(env.written_at);
     const openedCls = env.is_opened ? ' is-opened' : '';
     const epigraphHtml = env.epigraph
@@ -100,19 +85,19 @@
       .filter(part => part && part !== displayCategory && part !== badge && part !== hint);
 
     return `
-      <article class="fl-envelope${openedCls}" data-id="${escapeHtml(env.id)}" data-motif="${motif}">
+      <article class="fl-envelope mail-paper${openedCls}" data-id="${escapeHtml(env.id)}" data-motif="${motif}">
         <div class="fl-env-top">
           <span class="fl-postmark">${escapeHtml(badge)}</span>
-          <span class="fl-wax-badge" aria-hidden="true"></span>
+          <span class="fl-wax-badge mail-wax${env.is_opened ? ' mail-broken' : ''}" aria-hidden="true"></span>
         </div>
         <h3 class="fl-env-title">${escapeHtml(env.title || '无题信笺')}</h3>
-        <div class="fl-env-details">
+        <div class="fl-env-details mail-sprig">
           ${epigraphHtml}
           <div class="fl-env-route">
             <span>${escapeHtml(env.author_name || env.author_id)}</span> →
             <span>${escapeHtml(env.recipient_name || env.recipient_id)}</span>
           </div>
-          <div class="fl-env-hint">${escapeHtml(hint || '')}${escapeHtml(integrityWarn)}</div>
+          <div class="fl-env-hint mail-strip">${escapeHtml(hint || '')}${escapeHtml(integrityWarn)}</div>
         </div>
         <div class="fl-env-actions">
           <span class="fl-card-meta">${escapeHtml(metaParts.join(' · '))}</span>
@@ -487,7 +472,7 @@
     const dialog = document.getElementById('flReaderDialog');
     const paper = document.getElementById('flReaderPaper');
     const visual = letter.visual_style || {};
-    paper.dataset.motif = envelopeMotif(letter);
+    paper.dataset.motif = selectMotif(letter.category_label, letter.id);
     paper.dataset.paper = visual.paper_style || 'plain-cotton';
     document.getElementById('flReaderPostmark').textContent =
       visual.postmark || `写于 ${formatShortDate(letter.written_at)}`;

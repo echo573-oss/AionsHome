@@ -78,20 +78,8 @@
   touch-action: manipulation;
 }
 
-@font-face {
-  font-family: MailSong;
-  src: url("letter/song.woff2") format("woff2");
-  font-display: swap;
-}
-
 .fl-page {
-  --ink: #39291e;
-  --muted: #594939;
-  --rim: #70543335;
-  --cream: #fbf5eb;
-  --seal: #994f46;
   max-width: 860px;
-  background: #e6e6d9 url("future-art/garden.webp") center / 100% 100% no-repeat fixed;
 }
 
 .fl-page :is(.fl-topbar, .fl-tabs, #flPanelMailbox),
@@ -164,10 +152,6 @@
 }
 
 .fl-envelope {
-  --tint: #a44936;
-  --plant: 0% 0%;
-  --wax-x: 0%;
-  --wax-y: 0%;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -176,19 +160,12 @@
   min-height: clamp(222px, 34vw, 280px);
   padding: 4.5% 6.5%;
   container-type: inline-size;
-  border-image: url("future-art/paper.webp") 150 24 32 fill / clamp(32px, 7vw, 56px) 6px 10px;
+  --paper-edge: clamp(32px, 7vw, 56px) 6px 10px;
   filter: drop-shadow(0 4px 5px #48351d30);
   font-size: clamp(13px, 1.9vw, 16px);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-
-/* 花枝图集 3×2；火漆 4×3，每套依次为完整、破裂。 */
-.fl-page [data-motif="1"] { --plant: 50% 0%; --wax-x: 66.6667%; --tint: #526636; }
-.fl-page [data-motif="2"] { --plant: 100% 0%; --wax-y: 50%; --tint: #986129; }
-.fl-page [data-motif="3"] { --plant: 0% 100%; --wax-x: 66.6667%; --wax-y: 50%; --tint: #476583; }
-.fl-page [data-motif="4"] { --plant: 50% 100%; --wax-y: 100%; --tint: #765077; }
-.fl-page [data-motif="5"] { --plant: 100% 100%; --wax-x: 66.6667%; --wax-y: 100%; --tint: #875338; }
 
 .fl-env-top { padding-right: 16%; }
 .fl-postmark {
@@ -207,11 +184,9 @@
   top: 17px;
   width: 11.5%;
   aspect-ratio: 1.125;
-  background: url("future-art/wax.webp") var(--wax-x) var(--wax-y) / 400% 300%;
   filter: saturate(.72) drop-shadow(0 2px 1px #532e2150);
 }
 
-.is-opened .fl-wax-badge { background-position-x: calc(var(--wax-x) + 33.3333%); }
 
 .fl-env-title { margin: 3% 0 0; font-size: 1.19em; line-height: 1.4; }
 .fl-env-details { position: relative; display: flex; flex-direction: column; gap: var(--mail-gap); flex: 1; min-height: 30cqw; }
@@ -230,7 +205,6 @@
   position: absolute;
   inset: -12px 0;
   z-index: -1;
-  border-image: url("future-art/strip.webp") 38% 3% 38% fill / 15px 8px;
   filter: saturate(.55) brightness(1.055) drop-shadow(0 2px 2px #66482526);
   opacity: .75;
 }
@@ -252,7 +226,6 @@
   bottom: 0;
   width: 21%;
   aspect-ratio: .74;
-  background: url("future-art/flora.webp") var(--plant) / 300% 200%;
   filter: drop-shadow(1px 2px 2px #613d2226);
   pointer-events: none;
 }
@@ -277,7 +250,7 @@
   .fl-filter-row { gap: 4px; margin-bottom: 10px; }
   .fl-filter-row .fl-chip { padding: 4px 1.4vw; font-size: 12px; }
   .fl-envelope-grid { gap: 6px; }
-  .fl-envelope { padding: 12px 10px; --mail-gap: 5px; gap: var(--mail-gap); font-size: 12px; border-image-width: 30px 4px 8px; }
+  .fl-envelope { padding: 12px 10px; --mail-gap: 5px; gap: var(--mail-gap); font-size: 12px; --paper-edge: 30px 4px 8px; }
   .fl-postmark { padding: 2px 6px; }
   .fl-env-title { font-size: 14px; text-wrap: balance; }
   .fl-env-top { padding-right: 26px; }
@@ -310,8 +283,7 @@
 }
 
 .fl-page .fl-sheet, .fl-letter-paper, .fl-page dialog.aion-modal-dialog {
-  border: none;
-  border-image: url("future-art/paper.webp") 150 24 32 fill / 54px 9px 14px;
+  border-width: 0;
   border-radius: 0;
   background-color: transparent;
 }
@@ -386,25 +358,21 @@
   top: -4px;
   width: 40px;
   aspect-ratio: 1.125;
-  background: url("future-art/wax.webp") 0 0 / 400% 300%;
   filter: saturate(.75) drop-shadow(0 2px 1px #532e2133);
 }
 
-#flPanelCampaigns .fl-section-title::after { background-position: 66.6667% 0; }
-#flPanelBackup .fl-section-title::after { background-position: 0 50%; }
-.fl-letter-head::after {
-  background-position: calc(var(--wax-x, 0%) + 33.3333%) var(--wax-y, 0%);
-}
 .fl-section-subtitle::after {
-  background: url("future-art/flora.webp") 50% 0 / 300% 200%;
   width: 32px;
   aspect-ratio: 1;
 }
-#flPanelBackup .fl-section-subtitle::after { background-position: 100% 0; }
+
 
 
 .fl-page .fl-lightbox-bar { background: var(--cream); }
-.fl-page dialog.aion-modal-dialog { padding-top: 38px; }
+.fl-page dialog.aion-modal-dialog {
+  padding-top: 38px;
+  border-image: url("./future-art/runtime/paper.webp") 150 24 32 fill / 54px 9px 14px;
+}
 .fl-list-section {
   margin-top: 16px;
 }

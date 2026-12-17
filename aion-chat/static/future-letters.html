@@ -6,12 +6,13 @@
 <title>寄往以后 · 未来信匣</title>
 <link rel="stylesheet" href="/static/common.css?v=20260514-077017">
 <link rel="stylesheet" href="/static/aion-dialog.css?v=20261203-9174f4">
-<link rel="stylesheet" href="/static/future-letters.css?v=20261218-dea1cd">
+<link rel="stylesheet" href="/static/future-art/theme.css?v=20261218-e8fdd0">
+<link rel="stylesheet" href="/static/future-letters.css?v=20261218-021838">
 <script src="/static/common.js?v=20261126-8eea75"></script>
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
 </head>
-<body class="sub-page fl-page">
+<body class="sub-page fl-page" data-mail-art>
   <header class="top-bar fl-topbar">
     <button type="button" class="back-btn" id="flBackBtn" aria-label="返回">&lt;</button>
     <div class="fl-title-group">
@@ -43,8 +44,8 @@
 
     <!-- 2. 写信（本人亲手封存） -->
     <section class="fl-panel" id="flPanelCompose" data-panel="compose" hidden>
-      <form class="fl-sheet" id="flComposeForm">
-        <h2 class="fl-section-title">亲手封存一封信</h2>
+      <form class="mail-paper fl-sheet" id="flComposeForm">
+        <h2 class="fl-section-title mail-seal" data-motif="0">亲手封存一封信</h2>
         <p class="fl-section-desc">封存后正文将被妥善收进信匣，不再修改，也不会进入聊天记录或记忆库。</p>
 
         <div class="fl-form-grid">
@@ -152,8 +153,8 @@
 
     <!-- 3. 写信日特别活动 -->
     <section class="fl-panel" id="flPanelCampaigns" data-panel="campaigns" hidden>
-      <div class="fl-sheet">
-        <h2 class="fl-section-title">组织一次「写信日」</h2>
+      <div class="mail-paper fl-sheet">
+        <h2 class="fl-section-title mail-seal" data-motif="1">组织一次「写信日」</h2>
         <p class="fl-section-desc">每次写信机会都会使用独立的私密会话，彼此不继承上一封信的正文，也不进入聊天记录和系统日志。活动会严格锁定所选模型，失败或额度不足时立即暂停，绝不自动更换其他模型。</p>
 
         <div class="fl-preset-bar">
@@ -207,21 +208,21 @@
         </form>
       </div>
 
-      <div class="fl-sheet fl-list-section">
-        <h3 class="fl-section-subtitle">写信日活动记录</h3>
+      <div class="mail-paper fl-sheet fl-list-section">
+        <h3 class="fl-section-subtitle mail-leaf" data-motif="1">写信日活动记录</h3>
         <div id="flCampaignList" class="fl-stack"></div>
       </div>
 
-      <div class="fl-sheet fl-list-section">
-        <h3 class="fl-section-subtitle">独立写信机会（含历史分支与日常主动申请）</h3>
+      <div class="mail-paper fl-sheet fl-list-section">
+        <h3 class="fl-section-subtitle mail-leaf" data-motif="1">独立写信机会（含历史分支与日常主动申请）</h3>
         <div id="flStandaloneList" class="fl-stack"></div>
       </div>
     </section>
 
     <!-- 4. 带走与完整性校验 -->
     <section class="fl-panel" id="flPanelBackup" data-panel="backup" hidden>
-      <div class="fl-sheet">
-        <h2 class="fl-section-title">完整带走与迁移校验</h2>
+      <div class="mail-paper fl-sheet">
+        <h2 class="fl-section-title mail-seal" data-motif="2">完整带走与迁移校验</h2>
         <p class="fl-section-desc">可以将整个未来信匣（含未拆信件、已拆信件、附件、作者与模型记录、随机解锁时间及完整性校验码）打包带走，未来直接迁入新小家。导出与导入都不会提前拆封或改写原文。</p>
         <div class="fl-action-row">
           <button type="button" class="btn-save" id="flExportBtn">导出便携归档包（.zip）</button>
@@ -230,8 +231,8 @@
         <p class="fl-status-line" id="flIntegrityStatus" role="status"></p>
       </div>
 
-      <div class="fl-sheet fl-list-section">
-        <h3 class="fl-section-subtitle">从归档包导入信匣</h3>
+      <div class="mail-paper fl-sheet fl-list-section">
+        <h3 class="fl-section-subtitle mail-leaf" data-motif="2">从归档包导入信匣</h3>
         <form id="flImportForm" class="fl-stack">
           <label class="fl-field">
             <span class="form-label">选择归档文件（.zip）</span>
@@ -252,8 +253,8 @@
 
   <!-- 拆信/读信纸笺模态框 -->
   <dialog class="fl-reader-dialog" id="flReaderDialog" aria-labelledby="flReaderTitle">
-    <article class="fl-letter-paper" id="flReaderPaper">
-      <header class="fl-letter-head">
+    <article class="mail-paper fl-letter-paper" id="flReaderPaper">
+      <header class="fl-letter-head mail-seal mail-broken">
         <div class="fl-letter-postmark" id="flReaderPostmark"></div>
         <h2 id="flReaderTitle"></h2>
         <p class="fl-letter-epigraph" id="flReaderEpigraph"></p>
@@ -294,6 +295,7 @@
     </div>
   </dialog>
 
-  <script src="/static/future-letters.js?v=20261218-c284c7" defer></script>
+  <script src="/static/future-art/motifs.js?v=20261218-618120" defer></script>
+  <script src="/static/future-letters.js?v=20261218-ba173d" defer></script>
 </body>
 </html>

@@ -253,3 +253,18 @@ test('renderLetterContentParts embeds inline illustrations, groups end gifts, an
   assert.ok(cleaned.includes('第一段文字。'));
   assert.ok(cleaned.includes('结尾一段。'));
 });
+
+test('信箱美术包可独立加载，运行资源不引用原稿或外部路径', () => {
+  const dir = path.join(__dirname, 'static', 'future-art');
+  const css = fs.readFileSync(path.join(dir, 'theme.css'), 'utf8');
+  const files = [...css.matchAll(/url\("([^"]+)"\)/g)].map(m => m[1]);
+  assert.equal(files.length, 6);
+  for (const file of files) {
+    assert.match(file, /^(?:\.\/)?runtime\/[\w-]+\.(?:webp|woff2)$/);
+    assert.ok(fs.statSync(path.join(dir, file)).size > 0);
+  }
+  const selectMotif = require('./static/future-art/motifs.js');
+  assert.equal(selectMotif('勿忘我', 'demo'), 3);
+  assert.match(ui.renderEnvelopeCardHtml({ id: 'demo', is_opened: true }), /mail-wax mail-broken/);
+  assert.doesNotMatch(ui.renderEnvelopeCardHtml({ id: 'demo' }), /mail-broken/);
+});
