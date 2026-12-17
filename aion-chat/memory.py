@@ -402,6 +402,19 @@ async def _fetch_source_rows_by_ids(source_ids: list[str], user_name: str, ai_na
                         "content": row["content"],
                         "created_at": row["created_at"],
                     })
+            elif prefix == "lab":
+                cur = await db.execute(
+                    "SELECT id, role, content, created_at FROM persona_lab_messages WHERE id=?",
+                    (raw_id,),
+                )
+                row = await cur.fetchone()
+                if row:
+                    rows.append({
+                        "id": f"lab:{row['id']}",
+                        "name": user_name if row["role"] == "user" else ai_name,
+                        "content": row["content"],
+                        "created_at": row["created_at"],
+                    })
     order = {source_id: i for i, source_id in enumerate(source_ids)}
     rows.sort(key=lambda r: (order.get(r["id"], 9999), r["created_at"]))
     return rows

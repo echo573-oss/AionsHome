@@ -3906,7 +3906,7 @@ function crMsgMenuHtml(sender, msgId, opts = {}) {
     ? `<button onclick="editChatroomMsg('${msgId}');closeMsgMenus()">\u7f16\u8f91</button>`
     : `<button onclick="regenerateChatroomMsg('${msgId}');closeMsgMenus()">\u91cd\u65b0\u751f\u6210</button>`;
   const branchHtml = !opts.deleteOnly && currentRoom?.type === 'connor_1v1' && (sender === 'user' || sender === 'connor')
-    ? `<button onclick="branchChatroomMsg('${msgId}');closeMsgMenus()">分支聊天</button>` : '';
+    ? `<button onclick="timeTravelChatroomMsg('${msgId}');closeMsgMenus()">回到这里</button><button onclick="branchChatroomMsg('${msgId}');closeMsgMenus()">分支聊天</button>` : '';
   return `
     <div class="msg-menu-wrap">
       <button class="msg-menu-btn" onclick="toggleMsgMenu(event)">\u22ef</button>
@@ -3952,7 +3952,7 @@ async function copyChatroomMsg(msgId) {
   }
 }
 
-function branchChatroomMsg(msgId) {
+function branchChatroomMsg(msgId, modalOptions) {
   const msg = crMessagesById[msgId];
   if (!msg || !currentRoom || currentRoom.type !== 'connor_1v1') return;
   if (!window.PersonaLabController || typeof window.PersonaLabController.openBranchModal !== 'function') {
@@ -3966,7 +3966,11 @@ function branchChatroomMsg(msgId) {
     sourceRole: msg.sender === 'connor' ? 'assistant' : 'user',
     sourceContent: String(msg.content || '').replace(/<meta>[\s\S]*?<\/meta>/g, '').trim(),
     sourceCreatedAt: msg.created_at,
-  });
+  }, modalOptions);
+}
+
+function timeTravelChatroomMsg(msgId) {
+  branchChatroomMsg(msgId, { defaultTarget: 'time_travel' });
 }
 
 async function jumpToChatroomBranchSource(branchMeta) {

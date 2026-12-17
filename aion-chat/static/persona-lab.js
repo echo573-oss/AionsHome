@@ -331,17 +331,59 @@
         branchBarEl.innerHTML = '';
         return;
       }
+      const snap = (state.activeWindow && state.activeWindow.config_snapshot) || {};
+      const tt = bm.time_travel || null;
       const srcTitle = bm.source_window_title || '原私聊';
       const timeStr = formatBranchTime(bm.source_message_created_at);
       const count = Number(bm.snapshot_count || 0);
+      const jumpBtn = typeof options.onJumpToFormalSource === 'function'
+        ? '<button type="button" class="plab-branch-jump" data-plab-jump-source>查看原聊天</button>'
+        : '';
+
+      if (tt && tt.mode) {
+        const isOriginal = tt.mode === 'original';
+        const modeLabel = isOriginal ? '原时空' : '回望模式';
+        const anchorDate = tt.anchor_date || (timeStr ? timeStr.slice(0, 10) : '');
+        const reflow = tt.reflow || {};
+        const isReflowed = reflow.status === 'reflowed' && Array.isArray(reflow.memory_ids) && reflow.memory_ids.length > 0;
+        const reflowCount = isReflowed ? reflow.memory_ids.length : 0;
+        const personaNote = snap.persona_mode === 'inherit'
+          ? '当前沿用现有人格配置（可点右上角设置手动覆盖）'
+          : '已使用自定义覆盖人格';
+        const noteParts = [
+          isOriginal
+            ? `原时空隔离：已关闭未来记忆召回与当下状态 · ${personaNote}`
+            : `回望模式：保留当前人格与完整只读记忆 · 本窗与正式记忆库隔离`,
+        ];
+        if (isOriginal && snap.harness_may_inject_real_date && snap.real_date_warning) {
+          noteParts.push(`注意：${snap.real_date_warning}`);
+        }
+        const reflowBtns = isReflowed
+          ? `<button type="button" class="plab-branch-jump" data-plab-tt-reflow>补充回流（已回流 ${reflowCount} 条）</button><button type="button" class="plab-branch-jump is-subtle" data-plab-tt-revoke>撤销回流</button>`
+          : '<button type="button" class="plab-branch-jump" data-plab-tt-reflow>回流记忆</button>';
+        branchBarEl.innerHTML = `
+          <div class="plab-branch-bar-main">
+            <span class="plab-branch-bar-text">
+              <span class="plab-tt-pill ${isOriginal ? 'is-original' : 'is-lookback'}">${escapeHtml(modeLabel)}${anchorDate ? ` · ${escapeHtml(anchorDate)}` : ''}</span>
+              <span>来自「${escapeHtml(srcTitle)}」${count ? ` · ${count} 条前情` : ''}</span>
+            </span>
+            <span class="plab-tt-actions">
+              <button type="button" class="plab-branch-jump" data-plab-tt-letter>寄重逢信</button>
+              ${reflowBtns}
+              ${jumpBtn}
+            </span>
+          </div>
+          <div class="plab-branch-bar-note">${escapeHtml(noteParts.join('；'))}</div>
+        `;
+        branchBarEl.classList.add('is-visible');
+        return;
+      }
+
       const infoBits = [
         `来自「${srcTitle}」`,
         timeStr,
         count ? `携带 ${count} 条前情` : '',
       ].filter(Boolean);
-      const jumpBtn = typeof options.onJumpToFormalSource === 'function'
-        ? '<button type="button" class="plab-branch-jump" data-plab-jump-source>查看原聊天</button>'
-        : '';
       branchBarEl.innerHTML = `
         <div class="plab-branch-bar-main">
           <span class="plab-branch-bar-text">${escapeHtml(infoBits.join(' · '))}</span>
@@ -1032,7 +1074,7 @@
       }
     }
 
-    async function openBranchModal(sourceInfo) {
+    async function openBranchModal(sourceInfo, modalOptions) {
       if (!sourceInfo || !sourceInfo.sourceWindowId || !sourceInfo.sourceMessageId) {
         notify('缺少来源消息信息，无法创建分支');
         return;
@@ -1040,7 +1082,7 @@
       if (!state.models.length) {
         await loadBootstrap();
       }
-      let supportedTargets = ['persona_lab'];
+      let supportedTargets = ['persona_lab', 'time_travel'];
       try {
         const tResp = await fetch('/api/chat-branch/targets', { cache: 'no-store' });
         if (tResp.ok) {
@@ -1051,13 +1093,18 @@
         }
       } catch (_) {}
       const targetLabels = {
+        time_travel: '时空旅行（回到这里）',
         persona_lab: '人格测试窗口（独立隔离）',
         future_letter: '寄往以后 · 待写信机会（重访旧日，不自动调用模型）',
       };
-      const targetOptionsHtml = supportedTargets
-        .filter((t) => targetLabels[t])
-        .map((t, idx) => `<option value="${escapeHtml(t)}"${idx === 0 ? ' selected' : ''}>${escapeHtml(targetLabels[t])}</option>`)
-        .join('') || '<option value="persona_lab" selected>人格测试窗口（独立隔离）</option>';
+      const preferredTarget = (modalOptions && modalOptions.defaultTarget) || 'persona_lab';
+      const orderedTargets = ['time_travel', 'persona_lab', 'future_letter']
+        .filter((t) => supportedTargets.includes(t) && targetLabels[t]);
+      const finalTargets = orderedTargets.length ? orderedTargets : ['persona_lab'];
+      const defaultSelectedTarget = finalTargets.includes(preferredTarget) ? preferredTarget : finalTargets[0];
+      const targetOptionsHtml = finalTargets
+        .map((t) => `<option value="${escapeHtml(t)}"${t === defaultSelectedTarget ? ' selected' : ''}>${escapeHtml(targetLabels[t])}</option>`)
+        .join('');
 
       const isUserMsg = sourceInfo.sourceRole !== 'assistant';
       const defaultModel = state.formalConfig.model_key || (state.models.find((m) => m.allowed_in_lab) || {}).model_key || '';
@@ -1091,8 +1138,15 @@
           <div class="plab-branch-preview-text">${escapeHtml(preview || '（空白消息）')}</div>
         </div>
         <div class="plab-field">
-          <label for="plabBranchTarget">分支目标</label>
+          <label for="plabBranchTarget">方式</label>
           <select id="plabBranchTarget" class="plab-control">${targetOptionsHtml}</select>
+        </div>
+        <div class="plab-field" data-plab-tt-mode-wrap hidden>
+          <label for="plabTimeTravelMode">时空模式</label>
+          <select id="plabTimeTravelMode" class="plab-control">
+            <option value="original" selected>原时空模式（关闭未来记忆与当下状态，回到那一刻）</option>
+            <option value="lookback">回望模式（保留当前人格与完整记忆，从节点展开新对话）</option>
+          </select>
         </div>
         <div class="plab-field-row">
           <div class="plab-field">
@@ -1109,39 +1163,94 @@
           <input id="plabBranchTitle" class="plab-control" type="text" maxlength="100" placeholder="${escapeHtml(`分支 · ${srcTitle}`)}">
         </div>
         <div class="plab-field-hint" data-plab-branch-hint>${escapeHtml(labBehaviorHint)}</div>
-        <div class="plab-field-hint">默认关闭近期正式跨窗口背景、开启只读长期记忆召回；当前记忆库可能包含分支时间点之后的记忆，不等同于完全还原历史记忆状态。</div>
+        <div class="plab-field-hint" data-plab-branch-subhint>默认关闭近期正式跨窗口背景、开启只读长期记忆召回；当前记忆库可能包含分支时间点之后的记忆，不等同于完全还原历史记忆状态。</div>
       `;
       const footerHtml = `
         <button type="button" class="plab-btn" data-plab-branch-cancel>取消</button>
         <button type="button" class="plab-btn is-primary" data-plab-branch-submit>创建分支</button>
       `;
-      openModal('分支聊天', bodyHtml, footerHtml);
+      openModal(defaultSelectedTarget === 'time_travel' ? '回到这里 · 时空旅行' : '分支聊天', bodyHtml, footerHtml);
 
       const targetSelect = modalBodyEl.querySelector('#plabBranchTarget');
+      const ttModeWrap = modalBodyEl.querySelector('[data-plab-tt-mode-wrap]');
+      const ttModeSelect = modalBodyEl.querySelector('#plabTimeTravelMode');
+      const modelSelect = modalBodyEl.querySelector('#plabBranchModel');
+      const limitInput = modalBodyEl.querySelector('#plabBranchLimit');
       const modelLabelEl = modalBodyEl.querySelector('[data-plab-branch-model-label]');
       const titleLabelEl = modalBodyEl.querySelector('[data-plab-branch-title-label]');
       const titleInputEl = modalBodyEl.querySelector('#plabBranchTitle');
       const hintEl = modalBodyEl.querySelector('[data-plab-branch-hint]');
+      const subhintEl = modalBodyEl.querySelector('[data-plab-branch-subhint]');
       const submitBtn = modalFooterEl.querySelector('[data-plab-branch-submit]');
 
       const syncBranchTargetUI = () => {
-        const isFutureLetter = targetSelect.value === 'future_letter';
-        if (modelLabelEl) modelLabelEl.textContent = isFutureLetter ? '锁定写信模型' : '候选模型';
+        const target = targetSelect.value || 'persona_lab';
+        const isFutureLetter = target === 'future_letter';
+        const isTimeTravel = target === 'time_travel';
+        const ttMode = ttModeSelect ? ttModeSelect.value : 'original';
+        if (ttModeWrap) ttModeWrap.hidden = !isTimeTravel;
+        if (modelLabelEl) modelLabelEl.textContent = isFutureLetter ? '锁定写信模型' : '模型';
         if (titleLabelEl) titleLabelEl.textContent = isFutureLetter ? '写信轻提示 / 标题（可选）' : '新窗口名称（可选）';
-        if (titleInputEl) titleInputEl.placeholder = isFutureLetter ? `重访旧日 · ${srcTitle}` : `分支 · ${srcTitle}`;
-        if (hintEl) hintEl.textContent = isFutureLetter ? futureLetterBehaviorHint : labBehaviorHint;
-        if (submitBtn && !submitBtn.disabled) submitBtn.textContent = isFutureLetter ? '加入待写信机会' : '创建分支';
+        if (titleInputEl) {
+          titleInputEl.placeholder = isFutureLetter
+            ? `重访旧日 · ${srcTitle}`
+            : isTimeTravel
+              ? `时空 · ${ttMode === 'original' ? '原时空' : '回望模式'} · ${timeText ? timeText.slice(0, 10) : srcTitle}`
+              : `分支 · ${srcTitle}`;
+        }
+        if (isTimeTravel && ttMode === 'original' && limitInput && Number(limitInput.value) === defaultLimit) {
+          limitInput.value = String(Math.max(defaultLimit, 50));
+        }
+        const selectedModelObj = state.models.find((m) => m.model_key === modelSelect.value);
+        if (hintEl) {
+          if (isFutureLetter) {
+            hintEl.textContent = futureLetterBehaviorHint;
+          } else if (isTimeTravel) {
+            hintEl.textContent = ttMode === 'original'
+              ? '原时空模式：AI 仅可见截至该节点的历史前情与场景时间，关闭未来记忆召回、主动搜索及当下状态；允许在窗内寄「重逢来信」，结束后可按需将重逢摘要回流到正式记忆库。'
+              : '回望模式：从该历史节点开启新对话，保留当前人格与完整只读记忆；聊天原文与正式环境隔离，结束后可按需回流记忆或寄「重逢来信」。';
+          } else {
+            hintEl.textContent = labBehaviorHint;
+          }
+        }
+        if (subhintEl) {
+          if (isTimeTravel && ttMode === 'original') {
+            const warn = selectedModelObj && selectedModelObj.harness_may_inject_real_date && selectedModelObj.real_date_warning
+              ? `；提示：${selectedModelObj.real_date_warning}`
+              : '';
+            subhintEl.textContent = `原时空默认沿用当前人格配置（建窗后可在设置中手动覆盖），绝不修改正式记忆库${warn}。`;
+          } else if (isTimeTravel) {
+            subhintEl.textContent = '回流记忆使用实际发生时间并标注时空旅行来源，不参与自动日/周/月压缩，支持随时撤销。';
+          } else if (isFutureLetter) {
+            subhintEl.textContent = '信件封存后进入正式「寄往以后」信箱，不写入正式记忆库。';
+          } else {
+            subhintEl.textContent = '默认关闭近期正式跨窗口背景、开启只读长期记忆召回；当前记忆库可能包含分支时间点之后的记忆，不等同于完全还原历史记忆状态。';
+          }
+        }
+        if (submitBtn && !submitBtn.disabled) {
+          submitBtn.textContent = isFutureLetter
+            ? '加入待写信机会'
+            : isTimeTravel
+              ? '进入时空旅行'
+              : '创建分支';
+        }
       };
       targetSelect.addEventListener('change', syncBranchTargetUI);
+      if (ttModeSelect) ttModeSelect.addEventListener('change', syncBranchTargetUI);
+      modelSelect.addEventListener('change', syncBranchTargetUI);
       syncBranchTargetUI();
 
       modalFooterEl.querySelector('[data-plab-branch-cancel]').addEventListener('click', closeModal);
       submitBtn.addEventListener('click', async () => {
         const targetType = targetSelect.value || 'persona_lab';
-        const modelKey = modalBodyEl.querySelector('#plabBranchModel').value || '';
-        const rawLimit = Number(modalBodyEl.querySelector('#plabBranchLimit').value);
+        const modelKey = modelSelect.value || '';
+        const rawLimit = Number(limitInput.value);
         const historyLimit = Number.isFinite(rawLimit) ? Math.max(4, Math.min(120, Math.floor(rawLimit))) : defaultLimit;
         const customTitle = (titleInputEl.value || '').trim();
+        const configOverrides = modelKey ? { model_key: modelKey } : {};
+        if (targetType === 'time_travel' && ttModeSelect) {
+          configOverrides.time_travel_mode = ttModeSelect.value || 'original';
+        }
 
         submitBtn.disabled = true;
         submitBtn.textContent = '创建中…';
@@ -1156,7 +1265,7 @@
               target_type: targetType,
               title: customTitle,
               history_limit: historyLimit,
-              config_overrides: modelKey ? { model_key: modelKey } : {},
+              config_overrides: configOverrides,
               trigger_reply: false,
             }),
           });
@@ -1179,7 +1288,11 @@
           await refreshWindows();
           if (data.window && data.window.id) {
             await openWindow(data.window.id);
-            notify(data.needs_initial_reply ? '分支已创建，正在用所选模型回答…' : '分支已创建，可以继续聊天');
+            notify(
+              targetType === 'time_travel'
+                ? (data.needs_initial_reply ? '已回到该节点，正在回应…' : '已进入时空旅行窗口')
+                : (data.needs_initial_reply ? '分支已创建，正在用所选模型回答…' : '分支已创建，可以继续聊天')
+            );
             if (data.needs_initial_reply) {
               runPendingReplyStream();
             }
@@ -1562,13 +1675,81 @@
       }
     });
 
-    branchBarEl.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-plab-jump-source]');
-      if (!btn || !state.activeWindow || !state.activeWindow.branch_meta) return;
-      const bm = state.activeWindow.branch_meta;
-      exitLabView();
-      if (typeof options.onJumpToFormalSource === 'function') {
-        options.onJumpToFormalSource(bm);
+    branchBarEl.addEventListener('click', async (e) => {
+      if (!state.activeWindow || !state.activeWindow.branch_meta) return;
+      const jumpBtn = e.target.closest('[data-plab-jump-source]');
+      if (jumpBtn) {
+        const bm = state.activeWindow.branch_meta;
+        exitLabView();
+        if (typeof options.onJumpToFormalSource === 'function') {
+          options.onJumpToFormalSource(bm);
+        }
+        return;
+      }
+      const letterBtn = e.target.closest('[data-plab-tt-letter]');
+      if (letterBtn) {
+        const hint = await askPrompt('邀请写一封「重逢来信」（可选留空，写好后将存入正式「寄往以后」信箱）', '');
+        if (hint === null) return;
+        letterBtn.disabled = true;
+        const oldText = letterBtn.textContent;
+        letterBtn.textContent = '寄信中…';
+        try {
+          const res = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/time-travel/letter`, {
+            method: 'POST',
+            body: JSON.stringify({ prompt_hint: String(hint || '').trim(), auto_run: true, background: true }),
+          });
+          notify(res.message || '已邀请写一封「重逢来信」，完成后将存入「寄往以后」信箱');
+        } catch (err) {
+          notify(err.message || '邀请写信失败');
+        } finally {
+          letterBtn.disabled = false;
+          letterBtn.textContent = oldText;
+        }
+        return;
+      }
+      const reflowBtn = e.target.closest('[data-plab-tt-reflow]');
+      if (reflowBtn) {
+        const ok = await askConfirm('将本次时空旅行的新增重逢对话整理为正式记忆？（按实际发生时间记录，不进入自动压缩，可随时撤销）');
+        if (!ok) return;
+        reflowBtn.disabled = true;
+        const oldText = reflowBtn.textContent;
+        reflowBtn.textContent = '整理中…';
+        try {
+          const res = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/time-travel/reflow`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          if (res.window) state.activeWindow = res.window;
+          renderBranchBar();
+          await refreshWindows();
+          notify(res.message || '记忆回流完成');
+        } catch (err) {
+          notify(err.message || '记忆回流失败');
+        } finally {
+          reflowBtn.disabled = false;
+          reflowBtn.textContent = oldText;
+        }
+        return;
+      }
+      const revokeBtn = e.target.closest('[data-plab-tt-revoke]');
+      if (revokeBtn) {
+        const ok = await askConfirm('撤销本次时空旅行已回流的正式记忆？（聊天原文仍保留在时空旅行分支中）', { danger: true });
+        if (!ok) return;
+        revokeBtn.disabled = true;
+        try {
+          const res = await apiJson(`/windows/${encodeURIComponent(state.activeWindowId)}/time-travel/revoke-reflow`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          if (res.window) state.activeWindow = res.window;
+          renderBranchBar();
+          await refreshWindows();
+          notify(res.message || '已撤销回流记忆');
+        } catch (err) {
+          notify(err.message || '撤销回流失败');
+        } finally {
+          revokeBtn.disabled = false;
+        }
       }
     });
 
@@ -1601,7 +1782,21 @@
       runPendingReplyStream,
     };
 
-    loadBootstrap().then(() => refreshWindows());
+    loadBootstrap().then(async () => {
+      await refreshWindows();
+      try {
+        const params = new URLSearchParams(window.location.search || '');
+        const openLabWin = (params.get('openLabWindow') || '').trim();
+        if (openLabWin && state.windows.some((w) => w.id === openLabWin)) {
+          setSidebarPaneOpen(true);
+          await openWindow(openLabWin);
+          params.delete('openLabWindow');
+          const nextQs = params.toString();
+          const nextUrl = window.location.pathname + (nextQs ? `?${nextQs}` : '') + (window.location.hash || '');
+          window.history.replaceState({}, '', nextUrl);
+        }
+      } catch (_) {}
+    });
     return controller;
   }
 

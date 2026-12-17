@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime
 from typing import Any
 
@@ -170,6 +171,82 @@ def _format_cross_background_block(merged: list[dict[str, Any]], actor: str) -> 
     return "[正式历史近期背景（只读参考，不属于当前测试窗口）]\n" + "\n".join(lines)
 
 
+def resolve_time_travel_scene_ts(
+    window: dict[str, Any] | None,
+    effective_config: dict[str, Any] | None,
+    *,
+    now_ts: float | None = None,
+) -> float | None:
+    """计算原时空模式下 AI 可见的场景时间（节点时间 + 进入分支后的自然流逝时长）。
+
+    仅影响发给模型的场景时间文本，绝不修改宿主机时钟或数据库落盘时间戳。
+    非原时空模式返回 None。
+    """
+    cfg = effective_config or {}
+    bm = (window or {}).get("branch_meta") or {}
+    tt = bm.get("time_travel") if isinstance(bm, dict) else None
+    mode = str(cfg.get("time_travel_mode") or (tt.get("mode") if isinstance(tt, dict) else "") or "").strip().lower()
+    if mode != "original":
+        return None
+    anchor_raw = cfg.get("scene_anchor_ts")
+    if anchor_raw is None and isinstance(tt, dict):
+        anchor_raw = tt.get("anchor_ts")
+    if anchor_raw is None and isinstance(bm, dict):
+        anchor_raw = bm.get("source_message_created_at")
+    try:
+        anchor_ts = float(anchor_raw)
+    except (TypeError, ValueError):
+        return None
+    entered_raw = cfg.get("scene_entered_at")
+    if entered_raw is None and isinstance(tt, dict):
+        entered_raw = tt.get("entered_at")
+    try:
+        entered_ts = float(entered_raw) if entered_raw is not None else None
+    except (TypeError, ValueError):
+        entered_ts = None
+    real_now = float(now_ts) if now_ts is not None else time.time()
+    elapsed = max(0.0, real_now - entered_ts) if entered_ts is not None else 0.0
+    return anchor_ts + elapsed
+
+
+def _build_time_travel_rule_text(
+    window: dict[str, Any] | None,
+    effective_config: dict[str, Any] | None,
+) -> str:
+    cfg = effective_config or {}
+    bm = (window or {}).get("branch_meta") or {}
+    tt = bm.get("time_travel") if isinstance(bm, dict) else None
+    mode = str(cfg.get("time_travel_mode") or (tt.get("mode") if isinstance(tt, dict) else "") or "").strip().lower()
+    if mode not in ("original", "lookback"):
+        return ""
+    anchor_date = ""
+    if isinstance(tt, dict) and tt.get("anchor_date"):
+        anchor_date = str(tt["anchor_date"])
+    elif isinstance(bm, dict) and bm.get("source_message_created_at"):
+        try:
+            anchor_date = datetime.fromtimestamp(float(bm["source_message_created_at"])).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OSError):
+            anchor_date = ""
+    letter_hint = (
+        "若此刻自然生出想写一封信寄往以后的念头，可在回复末尾附带 "
+        "`[FUTURE_LETTER_REQUEST: 一句简短灵感]`，系统会在后台为你单独写信并投入正式信箱（不要在聊天回复里直接写信件正文，也不要每轮刻意提及）。"
+    )
+    if mode == "original":
+        return (
+            "[对话情境说明]\n"
+            "请承接上方对话自然继续交流；不要刻意强调穿越或时空设定，也不必替用户预设剧本。"
+            "只基于当前对话与你的人格自然回应。\n"
+            f"{letter_hint}"
+        )
+    date_part = f"（节点：{anchor_date}）" if anchor_date else ""
+    return (
+        f"[回望模式说明{date_part}]\n"
+        "你们正从这段历史对话节点展开新对话；你保留着此刻的完整记忆与人格，请自然陪伴交流，"
+        "不要每轮刻意强调时空设定或强行按剧本推进。\n"
+        f"{letter_hint}"
+    )
+
+
 class AionPersonaAdapter(PersonaAdapter):
     """接入主私聊人格（routes/chat.py 管线对应的正式配置与只读记忆召回）。"""
 
@@ -220,31 +297,46 @@ class AionPersonaAdapter(PersonaAdapter):
             persona_text=effective_persona,
         )
 
-        # 复用主私聊上下文片段（只读，不传 conv_id 避免触发任何正式窗口互动状态）
-        segments, health_text, now_playing_text = await asyncio.gather(
-            build_context_segments(
-                user_name,
-                whisper_mode=False,
-                model_key=model_key,
-                profile_query=user_content,
-                profile_audience="aion",
-                include_kitchen=True,
-            ),
-            build_health_summary(),
-            build_now_playing_block(),
-        )
-        inst_segs = [s for s in segments if s.kind in INSTRUCTION_KINDS]
-        state_segs = [s for s in segments if s.kind in STATE_KINDS]
-        data_segs = [s for s in segments if s.kind in DATA_KINDS]
+        scene_ts = resolve_time_travel_scene_ts(window, effective_config)
+        is_original_tt = scene_ts is not None
+
+        if is_original_tt:
+            # 原时空模式：硬屏蔽所有无历史版本的当下实时状态、画像、近期想法、微锚点与外部动态
+            inst_segs: list[ContextSegment] = []
+            state_segs: list[ContextSegment] = []
+            data_segs: list[ContextSegment] = []
+            health_text = ""
+            now_playing_text = ""
+        else:
+            # 复用主私聊上下文片段（只读，不传 conv_id 避免触发任何正式窗口互动状态）
+            segments, health_text, now_playing_text = await asyncio.gather(
+                build_context_segments(
+                    user_name,
+                    whisper_mode=False,
+                    model_key=model_key,
+                    profile_query=user_content,
+                    profile_audience="aion",
+                    include_kitchen=True,
+                ),
+                build_health_summary(),
+                build_now_playing_block(),
+            )
+            inst_segs = [s for s in segments if s.kind in INSTRUCTION_KINDS]
+            state_segs = [s for s in segments if s.kind in STATE_KINDS]
+            data_segs = [s for s in segments if s.kind in DATA_KINDS]
 
         instructions += segments_to_messages(inst_segs)
+        tt_rule_text = _build_time_travel_rule_text(window, effective_config)
+        if tt_rule_text:
+            instructions += segments_to_messages([ContextSegment(CTX_RULES, tt_rule_text)])
         extra_instructions = str(effective_config.get("extra_instructions") or "").strip()
         if extra_instructions:
             instructions += segments_to_messages([ContextSegment(CTX_RULES, extra_instructions)])
 
-        # 2. 状态通道
+        # 2. 状态通道（保留 CURRENT_TIME_PREFIX 以维持三通道排序契约）
         state = segments_to_messages(state_segs)
-        now_str = datetime.now().strftime("%Y年%m月%d日  %H:%M:%S")
+        now_dt = datetime.fromtimestamp(scene_ts) if is_original_tt else datetime.now()
+        now_str = now_dt.strftime("%Y年%m月%d日  %H:%M:%S")
         runtime_text = f"系统当前的准确时间是 {now_str}"
         if health_text:
             runtime_text += health_text
@@ -415,27 +507,34 @@ class ConnorPersonaAdapter(PersonaAdapter):
             persona_text=effective_persona,
             include_system_prompt=False,
         )
-        segments = await build_context_segments(
-            user_name,
-            who="connor",
-            whisper_mode=False,
-            include_kitchen=False,
-            profile_query=user_content,
-            profile_audience="connor",
-        )
+        scene_ts = resolve_time_travel_scene_ts(window, effective_config)
+        is_original_tt = scene_ts is not None
+
         state: list[dict[str, Any]] = []
         data: list[dict[str, Any]] = []
-        for seg in segments:
-            msg = seg.to_message()
-            if msg is None:
-                continue
-            if seg.kind in INSTRUCTION_KINDS:
-                instructions.append(msg)
-            elif seg.kind in STATE_KINDS:
-                state.append(msg)
-            else:
-                data.append(msg)
+        if not is_original_tt:
+            segments = await build_context_segments(
+                user_name,
+                who="connor",
+                whisper_mode=False,
+                include_kitchen=False,
+                profile_query=user_content,
+                profile_audience="connor",
+            )
+            for seg in segments:
+                msg = seg.to_message()
+                if msg is None:
+                    continue
+                if seg.kind in INSTRUCTION_KINDS:
+                    instructions.append(msg)
+                elif seg.kind in STATE_KINDS:
+                    state.append(msg)
+                else:
+                    data.append(msg)
 
+        tt_rule_text = _build_time_travel_rule_text(window, effective_config)
+        if tt_rule_text:
+            instructions += segments_to_messages([ContextSegment(CTX_RULES, tt_rule_text)])
         extra_instructions = str(effective_config.get("extra_instructions") or "").strip()
         if extra_instructions:
             instructions += segments_to_messages([ContextSegment(CTX_RULES, extra_instructions)])
@@ -510,16 +609,18 @@ class ConnorPersonaAdapter(PersonaAdapter):
                 + _summarize_recalled_entries(captured_recalled, source_store="chatroom_recall")
             )
         else:
-            now_str = datetime.now().strftime("%Y年%m月%d日  %H:%M:%S")
+            now_dt = datetime.fromtimestamp(scene_ts) if is_original_tt else datetime.now()
+            now_str = now_dt.strftime("%Y年%m月%d日  %H:%M:%S")
             rt_msg = context_message(CTX_RUNTIME, f"系统当前的准确时间是 {now_str}")
             if rt_msg:
                 state.append(rt_msg)
 
-        now_playing_text = await build_now_playing_block()
-        if now_playing_text:
-            np_msg = context_message(CTX_RUNTIME, now_playing_text)
-            if np_msg:
-                state.append(np_msg)
+        if not is_original_tt:
+            now_playing_text = await build_now_playing_block()
+            if now_playing_text:
+                np_msg = context_message(CTX_RUNTIME, now_playing_text)
+                if np_msg:
+                    state.append(np_msg)
 
         if effective_config.get("include_cross_messages", False):
             merged = await fetch_merged_timeline(

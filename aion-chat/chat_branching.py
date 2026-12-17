@@ -547,6 +547,142 @@ class PersonaLabBranchTarget(BranchTargetAdapter):
 register_branch_target(PersonaLabBranchTarget())
 
 
+TIME_TRAVEL_MODES = ("original", "lookback")
+DEFAULT_TIME_TRAVEL_ORIGINAL_LIMIT = 50
+
+
+def normalize_time_travel_mode(value: Any) -> str:
+    mode = str(value or "original").strip().lower()
+    if mode not in TIME_TRAVEL_MODES:
+        raise ValueError(f"不支持的时空旅行模式: {value}（仅支持 original / lookback）")
+    return mode
+
+
+class TimeTravelBranchTarget(BranchTargetAdapter):
+    """时空旅行分支目标（复用 persona_lab 独立隔离表、热会话与滚动工作记忆）。
+
+    - original（原时空模式）：关闭记忆召回、背景记忆、跨窗口背景、主动记忆搜索与无历史版本的当下状态，
+      仅保留截至选定节点的历史快照与场景时间。
+    - lookback（回望模式）：从历史节点展开新对话，保留当前人格与完整只读记忆。
+    """
+
+    target_type = "time_travel"
+
+    def resolve_history_limit(
+        self,
+        persona_id: str,
+        *,
+        history_limit: int | None,
+        config_overrides: dict[str, Any],
+    ) -> int:
+        if history_limit is not None:
+            return clamp_history_limit(history_limit)
+        ov = config_overrides or {}
+        if ov.get("context_limit") is not None:
+            return clamp_history_limit(ov.get("context_limit"))
+        mode = normalize_time_travel_mode(ov.get("time_travel_mode"))
+        if mode == "original":
+            return clamp_history_limit(DEFAULT_TIME_TRAVEL_ORIGINAL_LIMIT)
+        import persona_lab_adapters  # noqa: F401
+        from persona_lab_core import get_persona_adapter
+
+        formal = get_persona_adapter(persona_id).get_formal_config()
+        return clamp_history_limit(formal.get("context_limit"), default=DEFAULT_HISTORY_LIMIT)
+
+    async def create_target_from_snapshot(
+        self,
+        snapshot: BranchSnapshot,
+        *,
+        title: str = "",
+        config_overrides: dict[str, Any] | None = None,
+        trigger_reply: bool = False,
+    ) -> dict[str, Any]:
+        from datetime import datetime
+        import persona_lab_adapters  # noqa: F401
+        from persona_lab_core import (
+            create_lab_window,
+            get_lab_window,
+            is_lab_generating,
+            seed_lab_branch_snapshot_messages,
+            trigger_lab_pending_reply_background,
+        )
+
+        overrides = dict(config_overrides or {})
+        mode = normalize_time_travel_mode(overrides.get("time_travel_mode"))
+        entered_at = time.time()
+        overrides["time_travel_mode"] = mode
+        overrides["scene_anchor_ts"] = float(snapshot.source_message_created_at)
+        overrides["scene_entered_at"] = entered_at
+        overrides["context_limit"] = snapshot.history_limit
+
+        if mode == "original":
+            overrides["include_memory_recall"] = False
+            overrides["include_cross_messages"] = False
+            overrides["disable_active_memory_search"] = True
+        else:
+            overrides.setdefault("include_memory_recall", True)
+            overrides["include_cross_messages"] = False
+            overrides["disable_active_memory_search"] = False
+
+        mode_label = "原时空" if mode == "original" else "回望模式"
+        anchor_date = datetime.fromtimestamp(float(snapshot.source_message_created_at)).strftime("%Y-%m-%d")
+
+        branch_meta = snapshot.to_branch_meta()
+        branch_meta["memory_note"] = (
+            "原时空模式：已关闭未来记忆召回、背景记忆、主动搜索及无历史版本的当下状态，当前沿用现有人格配置（可手动覆盖）。"
+            if mode == "original"
+            else "回望模式：从历史节点展开新对话，保留当前人格与完整只读记忆；本窗口聊天与正式记忆库隔离。"
+        )
+        branch_meta["time_travel"] = {
+            "mode": mode,
+            "mode_label": mode_label,
+            "anchor_ts": float(snapshot.source_message_created_at),
+            "anchor_date": anchor_date,
+            "entered_at": entered_at,
+            "persona_inherited_current": str(overrides.get("persona_mode") or "inherit").strip().lower() == "inherit",
+            "reflow": {
+                "status": "none",
+                "memory_ids": [],
+                "reflowed_at": None,
+            },
+        }
+
+        default_title = (title or "").strip()
+        if not default_title:
+            default_title = f"时空 · {mode_label} · {anchor_date}"[:90]
+
+        window = await create_lab_window(
+            snapshot.persona_id,
+            title=default_title,
+            config_overrides=overrides,
+            branch_meta=branch_meta,
+        )
+        await seed_lab_branch_snapshot_messages(
+            window["id"],
+            [m.to_dict() for m in snapshot.messages],
+        )
+
+        needs_initial_reply = snapshot.source_message_role == "user"
+        reply_started = False
+        if needs_initial_reply and trigger_reply:
+            reply_started = trigger_lab_pending_reply_background(window["id"])
+
+        refreshed = await get_lab_window(window["id"]) or window
+        refreshed["is_generating"] = is_lab_generating(refreshed["id"]) or reply_started
+        return {
+            "target_type": self.target_type,
+            "time_travel_mode": mode,
+            "window": refreshed,
+            "branch_meta": branch_meta,
+            "needs_initial_reply": needs_initial_reply,
+            "reply_started": reply_started,
+            "supported_targets": list_branch_targets(),
+        }
+
+
+register_branch_target(TimeTravelBranchTarget())
+
+
 async def create_chat_branch(
     persona_id: str,
     source_window_id: str,

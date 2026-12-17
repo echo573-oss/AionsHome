@@ -1851,3 +1851,116 @@ async def maybe_trigger_digest_future_letter(
         return opp
 
     return await run_opportunity_and_notify(opp["id"], raise_on_error=False)
+
+
+async def trigger_time_travel_reunion_letter(
+    window_id: str,
+    *,
+    prompt_hint: str = "",
+    auto_run: bool = True,
+    background: bool = True,
+) -> dict[str, Any]:
+    """从时空旅行窗口发起「重逢来信」，存入正式「寄往以后」信箱（不写正式记忆库）。
+
+    - 原时空模式下，写信引擎关闭对今天记忆与《河》的探索，并同步传入历史场景时间；
+    - 实际创作时间（written_at / sealed_at）保持真实当前时间，source_trace 保留历史节点与分支定位。
+    """
+    from datetime import datetime
+    from persona_lab_adapters import resolve_time_travel_scene_ts
+    from persona_lab_core import get_lab_window, get_persona_adapter, list_lab_messages
+
+    window = await get_lab_window(window_id)
+    if not window:
+        raise KeyError(f"时空旅行窗口不存在: {window_id}")
+    bm = dict(window.get("branch_meta") or {})
+    tt = bm.get("time_travel")
+    if not isinstance(tt, dict):
+        raise ValueError("该窗口不是时空旅行窗口")
+
+    pid = str(window.get("persona_id") or "").strip().lower()
+    if pid not in ("aion", "connor"):
+        raise ValueError(f"不支持的写信人格: {pid}")
+
+    snap = dict(window.get("config_snapshot") or {})
+    locked_model = str(snap.get("model_key") or "").strip()
+    if not locked_model:
+        for actor in get_host().list_actors():
+            if actor["id"] == pid:
+                locked_model = str(actor.get("default_model_key") or "").strip()
+                break
+
+    msgs = await list_lab_messages(window_id, limit=80)
+    wb = load_worldbook() or {}
+    user_name = str(wb.get("user_name") or "用户")
+    ai_name = get_persona_adapter(pid).get_display_name()
+
+    lines: list[str] = []
+    for m in msgs[-40:]:
+        speaker = user_name if m.get("role") == "user" else ai_name
+        tag = "[历史快照] " if m.get("source") == "branch_snapshot" else ""
+        text = str(m.get("content") or "").strip()
+        if text:
+            lines.append(f"{tag}{speaker}：{text[:600]}")
+    trigger_context = "\n".join(lines)[:12_000]
+
+    mode = str(tt.get("mode") or "original").strip().lower()
+    scene_ts = resolve_time_travel_scene_ts(window, snap)
+    scene_time_str = (
+        datetime.fromtimestamp(scene_ts).strftime("%Y-%m-%d %H:%M")
+        if scene_ts is not None
+        else ""
+    )
+    anchor_ts = tt.get("anchor_ts") or bm.get("source_message_created_at")
+    anchor_date = str(tt.get("anchor_date") or "")
+    if not anchor_date and anchor_ts:
+        try:
+            anchor_date = datetime.fromtimestamp(float(anchor_ts)).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OSError):
+            anchor_date = ""
+
+    branch_spec: dict[str, Any] = {
+        "source_window_id": str(bm.get("source_window_id") or ""),
+        "source_window_title": str(bm.get("source_window_title") or ""),
+        "source_message_id": str(bm.get("source_message_id") or ""),
+        "trigger_context": trigger_context,
+        "time_travel": {
+            "reunion_letter": True,
+            "mode": mode,
+            "mode_label": "原时空" if mode == "original" else "回望模式",
+            "persona_id": pid,
+            "anchor_ts": anchor_ts,
+            "anchor_date": anchor_date,
+            "source_window_id": str(bm.get("source_window_id") or ""),
+            "source_window_title": str(bm.get("source_window_title") or ""),
+            "source_message_id": str(bm.get("source_message_id") or ""),
+            "lab_window_id": window_id,
+            "scene_time_str": scene_time_str,
+        },
+    }
+
+    clean_hint = str(prompt_hint or "").strip()[:240]
+    if not clean_hint:
+        clean_hint = f"重逢来信 · 回到 {anchor_date or '那段往事'}"
+
+    store = get_store()
+    opp = await asyncio.to_thread(
+        store.create_standalone_opportunity,
+        actor_id=pid,
+        writing_mode="present_note",
+        locked_model_key=locked_model,
+        prompt_hint=clean_hint,
+        branch_spec=branch_spec,
+        origin="time_travel_reunion",
+    )
+
+    if auto_run:
+        if background:
+            task = asyncio.create_task(
+                run_opportunity_and_notify(opp["id"], raise_on_error=False),
+                name=f"future_letters_time_travel:{opp['id']}",
+            )
+            _BACKGROUND_LETTER_TASKS.add(task)
+            task.add_done_callback(_BACKGROUND_LETTER_TASKS.discard)
+        else:
+            opp = await run_opportunity_and_notify(opp["id"], raise_on_error=False)
+    return opp

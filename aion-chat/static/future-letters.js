@@ -501,14 +501,104 @@
     }
     if (letter.persona_config_sha256) traceBits.push(`人设配置指纹：${letter.persona_config_sha256}`);
     if (letter.writing_mode) traceBits.push(`情境：${MODE_LABELS[letter.writing_mode] || letter.writing_mode}`);
+    const ttTrace = (letter.source_trace && letter.source_trace.time_travel) || null;
+    if (ttTrace && ttTrace.anchor_date) {
+      traceBits.push(`重逢节点：${ttTrace.mode_label || '时空旅行'} · ${ttTrace.anchor_date}`);
+    }
     traceBits.push(letter.integrity_ok ? '原文完整性校验通过' : '警告：原文校验未通过');
     document.getElementById('flReaderTrace').textContent = traceBits.join(' · ');
+
+    renderReaderTimeTravelBar(letter);
 
     if (typeof dialog.showModal === 'function') {
       dialog.showModal();
     } else {
       dialog.setAttribute('open', 'open');
     }
+  }
+
+  function extractLetterTimeTravelAnchor(letter) {
+    const trace = (letter && letter.source_trace) || {};
+    const src = (trace.branch && trace.branch.source_window_id && trace.branch.source_message_id)
+      ? trace.branch
+      : (trace.time_travel && trace.time_travel.source_window_id && trace.time_travel.source_message_id)
+        ? trace.time_travel
+        : (trace.random_memory && trace.random_memory.source_window_id && trace.random_memory.source_message_id)
+          ? trace.random_memory
+          : null;
+    if (!src) return null;
+    const rawPersona = String(src.persona_id || letter.mapped_author_id || letter.author_id || '').trim().toLowerCase();
+    if (rawPersona !== 'aion' && rawPersona !== 'connor') return null;
+    return {
+      persona_id: rawPersona,
+      source_window_id: String(src.source_window_id),
+      source_message_id: String(src.source_message_id),
+      source_window_title: String(src.source_window_title || '那段往事'),
+      anchor_date: String(src.anchor_date || ''),
+    };
+  }
+
+  async function launchTimeTravelFromLetter(anchor, mode, triggerBtn) {
+    if (!anchor) return;
+    const oldText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '正在穿越…';
+    }
+    try {
+      const resp = await fetch('/api/chat-branch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona_id: anchor.persona_id,
+          source_window_id: anchor.source_window_id,
+          source_message_id: anchor.source_message_id,
+          target_type: 'time_travel',
+          config_overrides: { time_travel_mode: mode },
+          trigger_reply: false,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.window || !data.window.id) {
+        throw new Error(data.detail || data.error || `创建时空旅行窗口失败 (${resp.status})`);
+      }
+      const targetPath = anchor.persona_id === 'connor' ? '/chatroom' : '/chat';
+      const url = `${targetPath}?openLabWindow=${encodeURIComponent(data.window.id)}`;
+      if (window.top && window.top !== window) {
+        window.top.location.href = url;
+      } else {
+        window.location.href = url;
+      }
+    } catch (err) {
+      if (typeof showToast === 'function') showToast(err.message || '无法回到该节点');
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = oldText;
+      }
+    }
+  }
+
+  function renderReaderTimeTravelBar(letter) {
+    const bar = document.getElementById('flReaderTimeTravelBar');
+    if (!bar) return;
+    const anchor = extractLetterTimeTravelAnchor(letter);
+    if (!anchor) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    bar.hidden = false;
+    bar.innerHTML = `
+      <span class="fl-tt-label">往事节点「${escapeHtml(anchor.source_window_title)}」</span>
+      <button type="button" class="fl-btn fl-btn-secondary" data-fl-tt-mode="original">回到这里 · 原时空</button>
+      <button type="button" class="fl-btn fl-btn-secondary" data-fl-tt-mode="lookback">回到这里 · 回望</button>
+    `;
+    bar.querySelectorAll('[data-fl-tt-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.getAttribute('data-fl-tt-mode') || 'original';
+        launchTimeTravelFromLetter(anchor, mode, btn);
+      });
+    });
   }
 
   function bindIllustrationErrorFallbacks(container) {

@@ -253,6 +253,8 @@ _INTERCEPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 # 支持原生热会话的 CLI / App Server / ACP Provider
 _HOT_SESSION_PROVIDERS = frozenset({"codex_cli", "antigravity_cli", "antigravity_acp", "kiro_acp"})
+# 外部闭源 Harness 可能自行注入真实当前日期元数据，无法通过小家启动参数彻底关闭
+_HARNESS_REAL_DATE_PROVIDERS = frozenset({"antigravity_cli", "antigravity_acp", "kiro_acp"})
 _META_TAG_RE = re.compile(r"\s*<meta>.*?</meta>", re.DOTALL)
 
 
@@ -502,6 +504,7 @@ def get_model_lab_capabilities(model_key: str) -> dict[str, Any]:
     supports = dict(policy["supports"])
     if provider == "custom_openai" and cfg.get("use_default_reasoning_effort") is True:
         supports["reasoning_effort"] = False
+    harness_may_inject_real_date = provider in _HARNESS_REAL_DATE_PROVIDERS
     return {
         "model_key": resolved,
         "resolved_key": resolved,
@@ -511,6 +514,12 @@ def get_model_lab_capabilities(model_key: str) -> dict[str, Any]:
         "allowed_in_lab": bool(policy["allowed"]),
         "disabled_reason": str(policy["reason"]),
         "isolation_note": str(policy["isolation_note"]),
+        "harness_may_inject_real_date": harness_may_inject_real_date,
+        "real_date_warning": (
+            f"底层客户端（{provider}）可能自带真实当前日期元数据，原时空模式下无法彻底屏蔽"
+            if harness_may_inject_real_date
+            else ""
+        ),
         "supports": supports,
     }
 
@@ -664,6 +673,27 @@ def resolve_effective_config(
     # 9. 其他额外上下文指令（区分于人设和 Base Instructions）
     extra_instructions = str(ov.get("extra_instructions") or "").strip()
 
+    # 10. 时空旅行窗口级上下文约束（原时空模式强制关闭记忆召回、跨窗口背景与主动搜索）
+    raw_tt_mode = str(ov.get("time_travel_mode") or "").strip().lower()
+    time_travel_mode = raw_tt_mode if raw_tt_mode in ("original", "lookback") else ""
+    disable_active_memory_search = bool(ov.get("disable_active_memory_search", False))
+    scene_anchor_ts: float | None = None
+    scene_entered_at: float | None = None
+    if ov.get("scene_anchor_ts") not in (None, ""):
+        try:
+            scene_anchor_ts = float(ov["scene_anchor_ts"])
+        except (TypeError, ValueError):
+            scene_anchor_ts = None
+    if ov.get("scene_entered_at") not in (None, ""):
+        try:
+            scene_entered_at = float(ov["scene_entered_at"])
+        except (TypeError, ValueError):
+            scene_entered_at = None
+    if time_travel_mode == "original":
+        include_memory_recall = False
+        include_cross_messages = False
+        disable_active_memory_search = True
+
     return {
         "snapshot_version": 1,
         "captured_at": time.time(),
@@ -673,6 +703,8 @@ def resolve_effective_config(
         "provider": caps["provider"],
         "model_id": caps["model_id"],
         "isolation_note": caps["isolation_note"],
+        "harness_may_inject_real_date": bool(caps.get("harness_may_inject_real_date", False)),
+        "real_date_warning": str(caps.get("real_date_warning") or ""),
         "supports": supports,
         "persona_mode": persona_mode,
         "persona_text": effective_persona,
@@ -685,6 +717,10 @@ def resolve_effective_config(
         "max_tokens": effective_max_tokens,
         "include_memory_recall": include_memory_recall,
         "include_cross_messages": include_cross_messages,
+        "disable_active_memory_search": disable_active_memory_search,
+        "time_travel_mode": time_travel_mode,
+        "scene_anchor_ts": scene_anchor_ts,
+        "scene_entered_at": scene_entered_at,
         "context_limit": context_limit,
         "ignored_unsupported": ignored_unsupported,
         "formal_baseline_model_key": str(formal.get("model_key") or ""),
@@ -692,8 +728,16 @@ def resolve_effective_config(
 
 
 # ── 工具指令拦截 ──
-def intercept_lab_tool_commands(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
-    """提取并拦截回复中的协议指令（记忆写入、设备控制、发动态等），零副作用执行。"""
+def intercept_lab_tool_commands(
+    raw_text: str,
+    *,
+    allow_future_letter: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """提取并拦截回复中的协议指令（记忆写入、设备控制、发动态等），零副作用执行。
+
+    时空旅行窗口允许 AI 触发 `future_letter_request`（重逢来信），此时标记为 `executed=True`
+    并交由外层异步投递到正式「寄往以后」信箱，其余工具依然全部拦截。
+    """
     text = str(raw_text or "")
     if not text:
         return "", []
@@ -701,12 +745,21 @@ def intercept_lab_tool_commands(raw_text: str) -> tuple[str, list[dict[str, Any]
     cleaned = text
     for kind, pattern in _INTERCEPT_PATTERNS:
         for match in pattern.finditer(text):
-            blocked.append({
-                "kind": kind,
-                "raw": match.group(0),
-                "executed": False,
-                "reason": "测试窗口已拦截真实副作用",
-            })
+            if kind == "future_letter_request" and allow_future_letter:
+                blocked.append({
+                    "kind": kind,
+                    "raw": match.group(0),
+                    "hint": str(match.group(1) or "").strip(),
+                    "executed": True,
+                    "reason": "时空旅行重逢来信已放行，正在后台写入正式信箱",
+                })
+            else:
+                blocked.append({
+                    "kind": kind,
+                    "raw": match.group(0),
+                    "executed": False,
+                    "reason": "测试窗口已拦截真实副作用",
+                })
         cleaned = pattern.sub("", cleaned)
     cleaned = strip_tool_commands(cleaned)
     cleaned = _META_TAG_RE.sub("", cleaned).strip()
@@ -943,6 +996,27 @@ async def update_lab_window_config(
         )
         await db.commit()
     native_working_memory.clear("lab", f"{window_id}:candidate_model")
+    return await get_lab_window(window_id)
+
+
+async def update_lab_window_branch_meta(
+    window_id: str,
+    updater,
+) -> dict[str, Any]:
+    """安全更新测试/时空旅行窗口的 branch_meta 元数据（零表结构变更）。"""
+    window = await get_lab_window(window_id)
+    if not window:
+        raise KeyError(f"测试窗口不存在: {window_id}")
+    current_meta = dict(window.get("branch_meta") or {})
+    next_meta = updater(current_meta) if callable(updater) else dict(updater or {})
+    clean_meta = sanitize_no_credentials(next_meta if isinstance(next_meta, dict) else current_meta)
+    now = time.time()
+    async with get_db() as db:
+        await db.execute(
+            "UPDATE persona_lab_windows SET branch_meta=?, updated_at=? WHERE id=?",
+            (json.dumps(clean_meta, ensure_ascii=False), now, window_id),
+        )
+        await db.commit()
     return await get_lab_window(window_id)
 
 
@@ -1400,6 +1474,9 @@ async def _run_readonly_memory_search_followup(
 
     返回 (final_text, search_trace_entries, followup_call_records, was_cancelled)。
     """
+    if snapshot.get("disable_active_memory_search") or snapshot.get("time_travel_mode") == "original":
+        return None, [], [], False
+
     _clean_first, requests = extract_memory_search_requests(first_raw_text, enabled=True)
     if not requests:
         return None, [], [], False
@@ -1708,7 +1785,30 @@ async def run_lab_turn_stream(
 
         first_usage = extract_lab_usage(call_meta, duration_ms=first_duration_ms)
         combined_usage = _merge_lab_usages([first_usage, *(fc["usage"] for fc in followup_calls)])
-        visible_text, blocked_tools = intercept_lab_tool_commands(raw_full)
+        is_time_travel = bool((window.get("branch_meta") or {}).get("time_travel"))
+        visible_text, blocked_tools = intercept_lab_tool_commands(
+            raw_full, allow_future_letter=is_time_travel
+        )
+        # 时空旅行窗口放行 AI 主动发起的「重逢来信」（后台独立写信，不写入正式记忆库）
+        if status == "ok" and is_time_travel:
+            letter_req = next(
+                (b for b in blocked_tools if b.get("kind") == "future_letter_request" and b.get("executed")),
+                None,
+            )
+            if letter_req:
+                try:
+                    from future_letters.aionshome_adapter import trigger_time_travel_reunion_letter
+
+                    await trigger_time_travel_reunion_letter(
+                        window_id,
+                        prompt_hint=str(letter_req.get("hint") or ""),
+                        auto_run=True,
+                        background=True,
+                    )
+                    yield {"type": "status", "text": "已收到重逢来信灵感，正在后台写信并存入「寄往以后」信箱"}
+                except Exception as exc:
+                    letter_req["executed"] = False
+                    letter_req["reason"] = f"重逢来信触发失败：{exc}"
 
         reasoning_parts = []
         if str(call_meta.get("reasoning_content") or "").strip():

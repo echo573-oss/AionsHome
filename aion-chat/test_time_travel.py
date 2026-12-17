@@ -1,0 +1,335 @@
+"""时空旅行模式（原时空 / 回望）、场景时间隔离、独立记忆回流与重逢来信增量回归测试。"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import aiosqlite
+
+_TMP_DIR = tempfile.TemporaryDirectory(prefix="aionshome_tt_test_")
+os.environ.setdefault("AIONSHOME_DATA_DIR", _TMP_DIR.name)
+
+_AION_CHAT_DIR = Path(__file__).resolve().parent
+if str(_AION_CHAT_DIR) not in sys.path:
+    sys.path.insert(0, str(_AION_CHAT_DIR))
+
+import config
+import database
+import chat_branching
+import memory_compression
+import persona_lab_adapters  # noqa: F401
+import persona_lab_core
+from future_letters import aionshome_adapter as fl_adapter
+from future_letters import session_runner as fl_runner
+from future_letters.store import FutureLettersStore
+from time_travel_reflow import (
+    TIME_TRAVEL_PERIOD_KIND,
+    reflow_time_travel_window,
+    revoke_time_travel_reflow,
+)
+
+
+class TestTimeTravelMode(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # 双重断言测试数据隔离（绝不触碰真实 aion-chat/data/）
+        real_data_dir = (_AION_CHAT_DIR / "data").resolve()
+        isolated_root = Path(os.environ["AIONSHOME_DATA_DIR"]).resolve()
+        self.assertTrue(Path(config.DATA_DIR).resolve().is_relative_to(isolated_root))
+        self.assertTrue(Path(config.DB_PATH).resolve().is_relative_to(isolated_root))
+        self.assertTrue(Path(database.DB_PATH).resolve().is_relative_to(isolated_root))
+        self.assertFalse(Path(config.DB_PATH).resolve().is_relative_to(real_data_dir))
+
+        await database.init_db()
+        await memory_compression.ensure_calendar_compression_schema()
+
+        # 写入一段 2025-08-12 的历史私聊对话和一条“未来”正式记忆
+        self.anchor_ts = 1755005400.0  # 2025-08-12 21:30:00 (UTC+8)
+        self.future_ts = self.anchor_ts + 86400 * 90
+        async with database.get_db() as db:
+            await persona_lab_core.ensure_persona_lab_schema(db)
+            await db.execute("DELETE FROM persona_lab_messages")
+            await db.execute("DELETE FROM persona_lab_windows")
+            await db.execute("DELETE FROM messages")
+            await db.execute("DELETE FROM conversations")
+            await db.execute("DELETE FROM memories")
+            await db.execute(
+                "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                ("conv_old", "2025夏夜散步", self.anchor_ts - 600, self.future_ts),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("m_1", "conv_old", "user", "今晚风好舒服，我们去江边走走吧。", self.anchor_ts - 120),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("m_2", "conv_old", "assistant", "好呀，我带上薄外套就出门。", self.anchor_ts, ),
+            )
+            await db.execute(
+                "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("m_future", "conv_old", "user", "这是三个月后的未来消息，原时空绝不能看到。", self.future_ts),
+            )
+            await db.execute(
+                "INSERT INTO memories (id, content, keywords, importance, type, created_at, source_start_ts, source_end_ts) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("mem_future", "三个月后我们去看了极光（未来秘密）", "极光", 0.9, "daily", self.future_ts, self.future_ts, self.future_ts),
+            )
+            await db.commit()
+
+    async def test_original_mode_isolation_and_scene_time(self):
+        result = await chat_branching.create_chat_branch(
+            "aion",
+            "conv_old",
+            "m_2",
+            target_type="time_travel",
+            config_overrides={"time_travel_mode": "original"},
+            trigger_reply=False,
+        )
+        self.assertEqual(result["target_type"], "time_travel")
+        self.assertEqual(result["time_travel_mode"], "original")
+
+        win = result["window"]
+        snap = win["config_snapshot"]
+        self.assertEqual(snap["time_travel_mode"], "original")
+        self.assertFalse(snap["include_memory_recall"])
+        self.assertFalse(snap["include_cross_messages"])
+        self.assertTrue(snap["disable_active_memory_search"])
+
+        # 快照严格截断，不含未来消息
+        msgs = await persona_lab_core.list_lab_messages(win["id"])
+        contents = [m["content"] for m in msgs]
+        self.assertIn("好呀，我带上薄外套就出门。", contents)
+        self.assertNotIn("这是三个月后的未来消息，原时空绝不能看到。", contents)
+
+        # 构建上下文：原时空模式必须跳过当下实时状态、不召回未来记忆，且时间显示为历史场景时间
+        adapter = persona_lab_core.get_persona_adapter("aion")
+        with patch("persona_lab_adapters.build_context_segments", new=AsyncMock(side_effect=AssertionError("不应加载当下实时状态"))), \
+             patch("persona_lab_adapters.recall_memories", new=AsyncMock(side_effect=AssertionError("原时空不应召回未来记忆"))):
+            ctx = await adapter.build_turn_context(
+                window=win,
+                lab_messages=msgs,
+                user_content="今天月亮真亮呀",
+                effective_config=snap,
+            )
+
+        all_text = "\n".join(str(m.get("content") or "") for m in ctx.messages)
+        self.assertIn("系统当前的准确时间是 2025年08月12日", all_text)
+        self.assertNotIn("极光", all_text)
+        self.assertEqual(ctx.recalled_memories, [])
+
+        # 原时空模式下主动搜索必须被静默禁用
+        followup_text, traces, calls, cancelled = await persona_lab_core._run_readonly_memory_search_followup(
+            window=win,
+            snapshot=snap,
+            base_messages=ctx.messages,
+            first_raw_text="让我想想 [MEMORY_SEARCH: 极光]",
+            original_question="我们去看过极光吗",
+            model_key=snap["model_key"],
+            base_meta={},
+            temperature=None,
+            max_tokens=None,
+            cancel_event=persona_lab_core.asyncio.Event(),
+        )
+        self.assertIsNone(followup_text)
+        self.assertEqual(traces, [])
+        self.assertEqual(calls, [])
+        self.assertFalse(cancelled)
+
+    def test_harness_real_date_warning_flags(self):
+        # Codex App Server 已关闭 include_environment_context，不报真实日期风险
+        codex_key = next((k for k, v in config.MODELS.items() if v.get("provider") == "codex_cli"), None)
+        if codex_key:
+            caps = persona_lab_core.get_model_lab_capabilities(codex_key)
+            self.assertFalse(caps["harness_may_inject_real_date"])
+        # 外部闭源 Harness（如 antigravity_cli / kiro_acp）显式标出可能自带真实日期
+        agy_key = next((k for k, v in config.MODELS.items() if v.get("provider") in ("antigravity_cli", "antigravity_acp", "kiro_acp")), None)
+        if agy_key:
+            caps = persona_lab_core.get_model_lab_capabilities(agy_key)
+            self.assertTrue(caps["harness_may_inject_real_date"])
+            self.assertTrue(bool(caps["real_date_warning"]))
+
+    async def test_reflow_idempotent_compression_exclusion_source_lookup_and_revoke(self):
+        created = await chat_branching.create_chat_branch(
+            "aion",
+            "conv_old",
+            "m_2",
+            target_type="time_travel",
+            config_overrides={"time_travel_mode": "original"},
+            trigger_reply=False,
+        )
+        win_id = created["window"]["id"]
+
+        # 新增穿越后的真实重逢对话
+        m_user = await persona_lab_core.save_lab_message(win_id, role="user", source="human", content="其实我从未来回来看你了，那天江边很冷。")
+        m_ai = await persona_lab_core.save_lab_message(win_id, role="assistant", source="candidate_model", content="那这次我多带一条围巾给你。")
+
+        fake_ai = AsyncMock(return_value=json.dumps({
+            "memories": [{
+                "content": "重逢对话中你回到2025年夏夜江边，我答应这次多带一条围巾给你（本次重逢新对话，未改变原历史）。",
+                "keywords": ["夏夜", "围巾", "重逢"],
+                "importance": 0.72,
+            }]
+        }, ensure_ascii=False))
+
+        before_ts = time.time() - 2
+        with patch("memory.get_embedding", new=AsyncMock(return_value=None)):
+            res1 = await reflow_time_travel_window(win_id, ai_call_fn=fake_ai)
+
+        self.assertEqual(res1["status"], "reflowed")
+        self.assertEqual(len(res1["memory_ids"]), 1)
+        mem_id = res1["memory_ids"][0]
+
+        # 1. 验证正式库记录：实际发生时间、前缀标注、period_kind='time_travel'
+        async with database.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute("SELECT * FROM memories WHERE id=?", (mem_id,))).fetchone()
+            self.assertIsNotNone(row)
+            self.assertGreaterEqual(float(row["created_at"]), before_ts)
+            self.assertIn("【时空旅行·原时空｜节点 2025-08-12】", row["content"])
+            self.assertEqual(row["period_kind"], TIME_TRAVEL_PERIOD_KIND)
+            src_ids = json.loads(row["source_msg_id"])
+            self.assertIn(f"lab:{m_user['id']}", src_ids)
+            self.assertIn(f"lab:{m_ai['id']}", src_ids)
+
+        # 2. 永不进入自动日压缩候选
+        daily_candidates = await memory_compression._candidate_rows("main", "daily")
+        self.assertNotIn(mem_id, [r["id"] for r in daily_candidates])
+
+        # 3. 正式环境可按需检索穿越原文
+        import memory as mem_mod
+        detail_text = await mem_mod.fetch_source_details([dict(row)], ["围巾"])
+        self.assertIn("多带一条围巾", detail_text)
+
+        # 4. 幂等：重复调用不重复写入
+        res2 = await reflow_time_travel_window(win_id, ai_call_fn=fake_ai)
+        self.assertEqual(res2["status"], "already_reflowed")
+        self.assertTrue(res2["idempotent"])
+        self.assertEqual(fake_ai.await_count, 1)
+
+        # 5. 一键撤销：正式记忆和覆盖登记清理，分支原文完好保留
+        rev = await revoke_time_travel_reflow(win_id)
+        self.assertEqual(rev["status"], "revoked")
+        self.assertEqual(rev["deleted_count"], 1)
+        async with database.get_db() as db:
+            row_after = await (await db.execute("SELECT id FROM memories WHERE id=?", (mem_id,))).fetchone()
+            self.assertIsNone(row_after)
+            cov_after = await (await db.execute(
+                "SELECT COUNT(*) FROM memory_message_coverage WHERE memory_id=?", (mem_id,)
+            )).fetchone()
+            self.assertEqual(cov_after[0], 0)
+        branch_msgs = await persona_lab_core.list_lab_messages(win_id)
+        self.assertEqual(len(branch_msgs), 4)
+
+    async def test_reunion_letter_directive_and_original_mode_isolation(self):
+        # 普通测试窗口拦截 FUTURE_LETTER_REQUEST，时空旅行窗口放行但仍拦截 MEMORY
+        raw = "写封信吧 [FUTURE_LETTER_REQUEST: 江边的晚风] [MEMORY: 这条必须拦截]"
+        vis_lab, blk_lab = persona_lab_core.intercept_lab_tool_commands(raw, allow_future_letter=False)
+        self.assertEqual(vis_lab, "写封信吧")
+        self.assertTrue(all(not b["executed"] for b in blk_lab))
+
+        vis_tt, blk_tt = persona_lab_core.intercept_lab_tool_commands(raw, allow_future_letter=True)
+        self.assertEqual(vis_tt, "写封信吧")
+        fl_entry = next(b for b in blk_tt if b["kind"] == "future_letter_request")
+        mem_entry = next(b for b in blk_tt if b["kind"] == "memory_write")
+        self.assertTrue(fl_entry["executed"])
+        self.assertFalse(mem_entry["executed"])
+
+        # 验证 session_runner 在原时空重逢来信下：关闭探索、注入场景时间、封存为「重逢来信」且带真实创作时间
+        store = FutureLettersStore(Path(_TMP_DIR.name) / "tt_fl_root")
+        opp = store.create_standalone_opportunity(
+            actor_id="aion",
+            writing_mode="present_note",
+            locked_model_key="fake-model",
+            prompt_hint="夏夜江边",
+            branch_spec={
+                "source_window_id": "conv_old",
+                "source_window_title": "2025夏夜散步",
+                "source_message_id": "m_2",
+                "trigger_context": "用户：今晚风好舒服",
+                "time_travel": {
+                    "reunion_letter": True,
+                    "mode": "original",
+                    "mode_label": "原时空",
+                    "persona_id": "aion",
+                    "anchor_ts": self.anchor_ts,
+                    "anchor_date": "2025-08-12",
+                    "source_window_id": "conv_old",
+                    "source_window_title": "2025夏夜散步",
+                    "source_message_id": "m_2",
+                    "lab_window_id": "lab_win_1",
+                    "scene_time_str": "2025-08-12 21:35",
+                },
+            },
+            origin="time_travel_reunion",
+        )
+
+        captured_prompts: list[str] = []
+
+        class _FakeHost:
+            def list_actors(self):
+                return [{"id": "user", "display_name": "小鱼"}, {"id": "aion", "display_name": "岚"}]
+
+            def get_actor_display_name(self, aid):
+                return "岚" if aid == "aion" else "小鱼"
+
+            def validate_locked_model(self, model_key):
+                return {"model_key": model_key, "provider": "vertex", "model_id": "fake-id", "available": True}
+
+            def get_persona_context_baseline(self, actor_id, *, mode, model_key):
+                return {"system_messages": [], "persona_source": "test", "persona_config_sha256": "abc", "river_available": True}
+
+            async def invoke_locked_private_model(self, *args, **kwargs):
+                messages = kwargs.get("messages") or (args[2] if len(args) > 2 else [])
+                mkey = kwargs.get("locked_model_key") or kwargs.get("model_key") or "fake-model"
+                captured_prompts.append("\n".join(str(m.get("content") or "") for m in messages))
+                return fl_runner.ModelInvocationResult(
+                    text=json.dumps({
+                        "action": "seal_letter",
+                        "continue": False,
+                        "letters": [{
+                            "recipient_id": "user",
+                            "title": "江边风起时",
+                            "body": "写给穿过时光来看我的你。",
+                            "unlock_mode": "free",
+                        }],
+                    }, ensure_ascii=False),
+                    actual_model_key=mkey,
+                    actual_provider="vertex",
+                    confirmed_model_id="fake-id",
+                    confirmed_provider="vertex",
+                    model_verification="verified",
+                    persona_source="test",
+                    persona_config_sha256="abc",
+                    private_isolated=True,
+                    ephemeral_session=True,
+                )
+
+        done_opp = await fl_runner.run_writing_opportunity(
+            store=store,
+            host=_FakeHost(),
+            opportunity_id=opp["id"],
+            actor_id="aion",
+            writing_mode="present_note",
+            locked_model_key="fake-model",
+            prompt_hint="夏夜江边",
+            branch_spec=opp["branch_spec"],
+        )
+        self.assertEqual(done_opp.status, "completed")
+        self.assertEqual(len(done_opp.letter_ids), 1)
+        self.assertTrue(any("现在时间：2025-08-12 21:35" in p for p in captured_prompts))
+        self.assertTrue(all("search_memory" not in p for p in captured_prompts))
+
+        envelopes = store.list_envelopes(viewer_id="user")
+        env = next(e for e in envelopes if e["id"] == done_opp.letter_ids[0])
+        self.assertEqual(env["category_label"], "重逢来信")
+        self.assertEqual(env["source_trace"]["time_travel"]["lab_window_id"], "lab_win_1")
+        self.assertEqual(env["source_trace"]["branch"]["source_message_id"], "m_2")
+
+
+if __name__ == "__main__":
+    unittest.main()

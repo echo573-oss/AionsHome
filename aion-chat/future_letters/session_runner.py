@@ -477,6 +477,7 @@ def _build_session_instructions(
     river_available: bool,
     max_rounds: int,
     prompt_hint: str,
+    scene_now_str: str = "",
 ) -> str:
     recipients_desc = "、".join(
         f"{a.get('display_name') or a['id']}（id={a['id']}）" for a in actors
@@ -511,7 +512,7 @@ def _build_session_instructions(
         )
 
     hint_line = f"\n本次轻提示（仅作思考起点，可完全忽略）：{prompt_hint.strip()}\n" if prompt_hint.strip() else ""
-    now_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+    now_str = str(scene_now_str or "").strip() or datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
 
     category_examples_lines = "\n".join(
         f"  - {UNLOCK_MODE_LABELS.get(k, k)}（{k}）：{'、'.join(vals)}"
@@ -660,8 +661,15 @@ async def run_writing_opportunity(
     actor_name_map = {str(a["id"]): str(a.get("display_name") or a["id"]) for a in actors}
     actor_name_map.setdefault("all", "未来的大家")
 
-    allow_exploration = mode in ("free_roam", "revisit_branch", "random_memory", "present_note")
-    river_available = bool(baseline.get("river_available", False))
+    tt_spec = (branch_spec or {}).get("time_travel")
+    is_original_tt_letter = isinstance(tt_spec, dict) and str(tt_spec.get("mode") or "").strip().lower() == "original"
+    tt_scene_now_str = str(tt_spec.get("scene_time_str") or "").strip() if is_original_tt_letter else ""
+    allow_exploration = (
+        False
+        if is_original_tt_letter
+        else mode in ("free_roam", "revisit_branch", "random_memory", "present_note")
+    )
+    river_available = False if is_original_tt_letter else bool(baseline.get("river_available", False))
     initial_rounds = max(1, int(max_exploration_rounds or 8))
     effective_hard_max = (
         max(initial_rounds, int(hard_max_rounds))
@@ -731,6 +739,17 @@ async def run_writing_opportunity(
             })
     else:
         source_trace = {"writing_mode": mode}
+        if isinstance(tt_spec, dict) and tt_spec:
+            source_trace["time_travel"] = dict(tt_spec)
+            if tt_spec.get("source_window_id") and tt_spec.get("source_message_id"):
+                source_trace["branch"] = {
+                    "source_type": "formal_private",
+                    "persona_id": str(tt_spec.get("persona_id") or actor_id),
+                    "source_window_id": str(tt_spec.get("source_window_id") or ""),
+                    "source_window_title": str(tt_spec.get("source_window_title") or ""),
+                    "source_message_id": str(tt_spec.get("source_message_id") or ""),
+                    "source_message_created_at": tt_spec.get("anchor_ts"),
+                }
         context_blocks: list[str] = []
         used_source_window_id = ""
 
@@ -815,6 +834,7 @@ async def run_writing_opportunity(
                 river_available=river_available,
                 max_rounds=initial_rounds,
                 prompt_hint=prompt_hint,
+                scene_now_str=tt_scene_now_str,
             ),
         })
 
@@ -1019,6 +1039,12 @@ async def run_writing_opportunity(
                     illus_warnings.append("recovered_from_truncated_json")
                 if illus_warnings:
                     letter_trace["illustration_warnings"] = illus_warnings[:12]
+                is_reunion_letter = isinstance(tt_spec, dict) and bool(tt_spec.get("reunion_letter"))
+                resolved_category_label = (
+                    "重逢来信"
+                    if is_reunion_letter
+                    else str(item.get("category_label") or "")
+                )
                 try:
                     sealed = store.seal_letter(
                         author_id=actor_id,
@@ -1035,7 +1061,7 @@ async def run_writing_opportunity(
                         unlock_window_start=item.get("unlock_window_start"),
                         unlock_window_end=item.get("unlock_window_end"),
                         unlock_condition=str(item.get("unlock_condition") or ""),
-                        category_label=str(item.get("category_label") or ""),
+                        category_label=resolved_category_label,
                         model_key=inv_result.actual_model_key,
                         model_provider=inv_result.confirmed_provider or inv_result.actual_provider or resolved_provider,
                         model_id=confirmed_or_empty_model_id,

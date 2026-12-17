@@ -877,19 +877,30 @@ async def _fetch_chatroom_source_rows(source_ids: list[str], name_map: dict[str,
             if ":" not in source_id:
                 continue
             prefix, raw_id = source_id.split(":", 1)
-            if prefix != "chatroom":
-                continue
-            cur = await db.execute(
-                "SELECT sender, content, created_at FROM chatroom_messages WHERE id=? AND sender != 'system'",
-                (raw_id,),
-            )
-            row = await cur.fetchone()
-            if row:
-                rows.append({
-                    "name": name_map.get(row["sender"], row["sender"]),
-                    "content": row["content"],
-                    "created_at": row["created_at"],
-                })
+            if prefix == "chatroom":
+                cur = await db.execute(
+                    "SELECT sender, content, created_at FROM chatroom_messages WHERE id=? AND sender != 'system'",
+                    (raw_id,),
+                )
+                row = await cur.fetchone()
+                if row:
+                    rows.append({
+                        "name": name_map.get(row["sender"], row["sender"]),
+                        "content": row["content"],
+                        "created_at": row["created_at"],
+                    })
+            elif prefix == "lab":
+                cur = await db.execute(
+                    "SELECT role, content, created_at FROM persona_lab_messages WHERE id=?",
+                    (raw_id,),
+                )
+                row = await cur.fetchone()
+                if row:
+                    rows.append({
+                        "name": name_map.get("user" if row["role"] == "user" else "connor", row["role"]),
+                        "content": row["content"],
+                        "created_at": row["created_at"],
+                    })
     return rows
 
 

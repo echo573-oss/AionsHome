@@ -265,8 +265,9 @@ async def _candidate_rows(target: str, level: str) -> list[dict]:
         filters.append("period_kind=?")
         params.append(cfg["source_period_kind"])
     elif level == "daily":
-        # 压缩提炼出的长期事实若被用户改回日常，不再重新掉回单日压缩。
-        filters.append("COALESCE(period_kind,'')!='fact'")
+        # 压缩提炼出的长期事实若被用户改回日常，不再重新掉回单日压缩；
+        # 时空旅行回流记忆（period_kind='time_travel'）也不进入自动日/周/月压缩，留给用户手动整理。
+        filters.append("COALESCE(period_kind,'') NOT IN ('fact','time_travel')")
     where_sql = " AND ".join(filters)
     async with get_db() as db:
         db.row_factory = aiosqlite.Row

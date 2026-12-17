@@ -81,6 +81,16 @@ class ResumeAutoChatBody(BaseModel):
     additional_rounds: Optional[int] = Field(default=None, ge=1, le=50)
 
 
+class TimeTravelReflowBody(BaseModel):
+    model_key: Optional[str] = Field(default=None, max_length=128)
+
+
+class TimeTravelLetterBody(BaseModel):
+    prompt_hint: str = Field(default="", max_length=240)
+    auto_run: bool = Field(default=True)
+    background: bool = Field(default=True)
+
+
 @router.get("/personas")
 async def api_list_personas():
     return {
@@ -338,6 +348,52 @@ async def api_auto_chat_pause(window_id: str):
 async def api_auto_chat_resume(window_id: str, body: ResumeAutoChatBody = ResumeAutoChatBody()):
     try:
         return await resume_auto_chat(window_id, additional_rounds=body.additional_rounds)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/windows/{window_id}/time-travel/reflow")
+async def api_time_travel_reflow(window_id: str, body: TimeTravelReflowBody = TimeTravelReflowBody()):
+    from time_travel_reflow import reflow_time_travel_window
+
+    try:
+        return await reflow_time_travel_window(window_id, model_key=body.model_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/windows/{window_id}/time-travel/revoke-reflow")
+async def api_time_travel_revoke_reflow(window_id: str):
+    from time_travel_reflow import revoke_time_travel_reflow
+
+    try:
+        return await revoke_time_travel_reflow(window_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/windows/{window_id}/time-travel/letter")
+async def api_time_travel_letter(window_id: str, body: TimeTravelLetterBody = TimeTravelLetterBody()):
+    from future_letters.aionshome_adapter import trigger_time_travel_reunion_letter
+
+    try:
+        opp = await trigger_time_travel_reunion_letter(
+            window_id,
+            prompt_hint=body.prompt_hint,
+            auto_run=body.auto_run,
+            background=body.background,
+        )
+        return {
+            "ok": True,
+            "opportunity": opp,
+            "message": "已邀请写一封「重逢来信」，完成后将存入「寄往以后」信箱。",
+        }
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:

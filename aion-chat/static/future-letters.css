@@ -884,6 +884,22 @@
   }
 }
 
+.fl-reader-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.fl-tt-label {
+  font-size: 12px;
+  color: var(--text2);
+  margin-right: auto;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fl-envelope,
   .fl-tab,
