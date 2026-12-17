@@ -786,10 +786,12 @@ def _is_timeline_image_attachment(attachment) -> bool:
 
     if not url:
         return False
+    clean_url = url.split("?", 1)[0].split("#", 1)[0].lower()
+    if type_hint == "image/svg+xml" or clean_url.endswith(".svg"):
+        return False
     if type_hint == "image" or type_hint.startswith("image/"):
         return True
 
-    clean_url = url.split("?", 1)[0].split("#", 1)[0].lower()
     return any(clean_url.endswith(ext) for ext in _TIMELINE_IMAGE_EXTENSIONS)
 
 

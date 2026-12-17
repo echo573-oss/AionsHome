@@ -1161,8 +1161,11 @@ def _path_url_for_local_image(ref: str) -> str | None:
     return f"/uploads/{dest.name}"
 
 def _extract_reply_image_attachments(text: str) -> tuple[str, list]:
-    """Turn image refs in AI text into message attachments so mobile clients render them."""
-    attachments = []
+    """Turn SVG blocks and image refs in AI text into message attachments."""
+    from chat_svg_attachments import extract_svg_attachments
+
+    text, svg_attachments = extract_svg_attachments(text or "")
+    attachments = list(svg_attachments)
     ref_cache = {}
 
     def collect(ref: str):
@@ -2708,8 +2711,12 @@ async def send_message(conv_id: str, body: MsgCreate):
         body.content = user_msg["content"]
         duplicate_msg = None
     else:
+        from chat_svg_attachments import extract_svg_attachments
         from document_attachments import normalize_message_attachments
-        normalized_atts = normalize_message_attachments(body.attachments)
+        raw_user_content = body.content
+        cleaned_user_content, svg_atts = extract_svg_attachments(raw_user_content)
+        normalized_atts = _dedupe_attachments(normalize_message_attachments(body.attachments) + svg_atts)
+        body.content = cleaned_user_content
         user_atts = await fill_shared_preview(body.content, await _with_link_previews(body.content, normalized_atts))
         if body.theater_session_id:
             user_atts.append({'type':'kitchen_excluded'})
@@ -2718,7 +2725,7 @@ async def send_message(conv_id: str, body: MsgCreate):
             target_type="private",
             target_id=conv_id,
             sender="user",
-            content=body.content,
+            content=raw_user_content,
             attachments=body.attachments + ([{'type': 'rps_dedupe', 'round_id': body.rps_round_id}] if body.rps_round_id else []),
         )
         duplicate_msg = None

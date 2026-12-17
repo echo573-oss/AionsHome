@@ -4409,6 +4409,10 @@ async def _save_msg(
         msg_id = f"cm_{int(now * 1000)}_{sender[:1]}"
     att_list = attachments or []
     if sender != "system":
+        from chat_svg_attachments import extract_svg_attachments
+        content, svg_atts = extract_svg_attachments(content)
+        if svg_atts:
+            att_list = _dedupe_chatroom_attachments(list(att_list) + svg_atts)
         att_list = await _with_link_previews(content, att_list)
         if sender == "user":
             att_list = await fill_shared_preview(content, att_list)

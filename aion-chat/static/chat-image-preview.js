@@ -20,6 +20,10 @@
         source = '/api/chat-media/thumbnail?src=' + encodeURIComponent(parsed.pathname);
       }
     } catch (_) {}
+    const isSvg = /\.svg(?:$|[?#])/i.test(original);
+    if (isSvg) {
+      return `class="chat-svg-img" src="${escape(source)}" data-original-src="${escape(original)}" alt="SVG 绘图" loading="lazy" decoding="async" style="object-fit:contain;max-width:100%;border-radius:10px;cursor:pointer" onerror="this.onerror=null;this.src=this.dataset.originalSrc"`;
+    }
     // Reserve space before lazy images load so off-screen history stays off-screen.
     return `src="${escape(source)}" data-original-src="${escape(original)}" loading="lazy" decoding="async" width="120" height="90" style="object-fit:contain;max-width:100%;border-radius:8px;cursor:pointer" onerror="this.onerror=null;this.src=this.dataset.originalSrc"`;
   }

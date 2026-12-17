@@ -493,6 +493,10 @@ def _attachment_mime_type(att, fpath: Path) -> str:
     return mime
 
 
+def _is_svg_attachment(fpath: Path, mime: str) -> bool:
+    return mime.lower() == "image/svg+xml" or fpath.suffix.lower() == ".svg"
+
+
 def _openai_input_audio(fpath: Path, mime: str) -> dict:
     audio_format = _openai_input_audio_format(fpath, mime)
     if audio_format:
@@ -533,7 +537,10 @@ def build_multimodal_messages(history: list, *, include_audio: bool = False, inc
                 fpath = _resolve_attachment_path(att)
                 if fpath and fpath.exists():
                     mime = _attachment_mime_type(att, fpath)
-                    if mime.startswith("image/"):
+                    if _is_svg_attachment(fpath, mime):
+                        parts.append({"type": "text", "text": "[附有一张 SVG 绘图]"})
+                        has_file_parts = True
+                    elif mime.startswith("image/"):
                         b64 = base64.b64encode(fpath.read_bytes()).decode()
                         parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
                         has_file_parts = True
@@ -589,6 +596,9 @@ def build_gemini_contents(history: list, *, include_audio: bool = False):
                 fpath = _resolve_attachment_path(att)
                 if fpath and fpath.exists():
                     mime = _attachment_mime_type(att, fpath)
+                    if _is_svg_attachment(fpath, mime):
+                        parts.append({"text": "[附有一张 SVG 绘图]"})
+                        continue
                     if mime.startswith("audio/") and not include_audio:
                         continue
                     b64 = base64.b64encode(fpath.read_bytes()).decode()
@@ -1499,6 +1509,8 @@ def _build_cli_prompt(
                     fpath = _ensure_gemini_accessible(fpath)
                 if fpath and fpath.exists():
                     mime = mimetypes.guess_type(str(fpath))[0] or ""
+                    if _is_svg_attachment(fpath, mime):
+                        continue
                     if mime.startswith("image/"):
                         att_image_paths.append(str(fpath.resolve()))
                     elif mime.startswith("audio/"):
@@ -1599,6 +1611,8 @@ def _collect_cli_media_paths(messages: list, mime_prefix: str) -> tuple[str, ...
             if not fpath or not fpath.exists():
                 continue
             mime = mimetypes.guess_type(str(fpath))[0] or ""
+            if mime_prefix == "image/" and _is_svg_attachment(fpath, mime):
+                continue
             if not (mime.startswith(mime_prefix) or (
                 mime_prefix == "audio/" and isinstance(attachment, dict) and attachment.get("type") == "voice"
             )):
