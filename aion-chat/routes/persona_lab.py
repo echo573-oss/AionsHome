@@ -87,6 +87,7 @@ class TimeTravelReflowBody(BaseModel):
 
 class TimeTravelLetterBody(BaseModel):
     prompt_hint: str = Field(default="", max_length=240)
+    context_limit: Optional[int] = Field(default=None, ge=4, le=120)
     auto_run: bool = Field(default=True)
     background: bool = Field(default=True)
 
@@ -386,6 +387,7 @@ async def api_time_travel_letter(window_id: str, body: TimeTravelLetterBody = Ti
         opp = await trigger_time_travel_reunion_letter(
             window_id,
             prompt_hint=body.prompt_hint,
+            context_limit=body.context_limit,
             auto_run=body.auto_run,
             background=body.background,
         )

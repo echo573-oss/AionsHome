@@ -75,7 +75,8 @@
     const btnDisabled = (!env.is_opened && !env.can_open) ? ' disabled' : '';
     const integrityWarn = env.integrity_ok === false ? ' · 校验异常' : '';
     const displayCategory = (env.display_category || env.category_label || UNLOCK_MODE_LABELS[env.unlock_mode] || '').trim();
-    const metaParts = [displayCategory, MODE_LABELS[env.writing_mode] || ''].filter(Boolean);
+    const sourceBadge = (env.source_badge || (env.is_reunion_letter ? '重逢来信' : '')).trim();
+    const metaParts = [sourceBadge, displayCategory, MODE_LABELS[env.writing_mode] || ''].filter(Boolean);
 
     return `
       <article class="fl-envelope${openedCls}" data-id="${escapeHtml(env.id)}" data-color="${escapeHtml(color)}" data-wax="${escapeHtml(wax)}">
@@ -466,6 +467,8 @@
       `写于：${formatShortDate(letter.written_at)}`,
     ];
     const readerCategory = (letter.display_category || letter.category_label || UNLOCK_MODE_LABELS[letter.unlock_mode] || '').trim();
+    const readerSourceBadge = (letter.source_badge || (letter.is_reunion_letter ? '重逢来信' : '')).trim();
+    if (readerSourceBadge) metaBits.push(`来源：${readerSourceBadge}`);
     if (readerCategory) metaBits.push(`类别：${readerCategory}`);
     if (letter.opened_at) metaBits.push(`拆封于：${formatShortDate(letter.opened_at)}`);
     document.getElementById('flReaderMeta').innerHTML = metaBits.map((b) => `<span>${escapeHtml(b)}</span>`).join('');

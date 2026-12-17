@@ -1857,15 +1857,18 @@ async def trigger_time_travel_reunion_letter(
     window_id: str,
     *,
     prompt_hint: str = "",
+    context_limit: int | None = None,
     auto_run: bool = True,
     background: bool = True,
 ) -> dict[str, Any]:
     """从时空旅行窗口发起「重逢来信」，存入正式「寄往以后」信箱（不写正式记忆库）。
 
     - 原时空模式下，写信引擎关闭对今天记忆与《河》的探索，并同步传入历史场景时间；
+    - 历史参考条数默认沿用用户配置的窗口 context_limit（并支持本次单独覆盖），保留全部新增重逢对话，避免过度截断；
     - 实际创作时间（written_at / sealed_at）保持真实当前时间，source_trace 保留历史节点与分支定位。
     """
     from datetime import datetime
+    from chat_branching import clamp_history_limit
     from persona_lab_adapters import resolve_time_travel_scene_ts
     from persona_lab_core import get_lab_window, get_persona_adapter, list_lab_messages
 
@@ -1889,19 +1892,29 @@ async def trigger_time_travel_reunion_letter(
                 locked_model = str(actor.get("default_model_key") or "").strip()
                 break
 
-    msgs = await list_lab_messages(window_id, limit=80)
+    effective_limit = clamp_history_limit(
+        context_limit if context_limit is not None else snap.get("context_limit"),
+        default=50,
+    )
+    msgs = await list_lab_messages(window_id, limit=max(240, effective_limit + 120))
+    snapshot_msgs = [m for m in msgs if m.get("source") == "branch_snapshot"][-effective_limit:]
+    new_msgs = [m for m in msgs if m.get("source") != "branch_snapshot"]
+    selected_msgs = [*snapshot_msgs, *new_msgs]
+
     wb = load_worldbook() or {}
     user_name = str(wb.get("user_name") or "用户")
     ai_name = get_persona_adapter(pid).get_display_name()
 
+    budget_chars = max(16_000, min(60_000, effective_limit * 600))
     lines: list[str] = []
-    for m in msgs[-40:]:
+    for m in selected_msgs:
         speaker = user_name if m.get("role") == "user" else ai_name
         tag = "[历史快照] " if m.get("source") == "branch_snapshot" else ""
         text = str(m.get("content") or "").strip()
         if text:
-            lines.append(f"{tag}{speaker}：{text[:600]}")
-    trigger_context = "\n".join(lines)[:12_000]
+            lines.append(f"{tag}{speaker}：{text[:2000]}")
+    joined_context = "\n".join(lines)
+    trigger_context = joined_context[-budget_chars:] if len(joined_context) > budget_chars else joined_context
 
     mode = str(tt.get("mode") or "original").strip().lower()
     scene_ts = resolve_time_travel_scene_ts(window, snap)
@@ -1934,7 +1947,10 @@ async def trigger_time_travel_reunion_letter(
             "source_window_title": str(bm.get("source_window_title") or ""),
             "source_message_id": str(bm.get("source_message_id") or ""),
             "lab_window_id": window_id,
+            "scene_ts": scene_ts,
             "scene_time_str": scene_time_str,
+            "context_limit": effective_limit,
+            "trigger_context_budget_chars": budget_chars,
         },
     }
 

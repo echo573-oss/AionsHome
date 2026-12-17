@@ -25,6 +25,8 @@ from .domain import (
     WRITING_MODE_GUIDANCE,
     WRITING_MODE_LABELS,
     LetterError,
+    normalize_iso_datetime,
+    parse_iso_timestamp,
 )
 from .manifest import BranchExcerpt, ContextBudget, FutureLettersHostAdapter, ModelInvocationResult
 from .store import FutureLettersStore
@@ -85,6 +87,84 @@ def _is_quota_or_rate_limit_error(text: str) -> bool:
     if not lowered:
         return False
     return any(marker in lowered for marker in _QUOTA_ERROR_MARKERS)
+
+
+def _resolve_time_travel_unlock_dates(
+    *,
+    unlock_mode: str,
+    unlock_at: str | None,
+    unlock_window_start: str | None,
+    unlock_window_end: str | None,
+    scene_ts: float | None,
+    real_now_ts: float | None = None,
+) -> tuple[str | None, str | None, str | None, dict[str, Any] | None]:
+    """原时空写信拆封日期转换与校验：
+
+    - 若模型按真实未来填写（>= real_now_ts），原样保留；
+    - 若模型按历史场景时间填写相对未来（scene_ts < ts < real_now_ts），
+      按同样的时间间隔平移到真实未来（real_now_ts + (ts - scene_ts)），避免定时/随机信刚封存就立刻到期；
+    - 若日期早于或等于历史场景时间（<= scene_ts），抛出 letter:badDate 提示模型修正。
+    """
+    mode = str(unlock_mode or "free").strip().lower()
+    if scene_ts is None or mode not in ("scheduled", "random"):
+        return unlock_at, unlock_window_start, unlock_window_end, None
+
+    now_ts = float(real_now_ts) if real_now_ts is not None else datetime.now(timezone.utc).timestamp()
+
+    def _fmt_iso(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if mode == "scheduled":
+        norm = normalize_iso_datetime(unlock_at, end_of_day=False)
+        if not norm:
+            raise LetterError("letter:badDate", "定时解锁必须指定解锁日期", status_code=422)
+        raw_ts = parse_iso_timestamp(norm)
+        if raw_ts is None:
+            raise LetterError("letter:badDate", f"定时解锁日期无效：{unlock_at}", status_code=422)
+        if raw_ts >= now_ts:
+            return norm, unlock_window_start, unlock_window_end, None
+        if raw_ts <= scene_ts:
+            raise LetterError(
+                "letter:badDate",
+                f"定时解锁日期（{norm}）不能早于或等于当前场景时间，请指定未来的拆封日期",
+                status_code=422,
+            )
+        delta = raw_ts - scene_ts
+        mapped = _fmt_iso(now_ts + delta)
+        return mapped, unlock_window_start, unlock_window_end, {
+            "mode": "scheduled",
+            "original_scene_unlock_at": norm,
+            "converted_real_unlock_at": mapped,
+            "offset_seconds": round(delta),
+        }
+
+    # random
+    start_norm = normalize_iso_datetime(unlock_window_start, end_of_day=False)
+    end_norm = normalize_iso_datetime(unlock_window_end, end_of_day=True)
+    if not start_norm or not end_norm:
+        raise LetterError("letter:badDate", "随机来信必须提供起始和结束时间范围", status_code=422)
+    s_ts = parse_iso_timestamp(start_norm)
+    e_ts = parse_iso_timestamp(end_norm)
+    if s_ts is None or e_ts is None or e_ts <= s_ts:
+        raise LetterError("letter:badDate", "随机来信的结束时间必须晚于起始时间", status_code=422)
+    if s_ts >= now_ts:
+        return unlock_at, start_norm, end_norm, None
+    if e_ts <= scene_ts:
+        raise LetterError(
+            "letter:badDate",
+            f"随机解锁区间（{start_norm} ~ {end_norm}）不能早于当前场景时间，请指定未来的时间区间",
+            status_code=422,
+        )
+    start_offset = max(0.0, s_ts - scene_ts)
+    end_offset = max(start_offset + 86400.0, e_ts - scene_ts)
+    mapped_start = _fmt_iso(now_ts + start_offset)
+    mapped_end = _fmt_iso(now_ts + end_offset)
+    return unlock_at, mapped_start, mapped_end, {
+        "mode": "random",
+        "original_scene_window": [start_norm, end_norm],
+        "converted_real_window": [mapped_start, mapped_end],
+        "offset_seconds": [round(start_offset), round(end_offset)],
+    }
 
 
 def _estimate_session_chars(messages: list[dict[str, Any]]) -> int:
@@ -755,7 +835,14 @@ async def run_writing_opportunity(
 
         trigger_context = str((branch_spec or {}).get("trigger_context") or "").strip()
         if trigger_context:
-            trimmed_trigger = trigger_context[:budget.present_total_chars] if len(trigger_context) > budget.present_total_chars else trigger_context
+            tt_budget = 0
+            if isinstance(tt_spec, dict):
+                try:
+                    tt_budget = int(tt_spec.get("trigger_context_budget_chars") or 0)
+                except (TypeError, ValueError):
+                    tt_budget = 0
+            max_trigger_chars = max(budget.present_total_chars, min(60_000, tt_budget))
+            trimmed_trigger = trigger_context[-max_trigger_chars:] if len(trigger_context) > max_trigger_chars else trigger_context
             context_blocks.append(f"[触发写信时的聊天前情（只读参考，仅作思考起点）]\n{trimmed_trigger}")
             source_trace["trigger_context_included"] = True
 
@@ -1039,13 +1126,29 @@ async def run_writing_opportunity(
                     illus_warnings.append("recovered_from_truncated_json")
                 if illus_warnings:
                     letter_trace["illustration_warnings"] = illus_warnings[:12]
-                is_reunion_letter = isinstance(tt_spec, dict) and bool(tt_spec.get("reunion_letter"))
-                resolved_category_label = (
-                    "重逢来信"
-                    if is_reunion_letter
-                    else str(item.get("category_label") or "")
-                )
+                raw_unlock_mode = str(item.get("unlock_mode") or "free")
+                tt_scene_ts: float | None = None
+                if is_original_tt_letter and isinstance(tt_spec, dict):
+                    raw_sts = tt_spec.get("scene_ts")
+                    if raw_sts is None:
+                        raw_sts = tt_spec.get("anchor_ts")
+                    try:
+                        tt_scene_ts = float(raw_sts) if raw_sts is not None else None
+                    except (TypeError, ValueError):
+                        tt_scene_ts = None
                 try:
+                    resolved_unlock_at, resolved_win_start, resolved_win_end, unlock_mapping = (
+                        _resolve_time_travel_unlock_dates(
+                            unlock_mode=raw_unlock_mode,
+                            unlock_at=item.get("unlock_at"),
+                            unlock_window_start=item.get("unlock_window_start"),
+                            unlock_window_end=item.get("unlock_window_end"),
+                            scene_ts=tt_scene_ts,
+                        )
+                    )
+                    if unlock_mapping:
+                        letter_trace["time_travel_unlock_mapping"] = unlock_mapping
+                    # 保留模型/用户自定义 category_label 的创作自由；「重逢来信」由 source_trace.time_travel 独立标识
                     sealed = store.seal_letter(
                         author_id=actor_id,
                         author_name=actor_name,
@@ -1056,12 +1159,12 @@ async def run_writing_opportunity(
                         body=str(item.get("body") or ""),
                         voice_note_script=str(item.get("voice_note") or item.get("voice_note_script") or ""),
                         visual_style=item.get("visual_style") if isinstance(item.get("visual_style"), dict) else None,
-                        unlock_mode=str(item.get("unlock_mode") or "free"),
-                        unlock_at=item.get("unlock_at"),
-                        unlock_window_start=item.get("unlock_window_start"),
-                        unlock_window_end=item.get("unlock_window_end"),
+                        unlock_mode=raw_unlock_mode,
+                        unlock_at=resolved_unlock_at,
+                        unlock_window_start=resolved_win_start,
+                        unlock_window_end=resolved_win_end,
                         unlock_condition=str(item.get("unlock_condition") or ""),
-                        category_label=resolved_category_label,
+                        category_label=str(item.get("category_label") or ""),
                         model_key=inv_result.actual_model_key,
                         model_provider=inv_result.confirmed_provider or inv_result.actual_provider or resolved_provider,
                         model_id=confirmed_or_empty_model_id,

@@ -405,6 +405,9 @@ def to_envelope_dto(
     model_audit = source_trace.get("model_audit") if isinstance(source_trace, dict) else {}
     if not isinstance(model_audit, dict):
         model_audit = {}
+    tt_meta = source_trace.get("time_travel") if isinstance(source_trace, dict) else None
+    is_reunion_letter = isinstance(tt_meta, dict) and bool(tt_meta.get("reunion_letter"))
+    source_badge = "重逢来信" if is_reunion_letter else ""
     return {
         "id": record["id"],
         "author_id": record["author_id"],
@@ -421,6 +424,8 @@ def to_envelope_dto(
         "unlock_mode": mode,
         "category_label": category_label,
         "display_category": display_category,
+        "is_reunion_letter": is_reunion_letter,
+        "source_badge": source_badge,
         "unlock_at": visible_unlock_at,
         "unlock_window_start": record.get("unlock_window_start") or None,
         "unlock_window_end": record.get("unlock_window_end") or None,

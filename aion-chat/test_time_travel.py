@@ -239,7 +239,8 @@ class TestTimeTravelMode(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fl_entry["executed"])
         self.assertFalse(mem_entry["executed"])
 
-        # 验证 session_runner 在原时空重逢来信下：关闭探索、注入场景时间、封存为「重逢来信」且带真实创作时间
+        # 验证 session_runner 在原时空重逢来信下：关闭探索、注入场景时间、保留自定义 category_label、独立标记重逢来信，
+        # 并将基于历史场景时间的定时拆封日期自动平移到真实未来
         store = FutureLettersStore(Path(_TMP_DIR.name) / "tt_fl_root")
         opp = store.create_standalone_opportunity(
             actor_id="aion",
@@ -262,6 +263,7 @@ class TestTimeTravelMode(unittest.IsolatedAsyncioTestCase):
                     "source_window_title": "2025夏夜散步",
                     "source_message_id": "m_2",
                     "lab_window_id": "lab_win_1",
+                    "scene_ts": self.anchor_ts + 300,
                     "scene_time_str": "2025-08-12 21:35",
                 },
             },
@@ -295,7 +297,9 @@ class TestTimeTravelMode(unittest.IsolatedAsyncioTestCase):
                             "recipient_id": "user",
                             "title": "江边风起时",
                             "body": "写给穿过时光来看我的你。",
-                            "unlock_mode": "free",
+                            "unlock_mode": "scheduled",
+                            "unlock_at": "2025-09-12",
+                            "category_label": "悄悄话",
                         }],
                     }, ensure_ascii=False),
                     actual_model_key=mkey,
@@ -326,9 +330,109 @@ class TestTimeTravelMode(unittest.IsolatedAsyncioTestCase):
 
         envelopes = store.list_envelopes(viewer_id="user")
         env = next(e for e in envelopes if e["id"] == done_opp.letter_ids[0])
-        self.assertEqual(env["category_label"], "重逢来信")
+        # 自定义 category_label 保留，重逢来信作为独立来源标识存在
+        self.assertEqual(env["category_label"], "悄悄话")
+        self.assertTrue(env["is_reunion_letter"])
+        self.assertEqual(env["source_badge"], "重逢来信")
+        # 2025-09-12 已按相对场景偏移平移到真实未来，不会刚封存就立刻到期
+        self.assertEqual(env["state"], "sealed")
+        self.assertFalse(env["is_available"])
+        self.assertIn("time_travel_unlock_mapping", env["source_trace"])
         self.assertEqual(env["source_trace"]["time_travel"]["lab_window_id"], "lab_win_1")
         self.assertEqual(env["source_trace"]["branch"]["source_message_id"], "m_2")
+
+    def test_scene_unlock_date_conversion_and_validation(self):
+        from future_letters.domain import LetterError
+
+        scene_ts = self.anchor_ts  # 2025-08-12
+        real_now_ts = self.anchor_ts + 86400 * 490  # ~2026-12
+
+        # 1. 相对历史场景的未来日期 -> 平移到真实未来
+        u_at, _, _, mapping = fl_runner._resolve_time_travel_unlock_dates(
+            unlock_mode="scheduled",
+            unlock_at="2025-09-12",
+            unlock_window_start=None,
+            unlock_window_end=None,
+            scene_ts=scene_ts,
+            real_now_ts=real_now_ts,
+        )
+        self.assertIsNotNone(mapping)
+        self.assertGreater(fl_runner.parse_iso_timestamp(u_at), real_now_ts)
+
+        # 2. 已经是真实未来日期 -> 原样保留
+        u_at2, _, _, mapping2 = fl_runner._resolve_time_travel_unlock_dates(
+            unlock_mode="scheduled",
+            unlock_at="2028-01-01",
+            unlock_window_start=None,
+            unlock_window_end=None,
+            scene_ts=scene_ts,
+            real_now_ts=real_now_ts,
+        )
+        self.assertIsNone(mapping2)
+        self.assertTrue(u_at2.startswith("2028-01-01"))
+
+        # 3. 早于场景时间 -> 明确报错
+        with self.assertRaises(LetterError):
+            fl_runner._resolve_time_travel_unlock_dates(
+                unlock_mode="scheduled",
+                unlock_at="2025-08-01",
+                unlock_window_start=None,
+                unlock_window_end=None,
+                scene_ts=scene_ts,
+                real_now_ts=real_now_ts,
+            )
+
+        # 4. 随机信相对历史场景区间 -> 平移到真实未来区间
+        _, ws, we, r_map = fl_runner._resolve_time_travel_unlock_dates(
+            unlock_mode="random",
+            unlock_at=None,
+            unlock_window_start="2025-08-20",
+            unlock_window_end="2025-09-20",
+            scene_ts=scene_ts,
+            real_now_ts=real_now_ts,
+        )
+        self.assertIsNotNone(r_map)
+        self.assertGreater(fl_runner.parse_iso_timestamp(ws), real_now_ts)
+        self.assertGreater(fl_runner.parse_iso_timestamp(we), fl_runner.parse_iso_timestamp(ws))
+
+    async def test_concurrent_reflow_is_idempotent(self):
+        import asyncio
+
+        created = await chat_branching.create_chat_branch(
+            "aion",
+            "conv_old",
+            "m_2",
+            target_type="time_travel",
+            config_overrides={"time_travel_mode": "original"},
+            trigger_reply=False,
+        )
+        win_id = created["window"]["id"]
+        await persona_lab_core.save_lab_message(win_id, role="user", source="human", content="并发测试消息")
+
+        call_count = 0
+
+        async def _slow_ai(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            await asyncio.sleep(0.05)
+            return json.dumps({
+                "memories": [{"content": "并发回流只应写入一次。", "keywords": ["并发"], "importance": 0.6}]
+            }, ensure_ascii=False)
+
+        with patch("memory.get_embedding", new=AsyncMock(return_value=None)):
+            r1, r2 = await asyncio.gather(
+                reflow_time_travel_window(win_id, ai_call_fn=_slow_ai),
+                reflow_time_travel_window(win_id, ai_call_fn=_slow_ai),
+            )
+
+        self.assertEqual(call_count, 1)
+        statuses = {r1["status"], r2["status"]}
+        self.assertEqual(statuses, {"reflowed", "already_reflowed"})
+        async with database.get_db() as db:
+            cnt = await (await db.execute(
+                "SELECT COUNT(*) FROM memories WHERE source_conv=?", (f"time_travel:{win_id}",)
+            )).fetchone()
+            self.assertEqual(cnt[0], 1)
 
 
 if __name__ == "__main__":
