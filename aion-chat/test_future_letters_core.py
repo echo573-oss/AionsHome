@@ -1132,6 +1132,7 @@ class TestFutureLettersCoreStandalone(unittest.TestCase):
             self.assertIn("模式只是出发点", prompt)
             self.assertIn("不要简单复述或总结聊天内容", prompt)
             self.assertIn("鼓励原创性与意外性", prompt)
+            self.assertIn("不必因为这是寄往未来的信，就默认煽情、怀旧或告别", prompt)
             self.assertIn("比起完成我的期待，我更想收到一些我没有想到的东西", prompt)
             self.assertIn("避免标签堆叠或切换过密", prompt)
             self.assertIn("凡是依赖旧梗、某句话、某次争执或具体情境的信，记得给未来的知补足最低限度的前情", prompt)
