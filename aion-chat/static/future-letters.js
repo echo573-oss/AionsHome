@@ -431,6 +431,7 @@
     document.querySelectorAll('.fl-panel').forEach((sec) => {
       sec.hidden = sec.dataset.panel !== tabName;
     });
+    document.querySelector('.fl-main').scrollTop = 0;
     if (tabName === 'campaigns') {
       loadCampaigns();
     }
@@ -486,6 +487,7 @@
     const dialog = document.getElementById('flReaderDialog');
     const paper = document.getElementById('flReaderPaper');
     const visual = letter.visual_style || {};
+    paper.dataset.motif = envelopeMotif(letter);
     paper.dataset.paper = visual.paper_style || 'plain-cotton';
     document.getElementById('flReaderPostmark').textContent =
       visual.postmark || `写于 ${formatShortDate(letter.written_at)}`;

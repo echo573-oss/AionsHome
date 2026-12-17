@@ -184,11 +184,11 @@
 }
 
 /* 花枝图集 3×2；火漆 4×3，每套依次为完整、破裂。 */
-.fl-envelope[data-motif="1"] { --plant: 50% 0%; --wax-x: 66.6667%; --tint: #526636; }
-.fl-envelope[data-motif="2"] { --plant: 100% 0%; --wax-y: 50%; --tint: #986129; }
-.fl-envelope[data-motif="3"] { --plant: 0% 100%; --wax-x: 66.6667%; --wax-y: 50%; --tint: #476583; }
-.fl-envelope[data-motif="4"] { --plant: 50% 100%; --wax-y: 100%; --tint: #765077; }
-.fl-envelope[data-motif="5"] { --plant: 100% 100%; --wax-x: 66.6667%; --wax-y: 100%; --tint: #875338; }
+.fl-page [data-motif="1"] { --plant: 50% 0%; --wax-x: 66.6667%; --tint: #526636; }
+.fl-page [data-motif="2"] { --plant: 100% 0%; --wax-y: 50%; --tint: #986129; }
+.fl-page [data-motif="3"] { --plant: 0% 100%; --wax-x: 66.6667%; --wax-y: 50%; --tint: #476583; }
+.fl-page [data-motif="4"] { --plant: 50% 100%; --wax-y: 100%; --tint: #765077; }
+.fl-page [data-motif="5"] { --plant: 100% 100%; --wax-x: 66.6667%; --wax-y: 100%; --tint: #875338; }
 
 .fl-env-top { padding-right: 16%; }
 .fl-postmark {
@@ -292,26 +292,132 @@
 }
 
 /* 表单与面板容器 */
-.fl-sheet {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 18px;
+/* 同一套信纸用于书写、活动、归档与读信；保留原有横线和方格。 */
+.fl-page :is(.fl-sheet, .fl-reader-dialog, .fl-lightbox-bar, .aion-modal-dialog) {
+  --text: var(--ink);
+  --text2: var(--muted);
+  --text3: #726250;
+  --surface: var(--cream);
+  --surface2: #f1e9db;
+  --bg: #fffaf1a6;
+  --border: var(--rim);
+  --accent: var(--seal);
+  color-scheme: light;
+  color: var(--text);
+  font-family: MailSong, SimSun, serif;
+  overflow-wrap: anywhere;
+  accent-color: #797545;
 }
 
+.fl-page .fl-sheet, .fl-letter-paper, .fl-page dialog.aion-modal-dialog {
+  border: none;
+  border-image: url("future-art/paper.webp") 150 24 32 fill / 54px 9px 14px;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+.fl-sheet {
+  padding: 24px clamp(18px, 4vw, 36px) 30px;
+  filter: drop-shadow(0 4px 6px #49341924);
+}
+
+.fl-page :is(.fl-sheet,.fl-reader-dialog,.fl-lightbox-bar,.aion-modal-dialog) button {
+  font-family: inherit;
+  min-height: 40px;
+}
+
+.fl-page :is(.btn-save, .fl-btn-secondary, .aion-modal-btn-confirm:where(:not(.is-danger))) {
+  padding: 9px 16px;
+  border: 1px solid var(--rim);
+  border-radius: 10px;
+  background: linear-gradient(155deg, #b66d63, var(--seal));
+  color: white;
+  font-size: 14px;
+  box-shadow: 0 2px 4px #54391124;
+  cursor: pointer;
+}
+
+.fl-page .fl-btn-secondary {
+  background: linear-gradient(#fffaf2,#f0e5d3);
+  color: var(--ink);
+}
+
+.fl-sheet .form-label { color: var(--ink); font-size: 14px; }
+.fl-sheet .form-hint { font-size: 12px; line-height: 1.65; }
+.fl-sheet .form-input {
+  min-width: 0;
+  background: #fffdf6a8;
+  border-radius: 6px;
+  box-shadow: inset 0 1px 3px #6b461510;
+}
+.fl-sheet .form-input:focus {
+  border-color: #9b794f;
+  box-shadow: 0 0 0 3px #ad875321;
+}
+.fl-sheet .form-input::placeholder { color: #897866; }
+.fl-sheet .fl-body-textarea {
+  background-image: repeating-linear-gradient(transparent 0 calc(1.8em - 1px), #8f79532b calc(1.8em - 1px) 1.8em);
+  background-position: 0 9px;
+  background-attachment: local;
+  line-height: 1.8;
+}
+
+.fl-sheet .btn-row { flex-wrap: wrap; }
+.fl-sheet .fl-field, .fl-modes-box { min-width: 0; }
+.fl-sheet [hidden], .fl-reader-actions[hidden] { display: none; }
+.fl-sheet input::file-selector-button {
+  background: var(--surface2);
+  border: 1px solid var(--rim);
+  border-radius: 5px;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.fl-section-title, .fl-section-subtitle, .fl-letter-head {
+  position: relative;
+  padding-right: 54px;
+}
+
+.fl-section-title::after, .fl-letter-head::after, .fl-section-subtitle::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: -4px;
+  width: 40px;
+  aspect-ratio: 1.125;
+  background: url("future-art/wax.webp") 0 0 / 400% 300%;
+  filter: saturate(.75) drop-shadow(0 2px 1px #532e2133);
+}
+
+#flPanelCampaigns .fl-section-title::after { background-position: 66.6667% 0; }
+#flPanelBackup .fl-section-title::after { background-position: 0 50%; }
+.fl-letter-head::after {
+  background-position: calc(var(--wax-x, 0%) + 33.3333%) var(--wax-y, 0%);
+}
+.fl-section-subtitle::after {
+  background: url("future-art/flora.webp") 50% 0 / 300% 200%;
+  width: 32px;
+  aspect-ratio: 1;
+}
+#flPanelBackup .fl-section-subtitle::after { background-position: 100% 0; }
+
+
+.fl-page .fl-lightbox-bar { background: var(--cream); }
+.fl-page dialog.aion-modal-dialog { padding-top: 38px; }
 .fl-list-section {
   margin-top: 16px;
 }
 
 .fl-section-title {
-  margin: 0 0 6px;
-  font-size: 16px;
+  margin: 0 0 18px;
+  font-size: 21px;
   font-weight: 650;
 }
 
 .fl-section-subtitle {
-  margin: 0 0 12px;
-  font-size: 15px;
+  margin: 0 0 20px;
+  font-size: 17px;
   font-weight: 600;
 }
 
@@ -456,8 +562,9 @@
   width: min(680px, calc(100vw - 24px));
   max-height: calc(100vh - 36px);
   padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 16px;
+  margin: auto;
+  border: none;
+  border-radius: 10px;
   background: var(--surface);
   color: var(--text);
   overflow: auto;
@@ -470,11 +577,20 @@
 }
 
 .fl-letter-paper {
-  padding: 26px 24px 22px;
-  background: var(--surface);
+  padding: 26px 28px 24px;
+  isolation: isolate;
+  position: relative;
 }
 
-.fl-letter-paper[data-paper="ruled-letter"] {
+.fl-letter-paper::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.fl-letter-paper[data-paper="ruled-letter"]::before {
   background-image: repeating-linear-gradient(
     to bottom,
     transparent,
@@ -483,7 +599,7 @@
   );
 }
 
-.fl-letter-paper[data-paper="grid-journal"] {
+.fl-letter-paper[data-paper="grid-journal"]::before {
   background-image:
     linear-gradient(to right, color-mix(in srgb, var(--border) 35%, transparent) 1px, transparent 1px),
     linear-gradient(to bottom, color-mix(in srgb, var(--border) 35%, transparent) 1px, transparent 1px);
@@ -616,7 +732,7 @@
 }
 
 .fl-letter-body {
-  font-size: 15px;
+  font-size: 17px;
   line-height: 1.9;
   overflow-wrap: anywhere;
   min-height: 120px;
@@ -870,12 +986,15 @@
 }
 
 @media (max-width: 520px) {
+  .fl-section-title, .fl-section-subtitle, .fl-letter-head h2 {
+    text-shadow: 0 0 4px var(--cream), 0 0 8px var(--cream);
+  }
   .fl-main {
     padding: 12px 8px calc(28px + env(safe-area-inset-bottom, 0px));
   }
 
   .fl-letter-paper {
-    padding: 20px 16px 18px;
+    padding: 22px 18px 20px;
   }
   .fl-illus-card {
     padding: 14px 10px 10px;
