@@ -52,12 +52,22 @@ class _Wire:
         params = request.get("params") or {}
         method = request.get("method")
         if method == "initialize":
-            result = {"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": self.accepts_images}}}
+            result = {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "promptCapabilities": {
+                        "image": self.accepts_images,
+                        "embeddedContext": getattr(self, "supports_embedded_context", False),
+                    }
+                },
+            }
         elif method == "session/new":
             self._update(sessionUpdate="available_commands_update", availableCommands=[
                 {"name": name} for name in self.commands
             ])
             result = {"sessionId": self.session_id, "configOptions": self._options()}
+            if getattr(self, "empty_catalog", False):
+                result["models"] = {"availableModels": []}
         elif method == "session/set_config_option":
             if params["configId"] == "model":
                 self.model = params["value"]
@@ -441,3 +451,44 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         events = [event async for event in self.turn("hello again", scope="window-1")]
         self.assertFalse(events[0][1][0])
         self.assertEqual(self.wires[1].returncode, 0)
+
+    async def test_cold_start_empty_model_catalog_retries_once_and_succeeds(self):
+        orig_spawn = acp.asyncio.create_subprocess_exec
+        spawn_count = 0
+
+        async def flaky_spawn(*args, **kwargs):
+            nonlocal spawn_count
+            wire = await orig_spawn(*args, **kwargs)
+            if spawn_count == 0:
+                wire.empty_catalog = True
+            spawn_count += 1
+            return wire
+
+        with patch.object(acp.asyncio, "create_subprocess_exec", side_effect=flaky_spawn), \
+                patch.object(acp.asyncio, "sleep", return_value=None) as sleep_mock:
+            events = [event async for event in self.turn("hello after cold start")]
+        self.assertIn(("text", "正文"), events)
+        self.assertEqual(spawn_count, 2)
+        self.assertEqual(self.wires[0].returncode, 0)
+        sleep_mock.assert_called_once_with(acp.COLD_START_RETRY_DELAY)
+
+    async def test_video_attachment_uses_embedded_resource_and_checks_capability(self):
+        clip = self.box / "clip.mp4"
+        clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        with self.assertRaisesRegex(acp.agy.AntigravityError, "不支持视频附件"):
+            [event async for event in acp.stream("看视频", "gemini-4-argon", "low", timeout=3, video_paths=(str(clip),))]
+
+        orig_spawn = acp.asyncio.create_subprocess_exec
+
+        async def video_capable_spawn(*args, **kwargs):
+            wire = await orig_spawn(*args, **kwargs)
+            wire.supports_embedded_context = True
+            return wire
+
+        with patch.object(acp.asyncio, "create_subprocess_exec", side_effect=video_capable_spawn):
+            events = [event async for event in acp.stream("看视频", "gemini-4-argon", "low", timeout=3, video_paths=(str(clip),))]
+        self.assertIn(("text", "正文"), events)
+        prompt_req = next(r for r in self.wires[-1].requests if r.get("method") == "session/prompt")
+        resource_blocks = [b for b in prompt_req["params"]["prompt"] if b.get("type") == "resource"]
+        self.assertEqual(len(resource_blocks), 1)
+        self.assertEqual(resource_blocks[0]["resource"]["mimeType"], "video/mp4")

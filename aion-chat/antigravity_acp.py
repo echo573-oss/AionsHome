@@ -20,8 +20,69 @@ _MAX_SESSIONS = 4
 _IDLE_TTL = 30 * 60
 _HANDSHAKE_TIMEOUT = 30
 _MAX_AUDIO_READ_FAILURES = 2
+COLD_START_RETRY_DELAY = 2.0
+_COLD_START_CATALOG_ERROR = "ACP 冷启动拉取模型列表失败（网络波动），请稍后重试"
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+_VIDEO_EXT_MIME = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
 # AGY 1.5 的无工具陪伴 agent 仍会公布这三个内置斜杠命令。
 _COMPANION_COMMANDS = {"plan", "grill-me", "learn"}
+
+
+def _video_mime_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in _VIDEO_EXT_MIME:
+        return _VIDEO_EXT_MIME[suffix]
+    return mimetypes.guess_type(path.name)[0] or "video/mp4"
+
+
+def _read_media_bytes(path: Path, *, label: str) -> bytes:
+    if path.stat().st_size > MAX_MEDIA_BYTES:
+        raise agy.AntigravityError(f"{label}超过 ACP 20MB 上限，请压缩后再发送")
+    raw = path.read_bytes()
+    if len(raw) > MAX_MEDIA_BYTES:
+        raise agy.AntigravityError(f"{label}超过 ACP 20MB 上限，请压缩后再发送")
+    return raw
+
+
+class _ColdStartModelCatalogError(agy.AntigravityError):
+    """ACP 冷启动未拉到上游模型列表，等待后可重开一次进程重试。"""
+
+
+def _inspect_model_catalog(new_result) -> str:
+    """检查 session/new 返回的模型目录状态：'empty' / 'populated' / 'unknown'。"""
+    if not isinstance(new_result, dict):
+        return "unknown"
+    options = new_result.get("configOptions")
+    if not isinstance(options, list):
+        options = []
+    models_block = new_result.get("models")
+    available_models = (
+        models_block.get("availableModels")
+        if isinstance(models_block, dict) and isinstance(models_block.get("availableModels"), list)
+        else None
+    )
+    model_opt = next((o for o in options if isinstance(o, dict) and o.get("id") == "model"), None)
+    model_choices = (
+        model_opt.get("options")
+        if isinstance(model_opt, dict) and isinstance(model_opt.get("options"), list)
+        else None
+    )
+    if (
+        (available_models is not None and len(available_models) == 0)
+        or model_opt is None
+        or (model_choices is not None and len(model_choices) == 0)
+    ):
+        return "empty"
+    if (
+        (available_models is not None and len(available_models) > 0)
+        or (model_choices is not None and len(model_choices) > 0)
+    ):
+        return "populated"
+    return "unknown"
 
 
 def _stage_audio(stack, workspace, paths):
@@ -84,7 +145,9 @@ class _Session:
         self.last_used = time.monotonic()
         self.state = None
         self.accepts_images = False
+        self.supports_embedded_context = False
         self.image_paths: tuple[str, ...] = ()
+        self.video_paths: tuple[str, ...] = ()
         self.workspace = workspace
         self.audio_paths = {agy._resolve_agent_path(path, workspace) for path in audio_paths}
         self.audio_calls: dict[str, str] = {}
@@ -172,7 +235,9 @@ class _Session:
         if "error" in message:
             error = message["error"]
             code = error.get("code")
-            raise agy.AntigravityError(f"ACP 请求失败（{code}），请检查模型、登录、额度或网络")
+            detail = error.get("message") or ""
+            suffix = f"：{detail}" if detail else ""
+            raise agy.AntigravityError(f"ACP 请求失败（{code}）{suffix}，请检查模型、登录、额度或网络")
         return message["result"]
 
     async def _rpc(self, method, params):
@@ -182,16 +247,23 @@ class _Session:
             if message.get("id") == request_id:
                 return self._result(message)
 
-    async def configure(self, workspace, model, effort):
+    async def configure(self, workspace, model, effort, *, has_videos=False):
         init = await self._rpc("initialize", {
             "protocolVersion": 1, "clientCapabilities": {},
             "clientInfo": {"name": "AionsHome", "version": "1"},
         })
         if init.get("protocolVersion") != 1:
             raise agy.AntigravityError("ACP 协议版本不兼容")
-        self.accepts_images = init.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image") is True
+        prompt_caps = init.get("agentCapabilities", {}).get("promptCapabilities", {}) or {}
+        self.accepts_images = prompt_caps.get("image") is True
+        self.supports_embedded_context = prompt_caps.get("embeddedContext") is True
+        if has_videos and not self.supports_embedded_context:
+            raise agy.AntigravityError("当前 ACP 服务不支持视频附件，请升级 agy CLI 至 1.5.27 及以上")
         result = await self._rpc("session/new", {"cwd": str(workspace), "mcpServers": []})
         self.session_id = result["sessionId"]
+        catalog_state = _inspect_model_catalog(result)
+        if catalog_state == "empty":
+            raise _ColdStartModelCatalogError(_COLD_START_CATALOG_ERROR)
         options = result["configOptions"]
         for key, desired in (("model", model), ("thought_level", effort)):
             option = next((option for option in options if option["id"] == key), {})
@@ -200,9 +272,14 @@ class _Session:
                 if key == "thought_level" and choices and desired not in choices:
                     names = "、".join(level for level in ("low", "medium", "high", "xhigh", "max") if level in choices)
                     raise agy.AntigravityError(f"当前模型不支持所选思考档位，可用：{names or '请查看 AGY 配置'}")
-                reply = await self._rpc("session/set_config_option", {
-                    "sessionId": self.session_id, "configId": key, "value": desired,
-                })
+                try:
+                    reply = await self._rpc("session/set_config_option", {
+                        "sessionId": self.session_id, "configId": key, "value": desired,
+                    })
+                except agy.AntigravityError as exc:
+                    if key == "model" and catalog_state != "populated" and "unknown model id" in str(exc).lower():
+                        raise _ColdStartModelCatalogError(_COLD_START_CATALOG_ERROR) from exc
+                    raise
                 options = reply["configOptions"]
         selected = {option["id"]: option.get("currentValue") for option in options}
         if selected.get("model") != model or selected.get("thought_level") != effort:
@@ -210,9 +287,11 @@ class _Session:
         while self.session_id not in self.commands:
             await self._read()
 
-    async def reply(self, prompt, timeout, image_paths=()):
+    async def reply(self, prompt, timeout, image_paths=(), video_paths=()):
         if image_paths and not self.accepts_images:
             raise agy.AntigravityError("当前 AGY ACP 不支持原图，请改用普通 AGY 识图")
+        if video_paths and not self.supports_embedded_context:
+            raise agy.AntigravityError("当前 ACP 服务不支持视频附件，请升级 agy CLI 至 1.5.27 及以上")
         blocks = [{"type": "text", "text": prompt}]
         for filename in image_paths:
             path = Path(filename)
@@ -221,6 +300,17 @@ class _Session:
                 {"type": "image", "mimeType": mimetypes.guess_type(path.name)[0],
                  "data": base64.b64encode(path.read_bytes()).decode("ascii")},
             ))
+        for filename in video_paths:
+            path = Path(filename)
+            raw = _read_media_bytes(path, label="视频附件")
+            blocks.append({
+                "type": "resource",
+                "resource": {
+                    "uri": path.resolve().as_uri(),
+                    "mimeType": _video_mime_type(path),
+                    "blob": base64.b64encode(raw).decode("ascii"),
+                },
+            })
         deadline = asyncio.get_running_loop().time() + timeout
         async with asyncio.timeout_at(deadline):
             request_id = await self.rpc.request("session/prompt", {
@@ -271,7 +361,7 @@ async def close_sessions():
     await asyncio.gather(*(session.close() for session in sessions), return_exceptions=True)
 
 
-async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=None, priority=None, image_paths=(), audio_paths=()):
+async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=None, priority=None, image_paths=(), audio_paths=(), video_paths=()):
     """持久会话沿用 AGY 的优先级队列；未完成时销毁，不自动重放。"""
     binary = agy.find_binary()
     if not binary:
@@ -306,30 +396,47 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
             if staged_audio:
                 stats["cache_miss_reason"] = "本轮读取原声"
             reuse = False
-            # ACP 会话仍保有先前传过的原图；原图离开上下文时不能继续使用旧会话。
+            # ACP 会话仍保有先前传过的原图和视频；离开上下文时不能继续使用旧会话。
             image_expired = bool(session and set(session.image_paths).difference(image_paths))
+            video_expired = bool(session and set(session.video_paths).difference(video_paths))
             if resolve_turn:
-                prompt, _, reuse, stats = resolve_turn(session.state if session and not image_expired else None)
+                prompt, _, reuse, stats = resolve_turn(
+                    session.state if session and not image_expired and not video_expired else None
+                )
                 if image_expired:
                     stats = {**stats, "cache_miss_reason": "图片已离开上下文"}
+                elif video_expired:
+                    stats = {**stats, "cache_miss_reason": "视频已离开上下文"}
             if not reuse and session:
                 await session.close()
                 session = None
             already_sent = set(session.image_paths) if reuse else set()
             outgoing_images = tuple(path for path in image_paths if path not in already_sent)
+            already_sent_videos = set(session.video_paths) if reuse else set()
+            outgoing_videos = tuple(path for path in video_paths if path not in already_sent_videos)
             await record_cli_prompt(prompt, instructions_file=workspace / ".agents" / "agents" / f"{agent}.md")
             yield "session", (reuse, stats)
             if session is None:
-                process = await asyncio.create_subprocess_exec(
-                    binary, "acp", "--stdio", "--agent", agent,
-                    "--include-default-customizations=false", cwd=workspace, env=agy._cli_env(),
-                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024, **agy._process_options(),
-                )
-                session = _Session(process, workspace, staged_audio)
-                async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
-                    await session.configure(workspace, model, effort)
-            async with aclosing(session.reply(prompt, timeout, outgoing_images)) as events:
+                for attempt in range(2):
+                    process = await asyncio.create_subprocess_exec(
+                        binary, "acp", "--stdio", "--agent", agent,
+                        "--include-default-customizations=false", cwd=workspace, env=agy._cli_env(),
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024, **agy._process_options(),
+                    )
+                    session = _Session(process, workspace, staged_audio)
+                    try:
+                        async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+                            await session.configure(workspace, model, effort, has_videos=bool(outgoing_videos))
+                        break
+                    except _ColdStartModelCatalogError:
+                        await session.close()
+                        session = None
+                        if attempt == 0:
+                            await asyncio.sleep(COLD_START_RETRY_DELAY)
+                            continue
+                        raise
+            async with aclosing(session.reply(prompt, timeout, outgoing_images, outgoing_videos)) as events:
                 async for kind, data in events:
                     if kind == "done":
                         reply, usage = data
@@ -339,6 +446,7 @@ async def stream(prompt, model, effort, *, timeout, scope=None, resolve_turn=Non
                                 await _sessions.pop(oldest).close()
                             session.state = {**stats, "last_reply_text": reply}
                             session.image_paths = tuple(image_paths)
+                            session.video_paths = tuple(video_paths)
                             session.last_used = time.monotonic()
                             _sessions[scope] = session
                             completed = True

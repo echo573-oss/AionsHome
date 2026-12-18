@@ -42,6 +42,18 @@ class VertexUSRoutingTests(unittest.TestCase):
             self.assertIsNone(route.vertex_us_project("other-model"))
             read.assert_not_called()
 
+    def test_token_refresh_retries_once_on_transient_error(self):
+        from google.auth.exceptions import TransportError
+
+        credential = Mock(valid=False, project_id="example-project", token="fresh-token")
+        credential.refresh.side_effect = [TransportError("hourly rotation race"), None]
+        with patch.object(route.time, "sleep") as sleep_mock:
+            url, headers = route.vertex_endpoint("gemini-4-argon", None, lambda: credential)
+        self.assertIn("/projects/example-project/locations/global/", url)
+        self.assertEqual(headers, {"Authorization": "Bearer fresh-token"})
+        self.assertEqual(credential.refresh.call_count, 2)
+        sleep_mock.assert_called_once_with(route._VERTEX_REFRESH_RETRY_DELAY)
+
 
 class VertexUSChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_local_chat_entrypoint_preserves_vertex_behavior_in_us(self):

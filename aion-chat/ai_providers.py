@@ -792,6 +792,7 @@ async def call_vertex(messages: list, model: str, meta: dict | None = None, temp
     try:
         url, headers = await asyncio.to_thread(_vertex_endpoint, model)
     except Exception as error:
+        log.warning("Vertex 认证失败: %s: %s", type(error).__name__, error)
         yield f"[Gemini错误] Vertex 认证失败（{type(error).__name__}），请检查本机凭证和到 Google 的网络连接。"
         return
     eff = reasoning_effort if reasoning_effort is not None else (meta.get("reasoning_effort") if meta else None)
@@ -1611,11 +1612,12 @@ def _collect_cli_media_paths(messages: list, mime_prefix: str) -> tuple[str, ...
             if not fpath or not fpath.exists():
                 continue
             mime = mimetypes.guess_type(str(fpath))[0] or ""
+            is_voice = isinstance(attachment, dict) and attachment.get("type") == "voice"
             if mime_prefix == "image/" and _is_svg_attachment(fpath, mime):
                 continue
-            if not (mime.startswith(mime_prefix) or (
-                mime_prefix == "audio/" and isinstance(attachment, dict) and attachment.get("type") == "voice"
-            )):
+            if mime_prefix == "video/" and is_voice:
+                continue
+            if not (mime.startswith(mime_prefix) or (mime_prefix == "audio/" and is_voice)):
                 continue
             resolved = str(fpath.resolve())
             found[os.path.normcase(resolved)] = resolved
@@ -2089,6 +2091,22 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
     effort = str((meta or {}).get("reasoning_effort") or SETTINGS.get("siwc_reasoning_effort") or "medium").lower()
     media_roots = _cli_media_roots()
     prompt_messages, image_paths = _prepare_acp_images(messages, media_roots)
+    video_paths = tuple(
+        path for path in _collect_cli_media_paths(prompt_messages, "video/")
+        if any(Path(path).is_relative_to(root) for root in media_roots)
+    )
+    if video_paths:
+        annotated_messages = []
+        for message in prompt_messages:
+            msg_videos = [
+                path for path in _collect_cli_media_paths([message], "video/")
+                if path in video_paths
+            ]
+            if msg_videos:
+                labels = "、".join(f"视频{video_paths.index(path) + 1}" for path in msg_videos)
+                message = {**message, "content": f"{message.get('content') or ''}\n（视频附件：{labels}）"}
+            annotated_messages.append(message)
+        prompt_messages = annotated_messages
     audio_paths = ()
     if antigravity_model_supports_audio(model):
         current_user_messages = [m for m in current_turn_messages(messages)
@@ -2107,15 +2125,19 @@ async def call_antigravity_acp(messages: list, model: str, meta: dict | None = N
             surface = "private" if meta.get("_conv_id") or meta.get("conv_id") else "room"
             scope = f"{surface}:{_codex_session_scope_key(meta)}"
     record_runtime_info(provider="antigravity_acp", model_id=model, endpoint="stdio://agy",
-                        api_interface="antigravity_acp_jsonrpc", environment={"audio_count": len(audio_paths)})
+                        api_interface="antigravity_acp_jsonrpc",
+                        environment={"audio_count": len(audio_paths), "video_count": len(video_paths)})
     started = time.monotonic()
     first_text = True
     yield f"{CLI_STATUS_PREFIX}AGY ACP 正在回复…"
     try:
+        stream_kwargs = {}
+        if video_paths:
+            stream_kwargs["video_paths"] = video_paths
         events = antigravity_acp.stream(
             prompt, model, effort, timeout=antigravity_cli._timeout_seconds(_antigravity_print_timeout(meta)),
             scope=scope, resolve_turn=resolver, priority=(meta or {}).get("_agy_priority"), image_paths=image_paths,
-            audio_paths=audio_paths,
+            audio_paths=audio_paths, **stream_kwargs,
         )
         async with aclosing(own_stream(events)) as events:
             async for kind, data in events:

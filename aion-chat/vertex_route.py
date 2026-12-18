@@ -2,6 +2,7 @@
 
 import os
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -13,6 +14,21 @@ VERTEX_US_AUTH_DIR = VERTEX_CREDENTIALS_PATH.parent / "vertex-us"
 VERTEX_US_PROJECT_PATH = VERTEX_US_AUTH_DIR / "project"
 VERTEX_US_ADC_PATH = VERTEX_US_AUTH_DIR / "application_default_credentials.json"
 _refresh_lock = Lock()
+_VERTEX_REFRESH_RETRY_DELAY = 0.6
+
+
+def _refresh_credentials_with_retry(credentials) -> None:
+    """整点 token 轮换撞车或瞬时网络抖动时，短退避后重试一次。"""
+    from google.auth.exceptions import RefreshError, TransportError
+    from google.auth.transport.requests import Request
+
+    if credentials.valid:
+        return
+    try:
+        credentials.refresh(Request())
+    except (TransportError, RefreshError, OSError):
+        time.sleep(_VERTEX_REFRESH_RETRY_DELAY)
+        credentials.refresh(Request())
 
 
 def vertex_us_project(model):
@@ -51,24 +67,19 @@ def vertex_endpoint(model, api_key, load_credentials, *, stream=False, us_projec
     if us_project:
         if not re.fullmatch(r"(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)", us_project):
             raise ValueError("Invalid Vertex project")
-        from google.auth.transport.requests import Request
 
         with _refresh_lock:
             credentials = load_vertex_us_credentials(VERTEX_US_ADC_PATH, us_project)
-            if not credentials.valid:
-                credentials.refresh(Request())
+            _refresh_credentials_with_retry(credentials)
             headers = {"Authorization": f"Bearer {credentials.token}", "x-goog-user-project": us_project}
         prefix = f"https://{VERTEX_US_HOST}/v1/projects/{us_project}/locations/us"
     elif api_key:
         prefix = base
         headers = {"x-goog-api-key": api_key}
     else:
-        from google.auth.transport.requests import Request
-
         with _refresh_lock:
             credentials = load_credentials()
-            if not credentials.valid:
-                credentials.refresh(Request())
+            _refresh_credentials_with_retry(credentials)
             headers = {"Authorization": f"Bearer {credentials.token}"}
         prefix = f"{base}/projects/{credentials.project_id}/locations/global"
     return f"{prefix}/publishers/google/models/{model}:{method}", headers
