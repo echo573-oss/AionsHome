@@ -1137,6 +1137,39 @@ class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_developer_instructions_sent_in_thread_start_and_system_messages_lifted(self):
+        import ai_providers
+
+        proc = _MultiTurnProcess()
+
+        async def spawn(*_args, **_kwargs):
+            return proc
+
+        _ = [
+            ev async for ev in stream_codex_app_server(
+                ["node", "codex.js", "app-server", "--stdio"],
+                env={},
+                cwd="ws",
+                model="gpt-6.3-astra",
+                prompt="hello",
+                image_paths=[],
+                reasoning_summary="auto",
+                developer_instructions="persona-in-developer",
+                spawn=spawn,
+            )
+        ]
+        thread_start = next(m for m in proc.messages if m.get("method") == "thread/start")
+        self.assertEqual(thread_start["params"].get("developerInstructions"), "persona-in-developer")
+
+        dev, rest = ai_providers._split_codex_chat_messages([
+            {"role": "system", "content": "你是 Aion"},
+            {"role": "system", "content": "系统能力规则"},
+            {"role": "user", "content": "早安"},
+        ])
+        self.assertIn("你是 Aion", dev)
+        self.assertIn("系统能力规则", dev)
+        self.assertEqual(rest, [{"role": "user", "content": "早安"}])
+
 
 if __name__ == "__main__":
     unittest.main()

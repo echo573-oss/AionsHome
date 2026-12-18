@@ -2506,7 +2506,6 @@ def _build_codex_chat_command(
         f'model_reasoning_summary="{summary_val}"',
         f"model_instructions_file={json.dumps(str(resolved_instructions_file), ensure_ascii=False)}",
         f"model_catalog_json={json.dumps(str(Path(_CODEX_CHAT_HOME) / 'companion-models.json'), ensure_ascii=False)}",
-        f"developer_instructions={json.dumps(_CODEX_CHAT_DEVELOPER_INSTRUCTIONS, ensure_ascii=False)}",
         "features.shell_tool=false",
         "features.multi_agent=false",
         "features.multi_agent_v2=false",
@@ -3416,6 +3415,21 @@ def _build_agy_session_resolver(
     )
 
 
+def _split_codex_chat_messages(messages: list) -> tuple[str, list]:
+    """将消息开头连续的 system 消息提升到 Codex 原生 developerInstructions 通道。"""
+    system_parts: list[str] = []
+    idx = 0
+    while idx < len(messages) and messages[idx].get("role") == "system":
+        text = _strip_replacement_chars(str(messages[idx].get("content") or "")).strip()
+        if text:
+            system_parts.append(text)
+        idx += 1
+    developer_parts = list(system_parts)
+    if _CODEX_CHAT_DEVELOPER_INSTRUCTIONS:
+        developer_parts.append(_CODEX_CHAT_DEVELOPER_INSTRUCTIONS)
+    return "\n\n".join(developer_parts), messages[idx:]
+
+
 def _build_codex_thread_resolver(
     messages: list,
     *,
@@ -3426,10 +3440,12 @@ def _build_codex_thread_resolver(
     verbosity: str,
     reasoning_summary: str,
     instructions_file: Path | None = None,
+    developer_instructions: str = "",
     full_audio_paths: tuple[str, ...] = (),
     include_audio: bool = False,
 ):
     """为符合条件的聊天对话构建同一线程增量续写解析器；不满足时返回 None 走一次性会话。"""
+    dev_digest = hashlib.sha256(developer_instructions.encode("utf-8")).hexdigest()[:16] if developer_instructions else ""
     return _build_cli_session_resolver(
         messages,
         capability_name="prompt_cache_layout",
@@ -3442,6 +3458,7 @@ def _build_codex_thread_resolver(
             "verbosity": verbosity,
             "summary": reasoning_summary,
             "instructions_file": str(instructions_file or _CODEX_COMPANION_INSTRUCTIONS_FILE),
+            "developer_digest": dev_digest,
             "include_audio": bool(include_audio),
         },
         allow_delta_images=True,
@@ -3457,9 +3474,10 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                          verbosity: str | None = None,
                          *, include_audio: bool = False):
     """通过请求级 Codex App Server 会话增量返回正文与可读推理摘要。"""
-    image_paths = _collect_cli_image_paths(messages)
-    audio_paths = _collect_cli_media_paths(messages, "audio/") if include_audio else ()
-    prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
+    developer_instructions, remaining_messages = _split_codex_chat_messages(messages)
+    image_paths = _collect_cli_image_paths(remaining_messages)
+    audio_paths = _collect_cli_media_paths(remaining_messages, "audio/") if include_audio else ()
+    prompt = _build_cli_prompt(remaining_messages, include_image_refs=False, include_audio_refs=False)
 
     node = shutil.which("node") or "node"
     if not get_codex_script():
@@ -3527,7 +3545,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
         async with _codex_semaphore():
             resolve_turn = (
                 _build_codex_thread_resolver(
-                    messages,
+                    remaining_messages,
                     full_prompt=prompt,
                     full_image_paths=image_paths,
                     full_audio_paths=audio_paths,
@@ -3537,6 +3555,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     verbosity=verbosity_norm,
                     reasoning_summary=reasoning_summary_val,
                     instructions_file=instructions_file,
+                    developer_instructions=developer_instructions,
                 )
                 if main_chat
                 else None
@@ -3549,6 +3568,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 "image_paths": list(image_paths),
                 "audio_paths": list(audio_paths),
                 "reasoning_summary": reasoning_summary_val,
+                "developer_instructions": developer_instructions,
                 "runtime_meta": meta,
             }
             if dynamic:
@@ -3567,7 +3587,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     await record_cli_prompt(
                         turn_prompt,
                         instructions_file=instructions_file,
-                        developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
+                        developer=developer_instructions,
                         images=(*turn_images, *turn_audios),
                     )
                     update_runtime_info({
@@ -3580,7 +3600,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 await record_cli_prompt(
                     prompt,
                     instructions_file=instructions_file,
-                    developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
+                    developer=developer_instructions,
                     images=(*image_paths, *audio_paths),
                 )
 
@@ -3604,7 +3624,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 await record_cli_prompt(
                     prompt,
                     instructions_file=instructions_file,
-                    developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
+                    developer=developer_instructions,
                     images=(*image_paths, *audio_paths),
                 )
     except FileNotFoundError as error:

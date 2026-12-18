@@ -363,6 +363,53 @@ async def build_context_segments(
         schedule_text = build_schedule_prompt(schedules)
         segments.append(ContextSegment(CTX_RUNTIME, f"【当前日程列表】\n{schedule_text}"))
 
+    if "app_supervision" not in excluded and is_capability_enabled("app_supervision"):
+        try:
+            from app_supervision_ai import build_app_supervision_status_text
+            supervision_status = build_app_supervision_status_text()
+            if supervision_status:
+                segments.append(ContextSegment(CTX_RUNTIME, supervision_status))
+        except Exception:
+            pass
+
+    if "svakom" not in excluded:
+        try:
+            import svakom_ai
+            if svakom_ai.state().get("enabled"):
+                strength_text = svakom_ai.reference_strength_prompt()
+                if strength_text:
+                    segments.append(ContextSegment(CTX_RUNTIME, strength_text))
+        except Exception:
+            pass
+
+    if "transfer" not in excluded and is_capability_enabled("transfer"):
+        try:
+            if who == "connor":
+                from routes.connor_wallet import _get_connor_balance
+                wallet_bal = await _get_connor_balance()
+            else:
+                from routes.wallet import _get_balance
+                wallet_bal = await _get_balance()
+            segments.append(ContextSegment(CTX_RUNTIME, f"你的钱包当前余额：{wallet_bal:.2f}元。"))
+        except Exception:
+            pass
+
+    if "english_corner_reminder" not in excluded and is_capability_enabled("english_corner_reminder"):
+        try:
+            from english_corner import get_unlearned_count
+            learning_count = await get_unlearned_count()
+        except Exception:
+            learning_count = 0
+        if learning_count > 0:
+            segments.append(ContextSegment(
+                CTX_RUNTIME,
+                f"学习角目前还有 {learning_count} 张正在学习的英语卡片。这是当前正常聊天中"
+                f"的一项明确提醒任务：当前{user_name}表达无聊，没事干时，或你认为合理的时候，主动提醒"
+                f"{user_name}去学习，但不要一直说教。"
+                "先查看近期对话；如果刚提醒过就不要每轮重复，否则应找机会实际提醒。"
+                "提醒要简短、具体并符合你的人设，可以哄、逗、轻微激将，或者提出陪学，但不要说教、羞辱或制造焦虑。",
+            ))
+
     if is_capability_enabled("location_context"):
         try:
             from location import format_location_for_prompt, load_location_config

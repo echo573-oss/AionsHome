@@ -558,18 +558,22 @@ async def _start_ephemeral_thread(
     *,
     model: str,
     cwd: str,
+    developer_instructions: str | None = None,
 ) -> dict:
+    thread_params = {
+        "model": model,
+        "cwd": cwd,
+        "approvalPolicy": "never",
+        "sandbox": "read-only",
+        "ephemeral": True,
+    }
+    if developer_instructions:
+        thread_params["developerInstructions"] = developer_instructions
     return await _request(
         process,
         request_id,
         "thread/start",
-        {
-            "model": model,
-            "cwd": cwd,
-            "approvalPolicy": "never",
-            "sandbox": "read-only",
-            "ephemeral": True,
-        },
+        thread_params,
         pending,
     )
 
@@ -701,6 +705,7 @@ class _CodexSessionWorker:
         audio_paths: list[str] | tuple[str, ...] = (),
         reasoning_summary: str,
         effort: str | None = None,
+        developer_instructions: str | None = None,
         image_results: bool = False,
         spawn: Callable[..., Awaitable[object]] | None = None,
         resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
@@ -815,7 +820,12 @@ class _CodexSessionWorker:
                         req_id = self.next_request_id
                         self.next_request_id += 1
                         self.thread_result = await _start_ephemeral_thread(
-                            self.process, pending, req_id, model=model, cwd=self.cwd
+                            self.process,
+                            pending,
+                            req_id,
+                            model=model,
+                            cwd=self.cwd,
+                            developer_instructions=developer_instructions,
                         )
                         self.thread_id = str((self.thread_result.get("thread") or {}).get("id") or "")
                         if not self.thread_id:
@@ -920,6 +930,7 @@ class _CodexSessionPool:
         audio_paths: list[str] | tuple[str, ...] = (),
         reasoning_summary: str,
         effort: str | None = None,
+        developer_instructions: str | None = None,
         image_results: bool = False,
         spawn: Callable[..., Awaitable[object]] | None = None,
         resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
@@ -962,6 +973,7 @@ class _CodexSessionPool:
                 audio_paths=audio_paths,
                 reasoning_summary=reasoning_summary,
                 effort=effort,
+                developer_instructions=developer_instructions,
                 image_results=image_results,
                 spawn=spawn,
                 resolve_turn=resolve_turn,
@@ -1003,6 +1015,7 @@ async def stream_codex_app_server(
     image_paths: list[str] | tuple[str, ...],
     reasoning_summary: str,
     effort: str | None = None,
+    developer_instructions: str | None = None,
     image_results: bool = False,
     audio_paths: list[str] | tuple[str, ...] = (),
     spawn: Callable[..., Awaitable[object]] | None = None,
@@ -1026,6 +1039,7 @@ async def stream_codex_app_server(
             audio_paths=audio_paths,
             reasoning_summary=reasoning_summary,
             effort=effort,
+            developer_instructions=developer_instructions,
             image_results=image_results,
             spawn=spawn,
             resolve_turn=resolve_turn,
@@ -1055,7 +1069,12 @@ async def stream_codex_app_server(
     try:
         init_result, next_id = await _initialize_process(process, pending, 1)
         thread_result = await _start_ephemeral_thread(
-            process, pending, next_id, model=model, cwd=cwd
+            process,
+            pending,
+            next_id,
+            model=model,
+            cwd=cwd,
+            developer_instructions=developer_instructions,
         )
         next_id += 1
         thread_id = str((thread_result.get("thread") or {}).get("id") or "")

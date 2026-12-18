@@ -135,15 +135,15 @@ class AppSupervisionCapabilityTests(unittest.TestCase):
         self.assertNotIn("剩余", text)
         self.assertNotIn("旧的整机锁提示", text)
 
-    def test_capability_prompt_builder_uses_in_memory_cache_synchronously(self):
-        sentinel = "cached supervision text"
+    def test_capability_prompt_builder_uses_static_rules_and_runtime_carries_status(self):
+        rules_sentinel = "static supervision rules"
         with (
             patch("capabilities.is_capability_enabled", side_effect=lambda key: key == "app_supervision"),
-            patch("app_supervision_ai.build_app_supervision_ability_text", return_value=sentinel) as build,
+            patch("app_supervision_ai.build_app_supervision_rules_text", return_value=rules_sentinel) as build_rules,
         ):
             items = asyncio.run(capabilities.build_capability_prompt_items("User X"))
-        self.assertIn(sentinel, items)
-        build.assert_called_once()
+        self.assertIn(rules_sentinel, items)
+        build_rules.assert_called_once()
 
     def test_passive_context_injection_is_shared_and_does_not_duplicate(self):
         messages = [{"role": "assistant", "content": "recent"}, {"role": "user", "content": "trigger"}]

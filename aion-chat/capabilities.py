@@ -694,9 +694,9 @@ async def build_capability_prompt_items(
     if _active("expressive_voice"):
         from expressive_voice import prompt as expressive_voice_prompt
         abilities.append(expressive_voice_prompt())
-    from svakom_ai import capture_permission, reference_strength_prompt, PROMPT as SVAKOM_PROMPT
+    from svakom_ai import capture_permission, PROMPT as SVAKOM_PROMPT
     if capture_permission(excluded="svakom" in excluded_capabilities):
-        abilities.append(SVAKOM_PROMPT + '\n' + reference_strength_prompt())
+        abilities.append(SVAKOM_PROMPT)
 
     from ankni_ai import capture_permission as capture_ankni, PROMPT as ANKNI_PROMPT
     if capture_ankni(excluded="ankni" in excluded_capabilities):
@@ -740,8 +740,8 @@ async def build_capability_prompt_items(
         ])
 
     if _active("app_supervision"):
-        from app_supervision_ai import build_app_supervision_ability_text
-        supervision_text = build_app_supervision_ability_text()
+        from app_supervision_ai import build_app_supervision_rules_text
+        supervision_text = build_app_supervision_rules_text()
         if supervision_text:
             abilities.append(supervision_text)
 
@@ -923,40 +923,14 @@ async def build_capability_prompt_items(
         )
 
     if _active("transfer"):
-        try:
-            if who == "connor":
-                from routes.connor_wallet import _get_connor_balance
-                wallet_bal = await _get_connor_balance()
-            else:
-                from routes.wallet import _get_balance
-                wallet_bal = await _get_balance()
-            abilities.append(
-                f"[转账：n元] — 给{user_name}转账（n为正整数），会从你的钱包余额中扣除。"
-                f"你的钱包当前余额：{wallet_bal:.2f}元。余额不足时不要转账。"
-            )
-        except Exception:
-            pass
+        abilities.append(
+            f"[转账：n元] — 给{user_name}转账（n为正整数），会从你的钱包余额中扣除。余额不足时不要转账。"
+        )
 
     if _active("luckin"):
         luckin_text = luckin_ability_text()
         if luckin_text:
             abilities.append(luckin_text)
-
-    if _active("english_corner_reminder"):
-        from english_corner import get_unlearned_count
-
-        try:
-            learning_count = await get_unlearned_count()
-        except Exception:
-            learning_count = 0
-        if learning_count > 0:
-            abilities.append(
-                f"学习角目前还有 {learning_count} 张正在学习的英语卡片。这是当前正常聊天中"
-                f"的一项明确提醒任务：当前{user_name}表达无聊，没事干时，或你认为合理的时候，主动提醒"
-                f"{user_name}去学习，但不要一直说教。"
-                "先查看近期对话；如果刚提醒过就不要每轮重复，否则应找机会实际提醒。"
-                "提醒要简短、具体并符合你的人设，可以哄、逗、轻微激将，或者提出陪学，但不要说教、羞辱或制造焦虑。"
-            )
 
     proactive_text = proactive_ability_text(who)
     if proactive_text:
