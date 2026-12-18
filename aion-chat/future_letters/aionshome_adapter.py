@@ -37,6 +37,7 @@ from config import MODELS, is_model_deprecated, load_worldbook, resolve_model_ke
 from context_blocks import build_persona_prefix
 from context_builder import fetch_merged_timeline, render_merged_timeline
 from database import get_db
+from private_messages import insert_private_message
 from system_logs import is_private_model_call, private_model_call
 
 from .campaign import WritingCampaignManager
@@ -1691,23 +1692,20 @@ async def publish_future_letter_sealed_notice(
     if target_channel == "private":
         msg_id = f"msg_{time.time_ns()}_fl_sealed"
         async with get_db() as db:
-            await db.execute(
-                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                (msg_id, target_scope, "system", content, created_at, att_json),
-            )
+            msg = {
+                "id": msg_id,
+                "conv_id": target_scope,
+                "role": "system",
+                "content": content,
+                "created_at": created_at,
+                "attachments": attachments,
+            }
+            event = await insert_private_message(db, msg, touch=False)
             await db.commit()
-        msg = {
-            "id": msg_id,
-            "conv_id": target_scope,
-            "role": "system",
-            "content": content,
-            "created_at": created_at,
-            "attachments": attachments,
-        }
         try:
             from ws import manager
 
-            await manager.broadcast({"type": "msg_created", "data": msg})
+            await manager.broadcast(event)
         except Exception:
             pass
         return msg

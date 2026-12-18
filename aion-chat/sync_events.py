@@ -47,6 +47,12 @@ def is_sync_event_type(event_type: str) -> bool:
     return event_type in _ENTITY_BY_EVENT
 
 
+def require_private_cursor(event: dict) -> None:
+    # 私聊不能回到“先提交消息、广播时再补事件”。重发既有消息显式带空游标。
+    if _ENTITY_BY_EVENT.get(event.get("type")) == "message" and "sync_seq" not in event:
+        raise ValueError("私聊消息必须在写入事务中登记同步事件")
+
+
 def sanitize_sync_event(event: dict) -> dict:
     """Keep hidden persona metadata out of durable reconnect payloads."""
     cleaned = copy.deepcopy(event)
@@ -87,7 +93,13 @@ async def append_sync_event(db, event: dict) -> int | None:
         ),
     )
     lastrowid = getattr(cursor, "lastrowid", None)
-    return int(lastrowid) if lastrowid is not None else None
+    if lastrowid is None or cursor.rowcount == 0:
+        raise RuntimeError("同步事件缺少持久游标")
+    seq = int(lastrowid)
+    # 同事务和独立提交共用同一个补读窗口，不能只靠后者触发清理。
+    if seq % 100 == 0:
+        await db.execute("DELETE FROM sync_events WHERE seq <= ?", (seq - 20_000,))
+    return seq
 
 
 def attach_sync_seq(event: dict, seq: int | None) -> dict:
@@ -101,21 +113,17 @@ async def persist_sync_event(event: dict) -> int | None:
     async with get_db() as db:
         seq = await append_sync_event(db, event)
         if seq is not None:
-            # Bound disk use while keeping a generous reconnect window.
-            if seq % 100 == 0:
-                await db.execute(
-                    "DELETE FROM sync_events WHERE seq <= "
-                    "COALESCE((SELECT MAX(seq) - 20000 FROM sync_events), 0)"
-                )
             await db.commit()
         return seq
 
 
 async def broadcast_synced(broadcaster, event: dict, seq: int | None = None) -> dict:
     """Broadcast once, preserving the legacy type and adding a durable cursor."""
+    if seq is None:
+        require_private_cursor(event)
     from expressive_voice import prepare_message
     await prepare_message(event)
-    if seq is None:
+    if seq is None and "sync_seq" not in event:
         try:
             seq = await persist_sync_event(event)
         except Exception:
@@ -123,6 +131,6 @@ async def broadcast_synced(broadcaster, event: dict, seq: int | None = None) -> 
             # table.  Live delivery still works; foreground refresh is the
             # final safety net until the table is available.
             seq = None
-    payload = attach_sync_seq(event, seq)
+    payload = attach_sync_seq(event, seq if seq is not None else event.get("sync_seq"))
     await broadcaster.broadcast(payload)
     return payload

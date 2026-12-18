@@ -7,7 +7,7 @@ from generation_control import current_generation, generation_event
 import asyncio, json, logging, time
 from weakref import WeakKeyDictionary, WeakSet
 from fastapi import WebSocket
-from config import load_worldbook
+from config import private_ai_name
 
 log = logging.getLogger("ws")
 WS_SEND_TIMEOUT_SECONDS = 5.0
@@ -30,18 +30,6 @@ def _offer_wechat_mode_event(event: dict) -> bool:
         return False
 
 
-def _clean_private_ai_name(ai_name: str | None) -> str:
-    return (ai_name or "").strip() or "AI"
-
-
-def _current_private_ai_name() -> str:
-    try:
-        wb = load_worldbook()
-    except Exception:
-        return "AI"
-    return _clean_private_ai_name(wb.get("ai_name"))
-
-
 def _current_chatroom_ai_name(sender: str) -> str:
     """Resolve the web-configured display name for a chatroom AI actor."""
     clean_sender = (sender or "").strip().lower()
@@ -53,7 +41,7 @@ def _current_chatroom_ai_name(sender: str) -> str:
         _user_name, ai_name, connor_name = get_chatroom_names()
         raw_name = connor_name if clean_sender == "connor" else ai_name
     except Exception:
-        raw_name = _current_private_ai_name() if clean_sender == "aion" else ""
+        raw_name = private_ai_name() if clean_sender == "aion" else ""
     return str(raw_name or "").strip() or fallback
 
 
@@ -68,7 +56,8 @@ def _with_notification_sender(event: dict) -> dict:
     enriched["data"] = data
     if event_type == "msg_created":
         if data.get("role") == "assistant":
-            sender_name = _current_private_ai_name()
+            sender_name = data.get("sender_name") if event.get("sync_seq") else None
+            sender_name = sender_name or private_ai_name()
             data["sender"] = sender_name
             data["sender_name"] = sender_name
         return enriched
@@ -413,16 +402,22 @@ class ConnectionManager:
                 data = {**data, "data": enrich_debug(data["data"])}
             except Exception:
                 log.exception("Unable to enrich AI system log")
+        from sync_events import require_private_cursor
+        require_private_cursor(data)
         # Diagnostics must also arrive after a generation has been stopped.
         if data.get("type") != "system_log":
             data = generation_event(data)
+        next_chat = data.get("_next_chat_minutes")
+        if next_chat is not None:
+            data = dict(data)
+            del data["_next_chat_minutes"]
         from expressive_voice import prepare_message, start_message
         await prepare_message(data)
         proactive_changed = False
         autonomy_changed = False
         try:
             from proactive_companionship import process_visible_message_event
-            data, proactive_changed = await process_visible_message_event(data)
+            data, proactive_changed = await process_visible_message_event(data, next_chat=next_chat)
         except Exception as exc:
             log.warning("proactive companionship event hook failed: %s", type(exc).__name__)
         try:

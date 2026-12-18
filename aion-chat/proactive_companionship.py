@@ -90,7 +90,7 @@ def _message_actor(event: dict) -> str | None:
     return None
 
 
-async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
+async def process_visible_message_event(event: dict, *, next_chat: int | None = None) -> tuple[dict, bool]:
     """Clear old timers, then apply the visible AI message's fresh decision."""
     actor = _message_actor(event)
     if actor is None:
@@ -103,6 +103,8 @@ async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
     if actor != "user":
         clean_text, decision = extract_next_chat_decision(clean_text)
         data["content"] = clean_text
+        if next_chat is not None:
+            decision = next_chat
 
     async with connect_db(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -116,11 +118,14 @@ async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
                 "DELETE FROM schedules WHERE type=? AND status='active' AND origin=?",
                 (PROACTIVE_TYPE, actor),
             )
-            table = "messages" if updated.get("type") == "msg_created" else "chatroom_messages"
-            await db.execute(
-                f"UPDATE {table} SET content=? WHERE id=?",
-                (clean_text, str(data.get("id") or "")),
-            )
+            # 新私聊已在写入时清理；兼容其他入口，晚到广播不能覆盖后续编辑。
+            original = event["data"].get("content")
+            if original != clean_text:
+                table = "messages" if updated.get("type") == "msg_created" else "chatroom_messages"
+                await db.execute(
+                    f"UPDATE {table} SET content=? WHERE id=? AND content=?",
+                    (clean_text, str(data.get("id") or ""), original),
+                )
 
             if decision is not NO_DECISION and decision is not None and is_proactive_enabled(actor):
                 created_at = float(data.get("created_at") or time.time())

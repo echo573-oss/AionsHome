@@ -100,11 +100,17 @@ async def _save_command_notice(msg_id, raw, command, status, *, conv_id=None, ro
             f'INSERT OR REPLACE INTO {table} (id, {scope_key}, {role_key}, content, created_at, attachments) VALUES (?,?,?,?,?,?)',
             (notice_id, scope_id, 'system', summary, now, json.dumps(attachments, ensure_ascii=False)),
         )
+        message = {
+            'id': notice_id, scope_key: scope_id, role_key: 'system', 'content': summary,
+            'created_at': now, 'attachments': attachments,
+        }
+        if conv_id:
+            from private_messages import private_event
+            event = await private_event(db, 'msg_created', message)
+        else:
+            event = {'type': 'chatroom_msg_created', 'data': message}
         await db.commit()
-    await manager.broadcast({'type': 'msg_created' if conv_id else 'chatroom_msg_created', 'data': {
-        'id': notice_id, scope_key: scope_id, role_key: 'system', 'content': summary,
-        'created_at': now, 'attachments': attachments,
-    }})
+    await manager.broadcast(event)
 
 
 def capture_permission(*, excluded=False):

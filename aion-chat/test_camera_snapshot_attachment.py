@@ -120,6 +120,8 @@ class MonitorSystemAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "messages.db"
         async with aiosqlite.connect(self.db_path) as db:
+            from database import ensure_sync_events
+            await ensure_sync_events(db)
             await db.executescript(
                 """
                 CREATE TABLE conversations (

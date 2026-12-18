@@ -35,10 +35,11 @@ async def record_notice(db, *, menu_id, proposal_id, meal, action, origin):
         event = {'type':'chatroom_msg_created','data':{'id':msg_id,'room_id':room[0],'sender':'system',
                  'content':text,'attachments':attachments,'created_at':now}}
     else:
-        await db.execute('INSERT INTO messages (id,conv_id,role,content,attachments,created_at) VALUES (?,?,?,?,?,?)',
-                         (msg_id,conv_id,'system',text,json.dumps(attachments),now))
-        event = {'type':'msg_created','data':{'id':msg_id,'conv_id':conv_id,'role':'system',
-                 'content':text,'attachments':attachments,'created_at':now}}
+        from private_messages import insert_private_message
+        return await insert_private_message(db, dict(
+            id=msg_id, conv_id=conv_id, role='system', content=text,
+            attachments=attachments, created_at=now,
+        ), touch=False)
     if 'sync_events' in tables:
         from sync_events import append_sync_event, attach_sync_seq
         event = attach_sync_seq(event, await append_sync_event(db,event))

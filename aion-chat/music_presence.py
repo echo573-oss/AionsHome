@@ -682,12 +682,12 @@ async def _write_daily_memory(
 ) -> list:
     """走主私聊显式记忆的同一条插入。听歌记忆是额外的一层，不把这轮对话标成已覆盖。"""
     from memory import get_embedding
-    from routes.chat import _insert_private_memory_records
+    from private_messages import insert_private_memory_records
 
     vector = await get_embedding(content)
     source_label = f"chatroom:{ai_msg_id}" if str(source_conv).startswith("chatroom:") else ""
     async with get_db() as db:
-        saved = await _insert_private_memory_records(
+        saved = await insert_private_memory_records(
             db,
             source_conv,
             user_msg_id,

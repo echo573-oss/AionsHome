@@ -80,6 +80,8 @@ def test_command_notices_persist_but_never_enter_model_history(isolated, tmp_pat
     isolated.setattr(svakom_ai.manager, 'broadcast', AsyncMock(side_effect=sent.append))
     async def run():
         async with test_db() as db:
+            from database import ensure_sync_events
+            await ensure_sync_events(db)
             for table, scope, role in (('messages', 'conv_id', 'role'), ('chatroom_messages', 'room_id', 'sender')):
                 await db.execute(f'CREATE TABLE {table} (id TEXT PRIMARY KEY, {scope} TEXT, {role} TEXT, content TEXT, created_at REAL, attachments TEXT)')
             await db.commit()

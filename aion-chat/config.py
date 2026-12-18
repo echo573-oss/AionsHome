@@ -285,6 +285,13 @@ def _default_worldbook() -> dict:
         "persona_micro_anchor_enabled": False,
     }
 
+def private_ai_name() -> str:
+    try:
+        return (load_worldbook().get("ai_name") or "").strip() or "AI"
+    except Exception:
+        return "AI"
+
+
 def load_worldbook():
     defaults = _default_worldbook()
     if WORLDBOOK_PATH.exists():

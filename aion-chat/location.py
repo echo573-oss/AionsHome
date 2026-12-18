@@ -14,6 +14,7 @@ from config import (
     load_worldbook, save_chat_status,
 )
 from database import get_db
+from private_messages import insert_private_message
 from ws import manager
 from system_logs import room_log_context
 
@@ -1570,32 +1571,24 @@ async def _call_core_location(
             )
             sys_now = time.time()
             sys_msg_id = f"msg_{int(sys_now * 1000)}_ls"
-            await db.execute(
-                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                (sys_msg_id, conv_id, "system", sys_content, sys_now, "[]"),
-            )
+            sys_msg = {
+                "id": sys_msg_id, "conv_id": conv_id, "role": "system",
+                "content": sys_content, "created_at": sys_now, "attachments": [],
+            }
+            event = await insert_private_message(db, sys_msg, touch=False)
             await db.commit()
-        sys_msg = {
-            "id": sys_msg_id, "conv_id": conv_id, "role": "system",
-            "content": sys_content, "created_at": sys_now, "attachments": [],
-        }
-        await manager.broadcast({"type": "msg_created", "data": sys_msg})
+        await manager.broadcast(event)
 
         async with get_db() as db:
             now2 = time.time()
-            await db.execute(
-                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-                (core_msg_id, conv_id, "assistant", full_text, now2, "[]", reasoning_content),
-            )
-            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now2, conv_id))
+            core_msg = {
+                "id": core_msg_id, "conv_id": conv_id, "role": "assistant",
+                "content": full_text, "created_at": now2, "attachments": [],
+                "reasoning_content": reasoning_content,
+            }
+            event = await insert_private_message(db, core_msg)
             await db.commit()
-
-        core_msg = {
-            "id": core_msg_id, "conv_id": conv_id, "role": "assistant",
-            "content": full_text, "created_at": now2, "attachments": [],
-            "reasoning_content": reasoning_content,
-        }
-        await manager.broadcast({"type": "msg_created", "data": core_msg})
+        await manager.broadcast(event)
 
         from routes.files import export_conversation
         await export_conversation(conv_id)

@@ -250,6 +250,18 @@ def transcript_for_context(attachments):
     return '\n'.join(commands)
 
 
+def append_voice_clip(data, attachments, sender, clips):
+    """只准备语音卡片，实际合成仍在提交后的广播阶段启动。"""
+    if clips:
+        clip = clips[0]
+        is_ready = enabled() and ready(sender)
+        status = 'pending' if is_ready else 'unavailable'
+        if clip.get('error'):
+            status = 'failed'
+        attachments.append({'type': 'expressive_voice', 'msg_id': data['id'], 'status': status,
+            'error': '' if is_ready else missing_hint(), **clip})
+
+
 async def prepare_message(event):
     """Runs before message sync/push, after DB insert. Mutates the shared message."""
     identity = _identity(event)
@@ -270,14 +282,7 @@ async def prepare_message(event):
         if any(a.get('type') == 'expressive_voice' for a in attachments if isinstance(a, dict)):
             data['content'], data['attachments'] = row[0], attachments
             return
-        if clips:
-            clip = clips[0]
-            is_ready = enabled() and ready(sender)
-            status = 'pending' if is_ready else 'unavailable'
-            if clip.get('error'):
-                status = 'failed'
-            attachments.append({'type': 'expressive_voice', 'msg_id': data['id'], 'status': status,
-                'error': '' if is_ready else missing_hint(), **clip})
+        append_voice_clip(data, attachments, sender, clips)
         data['content'], data['attachments'] = clean, attachments
         await db.execute(f'UPDATE {table} SET content=?, attachments=? WHERE id=?',
                          (clean, json.dumps(attachments, ensure_ascii=False), data['id']))
@@ -413,6 +418,13 @@ async def _produce(identity, data, manager, autoplay):
             await manager.send_tts_event({'type': 'tts_done', 'data': playback_payload})
 
 
+async def _clip_event(db, table, message):
+    if table == 'messages':
+        from private_messages import private_event
+        return await private_event(db, 'msg_updated', message)
+    return {'type': 'chatroom_msg_updated', 'data': message}
+
+
 async def _update_clip(table, data, clip, manager, *, notify=True):
     async with get_db() as db:
         cur = await db.execute(f'SELECT content, attachments FROM {table} WHERE id=?', (data['id'],))
@@ -422,10 +434,13 @@ async def _update_clip(table, data, clip, manager, *, notify=True):
         attachments = [a for a in _attachments(row[1]) if not isinstance(a, dict) or a.get('type') != 'expressive_voice']
         attachments.append(clip)
         await db.execute(f'UPDATE {table} SET attachments=? WHERE id=?', (json.dumps(attachments, ensure_ascii=False), data['id']))
+        updated = dict(data, content=row[0], attachments=attachments)
+        if notify:
+            event = await _clip_event(db, table, updated)
         await db.commit()
-    data.update(content=row[0], attachments=attachments)
+    data.update(updated)
     if notify:
-        await manager.broadcast({'type': 'msg_updated' if table == 'messages' else 'chatroom_msg_updated', 'data': data})
+        await manager.broadcast(event)
     return True
 
 
@@ -493,17 +508,15 @@ async def retry_message(msg_id: str, manager, *, scope: str | None = None) -> di
                 f'UPDATE {table} SET attachments=? WHERE id=?',
                 (json.dumps(attachments, ensure_ascii=False), msg_id),
             )
-            await db.commit()
             data = dict(row)
             data['attachments'] = attachments
+            event = await _clip_event(db, table, data)
+            await db.commit()
         except BaseException:
             await db.rollback()
             raise
 
-    await manager.broadcast({
-        'type': 'msg_updated' if table == 'messages' else 'chatroom_msg_updated',
-        'data': data,
-    })
+    await manager.broadcast(event)
     task = asyncio.create_task(_produce((table, sender), dict(data), manager, False))
     _tasks[msg_id] = task
     task.add_done_callback(lambda _task: _tasks.pop(msg_id, None))

@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
+from database import ensure_sync_events
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -88,6 +89,7 @@ class PrivateActiveMemoryStartTest(unittest.IsolatedAsyncioTestCase):
                 await db.execute(
                     "CREATE TABLE messages (id TEXT, conv_id TEXT, role TEXT, content TEXT, created_at REAL, attachments TEXT)"
                 )
+                await ensure_sync_events(db)
                 await db.execute(
                     "INSERT INTO messages VALUES (?,?,?,?,?,?)",
                     ("status-1", "conv-1", "system", "星野正在翻找记忆……", 1.0, "[]"),

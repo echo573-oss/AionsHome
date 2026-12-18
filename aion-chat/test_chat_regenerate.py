@@ -14,6 +14,9 @@ from routes import chat as chat_routes
 
 
 class FakeCursor:
+    lastrowid = 1
+    rowcount = 1
+
     def __init__(self, row=None):
         self.row = row
 

@@ -283,12 +283,20 @@ async def _mark_message(job):
             return
         message = dict(row)
         attachments = json.loads(message.get('attachments') or '[]')
-        if not any(isinstance(a, dict) and a.get('type') == 'kitchen_updated' for a in attachments):
+        message['attachments'] = attachments
+        changed = not any(isinstance(a, dict) and a.get('type') == 'kitchen_updated' for a in attachments)
+        if changed:
             attachments.append({'type': 'kitchen_updated'})
             await db.execute(f'UPDATE {table} SET attachments=? WHERE id=?', (json.dumps(attachments, ensure_ascii=False), job['message_id']))
-            await db.commit()
-        message['attachments'] = attachments
-    await _broadcast({'type': 'msg_updated' if private else 'chatroom_msg_updated', 'data': message})
+        if private:
+            if not changed:
+                return
+            from private_messages import private_event
+            event = await private_event(db, 'msg_updated', message)
+        else:
+            event = {'type': 'chatroom_msg_updated', 'data': message}
+        await db.commit()
+    await _broadcast(event)
 
 
 async def run_pending_once():

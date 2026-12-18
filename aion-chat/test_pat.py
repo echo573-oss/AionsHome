@@ -29,6 +29,12 @@ class PatTests(unittest.TestCase):
                 INSERT INTO conversations VALUES ('private', 0);
                 INSERT INTO chatroom_rooms VALUES ('group', 'group', 0), ('companion', 'connor_1v1', 0);
             """)
+        async def setup_sync():
+            from database import ensure_sync_events
+            async with aiosqlite.connect(path) as db:
+                await ensure_sync_events(db)
+
+        asyncio.run(setup_sync())
         self.path = path
 
         @contextlib.asynccontextmanager

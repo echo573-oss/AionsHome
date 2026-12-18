@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from config import DEFAULT_MODEL, SETTINGS
 from database import get_db
+from private_messages import insert_private_message
 from routes.files import export_conversation
 from wechat_bridge import build_wechat_user_content, get_recorded_wechat_route
 from ws import manager
@@ -70,27 +71,21 @@ async def _drain_streaming_response(response) -> None:
 
 
 async def _save_private_user_message(conv_id: str, content: str, attachments: list[str] | None = None) -> dict:
-    import json
-
     attachments = attachments or []
     now = time.time()
     msg_id = f"msg_{time.time_ns()}_wechat_user"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "user", content, now, json.dumps(attachments, ensure_ascii=False)),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        msg = {
+            "id": msg_id,
+            "conv_id": conv_id,
+            "role": "user",
+            "content": content,
+            "created_at": now,
+            "attachments": attachments,
+        }
+        event = await insert_private_message(db, msg)
         await db.commit()
-    msg = {
-        "id": msg_id,
-        "conv_id": conv_id,
-        "role": "user",
-        "content": content,
-        "created_at": now,
-        "attachments": attachments,
-    }
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await manager.broadcast(event)
     await export_conversation(conv_id)
     return msg
 

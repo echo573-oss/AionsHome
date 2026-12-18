@@ -136,6 +136,8 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
 
         self.connect = connect
         async with connect() as db:
+            from database import ensure_sync_events
+            await ensure_sync_events(db)
             await db.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, content TEXT, attachments TEXT)")
             await db.commit()
         self.db_patch = patch.object(voice, "get_db", connect)

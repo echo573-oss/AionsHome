@@ -443,6 +443,8 @@ class KitchenSentinelTests(KitchenFixture):
 
     async def event(self, text, msg_id='user-one'):
         async with self.connect() as db:
+            from database import ensure_sync_events
+            await ensure_sync_events(db)
             await db.execute('CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY,conv_id TEXT,role TEXT,content TEXT,created_at REAL,attachments TEXT)')
             now = time.time()
             await db.execute('INSERT INTO messages VALUES (?,?,?,?,?,?)', (msg_id, 'room', 'user', text, now, '[]'))

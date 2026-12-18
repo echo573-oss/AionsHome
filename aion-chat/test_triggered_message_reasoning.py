@@ -14,6 +14,9 @@ import location as location_module
 
 
 class FakeCursor:
+    lastrowid = 1
+    rowcount = 1
+
     async def fetchone(self):
         return None
 
@@ -77,6 +80,7 @@ class TriggeredMessageReasoningTests(unittest.IsolatedAsyncioTestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch("schedule.get_db", new=fake_get_db))
+            stack.enter_context(patch("band_commands.get_db", new=fake_get_db))
             stack.enter_context(patch.object(schedule_module.manager, "broadcast", new=broadcast))
             stack.enter_context(patch("routes.files.export_conversation", new=AsyncMock()))
 
@@ -108,6 +112,7 @@ class TriggeredMessageReasoningTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(assistant_events), 1)
         self.assertEqual(assistant_events[0]["data"]["reasoning_content"], "hidden reasoning")
+        self.assertGreater(assistant_events[0]["sync_seq"], 0)
 
     async def test_trigger_debug_broadcast_uses_msg_id_and_usage_meta(self):
         broadcast = AsyncMock()

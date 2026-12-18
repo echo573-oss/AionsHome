@@ -40,6 +40,7 @@ async def _database():
         );
         """
     )
+    await database.ensure_sync_events(db)
     return db
 
 
@@ -71,7 +72,8 @@ def test_private_status_is_small_ordered_system_message_without_model_context():
     assert handle.scope_id == "conv-1"
     assert row[0] == "system"
     assert row[1] == "Connor 正在前往拜访 YUI 的朋友…"
-    assert message["content"] == row[1]
+    assert message["data"]["content"] == row[1]
+    assert message["sync_seq"] == 1
     assert {"type": "system_notice_order", "after_msg_id": "reply-1"} in attachments
     assert any(item.get("type") == "lounge_visit_status" for item in attachments)
     assert all(item.get("type") != "system_model_context" for item in attachments)
@@ -132,7 +134,9 @@ def test_remove_status_is_owned_and_idempotent():
         finally:
             await db.close()
 
-    assert asyncio.run(scenario()) == (True, False, 0)
+    first, second, count = asyncio.run(scenario())
+    assert first["type"] == "msg_deleted" and first["sync_seq"] == 2
+    assert second is None and count == 0
 
 
 def test_restart_recovery_downgrades_or_deletes_active_status_once():
@@ -250,6 +254,7 @@ def test_private_chat_visit_creates_then_removes_status_after_report(tmp_path, m
 
         db_path = tmp_path / "chat.sqlite3"
         async with aiosqlite.connect(db_path) as db:
+            await database.ensure_sync_events(db)
             await db.executescript(
                 """
                 CREATE TABLE messages (
@@ -359,6 +364,7 @@ def test_private_chat_visit_downgrades_status_when_report_cannot_be_saved(tmp_pa
 
         db_path = tmp_path / "chat.sqlite3"
         async with aiosqlite.connect(db_path) as db:
+            await database.ensure_sync_events(db)
             await db.executescript(
                 """
                 CREATE TABLE messages (
@@ -478,7 +484,7 @@ def test_chatroom_visit_status_is_ordered_after_reply_and_removed_after_report(t
             ],
         }
         create = AsyncMock(return_value=(handle, status_message))
-        remove = AsyncMock(return_value=True)
+        remove = AsyncMock(return_value={"type": "chatroom_msg_deleted", "data": {"id": handle.message_id, "room_id": handle.scope_id}})
         report = AsyncMock(return_value={"id": "report-1"})
         broadcasts = AsyncMock()
         tasks = []

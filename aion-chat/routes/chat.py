@@ -4,7 +4,6 @@ from toy_profiles import allow_legacy as allow_legacy_toy, state as toy_selectio
 """
 
 import json, time, asyncio, re, shutil
-from uuid import uuid4
 from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +16,9 @@ from typing import Optional, List, Any
 
 from config import DEFAULT_MODEL, MODELS, load_worldbook, SETTINGS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, PUBLIC_DIR, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
+from private_messages import (insert_private_message, private_event,
+                              insert_private_memory_records as _insert_private_memory_records)
+from sync_events import attach_sync_seq
 from config import window_effort
 from ws import manager
 from memory_observability import RecallTrace
@@ -40,12 +42,11 @@ from ai_providers import stream_ai, CLI_STATUS_PREFIX, model_chat_idle_timeout
 from kitchen_chat import chat_stream as kitchen_stream, finish_reply as finish_kitchen_reply
 from memory import (
     recall_memories, instant_digest, fetch_source_details, build_surfacing_memories,
-    get_embedding, _pack_embedding, format_recalled_memories_for_prompt,
-    memory_kind_for_type, memory_kind_label, clean_timeline_query_text,
+    get_embedding, format_recalled_memories_for_prompt,
+    clean_timeline_query_text,
     select_recalled_memories, dedupe_memories, _is_user_timeline_entry,
 )
 from memory_write_policy import resolve_memory_kind
-from memory_coverage import OWNER_MAIN, mark_covered
 from camera import cam, CAM_CHECK_CMD, perform_cam_check, build_monitor_alert_data
 from activity import get_activity_summary_for_prompt, async_get_user_dynamics_for_prompt
 from message_dedup import build_message_dedupe_key, reserve_message_ingress
@@ -77,7 +78,8 @@ from capabilities import process_pat_commands
 from game_invites import process_game_invites
 from compositions import process_compositions
 from agent_delegation import process_delegation_commands
-from rps import process_rps_commands, notification_message, attach_to_message, validate_send, reply_round_id
+from rps import (process_rps_commands, notification_message, prepare_invitation,
+                 publish_round, validate_send, reply_round_id)
 from app_supervision_ai import (
     queue_app_supervision_reply_command,
     broadcast_app_supervision_command,
@@ -725,61 +727,6 @@ async def _prepare_private_memory_records(text, user_text=""):
     return MEMORY_CMD_PATTERN.sub("", text).strip() if matches else text, records
 
 
-async def _insert_private_memory_records(
-    db, conv_id, user_msg_id, ai_msg_id, reply_ts, records,
-    *, cover: bool = True, source_label: str | None = None,
-):
-    if not records:
-        return []
-
-    sources = [source_label or f"private:{ai_msg_id}"]
-    start_ts = reply_ts
-    if user_msg_id:
-        cursor = await db.execute(
-            "SELECT created_at FROM messages WHERE id=? AND conv_id=? AND role='user'",
-            (user_msg_id, conv_id),
-        )
-        user_row = await cursor.fetchone()
-        if user_row:
-            sources.insert(0, f"private:{user_msg_id}")
-            start_ts = min(user_row[0], reply_ts)
-
-    source_json = json.dumps(sources)
-    saved = []
-    for kind, content, vector in records:
-        mem_id = f"mem_{uuid4().hex}"
-        # 主库用 type 表示分类；显式录入不再一律当「长期重要」。
-        mem_type = {"daily": "daily", "long_term": "important", "friend": "friend"}.get(
-            kind, "daily",
-        )
-        await db.execute(
-            "INSERT INTO memories (id, content, type, created_at, source_conv, embedding, keywords, "
-            "importance, source_start_ts, source_end_ts, unresolved, source_msg_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (mem_id, content, mem_type, reply_ts, conv_id, _pack_embedding(vector) if vector else None,
-             "", 0.5, start_ts, reply_ts, 0, source_json),
-        )
-        saved.append({
-            "id": mem_id, "content": content, "type": mem_type, "created_at": reply_ts,
-            "keywords": "", "importance": 0.5, "source_start_ts": start_ts,
-            "source_end_ts": reply_ts, "source_msg_id": source_json,
-            "memory_kind": memory_kind_for_type(mem_type),
-            "memory_kind_label": memory_kind_label(mem_type),
-        })
-        # 登记这轮消息已被覆盖，digest 再次取数时跳过，避免同一段对话被记两遍。
-        # 听歌在场记忆是额外一层，不把整轮对话标成已覆盖。
-        if not cover:
-            continue
-        try:
-            await mark_covered(
-                db, OWNER_MAIN, sources, memory_id=mem_id, origin="explicit",
-                now=reply_ts,
-            )
-        except Exception as cov_exc:
-            print(f"[memory_record] 覆盖登记失败，不影响写入: {type(cov_exc).__name__}")
-    return saved
-
-
 async def _remember_song_turn(user_text, assistant_text, conv_id, user_msg_id, ai_msg_id):
     """播放中的歌（或这轮明确提到的歌）记一条在场笔记，凑够再写入日常记忆。"""
     try:
@@ -804,25 +751,41 @@ async def _publish_private_memory_records(records, ai_msg_id, queue):
         await manager.broadcast({"type": "memory_record", "data": event})
 
 
+async def _save_private_message(conv_id, msg_id, role, content, created_at, attachments=None):
+    message = dict(id=msg_id, conv_id=conv_id, role=role, content=content,
+                   created_at=created_at, attachments=attachments or [])
+    async with get_db() as db:
+        event = await insert_private_message(db, message, touch=role != "system")
+        await db.commit()
+    await manager.broadcast(event)
+
+
+async def _commit_private_reply(conv_id, user_id, reply_id, text, attachments, reasoning, records):
+    now = time.time()
+    message = dict(id=reply_id, conv_id=conv_id, role="assistant", content=text,
+                   created_at=now, attachments=attachments or None, reasoning_content=reasoning)
+    async with get_db() as db:
+        event = await insert_private_message(db, message)
+        saved = await _insert_private_memory_records(db, conv_id, user_id, reply_id, now, records)
+        await db.commit()
+    return event, saved
+
+
 async def _save_stopped_chat_reply(conv_id, msg_id, visible_text, result, queue):
     """Persist the checked prefix without executing its unfinished commands."""
     notice = result.notice or "回复已停止，可重试。"
     content = f"{visible_text.strip()}\n\n[{notice}]".strip()
     now = time.time()
+    message = dict(id=msg_id, conv_id=conv_id, role="assistant", content=content,
+                   created_at=now, attachments=[])
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", content, now),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        event = await insert_private_message(db, message)
         await db.commit()
     scope = current_generation()
     if scope and msg_id in scope.partials:
         scope.partials[msg_id]["saved"] = True
-    message = {"id": msg_id, "conv_id": conv_id, "role": "assistant",
-               "content": content, "created_at": now, "attachments": []}
     await queue.put({"type": "stream_error", "content": notice, "message": message})
-    await manager.broadcast({"type": "msg_created", "data": message})
+    await manager.broadcast(event)
 
 
 
@@ -839,18 +802,16 @@ async def _save_reply_after_postprocess_error(conv_id, msg_id, text, reasoning="
         return False
     now = time.time()
     async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT 1 FROM messages WHERE id=?", (msg_id,))
         if await cur.fetchone():
             return False
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", content, now, "", reasoning or ""),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        event = await insert_private_message(db, dict(
+            id=msg_id, conv_id=conv_id, role="assistant", content=content,
+            created_at=now, attachments=None, reasoning_content=reasoning or "",
+        ))
         await db.commit()
-    message = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": content,
-               "created_at": now, "attachments": [], "reasoning_content": reasoning or ""}
-    await manager.broadcast({"type": "msg_created", "data": message})
+    await manager.broadcast(event)
     try:
         await export_conversation(conv_id)
     except Exception:
@@ -1229,15 +1190,7 @@ async def _toy_sys_msg(conv_id: str, commands: list):
             text = f"❤️ {ai_name} · 心动{n} · {name}"
         now = time.time()
         msg_id = f"msg_{int(now*1000)}_toy"
-        async with get_db() as db:
-            await db.execute(
-                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                (msg_id, conv_id, "system", text, now, "[]"),
-            )
-            await db.commit()
-        msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
-               "content": text, "created_at": now, "attachments": []}
-        await manager.broadcast({"type": "msg_created", "data": msg})
+        await _save_private_message(conv_id, msg_id, "system", text, now)
 
 async def _video_call_incoming_sys_msg(conv_id: str):
     """AI 发起视频通话时插入系统消息"""
@@ -1246,30 +1199,14 @@ async def _video_call_incoming_sys_msg(conv_id: str):
     text = f"📹 {ai_name}打来了视频电话"
     now = time.time()
     msg_id = f"msg_{int(now*1000)}_vc_in"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, "[]"),
-        )
-        await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
-           "content": text, "created_at": now, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now)
 
 async def _video_call_outgoing_sys_msg(conv_id: str):
     """用户主动发起视频通话时插入系统消息"""
     text = "📹 你拨打了视频电话"
     now = time.time()
     msg_id = f"msg_{int(now*1000)}_vc_out"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, "[]"),
-        )
-        await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
-           "content": text, "created_at": now, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now)
 
 async def _video_call_sys_msg(conv_id: str, duration: int):
     """为视频通话插入系统消息，显示通话时长"""
@@ -1281,15 +1218,7 @@ async def _video_call_sys_msg(conv_id: str, duration: int):
     text = f"📹【{ai_name}视频通话 {dur_str}】"
     now = time.time()
     msg_id = f"msg_{int(now*1000)}_vc"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, "[]"),
-        )
-        await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
-           "content": text, "created_at": now, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now)
 
 async def _music_sys_msg(conv_id: str, music_cards: list):
     """为点歌操作插入系统消息，使后续上下文能看到点歌信息"""
@@ -1300,10 +1229,9 @@ async def _music_sys_msg(conv_id: str, music_cards: list):
     now = time.time()
     msg_id = f"msg_{int(now*1000)}_music"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, "[]"),
-        )
+        event = await insert_private_message(db, dict(
+            id=msg_id, conv_id=conv_id, role="system", content=text, created_at=now,
+        ), touch=False)
         await db.commit()
     for song in music_cards:
         try:
@@ -1317,25 +1245,14 @@ async def _music_sys_msg(conv_id: str, music_cards: list):
             )
         except Exception as exc:
             print(f"[music_station] 私聊点歌记录失败: {exc}")
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
-           "content": text, "created_at": now, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await manager.broadcast(event)
 
 async def _wechat_sys_msg(conv_id: str, text: str, after_msg_id: str = None):
     """插入微信跨通道系统消息，保留给后续上下文。"""
     now = time.time()
     msg_id = f"msg_{time.time_ns()}_wechat"
     order_atts = [{"type": "system_notice_order", "after_msg_id": after_msg_id}] if after_msg_id else []
-    att_json = json.dumps(order_atts, ensure_ascii=False) if order_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, att_json),
-        )
-        await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
-           "content": text, "created_at": now, "attachments": order_atts}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now, order_atts)
 
 
 async def _hug_pillow_sys_msg(conv_id: str, text: str, after_msg_id: str = None):
@@ -1345,22 +1262,7 @@ async def _hug_pillow_sys_msg(conv_id: str, text: str, after_msg_id: str = None)
     order_atts = [{"type": "system_model_context"}]
     if after_msg_id:
         order_atts.append({"type": "system_notice_order", "after_msg_id": after_msg_id})
-    att_json = json.dumps(order_atts, ensure_ascii=False)
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, att_json),
-        )
-        await db.commit()
-    msg = {
-        "id": msg_id,
-        "conv_id": conv_id,
-        "role": "system",
-        "content": text,
-        "created_at": now,
-        "attachments": order_atts,
-    }
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now, order_atts)
 
 
 async def _process_private_wechat_commands(full_text: str, conv_id: str, ai_msg_id: str) -> str:
@@ -1393,8 +1295,7 @@ async def _start_private_lounge_visit(
     from lounge_visit_reporting import publish_outbound_report
     from lounge_visit_status import (
         create_private_status,
-        downgrade_status,
-        remove_status,
+        settle_status,
     )
     from routes.lounge_friends import (
         compose_lounge_message,
@@ -1423,14 +1324,14 @@ async def _start_private_lounge_visit(
     status_handle = None
     try:
         async with get_db() as db:
-            status_handle, status_message = await create_private_status(
+            status_handle, event = await create_private_status(
                 db,
                 conv_id,
                 actor_name(actor_id),
                 friend.display_name,
                 ai_msg_id,
             )
-        await manager.broadcast({"type": "msg_created", "data": status_message})
+        await manager.broadcast(event)
     except Exception:
         status_handle = None
 
@@ -1457,24 +1358,9 @@ async def _start_private_lounge_visit(
             return
         try:
             async with get_db() as db:
-                if report_message:
-                    removed = await remove_status(db, status_handle)
-                    if removed:
-                        await manager.broadcast(
-                            {
-                                "type": "msg_deleted",
-                                "data": {
-                                    "id": status_handle.message_id,
-                                    "conv_id": status_handle.scope_id,
-                                },
-                            }
-                        )
-                else:
-                    updated = await downgrade_status(db, status_handle)
-                    if updated:
-                        await manager.broadcast(
-                            {"type": "msg_updated", "data": updated}
-                        )
+                event = await settle_status(db, status_handle, bool(report_message))
+            if event:
+                await manager.broadcast(event)
         except Exception:
             pass
 
@@ -1810,10 +1696,11 @@ async def delete_message(msg_id: str):
             toc_changed = await window_toc.apply_messages_changed_in_tx(
                 db, "private", conv_id, deleted_msg_ids=[msg_id]
             )
+            event = await private_event(db, "msg_deleted", {"id": msg_id, "conv_id": conv_id})
             await db.commit()
     if conv_id:
         native_working_memory.clear("private", conv_id)
-        await manager.broadcast({"type": "msg_deleted", "data": {"id": msg_id, "conv_id": conv_id}})
+        await manager.broadcast(event)
         for mid in deleted_mem_ids:
             await manager.broadcast({"type": "memory_deleted", "data": {"id": mid}})
         try:
@@ -1849,9 +1736,10 @@ async def update_message(msg_id: str, body: MsgUpdate):
         toc_changed = await window_toc.apply_messages_changed_in_tx(
             db, "private", d["conv_id"], edited_msg_ids=[msg_id]
         )
+        event = await private_event(db, "msg_updated", d)
         await db.commit()
     native_working_memory.clear("private", d["conv_id"])
-    await manager.broadcast({"type": "msg_updated", "data": d})
+    await manager.broadcast(event)
     if toc_changed:
         await window_toc.notify_toc_updated("private", d["conv_id"])
     await export_conversation(d["conv_id"])
@@ -1863,19 +1751,18 @@ async def toggle_star_message(msg_id: str):
     """切换消息星标状态"""
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT starred FROM messages WHERE id=?", (msg_id,))
         row = await cur.fetchone()
         if not row:
             return {"error": "message not found"}
         new_val = 0 if row["starred"] else 1
         await db.execute("UPDATE messages SET starred=? WHERE id=?", (new_val, msg_id))
+        cur = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
+        d = _message_dict_from_row(await cur.fetchone())
+        event = await private_event(db, "msg_updated", d)
         await db.commit()
-        cur2 = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
-        msg = await cur2.fetchone()
-        d = dict(msg)
-        try: d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
-        except: d["attachments"] = []
-        await manager.broadcast({"type": "msg_updated", "data": d})
+    await manager.broadcast(event)
     return {"ok": True, "starred": new_val}
 
 @router.patch("/api/messages/{msg_id}/feedback")
@@ -1889,6 +1776,7 @@ async def update_message_feedback(msg_id: str, body: MessageFeedbackUpdate):
     now = time.time()
     async with get_db() as db:
         db.row_factory = __import__('aiosqlite').Row
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
         row = await cur.fetchone()
         if not row:
@@ -1901,15 +1789,11 @@ async def update_message_feedback(msg_id: str, body: MessageFeedbackUpdate):
             "ai_feedback_created_at=?, ai_feedback_updated_at=? WHERE id=?",
             (rating, reason, created_at, now, msg_id),
         )
+        cur = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
+        d = _message_dict_from_row(await cur.fetchone())
+        event = await private_event(db, "msg_updated", d)
         await db.commit()
-        cur2 = await db.execute("SELECT * FROM messages WHERE id=?", (msg_id,))
-        msg = await cur2.fetchone()
-        d = dict(msg)
-        try:
-            d["attachments"] = json.loads(d.get("attachments") or "[]") if d.get("attachments") else []
-        except:
-            d["attachments"] = []
-        await manager.broadcast({"type": "msg_updated", "data": d})
+    await manager.broadcast(event)
     return {"ok": True, "message": d}
 
 @router.get("/api/starred-messages")
@@ -2029,18 +1913,15 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             edited_msg_ids=[msg_id],
             moved_msg_ids=[msg_id],
         )
+        updated = _message_dict_from_row(orig)
+        updated.update(content=body.content, created_at=resent_at)
+        events = [await private_event(db, "msg_updated", updated)]
+        for row in later_msgs:
+            events.append(await private_event(db, "msg_deleted", {"id": row["id"], "conv_id": conv_id}))
         await db.commit()
-
-    # 广播更新和删除事件
     await record_aion_private_active()
-    updated_d = dict(orig)
-    updated_d["content"] = body.content
-    updated_d["created_at"] = resent_at
-    try: updated_d["attachments"] = json.loads(updated_d.get("attachments") or "[]") if updated_d.get("attachments") else []
-    except: updated_d["attachments"] = []
-    await manager.broadcast({"type": "msg_updated", "data": updated_d})
-    for lm in later_msgs:
-        await manager.broadcast({"type": "msg_deleted", "data": {"id": lm["id"], "conv_id": conv_id}})
+    for event in events:
+        await manager.broadcast(event)
     if toc_changed:
         await window_toc.notify_toc_updated("private", conv_id)
 
@@ -2498,24 +2379,13 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
             reply_atts = await _with_link_previews(full_text, reply_atts)
             full_text = strip_urls_for_message(full_text)
             reply_atts = await with_band_vibration_attachment(ai_msg_id, reply_atts)
-            att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else ""
-
-            now2 = time.time()
-            async with get_db() as db2:
-                await db2.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-                    (ai_msg_id, conv_id, "assistant", full_text, now2, att_json, usage_meta.get("reasoning_content", "").strip())
-                )
-                await db2.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now2, conv_id))
-                saved_memories = await _insert_private_memory_records(
-                    db2, conv_id, msg_id, ai_msg_id, now2, pending_memories,
-                )
-                await db2.commit()
-
+            event, saved_memories = await _commit_private_reply(
+                conv_id, msg_id, ai_msg_id, full_text, reply_atts,
+                usage_meta.get("reasoning_content", "").strip(), pending_memories,
+            )
             if not has_error and not cancel_event.is_set():
                 native_working_memory.commit(usage_meta, full_text)
-            ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now2, "attachments": reply_atts, "reasoning_content": usage_meta.get("reasoning_content", "").strip()}
-            await manager.broadcast({"type": "msg_created", "data": ai_msg})
+            await manager.broadcast(event)
             saved_memories.extend(await _remember_song_turn(body.content, full_text, conv_id, msg_id, ai_msg_id))
             await _publish_private_memory_records(saved_memories, ai_msg_id, _q)
             await broadcast_app_supervision_command(supervision_command)
@@ -2716,12 +2586,13 @@ async def send_message(conv_id: str, body: MsgCreate):
     now = time.time()
     msg_id = f"msg_{int(now*1000)}"
 
+    invitation = None
     if body.rps_event_id:
         user_msg, _ = await notification_message("private", conv_id, body.rps_event_id)
         msg_id, now = user_msg["id"], user_msg["created_at"]
-        user_atts = user_msg["attachments"]
         body.content = user_msg["content"]
         duplicate_msg = None
+        user_event = attach_sync_seq({"type": "msg_created", "data": user_msg}, None)
     else:
         from chat_svg_attachments import extract_svg_attachments
         from document_attachments import normalize_message_attachments
@@ -2732,7 +2603,6 @@ async def send_message(conv_id: str, body: MsgCreate):
         user_atts = await fill_shared_preview(body.content, await _with_link_previews(body.content, normalized_atts))
         if body.theater_session_id:
             user_atts.append({'type':'kitchen_excluded'})
-        att_json = json.dumps(user_atts, ensure_ascii=False) if user_atts else "[]"
         dedupe_key = build_message_dedupe_key(
             target_type="private",
             target_id=conv_id,
@@ -2743,49 +2613,34 @@ async def send_message(conv_id: str, body: MsgCreate):
         duplicate_msg = None
         async with get_db() as db:
             db.row_factory = __import__('aiosqlite').Row
-            duplicate = await reserve_message_ingress(
-                db,
-                dedupe_key=dedupe_key,
-                target_type="private",
-                target_id=conv_id,
-                message_id=msg_id,
-                now=now,
-            )
+            reservation = dict(dedupe_key=dedupe_key, target_type="private",
+                               target_id=conv_id, message_id=msg_id, now=now)
+            duplicate = await reserve_message_ingress(db, **reservation)
             if duplicate:
-                cur = await db.execute("SELECT * FROM messages WHERE id=?", (duplicate.get("message_id", ""),))
+                cur = await db.execute("SELECT * FROM messages WHERE id=? AND conv_id=?",
+                                       (duplicate["message_id"], conv_id))
                 row = await cur.fetchone()
                 if row:
                     duplicate_msg = _message_dict_from_row(row)
                 else:
                     await db.execute("DELETE FROM message_ingress_dedupe WHERE dedupe_key=?", (dedupe_key,))
-                    duplicate = await reserve_message_ingress(
-                        db,
-                        dedupe_key=dedupe_key,
-                        target_type="private",
-                        target_id=conv_id,
-                        message_id=msg_id,
-                        now=now,
-                    )
-            if not duplicate_msg:
-                await db.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                    (msg_id, conv_id, "user", body.content, now, att_json)
-                )
-                await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+                    await reserve_message_ingress(db, **reservation)
+            if duplicate_msg is None:
+                user_msg = dict(id=msg_id, conv_id=conv_id, role="user", content=body.content,
+                                created_at=now, attachments=user_atts)
+                if body.rps_round_id:
+                    invitation = await prepare_invitation(db, "private", conv_id, user_msg, body.rps_round_id)
+                user_event = await insert_private_message(db, user_msg)
             await db.commit()
-
     await record_aion_private_active()
     if duplicate_msg:
-        duplicate_msg['duplicate'] = True
-        await manager.broadcast({"type": "msg_created", "data": duplicate_msg})
+        # 仅确认重发；既有消息不能再次推进任何设备的同步游标。
+        duplicate_msg["duplicate"] = True
+        await manager.broadcast(attach_sync_seq({"type": "msg_created", "data": duplicate_msg}, None))
         return _done_streaming_response()
-
-    if not body.rps_event_id:
-        user_msg = {"id": msg_id, "conv_id": conv_id, "role": "user", "content": body.content,
-                    "created_at": now, "attachments": user_atts}
-        user_msg, _ = await attach_to_message('private', conv_id, user_msg, body.rps_round_id)
-        user_atts = user_msg['attachments']
-    await manager.broadcast({"type": "msg_created", "data": user_msg})
+    if invitation:
+        await publish_round(*invitation)
+    await manager.broadcast(user_event)
 
     # 用户发消息时重置哨兵巡逻计时器
     cam.reset_patrol_timer()
@@ -3379,24 +3234,13 @@ async def send_message(conv_id: str, body: MsgCreate):
             reply_atts = await _with_link_previews(full_text, reply_atts)
             full_text = strip_urls_for_message(full_text)
             reply_atts = await with_band_vibration_attachment(ai_msg_id, reply_atts)
-            att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else ""
-
-            now2 = time.time()
-            async with get_db() as db2:
-                await db2.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-                    (ai_msg_id, conv_id, "assistant", full_text, now2, att_json, usage_meta.get("reasoning_content", "").strip())
-                )
-                await db2.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now2, conv_id))
-                saved_memories = await _insert_private_memory_records(
-                    db2, conv_id, msg_id, ai_msg_id, now2, pending_memories,
-                )
-                await db2.commit()
-
+            event, saved_memories = await _commit_private_reply(
+                conv_id, msg_id, ai_msg_id, full_text, reply_atts,
+                usage_meta.get("reasoning_content", "").strip(), pending_memories,
+            )
             if not has_error and not cancel_event.is_set():
                 native_working_memory.commit(usage_meta, full_text)
-            ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now2, "attachments": reply_atts, "reasoning_content": usage_meta.get("reasoning_content", "").strip()}
-            await manager.broadcast({"type": "msg_created", "data": ai_msg})
+            await manager.broadcast(event)
             saved_memories.extend(await _remember_song_turn(body.content, full_text, conv_id, msg_id, ai_msg_id))
             await _publish_private_memory_records(saved_memories, ai_msg_id, _q)
             await broadcast_app_supervision_command(supervision_command)
@@ -3686,16 +3530,7 @@ async def _do_image_gen(
             now = time.time()
             img_msg_id = f"msg_{int(now*1000)}_img"
             att_list = [f"/uploads/{filename}"]
-            att_json = json.dumps(att_list, ensure_ascii=False)
-            async with get_db() as db:
-                await db.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                    (img_msg_id, conv_id, "assistant", "", now, att_json)
-                )
-                await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-                await db.commit()
-            img_msg = {"id": img_msg_id, "conv_id": conv_id, "role": "assistant", "content": "", "created_at": now, "attachments": att_list}
-            await manager.broadcast({"type": "msg_created", "data": img_msg})
+            await _save_private_message(conv_id, img_msg_id, "assistant", "", now, att_list)
             # 通知前端生图完成（移除占位）
             await manager.broadcast({"type": "image_gen_done", "data": {"conv_id": conv_id, "trigger_msg_id": trigger_msg_id, "img_msg_id": img_msg_id}})
             await export_conversation(conv_id)
@@ -3781,24 +3616,8 @@ async def _do_song_gen(
             if result.get("text"):
                 attachment["description"] = result["text"]
             att_list = [attachment]
-            att_json = json.dumps(att_list, ensure_ascii=False)
             content = f"为你写的歌《{title}》"
-            async with get_db() as db:
-                await db.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                    (song_msg_id, conv_id, "assistant", content, now, att_json)
-                )
-                await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-                await db.commit()
-            song_msg = {
-                "id": song_msg_id,
-                "conv_id": conv_id,
-                "role": "assistant",
-                "content": content,
-                "created_at": now,
-                "attachments": att_list,
-            }
-            await manager.broadcast({"type": "msg_created", "data": song_msg})
+            await _save_private_message(conv_id, song_msg_id, "assistant", content, now, att_list)
             await manager.broadcast({"type": "song_gen_done", "data": {"conv_id": conv_id, "trigger_msg_id": trigger_msg_id, "song_msg_id": song_msg_id}})
             await export_conversation(conv_id)
             print(f"[song_gen] Song message created: {song_msg_id}")
@@ -3957,44 +3776,21 @@ async def _complete_private_memory_search_status(
             (msg_id, conv_id),
         )
         row = await cur.fetchone()
+        if not row:
+            return
+        event = await private_event(db, "msg_updated", dict(
+            id=msg_id, conv_id=conv_id, role="system", content=content,
+            created_at=row[0], attachments=_decode_message_attachments(row[1]),
+        ))
         await db.commit()
-    if not row:
-        return
-    try:
-        attachments = json.loads(row[1] or "[]")
-    except (TypeError, json.JSONDecodeError):
-        attachments = []
-    await manager.broadcast({
-        "type": "msg_updated",
-        "data": {
-            "id": msg_id,
-            "conv_id": conv_id,
-            "role": "system",
-            "content": content,
-            "created_at": row[0],
-            "attachments": attachments,
-        },
-    })
+    await manager.broadcast(event)
 
 
 async def _save_private_memory_preface(
     conv_id: str, msg_id: str, content: str
 ) -> None:
     now = time.time()
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", content, now, "[]"),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-        await db.commit()
-    await manager.broadcast({
-        "type": "msg_created",
-        "data": {
-            "id": msg_id, "conv_id": conv_id, "role": "assistant",
-            "content": content, "created_at": now, "attachments": [],
-        },
-    })
+    await _save_private_message(conv_id, msg_id, "assistant", content, now)
 
 
 async def _private_memory_search_sys_msg(
@@ -4008,18 +3804,7 @@ async def _private_memory_search_sys_msg(
         [{"type": "system_notice_order", "after_msg_id": after_msg_id}]
         if after_msg_id else []
     )
-    att_json = json.dumps(order_atts, ensure_ascii=False) if order_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, att_json),
-        )
-        await db.commit()
-    msg = {
-        "id": msg_id, "conv_id": conv_id, "role": "system",
-        "content": text, "created_at": now, "attachments": order_atts,
-    }
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now, order_atts)
     return msg_id
 
 
@@ -4258,21 +4043,7 @@ async def perform_private_memory_search(
         tts_streamer.feed(full_text)
     now = time.time()
     reply_atts = await with_band_vibration_attachment(msg_id, [])
-    att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", full_text, now, att_json),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-        await db.commit()
-    await manager.broadcast({
-        "type": "msg_created",
-        "data": {
-            "id": msg_id, "conv_id": conv_id, "role": "assistant",
-            "content": full_text, "created_at": now, "attachments": reply_atts,
-        },
-    })
+    await _save_private_message(conv_id, msg_id, "assistant", full_text, now, reply_atts)
     if tts_streamer:
         try:
             await tts_streamer.flush()
@@ -4294,15 +4065,7 @@ async def _web_search_sys_msg(
     now = time.time()
     msg_id = f"msg_{time.time_ns()}_web"
     order_atts = [{"type": "system_notice_order", "after_msg_id": after_msg_id}] if after_msg_id else []
-    att_json = json.dumps(order_atts, ensure_ascii=False) if order_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, att_json),
-        )
-        await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system", "content": text, "created_at": now, "attachments": order_atts}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now, order_atts)
 
 
 async def _build_private_followup_messages(
@@ -4496,17 +4259,7 @@ async def perform_web_search_check(
     if saved_reply:
         now = time.time()
         reply_atts = await with_band_vibration_attachment(msg_id, [])
-        att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
-        async with get_db() as db:
-            await db.execute(
-                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                (msg_id, conv_id, "assistant", full_text, now, att_json),
-            )
-            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-            await db.commit()
-
-        ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now, "attachments": reply_atts}
-        await manager.broadcast({"type": "msg_created", "data": ai_msg})
+        await _save_private_message(conv_id, msg_id, "assistant", full_text, now, reply_atts)
         if web_tts:
             try:
                 await web_tts.flush()
@@ -4649,17 +4402,7 @@ async def perform_document_read_check(
     if full_text.strip():
         now = time.time()
         reply_atts = await with_band_vibration_attachment(msg_id, [])
-        att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
-        async with get_db() as db:
-            await db.execute(
-                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                (msg_id, conv_id, "assistant", full_text, now, att_json),
-            )
-            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-            await db.commit()
-
-        ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now, "attachments": reply_atts}
-        await manager.broadcast({"type": "msg_created", "data": ai_msg})
+        await _save_private_message(conv_id, msg_id, "assistant", full_text, now, reply_atts)
         if doc_tts:
             try:
                 await doc_tts.flush()
@@ -4688,15 +4431,7 @@ async def _weather_sys_msg(conv_id: str, cities: list[str], *, after_msg_id: str
     now = time.time()
     msg_id = f"msg_{time.time_ns()}_weather"
     order_atts = [{"type": "system_notice_order", "after_msg_id": after_msg_id}] if after_msg_id else []
-    att_json = json.dumps(order_atts, ensure_ascii=False) if order_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", text, now, att_json),
-        )
-        await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system", "content": text, "created_at": now, "attachments": order_atts}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await _save_private_message(conv_id, msg_id, "system", text, now, order_atts)
 
 
 async def perform_weather_check(
@@ -4798,17 +4533,7 @@ async def perform_weather_check(
 
     now = time.time()
     reply_atts = await with_band_vibration_attachment(msg_id, [])
-    att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", full_text, now, att_json),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-        await db.commit()
-
-    ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now, "attachments": reply_atts}
-    await manager.broadcast({"type": "msg_created", "data": ai_msg})
+    await _save_private_message(conv_id, msg_id, "assistant", full_text, now, reply_atts)
     if weather_tts:
         try:
             await weather_tts.flush()
@@ -5001,30 +4726,11 @@ async def perform_poi_check(
     sys_msg_id = f"msg_{int(sys_now*1000)}_poi_sys"
     searched_cats = "、".join(c.strip() for c in categories)
     sys_content = f"{ai_name}搜索了{user_name}周边的{searched_cats}信息"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (sys_msg_id, conv_id, "system", sys_content, sys_now, "[]")
-        )
-        await db.commit()
-    sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
-               "content": sys_content, "created_at": sys_now, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": sys_msg})
+    await _save_private_message(conv_id, sys_msg_id, "system", sys_content, sys_now)
 
     now = time.time()
     reply_atts = await with_band_vibration_attachment(msg_id, [])
-    att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", full_text, now, att_json)
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-        await db.commit()
-
-    ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant",
-              "content": full_text, "created_at": now, "attachments": reply_atts}
-    await manager.broadcast({"type": "msg_created", "data": ai_msg})
+    await _save_private_message(conv_id, msg_id, "assistant", full_text, now, reply_atts)
     if poi_tts:
         try:
             await poi_tts.flush()
@@ -5141,30 +4847,11 @@ async def perform_activity_check(
     sys_now = time.time()
     sys_msg_id = f"msg_{int(sys_now*1000)}_ac_sys"
     sys_content = f"{ai_name}查看了{user_name}过去{minutes}分钟的动态"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (sys_msg_id, conv_id, "system", sys_content, sys_now, "[]")
-        )
-        await db.commit()
-    sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
-               "content": sys_content, "created_at": sys_now, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": sys_msg})
+    await _save_private_message(conv_id, sys_msg_id, "system", sys_content, sys_now)
 
     now = time.time()
     reply_atts = await with_band_vibration_attachment(msg_id, [])
-    att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else "[]"
-    async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", full_text, now, att_json)
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
-        await db.commit()
-
-    ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant",
-              "content": full_text, "created_at": now, "attachments": reply_atts}
-    await manager.broadcast({"type": "msg_created", "data": ai_msg})
+    await _save_private_message(conv_id, msg_id, "assistant", full_text, now, reply_atts)
     if ac_tts:
         try:
             await ac_tts.flush()
@@ -5663,24 +5350,13 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
             reply_atts = await _with_link_previews(full_text, reply_atts)
             full_text = strip_urls_for_message(full_text)
             reply_atts = await with_band_vibration_attachment(ai_msg_id, reply_atts)
-            att_json = json.dumps(reply_atts, ensure_ascii=False) if reply_atts else ""
-
-            now2 = time.time()
-            async with get_db() as db2:
-                await db2.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-                    (ai_msg_id, conv_id, "assistant", full_text, now2, att_json, usage_meta.get("reasoning_content", "").strip())
-                )
-                await db2.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now2, conv_id))
-                saved_memories = await _insert_private_memory_records(
-                    db2, conv_id, trigger_user_id, ai_msg_id, now2, pending_memories,
-                )
-                await db2.commit()
-
+            event, saved_memories = await _commit_private_reply(
+                conv_id, trigger_user_id, ai_msg_id, full_text, reply_atts,
+                usage_meta.get("reasoning_content", "").strip(), pending_memories,
+            )
             if not has_error and not cancel_event.is_set():
                 native_working_memory.commit(usage_meta, full_text)
-            ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant", "content": full_text, "created_at": now2, "attachments": reply_atts, "reasoning_content": usage_meta.get("reasoning_content", "").strip()}
-            await manager.broadcast({"type": "msg_created", "data": ai_msg})
+            await manager.broadcast(event)
             saved_memories.extend(await _remember_song_turn(lounge_request_text, full_text, conv_id, trigger_user_id, ai_msg_id))
             await _publish_private_memory_records(saved_memories, ai_msg_id, _q)
             await export_conversation(conv_id)

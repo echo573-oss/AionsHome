@@ -12,6 +12,7 @@ import aiosqlite
 
 from config import DB_PATH, DEFAULT_MODEL, load_worldbook, SETTINGS, resolve_model_transport_mode
 from database import get_db
+from private_messages import insert_private_message
 from db_connection import connect_db
 from ws import manager
 from system_logs import room_log_context
@@ -430,41 +431,23 @@ class ScheduleManager:
                 })
             now = time.time()
             sys_msg_id = f"msg_{int(now*1000)}_st"
-            system_att_json = (
-                json.dumps(system_atts, ensure_ascii=False) if system_atts else "[]"
-            )
             async with get_db() as db:
-                await db.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                    (
-                        sys_msg_id,
-                        conv_id,
-                        "system",
-                        sys_content,
-                        now,
-                        system_att_json,
-                    ),
-                )
+                sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
+                           "content": sys_content, "created_at": now,
+                           "attachments": system_atts}
+                event = await insert_private_message(db, sys_msg, touch=False)
                 await db.commit()
-            sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
-                       "content": sys_content, "created_at": now,
-                       "attachments": system_atts}
-            await manager.broadcast({"type": "msg_created", "data": sys_msg})
+            await manager.broadcast(event)
 
         now2 = time.time()
         music_atts = await with_band_vibration_attachment(ai_msg_id, music_atts)
-        att_json = json.dumps(music_atts, ensure_ascii=False) if music_atts else "[]"
         async with get_db() as db:
-            await db.execute(
-                "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-                (ai_msg_id, conv_id, "assistant", ai_text, now2, att_json, reasoning_content),
-            )
-            await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now2, conv_id))
+            ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
+                      "content": ai_text, "created_at": now2, "attachments": music_atts,
+                      "reasoning_content": reasoning_content}
+            event = await insert_private_message(db, ai_msg)
             await db.commit()
-        ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
-                  "content": ai_text, "created_at": now2, "attachments": music_atts,
-                  "reasoning_content": reasoning_content}
-        await manager.broadcast({"type": "msg_created", "data": ai_msg})
+        await manager.broadcast(event)
 
         from routes.files import export_conversation
         await export_conversation(conv_id)
@@ -1357,16 +1340,12 @@ async def _sys_msg(conv_id: str, content: str, after_msg_id: str = None):
     now = time.time()
     msg_id = f"msg_{int(now*1000)}_ss"
     order_atts = [{"type": "system_notice_order", "after_msg_id": after_msg_id}] if after_msg_id else []
-    att_json = json.dumps(order_atts, ensure_ascii=False) if order_atts else "[]"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "system", content, now, att_json),
-        )
+        msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
+               "content": content, "created_at": now, "attachments": order_atts}
+        event = await insert_private_message(db, msg, touch=False)
         await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "system",
-           "content": content, "created_at": now, "attachments": order_atts}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await manager.broadcast(event)
 
 
 async def _chatroom_sys_msg(room_id: str, content: str, after_msg_id: str = None):
