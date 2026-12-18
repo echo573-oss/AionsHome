@@ -3102,6 +3102,8 @@ def _build_cli_session_resolver(
     full_image_paths: tuple[str, ...],
     sig_extra: dict,
     allow_delta_images: bool = True,
+    full_audio_paths: tuple[str, ...] = (),
+    include_audio: bool = False,
 ):
     """为符合条件的聊天对话构建增量续写解析器；不满足时返回 None 走一次性会话。"""
     if is_private_model_call():
@@ -3271,10 +3273,16 @@ def _build_cli_session_resolver(
                             )
                             delta_messages = delta_conv + kept_data + kept_state
                             delta_images = list(_collect_cli_image_paths(delta_messages))
+                            delta_audios = (
+                                list(_collect_cli_media_paths(delta_messages, "audio/"))
+                                if include_audio
+                                else []
+                            )
                             if allow_delta_images or not delta_images:
                                 delta_prompt = _build_cli_prompt(
                                     delta_messages,
                                     include_image_refs=False,
+                                    include_audio_refs=False,
                                     omit_state_notice=omit_state_notice,
                                     omit_data_notice=omit_data_notice,
                                 )
@@ -3312,6 +3320,7 @@ def _build_cli_session_resolver(
                                         "data": _channel_chars(kept_data),
                                         "state": _channel_chars(kept_state),
                                     },
+                                    "turn_audio_paths": delta_audios,
                                 }
                                 return delta_prompt, delta_images, True, next_meta
                             miss_reason = "delta_images_blocked"
@@ -3357,6 +3366,7 @@ def _build_cli_session_resolver(
                 "data": _channel_chars(data),
                 "state": _channel_chars(state),
             },
+            "turn_audio_paths": list(full_audio_paths),
         }
         return full_prompt, list(full_image_paths), False, fresh_meta
 
@@ -3394,6 +3404,8 @@ def _build_codex_thread_resolver(
     verbosity: str,
     reasoning_summary: str,
     instructions_file: Path | None = None,
+    full_audio_paths: tuple[str, ...] = (),
+    include_audio: bool = False,
 ):
     """为符合条件的聊天对话构建同一线程增量续写解析器；不满足时返回 None 走一次性会话。"""
     return _build_cli_session_resolver(
@@ -3408,8 +3420,11 @@ def _build_codex_thread_resolver(
             "verbosity": verbosity,
             "summary": reasoning_summary,
             "instructions_file": str(instructions_file or _CODEX_COMPANION_INSTRUCTIONS_FILE),
+            "include_audio": bool(include_audio),
         },
         allow_delta_images=True,
+        full_audio_paths=full_audio_paths,
+        include_audio=include_audio,
     )
 
 
@@ -3417,10 +3432,12 @@ def _build_codex_thread_resolver(
 async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                          temperature: float | None = None, max_tokens: int | None = None,
                          reasoning_effort: str | None = None,
-                         verbosity: str | None = None):
+                         verbosity: str | None = None,
+                         *, include_audio: bool = False):
     """通过请求级 Codex App Server 会话增量返回正文与可读推理摘要。"""
     image_paths = _collect_cli_image_paths(messages)
-    prompt = _build_cli_prompt(messages, include_image_refs=False)
+    audio_paths = _collect_cli_media_paths(messages, "audio/") if include_audio else ()
+    prompt = _build_cli_prompt(messages, include_image_refs=False, include_audio_refs=False)
 
     node = shutil.which("node") or "node"
     if not get_codex_script():
@@ -3472,6 +3489,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 "sandbox": "read-only",
                 "approval_policy": "never",
                 "image_count": len(image_paths),
+                "audio_count": len(audio_paths),
             },
         )
         record_generation_params(
@@ -3490,6 +3508,8 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     messages,
                     full_prompt=prompt,
                     full_image_paths=image_paths,
+                    full_audio_paths=audio_paths,
+                    include_audio=include_audio,
                     model=model,
                     effort=baseline,
                     verbosity=verbosity_norm,
@@ -3505,6 +3525,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                 "model": model,
                 "prompt": prompt,
                 "image_paths": list(image_paths),
+                "audio_paths": list(audio_paths),
                 "reasoning_summary": reasoning_summary_val,
                 "runtime_meta": meta,
             }
@@ -3520,11 +3541,12 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     nonlocal prompt_logged
                     prompt_logged = True
                     note_session_recall(meta, next_meta)
+                    turn_audios = tuple((next_meta or {}).get("turn_audio_paths") or ())
                     await record_cli_prompt(
                         turn_prompt,
                         instructions_file=instructions_file,
                         developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
-                        images=turn_images,
+                        images=(*turn_images, *turn_audios),
                     )
                     update_runtime_info({
                         "environment": _build_session_runtime_environment(reused, next_meta)
@@ -3537,7 +3559,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     prompt,
                     instructions_file=instructions_file,
                     developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
-                    images=image_paths,
+                    images=(*image_paths, *audio_paths),
                 )
 
             async for event in own_stream(stream_codex_app_server(cmd, **stream_kwargs)):
@@ -3561,7 +3583,7 @@ async def call_codex_cli(messages: list, model: str, meta: dict | None = None,
                     prompt,
                     instructions_file=instructions_file,
                     developer=_CODEX_CHAT_DEVELOPER_INSTRUCTIONS,
-                    images=image_paths,
+                    images=(*image_paths, *audio_paths),
                 )
     except FileNotFoundError as error:
         yield f"[CodexCLI错误] 无法启动 Codex CLI 进程：{error}"
@@ -4151,6 +4173,7 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
             async for chunk in call_codex_cli(
                 normalized, cfg["model"], call_meta, temperature, max_tokens,
                 reasoning_effort=codex_effort, verbosity=codex_verbosity,
+                include_audio=bool(cfg.get("audio", False)),
             ):
                 yield chunk
         elif cfg["provider"] == "siwc":

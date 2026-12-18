@@ -698,6 +698,7 @@ class _CodexSessionWorker:
         model: str,
         prompt: str,
         image_paths: list[str] | tuple[str, ...],
+        audio_paths: list[str] | tuple[str, ...] = (),
         reasoning_summary: str,
         effort: str | None = None,
         image_results: bool = False,
@@ -730,6 +731,11 @@ class _CodexSessionWorker:
                     )
 
                 reused = bool(reuse_thread and self.thread_id and self.is_ready())
+                turn_audios = (
+                    list(next_meta["turn_audio_paths"])
+                    if isinstance(next_meta, dict) and "turn_audio_paths" in next_meta
+                    else ([] if reused else list(audio_paths))
+                )
                 if (
                     was_expired
                     and not reused
@@ -759,6 +765,11 @@ class _CodexSessionWorker:
                             turn_prompt, turn_images, _, next_meta = resolve_turn(None)
                         else:
                             turn_prompt, turn_images, next_meta = (prompt, list(image_paths), {})
+                        turn_audios = (
+                            list(next_meta["turn_audio_paths"])
+                            if isinstance(next_meta, dict) and "turn_audio_paths" in next_meta
+                            else list(audio_paths)
+                        )
                         if (
                             isinstance(next_meta, dict)
                             and next_meta.get("cache_miss_reason") in (None, "", "no_active_session")
@@ -822,6 +833,10 @@ class _CodexSessionWorker:
                     inputs.extend(
                         {"type": "localImage", "path": str(path)}
                         for path in turn_images
+                    )
+                    inputs.extend(
+                        {"type": "localAudio", "path": str(path)}
+                        for path in turn_audios
                     )
                     req_id = self.next_request_id
                     self.next_request_id += 1
@@ -902,6 +917,7 @@ class _CodexSessionPool:
         model: str,
         prompt: str,
         image_paths: list[str] | tuple[str, ...],
+        audio_paths: list[str] | tuple[str, ...] = (),
         reasoning_summary: str,
         effort: str | None = None,
         image_results: bool = False,
@@ -943,6 +959,7 @@ class _CodexSessionPool:
                 model=model,
                 prompt=prompt,
                 image_paths=image_paths,
+                audio_paths=audio_paths,
                 reasoning_summary=reasoning_summary,
                 effort=effort,
                 image_results=image_results,
@@ -987,6 +1004,7 @@ async def stream_codex_app_server(
     reasoning_summary: str,
     effort: str | None = None,
     image_results: bool = False,
+    audio_paths: list[str] | tuple[str, ...] = (),
     spawn: Callable[..., Awaitable[object]] | None = None,
     session_key: str | None = None,
     resolve_turn: Callable[[dict | None], tuple[str, list[str], bool, dict]] | None = None,
@@ -1005,6 +1023,7 @@ async def stream_codex_app_server(
             model=model,
             prompt=prompt,
             image_paths=image_paths,
+            audio_paths=audio_paths,
             reasoning_summary=reasoning_summary,
             effort=effort,
             image_results=image_results,
@@ -1048,6 +1067,10 @@ async def stream_codex_app_server(
         inputs.extend(
             {"type": "localImage", "path": str(path)}
             for path in image_paths
+        )
+        inputs.extend(
+            {"type": "localAudio", "path": str(path)}
+            for path in audio_paths
         )
         turn_result = await _request(
             process,

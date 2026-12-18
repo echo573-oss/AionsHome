@@ -457,6 +457,185 @@ class CodexCliMinimalModeAsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured["cwd"], str(isolated))
             self.assertTrue(isolated.is_dir())
 
+    async def test_stream_ai_forwards_audio_only_for_audio_enabled_codex_models(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            voice_file = Path(tmpdir) / "voice.webm"
+            voice_file.write_bytes(b"WEBM-unit")
+            clip_file = Path(tmpdir) / "knock.wav"
+            clip_file.write_bytes(b"RIFF-unit")
+            calls = []
+
+            async def fake_stream(*_args, **kwargs):
+                calls.append(kwargs)
+                yield CodexAppServerEvent("text_delta", text="听到了")
+                yield CodexAppServerEvent("completed")
+
+            def resolve_att(att):
+                url = att.get("url") if isinstance(att, dict) else att
+                if url == "/uploads/voice.webm":
+                    return voice_file
+                if url == "/uploads/knock.wav":
+                    return clip_file
+                return None
+
+            history = [{
+                "role": "user",
+                "content": "听一下",
+                "attachments": [
+                    {"type": "voice", "url": "/uploads/voice.webm"},
+                    "/uploads/knock.wav",
+                ],
+            }]
+            with (
+                patch.object(ai_providers, "get_codex_script", return_value="codex.js"),
+                patch.object(ai_providers, "_CODEX_COMPANION_INSTRUCTIONS_FILE", Path(__file__)),
+                patch.object(ai_providers, "stream_codex_app_server", fake_stream),
+                patch.object(ai_providers, "_build_codex_chat_environment", return_value={}),
+                patch.object(ai_providers, "_resolve_attachment_path", side_effect=resolve_att),
+                patch.object(ai_providers, "record_cli_prompt", AsyncMock()),
+            ):
+                _ = [
+                    chunk
+                    async for chunk in ai_providers.stream_ai(
+                        history, "Codex-6.3-Astra", include_device_context=False
+                    )
+                ]
+                _ = [
+                    chunk
+                    async for chunk in ai_providers.stream_ai(
+                        history, "Codex-6.1-Terra", include_device_context=False
+                    )
+                ]
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0]["audio_paths"],
+            [str(voice_file.resolve()), str(clip_file.resolve())],
+        )
+        self.assertNotIn("@", calls[0]["prompt"])
+        self.assertEqual(calls[1]["audio_paths"], [])
+
+    async def test_codex_thread_resolver_does_not_repeat_previous_audio_on_reused_turn(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audio1 = Path(tmpdir) / "turn1.webm"
+            audio1.write_bytes(b"WEBM-1")
+            audio2 = Path(tmpdir) / "turn2.wav"
+            audio2.write_bytes(b"RIFF-2")
+
+            def resolve_att(att):
+                url = att.get("url") if isinstance(att, dict) else att
+                return {"/uploads/turn1.webm": audio1, "/uploads/turn2.wav": audio2}.get(url)
+
+            def build_msgs(conv):
+                raw = [
+                    {"role": "system", "content": "你是岚", "_context_kind": "instructions"},
+                    {"role": "user", "content": "时间线说明", "_context_kind": "transcript"},
+                    *conv,
+                ]
+                return ai_providers.apply_prompt_cache_layout(raw, enabled=True, stabilize_window=False)
+
+            conv1 = [
+                {
+                    "role": "user",
+                    "content": "当前用户消息 - 知：听听这声音\n<meta>发送时间：19:00</meta>",
+                    "_timeline_sender": "user",
+                    "attachments": [{"type": "voice", "url": "/uploads/turn1.webm"}],
+                },
+            ]
+            conv2 = [
+                {
+                    "role": "user",
+                    "content": "历史消息 - 知：听听这声音\n<meta>发送时间：19:00</meta>",
+                    "_timeline_sender": "user",
+                    "attachments": [{"type": "voice", "url": "/uploads/turn1.webm"}],
+                },
+                {
+                    "role": "user",
+                    "content": "历史消息 - 岚：像敲桌子的声音。\n<meta>发送时间：19:01</meta>",
+                    "_timeline_sender": "assistant",
+                },
+                {
+                    "role": "user",
+                    "content": "当前用户消息 - 知：再说说看\n<meta>发送时间：19:02</meta>",
+                    "_timeline_sender": "user",
+                },
+            ]
+            conv3 = [
+                *conv2[:-1],
+                {
+                    "role": "user",
+                    "content": "历史消息 - 知：再说说看\n<meta>发送时间：19:02</meta>",
+                    "_timeline_sender": "user",
+                },
+                {
+                    "role": "user",
+                    "content": "历史消息 - 岚：像是木桌。\n<meta>发送时间：19:03</meta>",
+                    "_timeline_sender": "assistant",
+                },
+                {
+                    "role": "user",
+                    "content": "当前用户消息 - 知：再听这段\n<meta>发送时间：19:04</meta>",
+                    "_timeline_sender": "user",
+                    "attachments": ["/uploads/turn2.wav"],
+                },
+            ]
+
+            with (
+                patch("capabilities.is_capability_enabled", return_value=True),
+                patch.object(ai_providers, "_resolve_attachment_path", side_effect=resolve_att),
+            ):
+                m1 = build_msgs(conv1)
+                a1 = ai_providers._collect_cli_media_paths(m1, "audio/")
+                res1 = ai_providers._build_codex_thread_resolver(
+                    m1,
+                    full_prompt=ai_providers._build_cli_prompt(m1, include_image_refs=False, include_audio_refs=False),
+                    full_image_paths=(),
+                    full_audio_paths=a1,
+                    include_audio=True,
+                    model="gpt-6.3-astra",
+                    effort="medium",
+                    verbosity="low",
+                    reasoning_summary="auto",
+                )
+                _, _, reused1, s1 = res1(None)
+                self.assertFalse(reused1)
+                self.assertEqual(s1["turn_audio_paths"], [str(audio1.resolve())])
+
+                m2 = build_msgs(conv2)
+                a2 = ai_providers._collect_cli_media_paths(m2, "audio/")
+                res2 = ai_providers._build_codex_thread_resolver(
+                    m2,
+                    full_prompt=ai_providers._build_cli_prompt(m2, include_image_refs=False, include_audio_refs=False),
+                    full_image_paths=(),
+                    full_audio_paths=a2,
+                    include_audio=True,
+                    model="gpt-6.3-astra",
+                    effort="medium",
+                    verbosity="low",
+                    reasoning_summary="auto",
+                )
+                _, _, reused2, s2 = res2({**s1, "last_reply_text": "像敲桌子的声音。"})
+                self.assertTrue(reused2)
+                self.assertEqual(s2["turn_audio_paths"], [])
+
+                m3 = build_msgs(conv3)
+                a3 = ai_providers._collect_cli_media_paths(m3, "audio/")
+                res3 = ai_providers._build_codex_thread_resolver(
+                    m3,
+                    full_prompt=ai_providers._build_cli_prompt(m3, include_image_refs=False, include_audio_refs=False),
+                    full_image_paths=(),
+                    full_audio_paths=a3,
+                    include_audio=True,
+                    model="gpt-6.3-astra",
+                    effort="medium",
+                    verbosity="low",
+                    reasoning_summary="auto",
+                )
+                delta3, _, reused3, s3 = res3({**s2, "last_reply_text": "像是木桌。"})
+                self.assertTrue(reused3)
+                self.assertEqual(s3["turn_audio_paths"], [str(audio2.resolve())])
+                self.assertNotIn("@", delta3)
+
 
 class CodexRuntimeConfigTests(unittest.TestCase):
     def test_reasoning_summary_is_configurable_with_safe_auto_fallback(self):

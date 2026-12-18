@@ -243,6 +243,38 @@ class CodexAppServerStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("turn/interrupt", methods)
         self.assertTrue(process.stdin.closed)
 
+    async def test_sends_local_audio_inputs_only_when_audio_paths_provided(self):
+        for audio_paths, expected_tail in (
+            ([r"C:\audio\voice.wav"], [{"type": "localAudio", "path": r"C:\audio\voice.wav"}]),
+            ([], []),
+        ):
+            with self.subTest(audio_paths=audio_paths):
+                process = _FakeProcess(_happy_messages())
+
+                async def spawn(*_args, **_kwargs):
+                    return process
+
+                events = [
+                    event
+                    async for event in stream_codex_app_server(
+                        ["node", "codex.js", "app-server", "--stdio"],
+                        env={},
+                        cwd="workspace",
+                        model="gpt-6.3-astra",
+                        prompt="完整提示词",
+                        image_paths=[],
+                        audio_paths=audio_paths,
+                        reasoning_summary="auto",
+                        spawn=spawn,
+                    )
+                ]
+                self.assertTrue(any(event.kind == "completed" for event in events))
+                turn_params = process.stdin.messages[3]["params"]
+                self.assertEqual(
+                    turn_params["input"],
+                    [{"type": "text", "text": "完整提示词"}, *expected_tail],
+                )
+
 
 class _MultiTurnProcess:
     def __init__(self, *, fail_on_turn: int | None = None):
@@ -1054,6 +1086,56 @@ class CodexAppServerPersistentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(captured_stderr_task.done())
         self.assertTrue(spawned[1].killed)
         self.assertIsNotNone(spawned[1].returncode)
+
+    async def test_persistent_session_forwards_turn_audio_without_repeating_previous_audio(self):
+        proc = _MultiTurnProcess()
+
+        async def spawn(*_args, **_kwargs):
+            return proc
+
+        turn_plan = [
+            ("full1", [], False, {"turn_count": 1, "turn_audio_paths": [r"C:\audio\turn1.webm"]}),
+            ("delta2", [], True, {"turn_count": 2, "turn_audio_paths": []}),
+            ("delta3", [], True, {"turn_count": 3, "turn_audio_paths": [r"C:\audio\turn3.wav"]}),
+        ]
+        call_idx = 0
+
+        def resolve(_active):
+            nonlocal call_idx
+            item = turn_plan[call_idx]
+            call_idx += 1
+            return item
+
+        for full_audios in (
+            [r"C:\audio\turn1.webm"],
+            [r"C:\audio\turn1.webm"],
+            [r"C:\audio\turn1.webm", r"C:\audio\turn3.wav"],
+        ):
+            _ = [
+                ev async for ev in stream_codex_app_server(
+                    ["node", "codex.js", "app-server", "--stdio"],
+                    env={},
+                    cwd="ws",
+                    model="gpt-6.3-astra",
+                    prompt="full",
+                    image_paths=[],
+                    audio_paths=full_audios,
+                    reasoning_summary="auto",
+                    spawn=spawn,
+                    session_key="audio_dedup_session",
+                    resolve_turn=resolve,
+                )
+            ]
+
+        turn_starts = [m["params"]["input"] for m in proc.messages if m.get("method") == "turn/start"]
+        self.assertEqual(
+            turn_starts,
+            [
+                [{"type": "text", "text": "full1"}, {"type": "localAudio", "path": r"C:\audio\turn1.webm"}],
+                [{"type": "text", "text": "delta2"}],
+                [{"type": "text", "text": "delta3"}, {"type": "localAudio", "path": r"C:\audio\turn3.wav"}],
+            ],
+        )
 
 
 if __name__ == "__main__":
