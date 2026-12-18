@@ -6,8 +6,8 @@
 <title>寄往以后 · 未来信匣</title>
 <link rel="stylesheet" href="/static/common.css?v=20260514-077017">
 <link rel="stylesheet" href="/static/aion-dialog.css?v=20261203-9174f4">
-<link rel="stylesheet" href="/static/future-art/theme.css?v=20261218-e8fdd0">
-<link rel="stylesheet" href="/static/future-letters.css?v=20261218-4727ff">
+<link rel="stylesheet" href="/static/future-art/theme.css?v=20261218-4045c5">
+<link rel="stylesheet" href="/static/future-letters.css?v=20261218-619e73">
 <script src="/static/common.js?v=20261126-8eea75"></script>
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
@@ -19,7 +19,11 @@
       <h1>寄往以后</h1>
       <span class="fl-subtitle" id="flSummaryText">安放写给未来的一封封信</span>
     </div>
-    <button type="button" class="fl-icon-btn" id="flRefreshBtn" aria-label="刷新信匣">刷新</button>
+    <button type="button" class="fl-icon-btn" id="flRefreshBtn" aria-label="刷新信匣" title="刷新信匣">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M20 10a8.2 8.2 0 1 0-.8 6M20 4v6h-6"/>
+      </svg>
+    </button>
   </header>
 
   <nav class="fl-tabs" role="tablist" aria-label="未来信匣分区">
@@ -254,7 +258,7 @@
   <!-- 拆信/读信纸笺模态框 -->
   <dialog class="fl-reader-dialog" id="flReaderDialog" aria-labelledby="flReaderTitle">
     <div class="fl-reading-scroll" tabindex="0" autofocus>
-      <article class="mail-paper fl-letter-paper" id="flReaderPaper">
+      <article class="mail-paper mail-continuous fl-letter-paper" id="flReaderPaper">
         <header class="fl-letter-head mail-seal mail-broken">
           <div class="fl-letter-postmark" id="flReaderPostmark"></div>
           <h2 id="flReaderTitle"></h2>
@@ -276,8 +280,8 @@
       </article>
     </div>
     <div class="fl-reader-actions fl-reader-tools mail-sprig">
-      <button type="button" class="fl-btn-secondary" id="flCopyLetterBtn">复制正文</button>
-      <button type="button" class="btn-save" id="flCloseReaderBtn">收起</button>
+      <button type="button" id="flCopyLetterBtn" aria-label="复制正文">复制</button>
+      <button type="button" id="flCloseReaderBtn">收起</button>
     </div>
   </dialog>
 

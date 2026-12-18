@@ -17,6 +17,19 @@
 .mail-paper {
   border-image: url("./runtime/paper.webp") 150 24 32 fill / var(--paper-edge, 54px 9px 14px);
 }
+/* 长信的纸边与邮戳只画在四周，中心按固定比例平铺。 */
+.mail-paper.mail-continuous {
+  border-image-slice: 150 24 32;
+  border-image-repeat: stretch round;
+}
+.mail-continuous::after {
+  content: "";
+  position: absolute;
+  inset: 53px 8px 13px;
+  z-index: -2;
+  pointer-events: none;
+  background: url("./runtime/grain.webp") left top / 496px 496px repeat;
+}
 .mail-strip::before {
   border-image: url("./runtime/strip.webp") 38% 3% 38% fill / 15px 8px;
 }

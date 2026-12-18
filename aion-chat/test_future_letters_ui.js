@@ -265,7 +265,9 @@ test('信箱美术包可独立加载，运行资源不引用原稿或外部路�
   const dir = path.join(__dirname, 'static', 'future-art');
   const css = fs.readFileSync(path.join(dir, 'theme.css'), 'utf8');
   const files = [...css.matchAll(/url\("([^"]+)"\)/g)].map(m => m[1]);
-  assert.equal(files.length, 6);
+  assert.equal(files.length, 7);
+  assert.match(css, /\.mail-continuous::after[^}]*grain\.webp[^}]*496px 496px repeat/);
+  assert.match(css, /\.mail-paper\.mail-continuous[^}]*border-image-slice: 150 24 32;/);
   for (const file of files) {
     assert.match(file, /^(?:\.\/)?runtime\/[\w-]+\.(?:webp|woff2)$/);
     assert.ok(fs.statSync(path.join(dir, file)).size > 0);
