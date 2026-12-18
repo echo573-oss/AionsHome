@@ -74,23 +74,44 @@ def _save_sanitized_svg(sanitized_svg: str) -> str:
     return f"/uploads/{filename}"
 
 
-def extract_svg_attachments(text: str, *, max_items: int = MAX_CHAT_SVG_ATTACHMENTS) -> tuple[str, list[str]]:
-    """从消息文本中提取并清洗 SVG，保存为独立附件文件并从正文剥离源码。
+def extract_svg_media(
+    text: str,
+    *,
+    max_items: int = MAX_CHAT_SVG_ATTACHMENTS,
+    allow_interactive: bool = True,
+) -> tuple[str, list[str], list[dict]]:
+    """从消息文本中提取并清洗 SVG，智能分流为静态图片附件或互动小动画卡片（均为独立 .svg 文件）。
 
-    返回 ``(cleaned_text, svg_urls)``；解析或安全校验不通过的片段会原样保留在正文中。
+    返回 ``(cleaned_text, static_svg_urls, web_cards)``；解析或安全校验不通过的片段原样保留在正文中。
     """
     source = str(text or "")
     if "<svg" not in source.lower():
-        return source, []
+        return source, [], []
+
+    from chat_web_cards import is_interactive_svg, save_interactive_svg_card
 
     urls: list[str] = []
     seen_urls: set[str] = set()
+    web_cards: list[dict] = []
+    seen_card_urls: set[str] = set()
     extracted_count = 0
 
     def _try_extract(candidate: str, original: str) -> str:
         nonlocal extracted_count
         if extracted_count >= max_items:
             return original
+        if allow_interactive and is_interactive_svg(candidate):
+            try:
+                card = save_interactive_svg_card(candidate)
+            except ValueError:
+                card = None
+            if card is not None:
+                extracted_count += 1
+                card_url = card.get("url") or ""
+                if card_url not in seen_card_urls:
+                    seen_card_urls.add(card_url)
+                    web_cards.append(card)
+                return ""
         try:
             result = sanitize_svg_illustration(candidate)
         except ValueError:
@@ -116,7 +137,16 @@ def extract_svg_attachments(text: str, *, max_items: int = MAX_CHAT_SVG_ATTACHME
         return match.group(0)
 
     cleaned = _TOKEN_RE.sub(_replace, source)
-    if not urls:
-        return source, []
+    if not urls and not web_cards:
+        return source, [], []
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, urls, web_cards
+
+
+def extract_svg_attachments(text: str, *, max_items: int = MAX_CHAT_SVG_ATTACHMENTS) -> tuple[str, list[str]]:
+    """从消息文本中提取并清洗静态 SVG，保存为独立附件文件并从正文剥离源码。
+
+    返回 ``(cleaned_text, svg_urls)``；解析或安全校验不通过的片段会原样保留在正文中。
+    """
+    cleaned, urls, _ = extract_svg_media(text, max_items=max_items, allow_interactive=False)
     return cleaned, urls

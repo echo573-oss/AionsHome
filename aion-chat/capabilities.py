@@ -97,6 +97,10 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         runtime_note="线路在设置页「主动语音线路」里切换：ElevenLabs 或 MiniMax。",
     ),
     CapabilityDef("music", "点歌", "media", "注入 [MUSIC:歌曲名 歌手名]，让模型可以点歌或推荐音乐。"),
+    CapabilityDef(
+        "web_cards", "即兴互动动画", "media",
+        "允许 AI 在私聊与聊天室中即兴画能点着玩的 SVG 小动画卡片（独立保存为 .svg 附件）。关闭后停发创作提示，已有作品仍可查看与保存。",
+    ),
     CapabilityDef("compose_music", "作曲 · 小音乐盒", "media", "开启后向两位 AI 提示 Strudel 作曲能力，可点曲或偶尔收到赠曲。关闭只停止提示，已保存的小曲仍可播放。", default_enabled=False),
     CapabilityDef("cam_check", "查看监控/状态", "core", "注入 [CAM_CHECK]，让模型可以主动请求查看当前画面。"),
     CapabilityDef("schedule", "闹铃/日程/监督", "core", "注入闹铃、日程、定时监督和删除日程指令；关闭后也不注入当前日程列表。"),
@@ -694,6 +698,9 @@ async def build_capability_prompt_items(
     if _active("expressive_voice"):
         from expressive_voice import prompt as expressive_voice_prompt
         abilities.append(expressive_voice_prompt())
+    if _active("web_cards"):
+        from chat_web_cards import PROMPT as WEB_CARD_PROMPT
+        abilities.append(WEB_CARD_PROMPT)
     from svakom_ai import capture_permission, PROMPT as SVAKOM_PROMPT
     if capture_permission(excluded="svakom" in excluded_capabilities):
         abilities.append(SVAKOM_PROMPT)

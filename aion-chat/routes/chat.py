@@ -1162,11 +1162,15 @@ def _path_url_for_local_image(ref: str) -> str | None:
     return f"/uploads/{dest.name}"
 
 def _extract_reply_image_attachments(text: str) -> tuple[str, list]:
-    """Turn SVG blocks and image refs in AI text into message attachments."""
-    from chat_svg_attachments import extract_svg_attachments
+    """Turn SVG blocks (static illustrations + interactive web cards) and image refs in AI text into message attachments."""
+    from capabilities import is_capability_enabled
+    from chat_svg_attachments import extract_svg_media
 
-    text, svg_attachments = extract_svg_attachments(text or "")
-    attachments = list(svg_attachments)
+    text, svg_attachments, web_cards = extract_svg_media(
+        text or "",
+        allow_interactive=is_capability_enabled("web_cards"),
+    )
+    attachments = list(svg_attachments) + list(web_cards)
     ref_cache = {}
 
     def collect(ref: str):

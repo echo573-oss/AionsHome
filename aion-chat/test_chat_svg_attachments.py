@@ -141,6 +141,94 @@ class TestChatSvgAttachments(unittest.TestCase):
         cli_images = ai_providers._collect_cli_media_paths(history, "image/")
         self.assertEqual(cli_images, ())
 
+    def test_extract_svg_media_splits_static_and_interactive_into_independent_files(self):
+        import chat_web_cards
+
+        anim_svg = (
+            '<svg viewBox="0 0 120 80">'
+            '<title>点亮小灯</title>'
+            '<script>alert(1)</script>'
+            '<circle id="lamp" cx="60" cy="40" r="20" fill="#444" onclick="alert(2)">'
+            '<animate attributeName="fill" values="#444;#ffd166" dur="0.4s" begin="lamp.click" fill="freeze"/>'
+            '</circle>'
+            '</svg>'
+        )
+        mixed = f"静图：\n{SIMPLE_SVG}\n动图：\n{anim_svg}"
+        cleaned, static_urls, web_cards = chat_svg_attachments.extract_svg_media(mixed, allow_interactive=True)
+        self.assertEqual(cleaned, "静图：\n\n动图：")
+        self.assertEqual(len(static_urls), 1)
+        self.assertTrue(static_urls[0].startswith("/uploads/svg_"))
+        self.assertEqual(len(web_cards), 1)
+        card = web_cards[0]
+        self.assertEqual(card["type"], "web_card")
+        self.assertEqual(card["format"], "svg")
+        self.assertEqual(card["title"], "点亮小灯")
+        self.assertTrue(card["url"].startswith("/uploads/svg_anim_"))
+        self.assertNotIn("html", card)
+
+        saved_source = chat_web_cards.load_card_svg_source(card)
+        self.assertIn("lamp.click", saved_source)
+        self.assertNotIn("<script", saved_source.lower())
+        self.assertNotIn("onclick", saved_source.lower())
+
+    def test_web_cards_rename_and_edit_endpoint(self):
+        import asyncio
+        import json
+        from unittest.mock import AsyncMock, patch
+        import database
+        from routes import web_cards as web_card_routes
+
+        anim_svg = (
+            '<svg viewBox="0 0 100 100"><title>旧标题</title>'
+            '<circle id="dot" cx="50" cy="50" r="15" fill="#999">'
+            '<animate attributeName="r" values="15;25;15" dur="1s" begin="dot.click"/>'
+            '</circle></svg>'
+        )
+        new_svg = (
+            '<svg viewBox="0 0 100 100"><title>暖黄小灯</title>'
+            '<circle id="dot" cx="50" cy="50" r="20" fill="#ffd166">'
+            '<animate attributeName="r" values="20;28;20" dur="1s" begin="dot.click"/>'
+            '</circle></svg>'
+        )
+
+        async def _run():
+            await database.init_db()
+            _, _, cards = chat_svg_attachments.extract_svg_media(anim_svg, allow_interactive=True)
+            card = cards[0]
+            async with database.get_db() as db:
+                await db.execute(
+                    "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?,?,?,?)",
+                    ("conv_wc", "测试", 1.0, 1.0),
+                )
+                await db.execute(
+                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
+                    ("msg_wc", "conv_wc", "assistant", "看动画", 2.0, json.dumps([card], ensure_ascii=False)),
+                )
+                await db.commit()
+
+            with patch("ws.manager.broadcast", new=AsyncMock()):
+                res1 = await web_card_routes.change_card(
+                    "private",
+                    "msg_wc",
+                    card["id"],
+                    web_card_routes.CardChange(revision=1, title="星星灯"),
+                )
+                self.assertEqual(res1["card"]["title"], "星星灯")
+                self.assertEqual(res1["card"]["revision"], 2)
+
+                with patch("ai_providers.simple_ai_call", new=AsyncMock(return_value=new_svg)):
+                    res2 = await web_card_routes.change_card(
+                        "private",
+                        "msg_wc",
+                        card["id"],
+                        web_card_routes.CardChange(revision=2, instruction="改成暖黄色"),
+                    )
+                self.assertEqual(res2["card"]["title"], "暖黄小灯")
+                self.assertEqual(res2["card"]["revision"], 3)
+                self.assertNotEqual(res2["card"]["url"], card["url"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5993,6 +5993,8 @@ function renderAttachments(atts) {
       mediaHtml += buildDateSummaryCard(item);
     } else if (typeof item === 'object' && item.type === 'link_preview') {
       mediaHtml += buildLinkPreviewCard(item);
+    } else if (typeof item === 'object' && item.type === 'web_card') {
+      if (window.ChatWebCards) mediaHtml += window.ChatWebCards.render([item]);
     } else if (typeof item === 'object' && item.type === 'wish_fulfillment') {
       wishHtml += buildWishFulfillmentCard(item);
     } else if (typeof item === 'object' && item.type === 'music') {

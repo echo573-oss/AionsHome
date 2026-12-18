@@ -7614,6 +7614,8 @@ function renderAttachments(atts, options = {}) {
       html += buildDateSummaryCard(item);
     } else if (type === 'link_preview') {
       html += crBuildLinkPreviewCard(item);
+    } else if (type === 'web_card') {
+      if (window.ChatWebCards) html += window.ChatWebCards.render([item]);
     } else if (type === 'wish_fulfillment') {
       wishHtml += crBuildWishFulfillmentCard(item);
     } else if (type === 'music') {
