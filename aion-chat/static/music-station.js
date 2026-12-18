@@ -679,6 +679,8 @@
   }
 
   bindEvents();
+  window.AionMusicMutex?.attachAudio(audio, 'music_station');
+  window.AionMusicMutex?.connectStandaloneWs();
   updateRepeatButton();
   renderSide(null);
   updateManageUi();
