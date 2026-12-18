@@ -45,12 +45,30 @@ class AsrTests(unittest.IsolatedAsyncioTestCase):
     async def test_elevenlabs_scribe_reuses_key_and_transcribes(self):
         client = AsyncMock()
         client.post.return_value = httpx.Response(200, json={'text': ' 晚上好😀 '}, request=httpx.Request('POST', 'https://api.elevenlabs.io/v1/speech-to-text'))
-        with patch.object(self.asr.httpx, 'AsyncClient') as factory, patch.object(self.asr, 'SETTINGS', {'asr_provider': 'elevenlabs', 'elevenlabs_tts_key': 'el-key'}):
+        with patch.object(self.asr.httpx, 'AsyncClient') as factory, patch.object(self.asr, 'SETTINGS', {'asr_provider': 'elevenlabs', 'elevenlabs_tts_key': 'el-key'}), patch.object(self.asr, '_collect_elevenlabs_keyterms', return_value=['Alpha', 'Beta']):
             factory.return_value.__aenter__.return_value = client
             self.assertEqual(await self.asr.transcribe_audio(wav_audio()), '晚上好')
             self.assertEqual(client.post.call_args.args[0], 'https://api.elevenlabs.io/v1/speech-to-text')
             self.assertEqual(client.post.call_args.kwargs['headers']['xi-api-key'], 'el-key')
-            self.assertEqual(client.post.call_args.kwargs['data'], {'model_id': 'scribe_v2', 'tag_audio_events': 'false'})
+            self.assertEqual(client.post.call_args.kwargs['data'], {
+                'model_id': 'scribe_v2',
+                'tag_audio_events': 'false',
+                'language_code': 'zh',
+                'keyterms': ['Alpha', 'Beta'],
+            })
+            # 验证 httpx 实际构造的 multipart 请求体能正确展开多个同名 keyterms 字段
+            built = httpx.Request(
+                'POST',
+                'https://api.elevenlabs.io/v1/speech-to-text',
+                files=client.post.call_args.kwargs['files'],
+                data=client.post.call_args.kwargs['data'],
+            )
+            body = built.read().decode('utf-8', errors='replace')
+            self.assertIn('name="language_code"\r\n\r\nzh', body)
+            self.assertIn('name="keyterms"\r\n\r\nAlpha', body)
+            self.assertIn('name="keyterms"\r\n\r\nBeta', body)
+        with patch.object(self.asr, 'load_worldbook', return_value={'ai_name': 'AI'}), patch('chatroom.load_chatroom_config', return_value={'connor_name': 'Companion'}):
+            self.assertEqual(self.asr._collect_elevenlabs_keyterms(), ['Companion'])
         client.post.return_value = httpx.Response(402, json={'detail': 'quota'}, request=httpx.Request('POST', 'https://api.elevenlabs.io/v1/speech-to-text'))
         with patch.object(self.asr.httpx, 'AsyncClient') as factory, patch.object(self.asr, 'SETTINGS', {'asr_provider': 'elevenlabs', 'elevenlabs_tts_key': 'el-key'}):
             factory.return_value.__aenter__.return_value = client

@@ -12,7 +12,7 @@ import wave
 import httpx
 from websockets.asyncio.client import connect
 
-from config import SETTINGS
+from config import SETTINGS, load_worldbook
 
 OPENAI_URL = 'https://api.siliconflow.cn/v1'
 OPENAI_MODEL = 'FunAudioLLM/SenseVoiceSmall'
@@ -21,6 +21,8 @@ DASHSCOPE_MODEL = 'paraformer-realtime-v2'
 ELEVENLABS_URL = 'https://api.elevenlabs.io/v1/speech-to-text'
 ELEVENLABS_MODEL = 'scribe_v2'
 ASR_FIELDS = ('asr_provider', 'asr_base_url', 'asr_api_key', 'asr_model')
+_ELEVENLABS_KEYTERM_FORBIDDEN_RE = re.compile(r'[<>{}\[\]\\]')
+_GENERIC_ROLE_NAMES = {'AI', '用户', '第二AI', '助手', 'Assistant', 'User'}
 _EMOJI_RE = re.compile(
     '[\U0001F300-\U0001FAFF\U0001F1E0-\U0001F1FF\U00002600-\U000027BF'
     '\U000024C2-\U000024FF\U0001F170-\U0001F251\U0000FE00-\U0000FE0F\U0000200D]+'
@@ -151,6 +153,37 @@ async def _dashscope_transcribe(content: bytes, config: dict) -> str:
             await asyncio.gather(sender, return_exceptions=True)
 
 
+def _collect_elevenlabs_keyterms() -> list[str]:
+    """从世界书与聊天室配置动态收集角色名作为热词，不硬编码私人人名。"""
+    candidates: list[str] = []
+    try:
+        wb = load_worldbook()
+        if isinstance(wb, dict):
+            candidates.append(str(wb.get('ai_name') or ''))
+    except Exception:
+        pass
+    try:
+        from chatroom import load_chatroom_config
+
+        cc = load_chatroom_config()
+        if isinstance(cc, dict):
+            candidates.append(str(cc.get('connor_name') or ''))
+    except Exception:
+        pass
+
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        term = _ELEVENLABS_KEYTERM_FORBIDDEN_RE.sub('', raw).strip()
+        if not term or term in _GENERIC_ROLE_NAMES or len(term) > 50 or len(term.split()) > 5:
+            continue
+        key = term.casefold()
+        if key not in seen:
+            seen.add(key)
+            terms.append(term)
+    return terms
+
+
 async def _elevenlabs_transcribe(content: bytes, filename: str, mime: str, config: dict, timeout: float) -> str:
     url = config['asr_base_url']
     if not url.endswith('/speech-to-text'):
@@ -158,12 +191,20 @@ async def _elevenlabs_transcribe(content: bytes, filename: str, mime: str, confi
             url += '/v1'
         url += '/speech-to-text'
     proxy = urllib.request.getproxies().get('https') or None
+    data: dict[str, object] = {
+        'model_id': config['asr_model'],
+        'tag_audio_events': 'false',
+        'language_code': 'zh',
+    }
+    keyterms = _collect_elevenlabs_keyterms()
+    if keyterms:
+        data['keyterms'] = keyterms
     async with httpx.AsyncClient(proxy=proxy) as client:
         response = await client.post(
             url,
             headers={'xi-api-key': config['asr_api_key']},
             files={'file': (filename, content, mime)},
-            data={'model_id': config['asr_model'], 'tag_audio_events': 'false'},
+            data=data,
             timeout=timeout,
         )
         if response.status_code != 200:
