@@ -9,6 +9,7 @@
 - 历史名称：AionsHome
 - GitHub 仓库：以当前 Git remote 为准（`upstream` 保留原项目）。
 - 现役小家：`D:\AionsHome`
+- 架构实验室：`D:\AionsHome-arch-lab`
 - 兼容边界：本地目录名（`D:\AionsHome`）、子目录名（`aion-chat/`、`AionApp/`、`AionsHome-Visitor-Lounge/`）、数据库名（`chat.db`）、环境变量前缀（`AIONSHOME_*`）、内部模块标识与 API 路径保持不变，勿擅自批量重命名。
 
 ## 这份文件的边界
@@ -17,6 +18,7 @@
 - 详细运行背景与模块架构说明见 [docs/architecture-notes.md](docs/architecture-notes.md)；用户可见功能用法见 `aion-chat/README.md` 与 `aion-chat/docs/`。
 - `aion-chat/GEMINI.md` 是给 Gemini CLI 的人设与行为规则（保持角色扮演），**不是**给编码 Agent 的工程指令。做代码改动时不要切换到角色扮演。
 - 长期/后期优化待办清单见 [docs/optimization-backlog.md](docs/optimization-backlog.md)，不在本文件堆叠需求池；除非用户明确要求，不要擅自开工远期项目。
+- **文档最小化与单一权威来源**：同一规则或事实只保留一个权威来源，能用代码、类型或测试保证的不再另建平行规范文档，不为普通小改动额外生成报告文件。
 
 ## 角色与决策边界（先问清单 vs 直接做）
 
@@ -70,7 +72,7 @@
 - **多 Agent 并行期间避开全量测试**：主工作区会被其它会话 / 工作树同时写入，前端断言容易受别人未提交改动干扰。排查失败先在干净 worktree 上对比 `HEAD` 复现归因。
 
 - **默认精简输出、统一 UTF-8**：优先用测试脚本，它会设好 `PYTHONIOENCODING=utf-8` 和 PowerShell 的 UTF-8 输出编码，只保留套件汇总与简短失败信息。pytest 默认用 `-q --tb=short --disable-warnings`；排障需要完整日志时才加 `-VerboseOutput`。必须绕过脚本直跑 Python 测试时，先设 `$env:PYTHONIOENCODING='utf-8'`，并保留精简输出和测试数据隔离。
-- **如实汇报结果**：交付时用 1～2 句话说明实际运行的测试命令（长命令可略去固定启动前缀）和实际通过、失败数量；有跳过、未匹配到用例或未运行的范围，明确指出，不得报成通过。质检通过不等于业务测试通过。
+- **如实汇报结果与证据诚实**：区分实际运行、源码阅读与未验证推断；交付时用 1～2 句话说明实际运行的测试命令（长命令可略去固定启动前缀）和实际通过、失败数量，有跳过、未匹配到用例或未运行的范围须明确指出，不得把计划或未验证推断报成已完成。质检通过不等于业务测试通过，**严禁通过放宽或修改测试断言口径来掩盖问题**。
 
 定向测试示例（从仓库根目录按本次改动选用，不必全跑）：
 
@@ -113,6 +115,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-tests.ps1 -Suite
 - **先复用、顺手整合（保持各板块体验一致）**：
   - **写新功能先找现成再动手**：做新板块、新弹窗、新列表或新接口前，先查现有模块有没有同类界面、交互组件或后端能力；能直接复用的优先复用（统一样式、文案口径和交互习惯），不要各板块各自另写一套界面和功能。
   - **改功能时顺手收口共同架构**：修改或重写功能时，顺便看一眼同类板块是否存在重复实现；若本次改动本来就触及多处且边界清晰，顺手抽成共享模块/共享组件一起整合（涉及核心大文件保留原处兼容导出），避免越改越散；但不要借机把与本次目标无关的老页面大面积推倒重写。
+  - **外部能力接入收敛边界**：引入外部依赖或模型/服务能力时，适配代码集中在明确边界，只负责协议与数据转换，不在各业务模块散落供应商特判，也不让外部实现接管人格、记忆与世界状态的权威语义；不为少量复用引入沉重依赖或独立服务。
+- **环境可迁移，不硬编码机器路径**：核心逻辑不绑定特定机器路径或部署位置，本机环境差异收敛到配置与环境变量（如 `AIONSHOME_*`、`data/*.json`）。
 - 新接口放 `routes/`，不要继续往 `main.py` 堆。
 - **改了 `static/` 下的 js / css，要顺手 bump 引用处的 `?v=` 版本号**（`YYYYMMDD-<sha256[:6]>`，可参考 `scripts/bump-static-versions.py`）：不 bump 会导致浏览器与 Android WebView 继续吃旧缓存。Android 端仅 `common.js` / `common.css` / `video-call.js` 有本地副本，`chat.js` / `chatroom.js` 等走服务端，bump `?v=` 即可生效（守卫：`guard-check.py` `static_version_sync`）。
 - **巨型核心文件渐进式拆分与整合**：`static/chatroom.js`（~357 KB）、`static/chat.js`（~302 KB）、`routes/chatroom.py`（~241 KB）、`routes/chat.py`（~235 KB）以及超过 100 KB 的 `window_toc.py`、`autonomy.py`、`ai_providers.py`、`memory.py` 严禁做冒险的“一次性整文件重写”，但在日常改功能或修 bug 时应顺带观察是否触及清晰可复用的模块边界（如私聊/聊天室共用逻辑、纯算法/存储/索引核与路由/WS 壳分离）；若正好涉及，优先把对应职责渐进抽离或整合到独立小模块，并在原模块保留向后兼容导出，避免继续往大文件堆代码。同时注意 `aion-chat/_ondemand_tts_backup/` 为旧版本备份副本，排查和搜索时勿误改。
