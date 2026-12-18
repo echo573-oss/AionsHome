@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""AionsHome 外派 CLI 编码执行器（统一封装 Codex CLI 与 Kiro CLI）。
+"""Riverfold（小家 / 历史名 AionsHome）外派 CLI 编码执行器（统一封装 Codex CLI 与 Kiro CLI）。
 
 职责：
 1. 从指定基线提交自动拉出独立 git worktree，彻底隔离主工作区与并行会话。
@@ -346,7 +346,7 @@ class DelegateConfig:
 def build_prompt(cfg: DelegateConfig) -> str:
     py_cmd = _resolve_repo_python(cfg.repo_root)
     lines = [
-        f"你正在独立 git worktree 中为 AionsHome 编写指定任务的代码（引擎：{cfg.engine}）。",
+        f"你正在独立 git worktree 中为 Riverfold（小家，历史名 AionsHome）编写指定任务的代码（引擎：{cfg.engine}）。",
         "",
         "## 工作区与基线",
         f"- 当前隔离工作区（唯一允许读写的仓库目录）：`{cfg.worktree_dir}`",
@@ -462,7 +462,7 @@ def export_worktree_patch(worktree: Path, untracked: list[str], patch_path: Path
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="AionsHome 独立 worktree 外派 CLI 编码执行器（Codex / Kiro）")
+    parser = argparse.ArgumentParser(description="Riverfold（小家 / 历史名 AionsHome）独立 worktree 外派 CLI 编码执行器（Codex / Kiro）")
     parser.add_argument("--cleanup", default="", help="清理指定临时 worktree 路径并退出")
     parser.add_argument("--repo-root", default=str(SCRIPTS_DIR.parent), help="主仓库根目录")
     parser.add_argument("--engine", choices=ENGINES, default="codex", help="外派编码引擎（默认 codex，可选 kiro）")

@@ -1,4 +1,4 @@
-# AionsHome 运行约定与架构边界说明
+# Riverfold（小家 / 历史名 AionsHome）运行约定与架构边界说明
 
 > 本文承接 [AGENTS.md](../AGENTS.md) 中分流出的详细运行背景与架构细节。工程硬红线、先问清单、测试与提交流程以根目录 `AGENTS.md` 为准。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""AionsHome Codex CLI 独立审阅执行器（防“球员兼裁判”机械封装）。
+"""Riverfold（小家 / 历史名 AionsHome）Codex CLI 独立审阅执行器（防“球员兼裁判”机械封装）。
 
 职责：
 1. 只接受客观结构化参数（commit 区间、台账路径、issue ID、文件范围），拒绝任何自由引导文本。
@@ -252,7 +252,7 @@ def _resolve_out_dir(raw_out_dir: str | None) -> Path:
 
 def parse_and_validate_args(argv: list[str] | None = None) -> ReviewConfig:
     parser = argparse.ArgumentParser(
-        description="AionsHome Codex CLI 独立审阅执行器（禁止传入自由引导文本）"
+        description="Riverfold（小家 / 历史名 AionsHome）Codex CLI 独立审阅执行器（禁止传入自由引导文本）"
     )
     parser.add_argument("--mode", required=True, choices=MODES, help="审阅模式：verify / audit / quick")
     parser.add_argument("--before-ref", default="", help="对比起始 git commit / ref")
