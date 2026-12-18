@@ -166,7 +166,7 @@ class ChatroomSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chatroom_routes, "get_db", side_effect=self._get_db),
             patch.object(chatroom_routes, "load_chatroom_config", return_value={"reply_order": "random"}),
             patch.object(chatroom_routes, "save_chatroom_config"),
-            patch.object(chatroom_routes, "_public_chatroom_config", side_effect=lambda cfg: cfg),
+            patch.object(chatroom_routes, "_public_chatroom_config", side_effect=lambda cfg, room_id: cfg),
             patch.object(chatroom_routes.manager, "broadcast", broadcast),
         ):
             result = await chatroom_routes.patch_room_settings("room-1", body)
