@@ -117,7 +117,7 @@
   box-shadow: inset 0 -3px #985834;
 }
 
-.fl-filter-row .fl-chip, .fl-env-btn {
+.fl-filter-row .fl-chip {
   background: linear-gradient(#fbf7efeb, #efe7d9ed);
   border: 1px solid var(--rim);
   border-radius: 30px;
@@ -233,16 +233,34 @@
 
 .fl-env-actions .fl-card-meta, .fl-locked { color: var(--muted); font-size: .88em; }
 .fl-locked { flex-shrink: 0; }
-.fl-env-btn {
-  border-radius: 10px;
-  min-width: 27%;
-  font-size: 1em;
-  flex-shrink: 0;
+/* 边框内收至 60 × 30，保留 72 × 40 的点击区域。 */
+#flPanelMailbox .fl-env-btn {
+  position: relative;
+  isolation: isolate;
+  flex: none;
+  min-width: 72px;
+  min-height: 40px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #654f39;
+  font-size: 14px;
+  cursor: pointer;
 }
 
-#flPanelMailbox .fl-env-btn.primary {
-  background: linear-gradient(160deg, #b86e63, var(--seal));
-  color: white;
+.fl-env-btn::before {
+  content: "";
+  position: absolute;
+  inset: 5px 6px;
+  z-index: -1;
+  border: 1px solid #81614445;
+  border-radius: 16px;
+}
+
+#flPanelMailbox .fl-env-btn.primary { color: #923d30; }
+.fl-env-btn.primary::before {
+  background: #b6584512;
+  border-color: #a4493670;
 }
 
 .fl-page button:is(.fl-env-btn,.fl-chip,.fl-icon-btn):hover { filter: brightness(.95); }
@@ -254,7 +272,6 @@
   .fl-envelope { font-size: 15px; --paper-edge: 52px 7px 12px; }
   .fl-env-title { font-size: 18px; text-wrap: balance; }
   .fl-env-epigraph { text-wrap: pretty; }
-  .fl-env-btn { min-height: 40px; }
   .fl-wax-badge { max-width: 42px; }
 }
 
