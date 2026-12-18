@@ -206,11 +206,11 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(config.MODELS[argon]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["model"], "gemini-4-argon")
             self.assertTrue(config.MODELS[argon]["vision"])
-            self.assertFalse(config.MODELS[argon]["audio"])
+            self.assertTrue(config.MODELS[argon]["audio"])
             for label in ("Neon", "Carbon"):
                 route = config.MODELS[f"AGY ACP · 实验（{label}）"]
                 self.assertEqual((route["provider"], route["model"], route["audio"]),
-                                 ("antigravity_acp", f"gemini-4-{label.lower()}", False))
+                                 ("antigravity_acp", f"gemini-4-{label.lower()}", True))
             config.refresh_custom_models()
             self.assertIn(argon, config.MODELS)
             config.replace_antigravity_models({config.DEFAULT_MODEL: normal})
@@ -348,7 +348,7 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(followup.count("语音转写"), 1)
                 self.assertNotIn("音频1：", followup)
 
-    async def test_default_acp_voice_sends_transcript_without_opening_audio_worker(self):
+    async def test_audio_disabled_acp_voice_sends_transcript_without_opening_audio_worker(self):
         from routes.chat import _process_voice_attachments_in_history
         from routes.chatroom import _process_voice_attachments
 
@@ -356,10 +356,10 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         uploads.mkdir()
         (uploads / "voice.wav").write_bytes(b"synthetic voice fixture")
         model = "AGY ACP · 实验（Argon）"
-        with patch.dict(config.MODELS, clear=True), patch.dict(config.ANTIGRAVITY_MODELS, clear=True), patch.object(
+        route = {"provider": "antigravity_acp", "model": "gemini-4-argon", "vision": True, "audio": False}
+        with patch.dict(config.MODELS, {model: route}, clear=True), patch.object(
             ai_providers, "UPLOADS_DIR", uploads,
         ):
-            config.replace_antigravity_models({"AGY · Gemini 4 Argon": {"provider": "antigravity_cli", "model": "gemini-4-argon"}})
             for surface in ("private", "group"):
                 with self.subTest(surface=surface):
                     message = {"id": "voice", "source": surface, "sender": "user", "content": "", "created_at": 10,
