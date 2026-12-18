@@ -413,5 +413,103 @@ class OfficialGeminiAudioRequestTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(disabled[0]['parts'], [{'text': 'transcript'}])
 
 
+class VoiceHotSessionContinuityTests(unittest.TestCase):
+    def test_consecutive_voice_messages_keep_stable_fingerprint_and_reuse_codex_thread(self):
+        import ai_providers
+        from context_blocks import timeline_turn_fingerprint
+        from context_builder import render_merged_timeline
+
+        for surface, user_content in (("private", ""), ("group", "第一句语音"), ("group", "")):
+            with self.subTest(surface=surface, user_content=user_content), tempfile.TemporaryDirectory() as tmpdir:
+                uploads = Path(tmpdir)
+                v1 = uploads / "v1.webm"
+                v2 = uploads / "v2.webm"
+                v1.write_bytes(b"voice-1")
+                v2.write_bytes(b"voice-2")
+
+                timeline = [
+                    {
+                        "id": "u1",
+                        "source": surface,
+                        "sender": "user",
+                        "content": user_content,
+                        "created_at": 1000,
+                        "attachments": [voice_attachment("/uploads/v1.webm", "第一句语音")],
+                    },
+                ]
+                with patch.object(ai_providers, "UPLOADS_DIR", uploads):
+                    msgs1 = render_merged_timeline(timeline, "aion")
+                    if surface == "private":
+                        _process_voice_attachments_in_history(msgs1)
+                    else:
+                        _process_voice_attachments(msgs1)
+                    self.assertEqual(msgs1[-1]["content"].count("第一句语音"), 1)
+                    self.assertTrue(
+                        msgs1[-1]["content"].startswith("当前用户消息 - "),
+                        f"语音转写不应抢占时间线前缀：{msgs1[-1]['content']!r}",
+                    )
+                    fp1_current = timeline_turn_fingerprint(msgs1[-1])
+
+                    audios1 = ai_providers._collect_cli_media_paths(msgs1, "audio/")
+                    res1 = ai_providers._build_codex_thread_resolver(
+                        msgs1,
+                        full_prompt=ai_providers._build_cli_prompt(msgs1, include_image_refs=False, include_audio_refs=False),
+                        full_image_paths=(),
+                        full_audio_paths=audios1,
+                        include_audio=True,
+                        model="gpt-6.3-astra",
+                        effort="medium",
+                        verbosity="medium",
+                        reasoning_summary="concise",
+                    )
+                    self.assertIsNotNone(res1)
+                    _, _, reused1, meta1 = res1(None)
+                    self.assertFalse(reused1)
+                    state1 = {"thread_id": "thr_1", **meta1, "last_reply_text": "收到第一句"}
+
+                    timeline.extend([
+                        {
+                            "id": "a1",
+                            "source": surface,
+                            "sender": "aion",
+                            "content": "收到第一句",
+                            "created_at": 1005,
+                        },
+                        {
+                            "id": "u2",
+                            "source": surface,
+                            "sender": "user",
+                            "content": "" if not user_content else "第二句语音",
+                            "created_at": 1010,
+                            "attachments": [voice_attachment("/uploads/v2.webm", "第二句语音")],
+                        },
+                    ])
+                    msgs2 = render_merged_timeline(timeline, "aion")
+                    if surface == "private":
+                        _process_voice_attachments_in_history(msgs2)
+                    else:
+                        _process_voice_attachments(msgs2)
+
+                    fp1_history = timeline_turn_fingerprint(msgs2[1])
+                    self.assertEqual(fp1_current, fp1_history)
+
+                    audios2 = ai_providers._collect_cli_media_paths(msgs2, "audio/")
+                    res2 = ai_providers._build_codex_thread_resolver(
+                        msgs2,
+                        full_prompt=ai_providers._build_cli_prompt(msgs2, include_image_refs=False, include_audio_refs=False),
+                        full_image_paths=(),
+                        full_audio_paths=audios2,
+                        include_audio=True,
+                        model="gpt-6.3-astra",
+                        effort="medium",
+                        verbosity="medium",
+                        reasoning_summary="concise",
+                    )
+                    self.assertIsNotNone(res2)
+                    _, _, reused2, meta2 = res2(state1)
+                    self.assertTrue(reused2, f"连续语音消息应复用热会话，但 miss={meta2.get('cache_miss_reason')}")
+                    self.assertEqual(meta2.get("turn_audio_paths"), [str(v2.resolve())])
+
+
 if __name__ == "__main__":
     unittest.main()

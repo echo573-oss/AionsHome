@@ -1266,13 +1266,20 @@ def render_merged_timeline(
         message_attachments = _parse_timeline_attachments(
             msg.get("attachments", [])
         )
-        # 发布到时间线时先留住历史用户语音的转写，再丢弃原声附件。主私聊的录音正文可能为空。
-        if sender == "user" and idx != last_user_idx:
+        # 统一在时间线正文内注入用户语音/视频转写，保证当轮与后续历史轮的指纹完全一致。
+        if sender == "user":
             for attachment in message_attachments:
-                if not isinstance(attachment, dict) or attachment.get("type") != "voice":
+                if not isinstance(attachment, dict):
+                    continue
+                att_type = attachment.get("type")
+                if att_type == "voice":
+                    prefix = "[语音消息]"
+                elif att_type == "video_clip":
+                    prefix = "[视频通话]"
+                else:
                     continue
                 transcript = str(attachment.get("transcript") or "").strip()
-                label = f"[语音消息] {transcript}"
+                label = f"{prefix} {transcript}"
                 if transcript and transcript != content.strip() and label not in content:
                     content = (content + "\n" + label).strip()
         rps_context = [a['content'] for a in message_attachments

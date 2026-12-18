@@ -394,26 +394,29 @@ def _process_voice_attachments_in_history(history: list, keep_idx: int = -1):
                 msg["attachments"] = []
             continue
         is_kept = (i == keep_idx)
+        orig = msg["content"].strip() if msg.get("content") else ""
+        is_timeline_msg = "_timeline_sender" in msg
         media_transcripts = []
         non_media_atts = []
         for att in atts:
             if isinstance(att, dict) and att.get("type") == "voice":
-                transcript = att.get("transcript", "")
-                if transcript:
-                    media_transcripts.append(f"[语音消息] {transcript}")
+                transcript = str(att.get("transcript") or "").strip()
+                label = f"[语音消息] {transcript}"
+                if transcript and label not in orig and not (is_timeline_msg and transcript in orig):
+                    media_transcripts.append(label)
                 if is_kept:
                     non_media_atts.append(att)  # Preserve voice type for WebM/MP4 audio containers.
             elif isinstance(att, dict) and att.get("type") == "video_clip":
-                transcript = att.get("transcript", "")
-                if transcript:
-                    media_transcripts.append(f"[视频通话] {transcript}")
+                transcript = str(att.get("transcript") or "").strip()
+                label = f"[视频通话] {transcript}"
+                if transcript and label not in orig and not (is_timeline_msg and transcript in orig):
+                    media_transcripts.append(label)
                 if is_kept:
                     non_media_atts.append(att.get("url", ""))
             else:
                 non_media_atts.append(att)
         if media_transcripts:
             vt = "\n".join(media_transcripts)
-            orig = msg["content"].strip() if msg["content"] else ""
             msg["content"] = vt + (f"\n{orig}" if orig else "")
         msg["attachments"] = non_media_atts
 
