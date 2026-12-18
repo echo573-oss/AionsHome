@@ -2,11 +2,14 @@
 
 面向在本仓库改代码的 Agent，人也可以读。
 
-## 项目身份与命名约定
+## 项目身份与工作环境
 
-- **正式名称**：`Riverfold`（中文名：**小家**；历史名称：`AionsHome`）
-- **GitHub 仓库**：`https://github.com/echo573-oss/Riverfold`（上游原项目仍保留在 `upstream`）
-- **兼容边界**：本地目录名（`D:\AionsHome`）、子目录名（`aion-chat/`、`AionApp/`、`AionsHome-Visitor-Lounge/`）、数据库名（`chat.db`）、环境变量前缀（`AIONSHOME_*`）、内部模块标识与 API 路径保持不变，勿擅自批量重命名。
+- 正式名称：Riverfold
+- 中文名称：小家
+- 历史名称：AionsHome
+- GitHub 仓库：以当前 Git remote 为准（`upstream` 保留原项目）。
+- 现役小家：`D:\AionsHome`
+- 兼容边界：本地目录名（`D:\AionsHome`）、子目录名（`aion-chat/`、`AionApp/`、`AionsHome-Visitor-Lounge/`）、数据库名（`chat.db`）、环境变量前缀（`AIONSHOME_*`）、内部模块标识与 API 路径保持不变，勿擅自批量重命名。
 
 ## 这份文件的边界
 
