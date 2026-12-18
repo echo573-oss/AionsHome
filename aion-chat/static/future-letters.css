@@ -265,7 +265,7 @@
 }
 
 /* 表单与面板容器 */
-/* 同一套信纸用于书写、活动、归档与读信；保留原有横线和方格。 */
+/* 同一套信纸用于书写、活动、归档与读信；旧方格信使用素纸阅读。 */
 .fl-page :is(.fl-sheet, .fl-reader-dialog, .fl-lightbox-bar, .aion-modal-dialog) {
   --text: var(--ink);
   --text2: var(--muted);
@@ -527,8 +527,9 @@
 
 /* 拆信后的信纸阅读模态框 */
 .fl-reader-dialog {
-  width: min(680px, calc(100vw - 24px));
-  max-height: calc(100vh - 36px);
+  width: min(820px, calc(100vw - 16px));
+  max-width: none;
+  max-height: calc(100vh - 20px);
   padding: 0;
   margin: auto;
   border: none;
@@ -543,7 +544,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  max-height: calc(100dvh - 36px);
+  max-height: calc(100dvh - 20px);
 }
 .fl-reader-dialog::backdrop {
   background: rgba(15, 18, 24, 0.56);
@@ -571,13 +572,6 @@
     transparent 29px,
     color-mix(in srgb, var(--border) 55%, transparent) 30px
   );
-}
-
-.fl-letter-paper[data-paper="grid-journal"]::before {
-  background-image:
-    linear-gradient(to right, color-mix(in srgb, var(--border) 35%, transparent) 1px, transparent 1px),
-    linear-gradient(to bottom, color-mix(in srgb, var(--border) 35%, transparent) 1px, transparent 1px);
-  background-size: 24px 24px;
 }
 
 .fl-letter-head {
@@ -839,8 +833,11 @@
 
 /* 插画放大灯箱 */
 .fl-lightbox-dialog {
+  margin: auto;
+  inset: 0;
   width: min(920px, calc(100vw - 24px));
   max-height: calc(100vh - 28px);
+  max-height: calc(100dvh - 28px);
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -859,11 +856,12 @@
   display: flex;
   flex-direction: column;
   max-height: calc(100vh - 28px);
+  max-height: calc(100dvh - 28px);
 }
 
 .fl-lightbox-stage {
   flex: 1 1 auto;
-  min-height: 200px;
+  min-height: 0;
   overflow: auto;
   display: flex;
   align-items: center;

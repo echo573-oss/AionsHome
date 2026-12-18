@@ -117,8 +117,7 @@
 
   function renderAudioRow(letter, kind, state) {
     const info = letter.audio?.[kind] || {};
-    const author = escapeHtml(letter.author_name || letter.author_id || 'TA');
-    const title = kind === 'body' ? `${author}读信` : `${author}的留言`;
+    const title = kind === 'body' ? '读信' : '留言';
     if (!info.ready || !info.url) {
       const loading = state?.loading;
       return `<div class="fl-audio-idle">

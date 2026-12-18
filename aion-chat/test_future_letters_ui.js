@@ -74,6 +74,9 @@ test('future-letters frontend avoids native dialogs and is registered in home-ap
   const homeAppsSource = fs.readFileSync(path.join(__dirname, 'static', 'home-apps.js'), 'utf8');
 
   assert.ok(!/\b(?:alert|confirm|prompt)\s*\(/.test(jsSource), '不得使用浏览器原生弹窗');
+  const css = fs.readFileSync(path.join(__dirname, 'static', 'future-letters.css'), 'utf8');
+  assert.doesNotMatch(css, /data-paper="grid-journal"/);
+  assert.match(css, /\.fl-lightbox-dialog\s*\{[^}]*margin:\s*auto/);
   assert.ok(htmlSource.includes('/static/aion-dialog.js'), '应复用统一模态弹窗');
   assert.ok(homeAppsSource.includes("id: 'future-letters'"), '应在首页与手账目录注册入口');
   assert.ok(homeAppsSource.includes("url: '/future-letters'"));
@@ -164,7 +167,7 @@ test('reader audio helpers render dual-track buttons, loading state, and audio p
   assert.equal(ui.canSynthesizeLetterAudio({ author_id: 'user' }), false);
 
   const bodyIdle = ui.renderBodyAudioHtml(aiLetter, { loading: false });
-  assert.ok(bodyIdle.includes('岚读信'));
+  assert.ok(bodyIdle.includes('>读信</span>'));
   assert.ok(bodyIdle.includes('data-audio-generate="body"'));
 
   const bodyLoading = ui.renderBodyAudioHtml(aiLetter, { loading: true });
@@ -177,13 +180,13 @@ test('reader audio helpers render dual-track buttons, loading state, and audio p
   });
   assert.ok(bodyReady.includes('<audio'));
   assert.ok(bodyReady.includes('controls'));
-  assert.ok(bodyReady.includes('aria-label="播放岚读信"'));
+  assert.ok(bodyReady.includes('aria-label="播放读信"'));
   assert.ok(bodyReady.includes('type="range"'));
   assert.ok(bodyReady.includes('preload="none"'));
   assert.ok(!bodyReady.includes('data-audio-generate'));
 
   const noteIdle = ui.renderVoiceNoteCardHtml(aiLetter, { loading: false });
-  assert.ok(noteIdle.includes('岚的留言'));
+  assert.ok(noteIdle.includes('>留言</span>'));
   assert.ok(noteIdle.includes('data-audio-generate="voice_note"'));
 
   const noteReady = ui.renderVoiceNoteCardHtml({
