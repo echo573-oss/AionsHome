@@ -36,3 +36,5 @@
 ```
 
 也可让装饰附着于伪元素：mail-strip、mail-sprig 使用 ::before，mail-seal、mail-leaf 使用 ::after。由使用方设置 content、位置及尺寸。纸张可通过 --paper-edge 设置九切片边宽。
+
+[读信页实装](reference/reader.png)：使用虚构信件与本地测试音频展示朗读、留言及收起操作。

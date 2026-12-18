@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/static/common.css?v=20260514-077017">
 <link rel="stylesheet" href="/static/aion-dialog.css?v=20261203-9174f4">
 <link rel="stylesheet" href="/static/future-art/theme.css?v=20261218-e8fdd0">
-<link rel="stylesheet" href="/static/future-letters.css?v=20261218-021838">
+<link rel="stylesheet" href="/static/future-letters.css?v=20261218-fb110a">
 <script src="/static/common.js?v=20261126-8eea75"></script>
 <script src="/static/theme.js?v=20261121-29d87e"></script>
 <script src="/static/aion-dialog.js?v=20261203-ce9f07" defer></script>
@@ -253,27 +253,32 @@
 
   <!-- 拆信/读信纸笺模态框 -->
   <dialog class="fl-reader-dialog" id="flReaderDialog" aria-labelledby="flReaderTitle">
-    <article class="mail-paper fl-letter-paper" id="flReaderPaper">
-      <header class="fl-letter-head mail-seal mail-broken">
-        <div class="fl-letter-postmark" id="flReaderPostmark"></div>
-        <h2 id="flReaderTitle"></h2>
-        <p class="fl-letter-epigraph" id="flReaderEpigraph"></p>
-        <div class="fl-letter-meta" id="flReaderMeta"></div>
+    <div class="fl-reading-scroll" tabindex="0" autofocus>
+      <article class="mail-paper fl-letter-paper" id="flReaderPaper">
+        <header class="fl-letter-head mail-seal mail-broken">
+          <div class="fl-letter-postmark" id="flReaderPostmark"></div>
+          <h2 id="flReaderTitle"></h2>
+          <p class="fl-letter-epigraph" id="flReaderEpigraph"></p>
+          <div class="fl-letter-meta" id="flReaderMeta"></div>
+        </header>
         <div class="fl-body-audio-bar" id="flReaderBodyAudio" hidden></div>
-      </header>
-      <div class="fl-letter-body" id="flReaderBody"></div>
-      <section class="fl-letter-gallery" id="flReaderIllustrations" hidden aria-label="随信插画"></section>
-      <section class="fl-voice-note-card" id="flReaderVoiceNote" hidden aria-label="语音留言"></section>
-      <div class="fl-letter-attachments" id="flReaderAttachments" hidden></div>
-      <footer class="fl-letter-foot">
-        <div class="fl-letter-trace" id="flReaderTrace"></div>
-        <div class="fl-reader-actions" id="flReaderTimeTravelBar" hidden></div>
-        <div class="fl-reader-actions">
-          <button type="button" class="fl-btn-secondary" id="flCopyLetterBtn">复制正文以便分享</button>
-          <button type="button" class="btn-save" id="flCloseReaderBtn">折好放回信匣</button>
-        </div>
-      </footer>
-    </article>
+        <div class="fl-letter-body" id="flReaderBody"></div>
+        <section class="fl-letter-gallery" id="flReaderIllustrations" hidden aria-label="随信插画"></section>
+        <section class="fl-voice-note-card" id="flReaderVoiceNote" hidden aria-label="语音留言"></section>
+        <div class="fl-letter-attachments" id="flReaderAttachments" hidden></div>
+        <footer class="fl-letter-foot">
+          <details class="fl-letter-trace" id="flReaderDetails">
+            <summary>信件详情 <span id="flIntegrityLabel"></span></summary>
+            <div id="flReaderTrace"></div>
+          </details>
+          <div class="fl-reader-actions" id="flReaderTimeTravelBar" hidden></div>
+        </footer>
+      </article>
+    </div>
+    <div class="fl-reader-actions fl-reader-tools mail-sprig">
+      <button type="button" class="fl-btn-secondary" id="flCopyLetterBtn">复制正文</button>
+      <button type="button" class="btn-save" id="flCloseReaderBtn">收起</button>
+    </div>
   </dialog>
 
   <!-- 插画放大预览灯箱 -->
@@ -296,6 +301,6 @@
   </dialog>
 
   <script src="/static/future-art/motifs.js?v=20261218-618120" defer></script>
-  <script src="/static/future-letters.js?v=20261218-ba173d" defer></script>
+  <script src="/static/future-letters.js?v=20261218-eebaaf" defer></script>
 </body>
 </html>

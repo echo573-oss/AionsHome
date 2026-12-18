@@ -115,46 +115,80 @@
     return author === 'aion' || author === 'connor';
   }
 
-  function renderBodyAudioHtml(letter, state) {
-    if (!canSynthesizeLetterAudio(letter)) return '';
-    const authorName = escapeHtml(letter.author_name || letter.author_id || 'TA');
-    const audioInfo = (letter.audio && letter.audio.body) || {};
-    const loading = Boolean(state && state.loading);
-    if (audioInfo.ready && audioInfo.url) {
-      return `
-        <div class="fl-audio-ready-row">
-          <span class="fl-audio-label">${authorName}朗读这封信</span>
-          <audio class="fl-audio-player" data-audio-kind="body" controls preload="none" src="${escapeHtml(audioInfo.url)}"></audio>
-        </div>
-      `;
+  function renderAudioRow(letter, kind, state) {
+    const info = letter.audio?.[kind] || {};
+    const author = escapeHtml(letter.author_name || letter.author_id || 'TA');
+    const title = kind === 'body' ? `${author}读信` : `${author}的留言`;
+    if (!info.ready || !info.url) {
+      const loading = state?.loading;
+      return `<div class="fl-audio-idle">
+        <span>${title}</span>
+        <button type="button" class="fl-audio-btn" data-audio-generate="${kind}"${loading ? ' disabled' : ''}>${loading ? '生成中…' : '生成语音'}</button>
+      </div>`;
     }
-    const label = loading ? '正在生成语音…' : `听${authorName}读这封信`;
-    return `
-      <button type="button" class="fl-audio-btn" data-audio-generate="body"${loading ? ' disabled' : ''}>${label}</button>
-    `;
+    return `<div class="fl-audio-row">
+      <button class="fl-play" type="button" aria-label="播放${title}"></button>
+      <div class="fl-audio-track">
+        <div class="fl-audio-info"><span>${title}</span><span class="fl-time">0:00</span></div>
+        <input type="range" aria-label="${title}进度" min="0" step="0.1" value="0" disabled>
+      </div>
+      <button class="fl-more" type="button" aria-label="更多播放选项" aria-expanded="false">···</button>
+      <audio class="fl-audio-player" aria-label="${title}" data-audio-kind="${kind}" controls preload="none" hidden src="${escapeHtml(info.url)}"></audio>
+    </div>`;
+  }
+
+  function renderBodyAudioHtml(letter, state) {
+    return canSynthesizeLetterAudio(letter) ? renderAudioRow(letter, 'body', state) : '';
   }
 
   function renderVoiceNoteCardHtml(letter, state) {
-    const noteInfo = (letter && letter.audio && letter.audio.voice_note) || {};
-    if (!noteInfo.has_script) return '';
-    const authorName = escapeHtml(letter.author_name || letter.author_id || 'TA');
-    const loading = Boolean(state && state.loading);
-    if (noteInfo.ready && noteInfo.url) {
-      return `
-        <div class="fl-voice-note-head">
-          <span class="fl-voice-note-title">${authorName}留下的语音留言</span>
-          <span class="fl-voice-note-hint">已保存，可随时重听</span>
-        </div>
-        <audio class="fl-audio-player" data-audio-kind="voice_note" controls preload="none" src="${escapeHtml(noteInfo.url)}"></audio>
-      `;
+    return letter?.audio?.voice_note?.has_script ? renderAudioRow(letter, 'voice_note', state) : '';
+  }
+
+  function audioTime(seconds) {
+    return Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+  }
+
+  function bindAudioRow(player) {
+    const row = player.parentElement;
+    const play = row.querySelector('.fl-play');
+    const more = row.querySelector('.fl-more');
+    const seek = row.querySelector('input');
+    const time = row.querySelector('.fl-time');
+    function sync() {
+      const playing = !player.paused && !player.ended;
+      play.classList.toggle('is-playing', playing);
+      play.setAttribute('aria-label', (playing ? '暂停' : '播放') + player.getAttribute('aria-label'));
+      const duration = player.duration;
+      seek.disabled = !Number.isFinite(duration) || duration <= 0;
+      if (seek.disabled) {
+        time.textContent = playing ? '加载中…' : '0:00';
+        return;
+      }
+      seek.max = duration;
+      seek.value = player.currentTime;
+      seek.style.setProperty('--played', player.currentTime / duration * 100 + '%');
+      time.textContent = audioTime(player.currentTime) + ' / ' + audioTime(duration);
+      seek.setAttribute('aria-valuetext', time.textContent);
     }
-    const label = loading ? '正在生成语音…' : '生成并收听语音留言';
-    return `
-      <div class="fl-voice-note-head">
-        <span class="fl-voice-note-title">${authorName}留下的语音留言</span>
-        <button type="button" class="fl-audio-btn" data-audio-generate="voice_note"${loading ? ' disabled' : ''}>${label}</button>
-      </div>
-    `;
+    for (const event of ['play', 'pause', 'ended', 'timeupdate', 'durationchange']) {
+      player.addEventListener(event, sync);
+    }
+    player.addEventListener('error', () => { time.textContent = '播放失败'; });
+    play.onclick = () => {
+      if (!player.paused) return player.pause();
+      player.play().catch(err => {
+        if (err.name !== 'AbortError') time.textContent = '请重试';
+      });
+    };
+    seek.oninput = () => {
+      player.currentTime = seek.valueAsNumber;
+      sync();
+    };
+    more.onclick = () => {
+      player.hidden = !player.hidden;
+      more.setAttribute('aria-expanded', String(!player.hidden));
+    };
   }
 
   const MEDIA_PLACEHOLDER_RE = /\[\[\s*(?:图|插画|附件|图片|media|image|illustration|attachment)\s*[:：]\s*([^\[\]\r\n]+?)\s*\]\]/gi;
@@ -239,9 +273,8 @@
     let endIllustrationsHtml = '';
     if (endVisualAtts.length) {
       const singleCls = endVisualAtts.length === 1 ? ' is-single' : '';
-      const heading = endVisualAtts.length === 1 ? '随信附赠的小画' : '随信附赠的插画';
       endIllustrationsHtml = `
-        <p class="fl-gallery-label">${heading}</p>
+        <p class="fl-gallery-label">随信插画</p>
         <div class="fl-gallery-grid${singleCls}">
           ${endVisualAtts.map((att) => renderIllustrationCardHtml(letterId, att, Object.assign({}, opts, { inline: false }))).join('')}
         </div>
@@ -308,39 +341,35 @@
     });
   }
 
-  function renderReaderAudioControls() {
-    const bodyBox = document.getElementById('flReaderBodyAudio');
-    const noteBox = document.getElementById('flReaderVoiceNote');
-    if (!bodyBox || !noteBox) return;
-    if (!activeOpenedLetter) {
-      bodyBox.hidden = true;
-      bodyBox.innerHTML = '';
-      noteBox.hidden = true;
-      noteBox.innerHTML = '';
-      return;
+  function renderReaderAudioControls(onlyKind) {
+    for (const [kind, id, render] of [
+      ['body', 'flReaderBodyAudio', renderBodyAudioHtml],
+      ['voice_note', 'flReaderVoiceNote', renderVoiceNoteCardHtml],
+    ]) {
+      if (onlyKind && onlyKind !== kind) continue;
+      const box = document.getElementById(id);
+      const html = render(activeOpenedLetter, { loading: audioGenerating[kind] });
+      box.hidden = !html;
+      box.innerHTML = html;
+      const player = box.querySelector('audio');
+      if (player) bindAudioRow(player);
     }
-    const bodyHtml = renderBodyAudioHtml(activeOpenedLetter, { loading: audioGenerating.body });
-    bodyBox.hidden = !bodyHtml;
-    bodyBox.innerHTML = bodyHtml;
-
-    const noteHtml = renderVoiceNoteCardHtml(activeOpenedLetter, { loading: audioGenerating.voice_note });
-    noteBox.hidden = !noteHtml;
-    noteBox.innerHTML = noteHtml;
   }
 
   async function handleGenerateLetterAudio(kind) {
     if (!activeOpenedLetter || (kind !== 'body' && kind !== 'voice_note')) return;
     if (audioGenerating[kind]) return;
-    const letterId = activeOpenedLetter.id;
+    const letter = activeOpenedLetter;
+    const letterId = letter.id;
     audioGenerating[kind] = true;
-    renderReaderAudioControls();
+    renderReaderAudioControls(kind);
     try {
       const data = await apiJson(`/api/future-letters/letters/${encodeURIComponent(letterId)}/audio`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind, viewer_id: 'user' }),
       });
-      if (!activeOpenedLetter || activeOpenedLetter.id !== letterId) return;
+      if (activeOpenedLetter !== letter) return;
       if (!activeOpenedLetter.audio) {
         activeOpenedLetter.audio = {
           body: { ready: false, url: null },
@@ -352,18 +381,18 @@
         url: data.url,
       });
       audioGenerating[kind] = false;
-      renderReaderAudioControls();
+      renderReaderAudioControls(kind);
       const player = document.querySelector(`#flReaderDialog audio[data-audio-kind="${kind}"]`);
       if (player) {
         stopReaderAudios(player);
         player.play().catch(() => {});
       }
     } catch (err) {
-      toast(err.message || '语音生成失败');
+      if (activeOpenedLetter === letter) toast(err.message || '语音生成失败');
     } finally {
-      if (audioGenerating[kind]) {
+      if (activeOpenedLetter === letter && audioGenerating[kind]) {
         audioGenerating[kind] = false;
-        renderReaderAudioControls();
+        renderReaderAudioControls(kind);
       }
     }
   }
@@ -472,10 +501,10 @@
     const dialog = document.getElementById('flReaderDialog');
     const paper = document.getElementById('flReaderPaper');
     const visual = letter.visual_style || {};
-    paper.dataset.motif = selectMotif(letter.category_label, letter.id);
+    dialog.dataset.motif = selectMotif(letter.category_label, letter.id);
     paper.dataset.paper = visual.paper_style || 'plain-cotton';
     document.getElementById('flReaderPostmark').textContent =
-      visual.postmark || `写于 ${formatShortDate(letter.written_at)}`;
+      visual.postmark || formatShortDate(letter.written_at);
     document.getElementById('flReaderTitle').textContent = letter.title || '无题信笺';
     const epiEl = document.getElementById('flReaderEpigraph');
     epiEl.textContent = letter.epigraph || '';
@@ -483,13 +512,12 @@
 
     const metaBits = [
       `${letter.author_name || letter.author_id} → ${letter.recipient_name || letter.recipient_id}`,
-      `写于：${formatShortDate(letter.written_at)}`,
     ];
     const readerCategory = (letter.display_category || letter.category_label || UNLOCK_MODE_LABELS[letter.unlock_mode] || '').trim();
     const readerSourceBadge = (letter.source_badge || (letter.is_reunion_letter ? '重逢来信' : '')).trim();
-    if (readerSourceBadge) metaBits.push(`来源：${readerSourceBadge}`);
-    if (readerCategory) metaBits.push(`类别：${readerCategory}`);
-    if (letter.opened_at) metaBits.push(`拆封于：${formatShortDate(letter.opened_at)}`);
+    if (readerSourceBadge) metaBits.push(readerSourceBadge);
+    if (readerCategory && readerCategory !== readerSourceBadge) metaBits.push(readerCategory);
+    if (visual.postmark && letter.written_at) metaBits.push(`写于 ${formatShortDate(letter.written_at)}`);
     document.getElementById('flReaderMeta').innerHTML = metaBits.map((b) => `<span>${escapeHtml(b)}</span>`).join('');
     const contentParts = renderLetterContentParts(letter, { viewerId: 'user' });
     const bodyEl = document.getElementById('flReaderBody');
@@ -512,6 +540,7 @@
     }
 
     const traceBits = [];
+    if (letter.opened_at) traceBits.push(`拆于 ${formatShortDate(letter.opened_at)}`);
     if (letter.model_key) {
       if (letter.model_verification === 'verified' && letter.confirmed_model_id) {
         traceBits.push(`模型：${letter.model_key}（已确认：${letter.confirmed_model_id}）`);
@@ -527,8 +556,11 @@
     if (ttTrace && ttTrace.anchor_date) {
       traceBits.push(`重逢节点：${ttTrace.mode_label || '时空旅行'} · ${ttTrace.anchor_date}`);
     }
-    traceBits.push(letter.integrity_ok ? '原文完整性校验通过' : '警告：原文校验未通过');
-    document.getElementById('flReaderTrace').textContent = traceBits.join(' · ');
+    document.getElementById('flReaderDetails').open = false;
+    const integrity = document.getElementById('flIntegrityLabel');
+    integrity.textContent = letter.integrity_ok ? '原文已校验' : '警告：原文校验未通过';
+    integrity.classList.toggle('is-warning', !letter.integrity_ok);
+    document.getElementById('flReaderTrace').textContent = traceBits.join('\n');
 
     renderReaderTimeTravelBar(letter);
 
@@ -537,6 +569,7 @@
     } else {
       dialog.setAttribute('open', 'open');
     }
+    dialog.querySelector('.fl-reading-scroll').scrollTop = 0;
   }
 
   function extractLetterTimeTravelAnchor(letter) {
@@ -612,8 +645,8 @@
     bar.hidden = false;
     bar.innerHTML = `
       <span class="fl-tt-label">往事节点「${escapeHtml(anchor.source_window_title)}」</span>
-      <button type="button" class="fl-btn fl-btn-secondary" data-fl-tt-mode="original">回到这里 · 原时空</button>
-      <button type="button" class="fl-btn fl-btn-secondary" data-fl-tt-mode="lookback">回到这里 · 回望</button>
+      <button type="button" class="fl-btn fl-btn-secondary" data-fl-tt-mode="original">回到原时空</button>
+      <button type="button" class="fl-btn fl-btn-secondary" data-fl-tt-mode="lookback">回望</button>
     `;
     bar.querySelectorAll('[data-fl-tt-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1109,6 +1142,7 @@
       }
     }, true);
     readerDialog.addEventListener('close', () => {
+      activeOpenedLetter = null;
       stopReaderAudios();
     });
 
@@ -1124,7 +1158,7 @@
       const text = `《${activeOpenedLetter.title}》\n\n${cleanBody}`;
       try {
         await navigator.clipboard.writeText(text);
-        toast('已复制正文，你可以自由决定是否分享');
+        toast('正文已复制');
       } catch (_) {
         toast('复制未成功，可手动选中正文复制');
       }
