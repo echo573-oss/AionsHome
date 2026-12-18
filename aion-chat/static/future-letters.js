@@ -450,21 +450,13 @@
     }
   }
 
-  function updateSummaryHeader(summary) {
-    const el = document.getElementById('flSummaryText');
-    if (!el || !summary) return;
-    const parts = [`共 ${summary.total || 0} 封信`];
-    if (summary.ready_to_open) parts.push(`${summary.ready_to_open} 封待拆`);
-    if (summary.condition_waiting) parts.push(`${summary.condition_waiting} 封情境信`);
-    if (summary.sealed_waiting) parts.push(`${summary.sealed_waiting} 封待到期`);
-    if (summary.opened) parts.push(`${summary.opened} 封已拆`);
-    el.textContent = parts.join(' · ');
+  function updateFilterCounts() {
     for (const chip of document.querySelectorAll('.fl-chip[data-state]')) {
       const state = chip.dataset.state;
-      if (state === 'all') continue;
-      const count = currentEnvelopes.filter(e => e.state === state).length;
+      const count = state === 'all' ? currentEnvelopes.length
+        : currentEnvelopes.filter(e => e.state === state).length;
       chip.dataset.label ||= chip.textContent;
-      chip.textContent = chip.dataset.label + (count ? ` (${count})` : '');
+      chip.textContent = chip.dataset.label + (state === 'all' || count ? ` (${count})` : '');
     }
   }
 
@@ -485,7 +477,7 @@
     try {
       const data = await apiJson('/api/future-letters/letters?viewer_id=user');
       currentEnvelopes = Array.isArray(data.envelopes) ? data.envelopes : [];
-      updateSummaryHeader(data.summary);
+      updateFilterCounts();
       renderEnvelopes();
     } catch (err) {
       toast(err.message || '加载信匣失败');
