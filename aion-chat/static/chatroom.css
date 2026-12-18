@@ -1221,16 +1221,22 @@ body[data-theme="light"] .plus-menu-item {
   cursor: pointer;
   object-fit: cover;
 }
-.msg-media img.chat-svg-img {
-  width: auto;
+.msg-media:has(> img.chat-svg-img) {
+  width: 100%;
+  max-width: 100%;
+}
+.msg-media > img.chat-svg-img {
+  display: block;
+  width: min(560px, 100%);
   height: auto;
-  max-width: min(440px, 100%);
-  max-height: 360px;
-  padding: 6px;
+  max-width: 100%;
+  max-height: 540px;
+  padding: 8px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--surface);
   object-fit: contain;
+  box-sizing: border-box;
 }
 .msg-media video {
   max-width: 320px;

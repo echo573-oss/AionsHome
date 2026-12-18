@@ -507,7 +507,8 @@ body[data-theme="light"] .monitor-camera-snapshot summary { background:transpare
 .msg-row:not(.user) .msg-media { align-self:flex-start; }
 .msg-row.user .msg-media { align-self:flex-end; margin-right:var(--user-link-preview-offset); }
 .msg-media img { max-width:260px; max-height:200px; border-radius:8px; cursor:pointer; }
-.msg-media img.chat-svg-img { width:auto; height:auto; max-width:min(440px, 100%); max-height:360px; padding:6px; border:1px solid var(--border); border-radius:10px; background:var(--surface); object-fit:contain; }
+.msg-media:has(> img.chat-svg-img) { width:100%; max-width:100%; }
+.msg-media > img.chat-svg-img { display:block; width:min(560px, 100%); height:auto; max-width:100%; max-height:540px; padding:8px; border:1px solid var(--border); border-radius:12px; background:var(--surface); object-fit:contain; box-sizing:border-box; }
 .msg-media img, .cr-inline-img { user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
 .msg-media video { max-width:260px; max-height:200px; border-radius:8px; }
 .link-preview-card {
