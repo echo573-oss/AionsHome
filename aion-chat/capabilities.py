@@ -122,6 +122,14 @@ CAPABILITY_DEFS: list[CapabilityDef] = [
         "注入拍拍抱枕的拍打开关、调慢和调快指令。",
         default_enabled=False,
     ),
+    CapabilityDef(
+        "agent_delegation",
+        "人格自主委托 Agent",
+        "life",
+        "允许人格在聊天或自主行动中，将插画、小游戏、研究、多媒体创作或预授权可逆桌面惊喜异步委托给外部 Agent（第一阶段支持桌面端 Antigravity），并在后台验收、返工与自主交付。关闭后停止注入能力说明并拦截新委托。",
+        default_enabled=True,
+        runtime_note="需要至少一个外部执行器（如桌面端 Antigravity Sidecar 桥接）在线。",
+    ),
     CapabilityDef("activity_check", "查看活动动态", "context", "注入 [查看动态:n]，让模型可以查看近期设备活动摘要。", runtime_note="还需要活动日志页的 AI 联动开启。"),
     CapabilityDef("location_context", "位置上下文", "context", "注入当前位置/天气等上下文信息。"),
     CapabilityDef("poi_search", "周边 POI 搜索", "life", "注入 [POI_SEARCH:类型名]，仅在位置追踪开启且当前在户外时可用。", runtime_note="仅户外位置状态下注入。"),
@@ -491,12 +499,21 @@ def _is_weather_search_available() -> bool:
         return False
 
 
+def _is_agent_delegation_available() -> bool:
+    try:
+        from agent_delegation import agent_delegation_mgr
+        return bool(agent_delegation_mgr.any_executor_online())
+    except Exception:
+        return False
+
+
 def capability_available(key: str) -> tuple[bool, str]:
     checks: dict[str, Callable[[], bool]] = {
         "activity_check": is_activity_tracking_enabled,
         "location_context": _is_location_enabled,
         "poi_search": _is_outside_location,
         "pet_action": _is_pet_available,
+        "agent_delegation": _is_agent_delegation_available,
         "luckin": _is_luckin_available,
         "web_search": _is_web_search_available,
         "weather_search": _is_weather_search_available,
@@ -506,6 +523,7 @@ def capability_available(key: str) -> tuple[bool, str]:
         "location_context": "位置追踪未开启",
         "poi_search": "位置未开启或当前不在户外",
         "pet_action": "桌宠未开启或不在线",
+        "agent_delegation": "暂无在线的外部执行器（请先启动桌面桥接 Sidecar）",
         "luckin": "瑞幸 MCP 未开启",
         "web_search": "Tavily API key 未配置",
         "weather_search": "高德地图 API Key 未配置",
@@ -825,6 +843,15 @@ async def build_capability_prompt_items(
 
     if _active("song_gen"):
         abilities.append(build_song_gen_ability_text(user_name))
+
+    if _active("agent_delegation"):
+        from agent_delegation import agent_delegation_mgr
+        delegation_prompt = agent_delegation_mgr.build_ability_prompt(
+            actor=who,
+            user_name=user_name,
+        )
+        if delegation_prompt:
+            abilities.append(delegation_prompt)
 
     if _active("pet_action") and _is_pet_available():
         abilities.append(

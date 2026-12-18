@@ -837,6 +837,8 @@ from routes import persona_lab as persona_lab_routes
 app.include_router(persona_lab_routes.router)
 from routes import chat_branch as chat_branch_routes
 app.include_router(chat_branch_routes.router)
+from routes import agent_delegation as agent_delegation_routes
+app.include_router(agent_delegation_routes.router)
 app.include_router(create_security_access_router(security_access_service))
 app.include_router(create_security_access_report_router(DATA_DIR / "security_access", BASE_DIR / "security-access-report.html"))
 

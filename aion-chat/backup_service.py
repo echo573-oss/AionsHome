@@ -49,6 +49,7 @@ EXTRA_DBS = (
     "external_activity.db",
     "qq_social/social.db",
     "future_letters.db",
+    "agent_delegation/delegation.sqlite3",
 )
 # 快照里除了数据库还要带上这些；附件和锚点必须与 db 同时间点。
 EXTRA_FILES = (
@@ -71,6 +72,7 @@ EXTRA_FILES = (
     "date_theater_config.json",
     "wallpaper_config.json",
     "doudizhu_state.json",
+    "agent_delegation/config.json",
 )
 # 目录按重要度从高到低排列，受 MAX_BUNDLE_BYTES 总预算约束（不纳入可再生缓存目录）。
 EXTRA_DIRS = (
@@ -84,6 +86,7 @@ EXTRA_DIRS = (
     "themes",
     "songs",
     "future_letters_attachments",
+    "agent_delegation/artifacts",
 )
 # 凭据管理器里的目标名（Windows Credential Manager）
 CRED_TARGET = "AionsHome:chat-backup:webdav"

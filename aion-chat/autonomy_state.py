@@ -42,8 +42,9 @@ ACTION_IDS = (
     "board_visit",
     "seeky_interaction",
     "wish_pool",
+    "agent_delegation",
 )
-DEFAULT_OFF_ACTIONS = {"album_browse", "board_check", "board_visit", "billiards_play", "study_visit"}
+DEFAULT_OFF_ACTIONS = {"album_browse", "board_check", "board_visit", "billiards_play", "study_visit", "agent_delegation"}
 ACTOR_ONLY_ACTIONS: dict[str, tuple[str, ...]] = {
     "river_browse": ("aion",),
 }

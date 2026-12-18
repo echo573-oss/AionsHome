@@ -87,6 +87,7 @@ from document_attachments import (
     format_timeline_document_ref,
     is_document_attachment,
 )
+from agent_delegation import DELEGATION_CMD_PATTERN, strip_delegation_commands
 
 # 所有需要从 AI 回复中剥离的工具指令正则列表（TTS、保存时统一清理）
 _ALL_CMD_PATTERNS = [
@@ -98,7 +99,7 @@ _ALL_CMD_PATTERNS = [
     WECHAT_MESSAGE_PATTERN, WEB_SEARCH_CMD_PATTERN, WEB_EXTRACT_CMD_PATTERN, WEATHER_CMD_PATTERN,
     APP_COMMAND_PATTERN, MEMORY_SEARCH_CMD_PATTERN, PAT_COMMAND_PATTERN, RPS_COMMAND_PATTERN, GAME_COMMAND_PATTERN,
     KITCHEN_MENU_CMD_PATTERN, KITCHEN_CMD_PATTERN, ROOM_NOTE_CMD_PATTERN, FUTURE_LETTER_REQUEST_CMD_PATTERN,
-    DOC_READ_CMD_PATTERN,
+    DOC_READ_CMD_PATTERN, DELEGATION_CMD_PATTERN,
 ]
 
 def extract_image_command(text: str) -> tuple[str, str, bool]:
@@ -112,6 +113,7 @@ def extract_image_command(text: str) -> tuple[str, str, bool]:
 
 def strip_tool_commands(text: str) -> str:
     """从文本中移除所有工具指令标记，返回干净文本（用于 TTS 和保存）"""
+    text = strip_delegation_commands(text)
     for pat in _ALL_CMD_PATTERNS:
         text = pat.sub("", text)
     if VIDEO_CALL_CMD in text:
@@ -375,6 +377,15 @@ async def build_context_segments(
     device_context_text = get_device_context_for_prompt()
     if device_context_text:
         segments.append(ContextSegment(CTX_RUNTIME, device_context_text))
+
+    if "agent_delegation" not in excluded and is_capability_enabled("agent_delegation"):
+        try:
+            from agent_delegation import agent_delegation_mgr
+            delegation_ctx = agent_delegation_mgr.recent_context_text(actor=who)
+            if delegation_ctx:
+                segments.append(ContextSegment(CTX_RUNTIME, delegation_ctx))
+        except Exception:
+            pass
 
     if thoughts_text:
         segments.append(ContextSegment(CTX_RUNTIME, thoughts_text))

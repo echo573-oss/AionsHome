@@ -76,6 +76,7 @@ from hug_pillow_commands import process_hug_pillow_commands
 from capabilities import process_pat_commands
 from game_invites import process_game_invites
 from compositions import process_compositions
+from agent_delegation import process_delegation_commands
 from rps import process_rps_commands, notification_message, attach_to_message, validate_send, reply_round_id
 from app_supervision_ai import (
     queue_app_supervision_reply_command,
@@ -2303,6 +2304,10 @@ async def edit_resend_message(msg_id: str, body: MsgEditResend):
                 full_text, source_type="private", source_id=conv_id,
                 sender="aion", source_msg_id=ai_msg_id,
             )
+            full_text = await process_delegation_commands(
+                full_text, source_type="private", source_id=conv_id,
+                sender="aion", source_msg_id=ai_msg_id,
+            )
             full_text = await process_band_vibration(
                 full_text,
                 source_type="private",
@@ -3127,6 +3132,10 @@ async def send_message(conv_id: str, body: MsgCreate):
                 sender="aion", source_msg_id=ai_msg_id,
             )
             full_text = await process_compositions(
+                full_text, source_type="private", source_id=conv_id,
+                sender="aion", source_msg_id=ai_msg_id,
+            )
+            full_text = await process_delegation_commands(
                 full_text, source_type="private", source_id=conv_id,
                 sender="aion", source_msg_id=ai_msg_id,
             )
@@ -5454,6 +5463,10 @@ async def regenerate_message(conv_id: str, context_limit: int = 30, whisper_mode
                 sender="aion", source_msg_id=ai_msg_id,
             )
             full_text = await process_compositions(
+                full_text, source_type="private", source_id=conv_id,
+                sender="aion", source_msg_id=ai_msg_id,
+            )
+            full_text = await process_delegation_commands(
                 full_text, source_type="private", source_id=conv_id,
                 sender="aion", source_msg_id=ai_msg_id,
             )

@@ -99,6 +99,7 @@ ACTION_DEFS = {
     "friend_visit": "拜访一位 AI 好友",
     "board_check": "自己去看看家里的朋友留言板，决定要不要接话",
     "board_visit": "到朋友家的留言板看看，决定要不要留句话或分享新鲜事",
+    "agent_delegation": "自主构思并委托在线外部 Agent 完成一项创作、研究、小礼物或预授权可逆桌面惊喜（异步执行并由你后台验收交付）",
 }
 
 SEEKY_ACTIONS = {
@@ -857,6 +858,18 @@ async def _select_action(actor: str, *, manual: bool = False, idle_minutes: int 
         from taobao_shopping import SHOPPING_LOCK, get_store
         if SHOPPING_LOCK.locked() or not (await (await get_store()).settings())["autonomy_enabled"]:
             exclude("taobao_roam", "淘宝正在运行或未开启自主逛")
+    if "agent_delegation" in enabled:
+        try:
+            from capabilities import is_capability_enabled
+            from agent_delegation import agent_delegation_mgr
+            if (
+                not is_capability_enabled("agent_delegation")
+                or not agent_delegation_mgr.any_executor_online()
+                or not agent_delegation_mgr.can_actor_dispatch_autonomy(actor)
+            ):
+                exclude("agent_delegation", "外部委托未开启、暂无在线执行器或今日自主配额已满")
+        except Exception:
+            exclude("agent_delegation", "外部委托状态检查失败")
     candidates = {"available_actions": list(enabled), "filtered_out": filtered_out}
     if not enabled:
         return {"action": "", "outcome": "no_action", "reason": "当前没有可执行的已启用行动。",
@@ -967,6 +980,11 @@ async def _save_aion_private_message(
     )
     from compositions import process_compositions
     content = await process_compositions(
+        content, source_type="private", source_id=conv_id,
+        sender="aion", source_msg_id=msg_id,
+    )
+    from agent_delegation import process_delegation_commands
+    content = await process_delegation_commands(
         content, source_type="private", source_id=conv_id,
         sender="aion", source_msg_id=msg_id,
     )
@@ -1125,6 +1143,13 @@ async def _save_autonomy_chatroom_message(room_id, sender, content, **kwargs):
     if COMPOSE_CMD_PATTERN.search(content or ""):
         msg_id = kwargs.setdefault("msg_id", f"cm_{time.time_ns()}_{sender[:1]}")
         content = await process_compositions(
+            content, source_type="chatroom", source_id=room_id,
+            sender=sender, source_msg_id=msg_id,
+        )
+    from agent_delegation import has_delegation_command, process_delegation_commands
+    if has_delegation_command(content or ""):
+        msg_id = kwargs.setdefault("msg_id", f"cm_{time.time_ns()}_{sender[:1]}")
+        content = await process_delegation_commands(
             content, source_type="chatroom", source_id=room_id,
             sender=sender, source_msg_id=msg_id,
         )
@@ -3043,6 +3068,90 @@ async def _maybe_fallback_review_thoughts(actor: str) -> dict | None:
     )
 
 
+async def _run_agent_delegation(actor: str) -> dict:
+    from capabilities import is_capability_enabled
+    from agent_delegation import agent_delegation_mgr, iter_delegation_commands
+    from model_json import extract_digest_json_object
+
+    if not is_capability_enabled("agent_delegation") or not agent_delegation_mgr.any_executor_online():
+        return {"skipped": "外部委托未开启或暂无在线执行器"}
+    if not agent_delegation_mgr.can_actor_dispatch_autonomy(actor):
+        return {"skipped": "今天自主委托次数已达上限"}
+
+    user_name, _, _ = _names()
+    ability_text = agent_delegation_mgr.build_ability_prompt(actor=actor, user_name=user_name)
+    if not ability_text:
+        return {"skipped": "当前没有已授权的在线执行器"}
+
+    recent_history = agent_delegation_mgr.recent_history_for_variety(limit=5)
+    history_block = (
+        "最近已经委托过的主题（尽量换点新鲜创意，避免重复）：\n" + "\n".join(f"- {h}" for h in recent_history)
+        if recent_history
+        else "近期还没有委托记录。"
+    )
+
+    messages = await _actor_context(actor, limit=25)
+    messages.append({
+        "role": "user",
+        "content": (
+            "[自主委托构思]\n"
+            f"现在是闲时自主行动，你可以结合当下情境自由构思一件想委托外部 Agent 帮你做的事"
+            f"（例如为{user_name}画一幅插画、做个小游戏/纪念册/短片、查一个感兴趣的话题、或制造一个有破壁感的可逆桌面惊喜；"
+            "如果此刻没有好点子，也可以选择 skip）。\n\n"
+            f"{ability_text}\n\n"
+            f"{history_block}\n\n"
+            "请只输出 JSON，不要附加其他说明：\n"
+            '{"action":"delegate 或 skip","executor":"auto 或具体执行器ID","kind":"creative|surprise|research|task",'
+            '"title":"简短标题","intent":"只写清楚任务意图、审美/风格和必要背景，不要附带无关隐私"}'
+        ),
+    })
+    raw = await _call_actor(actor, messages)
+    data = extract_digest_json_object(raw) or {}
+
+    executor_id = "auto"
+    kind = "creative"
+    title = ""
+    intent = ""
+
+    if isinstance(data, dict) and str(data.get("action") or "").strip().lower() == "skip":
+        return {"skipped": "人格决定本次暂不发起委托"}
+    if isinstance(data, dict) and data.get("intent"):
+        executor_id = str(data.get("executor") or "auto").strip() or "auto"
+        kind = str(data.get("kind") or "creative").strip().lower() or "creative"
+        title = str(data.get("title") or "自主创意委托").strip()
+        intent = str(data.get("intent") or "").strip()
+    else:
+        spans = iter_delegation_commands(raw or "")
+        if spans:
+            _, _, tag, body = spans[0]
+            parsed = agent_delegation_mgr.parse_command_body(body, tag=tag)
+            if parsed:
+                executor_id, kind, title, intent = parsed
+
+    if not intent:
+        return {"skipped": "未能生成有效委托意图"}
+
+    task, err = agent_delegation_mgr.create_task(
+        actor=actor,
+        title=title,
+        intent=intent,
+        executor_id=executor_id,
+        kind=kind,
+        source_type="private",
+        source_id="",
+        trigger_origin="autonomy",
+    )
+    if not task:
+        return {"skipped": err or "委托入队被拦截"}
+    return {
+        "delegated": True,
+        "task_id": task["id"],
+        "executor_id": task["executor_id"],
+        "kind": task["kind"],
+        "title": task["title"],
+    }
+
+
 POST_ACTION_CHAT_ACTIONS = frozenset({
     "room_visit",
     "river_browse",
@@ -3300,6 +3409,8 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         elif action == "board_visit":
             from visitor_lounge.home_board import visit_friend_board
             result = await visit_friend_board(actor)
+        elif action == "agent_delegation":
+            result = await _run_agent_delegation(actor)
         else:
             result = {}
         outcome = selected.get("outcome") or ("rested" if action == "rest" else action_outcome(action, result))
@@ -3345,6 +3456,7 @@ async def _run_actor_once(actor: str, *, manual: bool = False, idle_minutes: int
         "friend_visit": f"{actor_name}拜访了一位 AI 好友",
         "board_check": f"{actor_name}去看了朋友留言板",
         "board_visit": f"{actor_name}到朋友家留言板串门了",
+        "agent_delegation": f"{actor_name}自主委托外部 Agent 准备了一项新任务",
     }
     title = action_titles.get(action, f"{actor_name}进行了一次自主行动")
     status_messages = {
