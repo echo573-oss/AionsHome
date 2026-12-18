@@ -29,4 +29,5 @@ test('image-viewer marks SVG images with is-svg class for full-viewport vector r
   const css = fs.readFileSync(path.join(__dirname, 'static', 'image-viewer.css'), 'utf8');
   assert.match(js, /img\.classList\.toggle\('is-svg'/);
   assert.match(css, /\.aion-image-stage img\.is-svg[\s\S]*will-change:\s*auto/);
+  assert.match(css, /:not\(\.chat-svg-img\)\s*\{[\s\S]*width:\s*160px/);
 });

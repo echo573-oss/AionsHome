@@ -1,5 +1,5 @@
 /* Shared photo gestures and chat attachment stacks. */
-:is(.message-row.aion, .message-row.connor, .msg-row.assistant) :is(.cr-inline-img, .msg-media > img[data-original-src]) {
+:is(.message-row.aion, .message-row.connor, .msg-row.assistant) :is(.cr-inline-img, .msg-media > img[data-original-src]):not(.chat-svg-img) {
   display: block;
   width: 160px;
   height: auto;
