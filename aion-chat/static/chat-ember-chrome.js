@@ -1,7 +1,8 @@
 /* ==========================================================================
    共享聊天空间交互增强：
    - 顶栏次级动作收纳进右上 ··· 轻弹层 + 「纯净阅读」一键隐藏与点击顶部恢复
-   - 《余烬与光缝》C 档输入态/聚焦态/滚动羽化态/主动思考态同步
+   - 《余烬与光缝》输入态/聚焦态/滚动羽化态/主动思考态同步 + 空态紧凑单行重置
+   - 移动端 visualViewport 软键盘高度同步与贴底滚动（对齐微信使用习惯）
    - 渐进增强：未加载本脚本时原顶栏保持静态平铺，不破坏隔离单测
    ========================================================================== */
 (function (root) {
@@ -46,6 +47,11 @@
     return false;
   }
 
+  function computeKeyboardOpen(innerHeight, viewportHeight) {
+    if (!innerHeight || !viewportHeight) return false;
+    return innerHeight - viewportHeight > 120;
+  }
+
   function createMenuRow(label, childEl) {
     const row = document.createElement('div');
     row.className = 'ember-menu-row';
@@ -54,6 +60,53 @@
     row.appendChild(textSpan);
     row.appendChild(childEl);
     return row;
+  }
+
+  function initViewportKeyboardSync(doc, win) {
+    const targetWin = win || root;
+    if (!doc || !doc.documentElement || !doc.body) return null;
+
+    // Android APK (AionChatApp) 沉浸式 edge-to-edge 标识同步，确保顶栏与纯净阅读避开状态栏
+    try {
+      const ua = String((targetWin && targetWin.navigator && targetWin.navigator.userAgent) || '');
+      if (ua.includes('AionChatApp')) {
+        doc.documentElement.classList.add('aion-app');
+        if (targetWin.parent && targetWin.parent !== targetWin) {
+          doc.documentElement.classList.add('aion-iframe');
+        }
+      }
+    } catch (_) {}
+
+    const vv = targetWin && targetWin.visualViewport;
+    if (!vv) return null;
+
+    let lastKeyboardOpen = false;
+    const msgEl = doc.getElementById('messages');
+
+    function syncViewport() {
+      const height = Math.round(vv.height || 0);
+      if (height > 0) {
+        doc.documentElement.style.setProperty('--ember-app-height', height + 'px');
+      }
+      const isKbOpen = computeKeyboardOpen(targetWin.innerHeight, height);
+      doc.body.classList.toggle('ember-keyboard-open', isKbOpen);
+
+      // 软键盘刚弹起且原本在底部附近时，自动保持最新消息在输入框正上方
+      if (isKbOpen && !lastKeyboardOpen && msgEl) {
+        const distFromBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight;
+        if (distFromBottom < 180) {
+          requestAnimationFrame(() => {
+            msgEl.scrollTop = msgEl.scrollHeight;
+          });
+        }
+      }
+      lastKeyboardOpen = isKbOpen;
+    }
+
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    syncViewport();
+    return { syncViewport };
   }
 
   function initHeaderChrome(doc, storage) {
@@ -79,7 +132,6 @@
     const slot = doc.createElement('div');
     slot.className = 'ember-menu-slot';
 
-    // 聊天室：整体移入 #headerActions；私聊：移入 .tts-toggle / [data-chat-quota] / .config-btn
     const headerActions = header.querySelector('#headerActions');
     if (headerActions) {
       slot.appendChild(headerActions);
@@ -139,7 +191,6 @@
       setMenuOpen(popover.hidden);
     });
 
-    // 点弹层里任意操作按钮后收起 ··· 弹层（保留朗读开关不立刻关闭，方便连点）
     popover.addEventListener('click', (e) => {
       const target = e.target;
       if (!target || typeof target.closest !== 'function') return;
@@ -199,12 +250,23 @@
     if (!host || !inputEl || host.dataset.emberComposerBound === '1') return null;
     host.dataset.emberComposerBound = '1';
 
+    function syncHeight() {
+      if (!inputEl.value) {
+        inputEl.style.height = '';
+        inputEl.classList.remove('ember-scrollable');
+        return;
+      }
+      inputEl.style.height = 'auto';
+      const next = Math.min(Math.max(inputEl.scrollHeight, 32), 136);
+      inputEl.style.height = next + 'px';
+      inputEl.classList.toggle('ember-scrollable', inputEl.scrollHeight > 136);
+    }
+
     function sync() {
       const hasContent = computeHasContent(inputEl, previewEl, sendBtn);
       host.classList.toggle('ember-has-content', hasContent);
       host.classList.toggle('ember-thinking', isThinkingActive(host));
-      const scrollable = inputEl.scrollHeight > inputEl.clientHeight + 2;
-      inputEl.classList.toggle('ember-scrollable', scrollable);
+      syncHeight();
     }
 
     inputEl.addEventListener('focus', () => {
@@ -251,15 +313,16 @@
     }
 
     sync();
-    return { sync, host };
+    return { sync, syncHeight, host };
   }
 
-  function init(doc, storage) {
+  function init(doc, storage, win) {
     const targetDoc = doc || root.document;
     if (!targetDoc || !targetDoc.body) return null;
     const headerCtrl = initHeaderChrome(targetDoc, storage);
     const composerCtrl = initComposerChrome(targetDoc);
-    return { header: headerCtrl, composer: composerCtrl };
+    const viewportCtrl = initViewportKeyboardSync(targetDoc, win || root);
+    return { header: headerCtrl, composer: composerCtrl, viewport: viewportCtrl };
   }
 
   const api = {
@@ -268,6 +331,7 @@
     savePureReading,
     computeHasContent,
     isThinkingActive,
+    computeKeyboardOpen,
     init,
   };
 
