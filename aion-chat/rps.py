@@ -114,7 +114,7 @@ async def _row(db, round_id):
 
 async def _event(db, row, content, *, kind, notify=False, after_msg_id=''):
     private = row['scope'] == 'private'
-    table, key, role = ('messages', 'conv_id', 'role') if private else ('chatroom_messages', 'room_id', 'sender')
+    key, role = ('conv_id', 'role') if private else ('room_id', 'sender')
     attachments = [{'type': 'rps_' + kind, 'round_id': row['id'], 'actor': row['actor'], 'initiator': row['initiator'], 'topic': row['topic']},
                    {'type': 'system_model_context'}]
     if notify:
@@ -123,17 +123,19 @@ async def _event(db, row, content, *, kind, notify=False, after_msg_id=''):
         attachments.append({'type': 'system_notice_order', 'after_msg_id': after_msg_id})
     message = {'id': 'rps_msg_' + uuid4().hex, key: row['source_id'], role: 'system',
                'content': content, 'created_at': time.time(), 'attachments': attachments}
-    await db.execute(f'INSERT INTO {table} (id,{key},{role},content,created_at,attachments) VALUES (?,?,?,?,?,?)',
+    if private:
+        from private_messages import insert_private_message
+        return await insert_private_message(db, message)
+    await db.execute('INSERT INTO chatroom_messages (id,room_id,sender,content,created_at,attachments) VALUES (?,?,?,?,?,?)',
                      (message['id'], row['source_id'], 'system', content, message['created_at'], json.dumps(attachments, ensure_ascii=False)))
-    parent = 'conversations' if private else 'chatroom_rooms'
-    await db.execute(f'UPDATE {parent} SET updated_at=? WHERE id=?', (message['created_at'], row['source_id']))
-    return message
+    await db.execute('UPDATE chatroom_rooms SET updated_at=? WHERE id=?', (message['created_at'], row['source_id']))
+    return {'type': 'chatroom_msg_created', 'data': message}
 
 
-async def _publish(row, message):
+async def publish_round(row, event):
     await manager.broadcast({'type': 'rps_updated', 'data': _public(row)})
-    if message:
-        await manager.broadcast({'type': 'msg_created' if row['scope'] == 'private' else 'chatroom_msg_created', 'data': message})
+    if event:
+        await manager.broadcast(event)
 
 
 async def notification_message(scope, source_id, event_id):
@@ -211,12 +213,29 @@ async def validate_send(scope, source_id, round_id):
             raise HTTPException(409, '这局猜拳不能在当前聊天发送，请刷新后重试')
 
 
+async def prepare_invitation(db, scope, source_id, message, round_id):
+    """在用户消息事务内确定最终附件，返回提交后要广播的邀请。"""
+    row = await _row(db, round_id)
+    if (row['scope'], row['source_id']) != (scope, source_id) or row['status'] not in ('draft', 'waiting_ai'):
+        raise HTTPException(409, '这局猜拳已结束或已撤回')
+    actor = row['actor']
+    if row['status'] == 'draft':
+        row.update(status='waiting_ai', source_msg_id=message['id'], updated_at=time.time())
+        await db.execute('UPDATE rps_rounds SET status=?,source_msg_id=?,updated_at=? WHERE id=?',
+                         ('waiting_ai', message['id'], row['updated_at'], round_id))
+        names = _names()
+        content = f"{names['user']}邀请{names[actor]}猜拳。本局约定：「{row['topic']}」。已出拳且未公开，请用[猜拳:石头]、[猜拳:剪刀]或[猜拳:布]接招，不要修改约定。"
+        invitation = await _event(db, row, content, kind='invite', after_msg_id=message['id'])
+        message['attachments'].append({'type': 'rps_context', 'round_id': round_id, 'content': content})
+        return row, invitation
+    return row, None
+
+
 async def attach_to_message(scope, source_id, message, round_id=''):
     """Attach a draft invitation to a saved user turn without calling a model."""
     if not round_id:
         return message, None
     table, key = ('messages', 'conv_id') if scope == 'private' else ('chatroom_messages', 'room_id')
-    updates, invitation, actor = [], None, None
     async with get_db() as db:
         await db.execute('BEGIN IMMEDIATE')
         db.row_factory = aiosqlite.Row
@@ -224,26 +243,20 @@ async def attach_to_message(scope, source_id, message, round_id=''):
         if not saved:
             raise HTTPException(404, '聊天消息不存在')
         attachments = json.loads(saved['attachments'] or '[]')
-        if round_id:
-            row = await _row(db, round_id)
-            if (row['scope'], row['source_id']) != (scope, source_id) or row['status'] not in ('draft', 'waiting_ai'):
-                raise HTTPException(409, '这局猜拳已结束或已撤回')
-            actor = row['actor']
-            if row['status'] == 'draft':
-                row.update(status='waiting_ai', source_msg_id=message['id'], updated_at=time.time())
-                await db.execute('UPDATE rps_rounds SET status=?,source_msg_id=?,updated_at=? WHERE id=?',
-                                 ('waiting_ai', message['id'], row['updated_at'], round_id))
-                names = _names()
-                content = f"{names['user']}邀请{names[actor]}猜拳。本局约定：「{row['topic']}」。已出拳且未公开，请用[猜拳:石头]、[猜拳:剪刀]或[猜拳:布]接招，不要修改约定。"
-                invitation = await _event(db, row, content, kind='invite', after_msg_id=message['id'])
-                attachments.append({'type': 'rps_context', 'round_id': round_id, 'content': content})
-                updates.append(row)
-        await db.execute(f'UPDATE {table} SET attachments=? WHERE id=?', (json.dumps(attachments, ensure_ascii=False), message['id']))
+        message = {**message, 'attachments': attachments}
+        row, invitation = await prepare_invitation(db, scope, source_id, message, round_id)
+        if scope == 'private':
+            from private_messages import update_private_message
+            updated = await update_private_message(db, message['id'], attachments=attachments)
+        else:
+            await db.execute('UPDATE chatroom_messages SET attachments=? WHERE id=?',
+                             (json.dumps(attachments, ensure_ascii=False), message['id']))
         await db.commit()
-    message = {**message, 'attachments': attachments}
-    for row in updates:
-        await _publish(row, invitation if invitation and row['id'] == round_id else None)
-    return message, actor
+    if scope == 'private':
+        await manager.broadcast(updated)
+    if invitation:
+        await publish_round(row, invitation)
+    return message, row['actor']
 
 
 @router.get('')
@@ -275,7 +288,7 @@ async def create_round(body: RoundCreate):
                    ai_hand=None, source_msg_id='', created_at=now, updated_at=now, topic=body.topic, result_pending=0)
         await db.execute('INSERT INTO rps_rounds (id,scope,source_id,actor,initiator,status,user_hand,ai_hand,source_msg_id,created_at,updated_at,topic,result_pending) VALUES (:id,:scope,:source_id,:actor,:initiator,:status,:user_hand,:ai_hand,:source_msg_id,:created_at,:updated_at,:topic,:result_pending)', row)
         await db.commit()
-    await _publish(row, None)
+    await publish_round(row, None)
     return _public(row)
 
 
@@ -291,7 +304,7 @@ async def play_round(round_id: str, body: HandRequest):
         row['user_hand'] = body.hand
         message = await _finish(db, row)
         await db.commit()
-    await _publish(row, message)
+    await publish_round(row, message)
     return _public(row)
 
 
@@ -308,7 +321,7 @@ async def cancel_round(round_id: str):
         names = _names()
         message = None if was_draft else await _event(db, row, f"猜拳取消：{names['user']}放弃了与{names[row['actor']]}的本局猜拳，不计输赢。", kind='cancel')
         await db.commit()
-    await _publish(row, message)
+    await publish_round(row, message)
     return _public(row)
 
 
@@ -352,7 +365,7 @@ async def process_rps_commands(text, *, source_type, source_id, sender, source_m
             await db.execute('INSERT INTO rps_rounds (id,scope,source_id,actor,initiator,status,user_hand,ai_hand,source_msg_id,created_at,updated_at,topic,result_pending) VALUES (:id,:scope,:source_id,:actor,:initiator,:status,:user_hand,:ai_hand,:source_msg_id,:created_at,:updated_at,:topic,:result_pending)', row)
             message = await _event(db, row, _names()[sender] + f'邀请你猜拳。本局约定：「{topic}」', kind='invite', after_msg_id=source_msg_id)
         await db.commit()
-    await _publish(row, message)
+    await publish_round(row, message)
     if on_saved:
-        await on_saved(message)
+        await on_saved(message['data'])
     return cleaned

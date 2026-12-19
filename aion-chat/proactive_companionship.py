@@ -82,6 +82,8 @@ def _message_actor(event: dict) -> str | None:
         if role == "user":
             return "user"
         if role == "assistant":
+            if data.get("sender_name") and data.get("sender") not in (None, data["sender_name"], "aion"):
+                return None
             return "aion"
     if event.get("type") == "chatroom_msg_created":
         sender = str(data.get("sender") or "").lower()
@@ -90,7 +92,7 @@ def _message_actor(event: dict) -> str | None:
     return None
 
 
-async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
+async def process_visible_message_event(event: dict, *, next_chat: int | None = None) -> tuple[dict, bool]:
     """Clear old timers, then apply the visible AI message's fresh decision."""
     actor = _message_actor(event)
     if actor is None:
@@ -100,9 +102,12 @@ async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
     data = updated["data"]
     clean_text = str(data.get("content") or "")
     decision: int | None | object = NO_DECISION
+    scheduled = False
     if actor != "user":
         clean_text, decision = extract_next_chat_decision(clean_text)
         data["content"] = clean_text
+        if next_chat is not None:
+            decision = next_chat
 
     async with connect_db(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -116,13 +121,16 @@ async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
                 "DELETE FROM schedules WHERE type=? AND status='active' AND origin=?",
                 (PROACTIVE_TYPE, actor),
             )
-            table = "messages" if updated.get("type") == "msg_created" else "chatroom_messages"
-            await db.execute(
-                f"UPDATE {table} SET content=? WHERE id=?",
-                (clean_text, str(data.get("id") or "")),
-            )
+            # 私聊写入前已清洗；这里只保留聊天室的旧路径。
+            original = event["data"].get("content")
+            if updated.get("type") == "chatroom_msg_created" and original != clean_text:
+                await db.execute(
+                    "UPDATE chatroom_messages SET content=? WHERE id=? AND content=?",
+                    (clean_text, str(data.get("id") or ""), original),
+                )
 
             if decision is not NO_DECISION and decision is not None and is_proactive_enabled(actor):
+                scheduled = True
                 created_at = float(data.get("created_at") or time.time())
                 trigger_at = datetime.fromtimestamp(created_at + decision * 60).strftime(
                     "%Y-%m-%d %H:%M:%S"
@@ -141,7 +149,7 @@ async def process_visible_message_event(event: dict) -> tuple[dict, bool]:
                     ),
                 )
         await db.commit()
-        changed = bool(cur.rowcount) or actor != "user"
+        changed = bool(cur.rowcount) or scheduled or (actor != "user" and event["type"] == "chatroom_msg_created")
     return updated, changed
 
 

@@ -1,7 +1,8 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
+from test_private_sync import FrameSink
 
 from fastapi import HTTPException
 
@@ -19,7 +20,8 @@ class ChatFileSaveTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(files, "CHATS_DIR", self.chats))
         self.enterContext(patch.object(config, "INDEX_PATH", self.chats / "_index.json"))
         self.enterContext(patch.object(files, "load_worldbook", return_value={"user_name": "你", "ai_name": "AI"}))
-        self.broadcast = self.enterContext(patch.object(files.manager, "broadcast", new_callable=AsyncMock))
+        self.socket = FrameSink()
+        self.enterContext(patch.object(files.manager, "active", [self.socket]))
         await database.init_db()
         async with database.get_db() as db:
             await db.execute(
@@ -43,7 +45,7 @@ class ChatFileSaveTests(unittest.IsolatedAsyncioTestCase):
     def assert_file_unchanged(self):
         self.assertEqual((self.chats / self.filename).read_bytes(), self.original)
         self.assertEqual(config.load_file_index(), {"known": self.filename})
-        self.broadcast.assert_not_awaited()
+        self.assertFalse(self.socket.frames)
 
     async def test_unrecognized_markdown_does_not_replace_conversation(self):
         for content in (

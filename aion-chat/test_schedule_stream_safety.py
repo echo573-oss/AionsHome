@@ -73,6 +73,9 @@ class ScheduleStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
         from contextlib import asynccontextmanager
 
         class _Cursor:
+            lastrowid = 1
+            rowcount = 1
+
             async def fetchone(self):
                 return None
 

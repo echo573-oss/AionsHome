@@ -111,6 +111,21 @@ async def _bootstrap_english_corner_schema(
     return True
 
 
+async def ensure_sync_events(db):
+    # WebSocket 负责低延迟；此表负责设备休眠、断网或重连后的可靠补齐。
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS sync_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            entity_type TEXT NOT NULL DEFAULT '',
+            entity_id TEXT NOT NULL DEFAULT '',
+            payload TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL
+        )
+    """)
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_sync_events_created ON sync_events(created_at)")
+
+
 async def init_db():
     async with connect_db(DB_PATH) as db:
         await db.execute("""
@@ -1178,18 +1193,7 @@ async def init_db():
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_health_period_start ON health_period_entries(start_date DESC)")
         # ── 跨端增量同步事件 ──
-        # WebSocket 负责低延迟；此表负责设备休眠、断网或重连后的可靠补齐。
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS sync_events (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_type TEXT NOT NULL,
-                entity_type TEXT NOT NULL DEFAULT '',
-                entity_id TEXT NOT NULL DEFAULT '',
-                payload TEXT NOT NULL DEFAULT '{}',
-                created_at REAL NOT NULL
-            )
-        """)
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_sync_events_created ON sync_events(created_at)")
+        await ensure_sync_events(db)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS runtime_state (
                 key TEXT PRIMARY KEY,

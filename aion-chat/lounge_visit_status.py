@@ -63,20 +63,8 @@ async def create_private_status(
     created_at = time.time()
     attachments = _attachments(status_id, actor, friend, after_msg_id)
     content = f"{actor} 正在前往拜访 {friend}…"
-    await db.execute(
-        "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-        (
-            message_id,
-            conv_id,
-            "system",
-            content,
-            created_at,
-            json.dumps(attachments, ensure_ascii=False),
-        ),
-    )
-    await db.commit()
     handle = VisitStatusHandle("private", conv_id, message_id, status_id)
-    return handle, {
+    message = {
         "id": message_id,
         "conv_id": conv_id,
         "role": "system",
@@ -84,6 +72,10 @@ async def create_private_status(
         "created_at": created_at,
         "attachments": attachments,
     }
+    from private_messages import insert_private_message
+    event = await insert_private_message(db, message, touch=False)
+    await db.commit()
+    return handle, event
 
 
 async def create_chatroom_status(
@@ -148,7 +140,16 @@ def _status_marker(attachments: list[dict], status_id: str) -> dict | None:
     )
 
 
-async def remove_status(db, handle: VisitStatusHandle) -> bool:
+async def _commit_chatroom_status(db, action, message):
+    event = {"type": "chatroom_msg_" + action, "data": message}
+    await db.commit()
+    return event
+
+
+async def remove_status(db, handle: VisitStatusHandle) -> dict | None:
+    own_transaction = not db.in_transaction
+    if own_transaction:
+        await db.execute("BEGIN IMMEDIATE")
     table, scope_column, sender_column = _storage(handle.channel)
     cursor = await db.execute(
         f"SELECT attachments FROM {table} WHERE id=? AND {scope_column}=? AND {sender_column}='system'",
@@ -156,16 +157,25 @@ async def remove_status(db, handle: VisitStatusHandle) -> bool:
     )
     row = await cursor.fetchone()
     if not row or _status_marker(_parse_attachments(row[0]), handle.status_id) is None:
-        return False
+        if own_transaction:
+            await db.rollback()
+        return None
+    if handle.channel == "private":
+        from private_messages import delete_private_message
+        event = await delete_private_message(db, handle.scope_id, handle.message_id)
+        await db.commit()
+        return event
     await db.execute(
-        f"DELETE FROM {table} WHERE id=? AND {scope_column}=?",
+        "DELETE FROM chatroom_messages WHERE id=? AND room_id=?",
         (handle.message_id, handle.scope_id),
     )
-    await db.commit()
-    return True
+    return await _commit_chatroom_status(db, "deleted", {"id": handle.message_id, scope_column: handle.scope_id})
 
 
 async def downgrade_status(db, handle: VisitStatusHandle) -> dict | None:
+    own_transaction = not db.in_transaction
+    if own_transaction:
+        await db.execute("BEGIN IMMEDIATE")
     table, scope_column, sender_column = _storage(handle.channel)
     cursor = await db.execute(
         f"SELECT content, created_at, attachments FROM {table} WHERE id=? AND {scope_column}=? AND {sender_column}='system'",
@@ -173,16 +183,25 @@ async def downgrade_status(db, handle: VisitStatusHandle) -> dict | None:
     )
     row = await cursor.fetchone()
     if not row:
+        if own_transaction:
+            await db.rollback()
         return None
     attachments = _parse_attachments(row[2])
     marker = _status_marker(attachments, handle.status_id)
     if marker is None or marker.get("state") != "active":
+        if own_transaction:
+            await db.rollback()
         return None
     marker["state"] = "interrupted"
     actor_name = _clean(marker.get("actor_name"), 80) or "AI"
     content = f"{actor_name} 的这次拜访中断了，可在串门记录中查看。"
+    if handle.channel == "private":
+        from private_messages import update_private_message
+        event = await update_private_message(db, handle.message_id, content=content, attachments=attachments)
+        await db.commit()
+        return event
     await db.execute(
-        f"UPDATE {table} SET content=?, attachments=? WHERE id=? AND {scope_column}=?",
+        "UPDATE chatroom_messages SET content=?, attachments=? WHERE id=? AND room_id=?",
         (
             content,
             json.dumps(attachments, ensure_ascii=False),
@@ -190,18 +209,20 @@ async def downgrade_status(db, handle: VisitStatusHandle) -> dict | None:
             handle.scope_id,
         ),
     )
-    await db.commit()
     message = {
         "id": handle.message_id,
         "content": content,
         "created_at": row[1],
         "attachments": attachments,
     }
-    if handle.channel == "private":
-        message.update({"conv_id": handle.scope_id, "role": "system"})
-    else:
-        message.update({"room_id": handle.scope_id, "sender": "system"})
-    return message
+    message.update({"room_id": handle.scope_id, "sender": "system"})
+    return await _commit_chatroom_status(db, "updated", message)
+
+
+async def settle_status(db, handle, reported):
+    if reported:
+        return await remove_status(db, handle)
+    return await downgrade_status(db, handle)
 
 
 async def _report_status_ids(db, table: str, scope_column: str, scope_id: str) -> set[str]:
@@ -245,6 +266,6 @@ async def recover_stale_statuses(db) -> list[StatusMutation]:
             message = await downgrade_status(db, handle)
             if message is not None:
                 mutations.append(
-                    StatusMutation("updated", channel, scope_id, message_id, message)
+                    StatusMutation("updated", channel, scope_id, message_id, message["data"])
                 )
     return mutations

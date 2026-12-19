@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
+from database import ensure_sync_events
 
 import routes.chat as chat_routes
 
@@ -32,6 +33,7 @@ class _DbFixture:
             INSERT INTO conversations VALUES ('conv', 0);
         """)
 
+        await ensure_sync_events(self.db)
         @asynccontextmanager
         async def get_db():
             yield self.db

@@ -15,6 +15,7 @@ from chat_web_cards import (
     save_interactive_svg_card,
 )
 from database import get_db
+from private_messages import update_private_message
 
 router = APIRouter(prefix='/api/web-cards', tags=['web-cards'])
 TABLES = {
@@ -142,7 +143,11 @@ async def change_card(scope: Literal['private', 'chatroom'], msg_id: str, card_i
             raise HTTPException(422, f'修改后的动画未通过校验：{exc}') from exc
 
     async with get_db() as db:
-        fresh = await (await db.execute(f'SELECT attachments FROM {table} WHERE id=?', (msg_id,))).fetchone()
+        await db.execute('BEGIN IMMEDIATE')
+        fresh = await (await db.execute(
+            f'SELECT attachments FROM {table} WHERE id=? AND {parent_col}=? AND {role_col}=?',
+            (msg_id, parent_id, sender),
+        )).fetchone()
         if not fresh:
             raise HTTPException(404, '未找到对应消息')
         fresh_atts = _parse_attachments(fresh[0])
@@ -155,19 +160,16 @@ async def change_card(scope: Literal['private', 'chatroom'], msg_id: str, card_i
         if int(fresh_atts[fresh_idx].get('revision') or 1) != cur_rev:
             raise HTTPException(409, '卡片已被并发更新，请重试')
         fresh_atts[fresh_idx] = updated_card
-        await db.execute(
-            f'UPDATE {table} SET attachments=? WHERE id=?',
-            (json.dumps(fresh_atts, ensure_ascii=False), msg_id),
-        )
+        if scope == 'private':
+            event = await update_private_message(db, msg_id, attachments=fresh_atts)
+        else:
+            await db.execute(
+                'UPDATE chatroom_messages SET attachments=? WHERE id=?',
+                (json.dumps(fresh_atts, ensure_ascii=False), msg_id),
+            )
+            event = {'type': 'chatroom_msg_updated', 'data': {
+                'id': msg_id, parent_col: parent_id, 'attachments': fresh_atts,
+            }}
         await db.commit()
-
-    event_type = 'msg_updated' if scope == 'private' else 'chatroom_msg_updated'
-    await manager.broadcast({
-        'type': event_type,
-        'data': {
-            'id': msg_id,
-            parent_col: parent_id,
-            'attachments': fresh_atts,
-        },
-    })
+    await manager.broadcast(event)
     return {'ok': True, 'card': updated_card}

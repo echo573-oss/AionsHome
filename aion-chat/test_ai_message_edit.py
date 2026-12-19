@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
+from database import ensure_sync_events
 from fastapi import HTTPException
 
 import context_builder
@@ -27,6 +28,7 @@ class AiMessageEditTests(unittest.IsolatedAsyncioTestCase):
                     content TEXT, created_at REAL, attachments TEXT, reasoning_content TEXT);
                 INSERT INTO chatroom_rooms VALUES('group','group'),('private','connor_1v1');
             """)
+            await ensure_sync_events(db)
         for target in (chat, chatroom, context_builder):
             p = patch.object(target, 'get_db', self.db)
             p.start()

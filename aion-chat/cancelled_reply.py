@@ -3,6 +3,7 @@ import json
 import time
 
 from database import get_db
+from private_messages import private_event
 from safe_live_stream import KnownCommandStreamFilter
 
 
@@ -36,6 +37,9 @@ async def save_cancelled_replies(scope, clean_text):
                 if row:
                     message.update(content=row[0], created_at=row[1], attachments=json.loads(row[2] or '[]'))
             message['interrupted'] = True
+            if cursor.rowcount and scope.surface == 'private':
+                # 仅补读：实时端仍只接收 generation_stopped，不启动语音、通知、微信或工具。
+                await private_event(db, 'msg_created', message)
             messages.append(message)
         await db.commit()
     # This is state reconciliation only. Normal message-created broadcasts can

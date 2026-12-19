@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
+from database import ensure_sync_events
 import routes.chat as chat_routes
 from stream_safety import StreamSafetyResult
 
@@ -87,9 +88,10 @@ class ChatStreamSafetyTest(unittest.IsolatedAsyncioTestCase):
             await db.executescript("""
                 CREATE TABLE conversations (id TEXT PRIMARY KEY, updated_at REAL);
                 CREATE TABLE messages (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT,
-                                       content TEXT, created_at REAL);
+                                       content TEXT, created_at REAL, attachments TEXT);
                 INSERT INTO conversations VALUES ('conv', 0);
             """)
+            await ensure_sync_events(db)
             @asynccontextmanager
             async def get_db():
                 yield db

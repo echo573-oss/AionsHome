@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import copy
 import random
-import re
+from autonomy_markup import consume_state_block, strip_autonomy_state
 import time
 import uuid
 from contextlib import contextmanager
@@ -130,14 +130,6 @@ def wake_summary_timeline_title(title: str, actor_name: str, metadata: dict | No
     if selected_action == "private_chat":
         return f"{actor_name}说了一句话"
     return None
-
-
-_STATE_BLOCK_RE = re.compile(
-    r"\s*<autonomy_state>\s*(.*?)\s*</autonomy_state>\s*",
-    re.IGNORECASE | re.DOTALL,
-)
-_STATE_OPEN_RE = re.compile(r"\s*<autonomy_state>\s*", re.IGNORECASE)
-_STATE_MARKER_RE = re.compile(r"\s*<autonomy_state\b", re.IGNORECASE)
 
 
 def normalize_actor(actor: str) -> str:
@@ -477,39 +469,6 @@ async def claim_due_wake(actor: str, *, now: float | None = None, db=None) -> di
             await db.close()
 
 
-def consume_state_block(text: str) -> tuple[str, dict | None, str]:
-    source = str(text or "")
-    matches = list(_STATE_BLOCK_RE.finditer(source))
-    if matches:
-        raw = matches[-1].group(1).strip()
-        clean = _STATE_BLOCK_RE.sub("", source).strip()
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            return clean, None, f"invalid autonomy state: {exc.msg}"
-        if not isinstance(payload, dict):
-            return clean, None, "autonomy state must be an object"
-        return clean, payload, ""
-
-    open_matches = list(_STATE_OPEN_RE.finditer(source))
-    if open_matches:
-        opening = open_matches[-1]
-        clean = source[:opening.start()].strip()
-        raw = source[opening.end():].lstrip()
-        try:
-            payload, _end = json.JSONDecoder().raw_decode(raw)
-        except json.JSONDecodeError as exc:
-            return clean, None, f"invalid unclosed autonomy state: {exc.msg}"
-        if not isinstance(payload, dict):
-            return clean, None, "unclosed autonomy state must be an object"
-        return clean, payload, "recovered unclosed autonomy state"
-
-    marker_matches = list(_STATE_MARKER_RE.finditer(source))
-    if marker_matches:
-        return source[:marker_matches[-1].start()].strip(), None, "invalid unclosed autonomy state tag"
-    return source, None, "missing autonomy state"
-
-
 def _short_text(value: Any, limit: int) -> str:
     return str(value or "").strip()[:limit]
 
@@ -762,11 +721,6 @@ async def autonomy_prompt_text(actor: str) -> str:
     return ""
 
 
-def strip_autonomy_state(text: str) -> str:
-    clean, _payload, _error = consume_state_block(text)
-    return clean
-
-
 async def inject_autonomy_ability(messages: list[dict], actor: str) -> list[dict]:
     text = await autonomy_prompt_text(actor)
     if not text:
@@ -784,20 +738,6 @@ def _event_actor(event: dict) -> str | None:
         sender = str(data.get("sender") or "").lower()
         return sender if sender in ACTOR_IDS else None
     return None
-
-
-async def _persist_clean_event_content(event: dict, content: str) -> None:
-    table = "messages" if event.get("type") == "msg_created" else "chatroom_messages"
-    data = event.get("data") if isinstance(event.get("data"), dict) else {}
-    message_id = str(data.get("id") or "")
-    if not message_id:
-        return
-    try:
-        async with connect_db(DB_PATH) as db:
-            await db.execute(f"UPDATE {table} SET content=? WHERE id=?", (content, message_id))
-            await db.commit()
-    except aiosqlite.OperationalError:
-        pass
 
 
 async def process_persona_message_event(event: dict) -> tuple[dict, bool]:

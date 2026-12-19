@@ -28,6 +28,7 @@ function loadMessageRenderer() {
   ].join('\n');
 
   const context = {
+    currentRoom: null,
     document: {readyState:'loading',addEventListener() {}},
     AVATARS: {
       user: '/avatar-user.png',

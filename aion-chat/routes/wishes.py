@@ -2,7 +2,6 @@
 Wish pool API.
 """
 
-import json
 import time
 from typing import Any, Optional
 
@@ -12,6 +11,7 @@ from pydantic import BaseModel
 
 from config import DEFAULT_MODEL
 from database import get_db
+from private_messages import insert_private_message
 from ws import manager
 from wish_pool import (
     create_wish,
@@ -81,14 +81,10 @@ async def _save_main_user_message(conv_id: str, content: str, attachments: list[
     now = time.time()
     msg_id = f"msg_{time.time_ns()}_wish"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "user", content, now, json.dumps(attachments, ensure_ascii=False)),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        msg = {"id": msg_id, "conv_id": conv_id, "role": "user", "content": content, "created_at": now, "attachments": attachments}
+        event = await insert_private_message(db, msg)
         await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "user", "content": content, "created_at": now, "attachments": attachments}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    await manager.broadcast(event)
     try:
         from routes.files import export_conversation
 

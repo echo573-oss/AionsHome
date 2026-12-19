@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
@@ -261,6 +262,51 @@ def check_ctx_transcript(repo_root: Path, targets: Iterable[str]) -> list[Violat
                     fix_hint="历史消息只写 _timeline_sender，绝不设置 _ctx=CTX_TRANSCRIPT",
                 ))
     return violations
+
+
+def check_private_broadcast(repo_root: Path, targets: Iterable[str]) -> list[Violation]:
+    """拦截私聊事件裸发（含 web_cards 原来的条件别名）；运行时仍校验实际游标。"""
+    issues = []
+    for rel in targets:
+        if not rel.startswith("aion-chat/") or not rel.endswith(".py") or _is_test_file(rel):
+            continue
+        text = _read_text(repo_root / rel)
+        if not text or "broadcast" not in text or "msg_" not in text:
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as exc:
+            issues.append(Violation("private_broadcast", rel, exc.lineno or 0, "无法检查广播路径", "修复 Python 语法"))
+            continue
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            values = {n.targets[0].id: n.value for n in ast.walk(fn)
+                      if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
+            for call in ast.walk(fn):
+                if not isinstance(call, ast.Call) or not call.args:
+                    continue
+                name = getattr(call.func, "attr", None) or getattr(call.func, "id", None)
+                if name not in ("broadcast", "_broadcast", "broadcast_synced"):
+                    continue
+                if name == "broadcast_synced" and (len(call.args) != 2 or any(k.arg == "seq" for k in call.keywords)):
+                    continue
+                event = call.args[1 if name == "broadcast_synced" else 0]
+                if isinstance(event, ast.Name):
+                    event = values.get(event.id)
+                if not isinstance(event, ast.Dict):
+                    continue
+                fields = {k.value: v for k, v in zip(event.keys, event.values) if isinstance(k, ast.Constant)}
+                kind = fields.get("type")
+                if isinstance(kind, ast.Name):
+                    kind = values.get(kind.id)
+                if not kind or "sync_seq" in fields:
+                    continue
+                if any(isinstance(n, ast.Constant) and n.value in ("msg_created", "msg_updated", "msg_deleted")
+                       for n in ast.walk(kind)):
+                    issues.append(Violation("private_broadcast", rel, call.lineno,
+                        "私聊消息广播未携带事务游标", "在写事务中生成事件，提交后广播返回值"))
+    return issues
 
 
 def check_bare_sqlite(repo_root: Path, targets: Iterable[str]) -> list[Violation]:
@@ -547,6 +593,7 @@ def run_checks(
     all_violations.extend(check_forbidden_paths(targets))
     all_violations.extend(check_ctx_transcript(repo_root, targets))
     all_violations.extend(check_bare_sqlite(repo_root, targets))
+    all_violations.extend(check_private_broadcast(repo_root, targets))
     all_violations.extend(check_system_logs_markers(repo_root, targets))
     all_violations.extend(check_private_info(repo_root, targets))
     if include_static:

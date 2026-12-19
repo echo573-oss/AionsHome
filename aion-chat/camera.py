@@ -15,6 +15,8 @@ from config import (
     resolve_model_transport_mode,
 )
 from database import get_db
+from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from ws import manager
 from system_logs import room_log_context
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
@@ -2127,37 +2129,22 @@ class CameraMonitor:
                 # 插入系统提示：哨兵唤醒了Core
                 sys_now = time.time()
                 sys_msg_id = f"msg_{int(sys_now*1000)}_sw"
-                await db.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-                    (
-                        sys_msg_id,
-                        conv_id,
-                        "system",
-                        sys_content,
-                        sys_now,
-                        json.dumps(system_atts, ensure_ascii=False)
-                        if system_atts else "[]",
-                    )
-                )
+                sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
+                           "content": sys_content, "created_at": sys_now,
+                           "attachments": system_atts}
+                event = await insert_private_message(db, sys_msg, touch=False)
                 await db.commit()
-            sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
-                       "content": sys_content, "created_at": sys_now,
-                       "attachments": system_atts}
-            await manager.broadcast({"type": "msg_created", "data": sys_msg})
+            await manager.broadcast(event)
 
             async with get_db() as db:
                 now2 = time.time()
-                await db.execute(
-                    "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-                    (core_msg_id, conv_id, "assistant", full_text, now2, "[]", reasoning_content)
-                )
-                await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now2, conv_id))
+                core_msg = {"id": core_msg_id, "conv_id": conv_id, "role": "assistant",
+                            "content": full_text, "created_at": now2, "attachments": [],
+                            "reasoning_content": reasoning_content}
+                core_msg, next_chat = prepare_private_reply(core_msg)
+                event = await insert_private_message(db, core_msg)
                 await db.commit()
-
-            core_msg = {"id": core_msg_id, "conv_id": conv_id, "role": "assistant",
-                        "content": full_text, "created_at": now2, "attachments": [],
-                        "reasoning_content": reasoning_content}
-            await manager.broadcast({"type": "msg_created", "data": core_msg})
+            await manager.broadcast(event, next_chat=next_chat)
 
             # 延迟导入避免循环
             from routes.files import export_conversation
@@ -2741,37 +2728,22 @@ async def perform_cam_check(conv_id: str, model_key: str):
     sys_msg_id = f"msg_{int(sys_now*1000)}_cc_sys"
     sys_content = f"{ai_name}查看了监控画面"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (
-                sys_msg_id,
-                conv_id,
-                "system",
-                sys_content,
-                sys_now,
-                json.dumps(system_atts, ensure_ascii=False)
-                if system_atts else "[]",
-            )
-        )
+        sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
+                   "content": sys_content, "created_at": sys_now,
+                   "attachments": system_atts}
+        event = await insert_private_message(db, sys_msg, touch=False)
         await db.commit()
-    sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
-               "content": sys_content, "created_at": sys_now,
-               "attachments": system_atts}
-    await manager.broadcast({"type": "msg_created", "data": sys_msg})
+    await manager.broadcast(event)
 
     now = time.time()
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments, reasoning_content) VALUES (?,?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", full_text, now, "[]", reasoning_content)
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant",
+                  "content": full_text, "created_at": now, "attachments": [],
+                  "reasoning_content": reasoning_content}
+        ai_msg, next_chat = prepare_private_reply(ai_msg)
+        event = await insert_private_message(db, ai_msg)
         await db.commit()
-
-    ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant",
-              "content": full_text, "created_at": now, "attachments": [],
-              "reasoning_content": reasoning_content}
-    await manager.broadcast({"type": "msg_created", "data": ai_msg})
+    await manager.broadcast(event, next_chat=next_chat)
     await _broadcast_trigger_debug(
         msg_id=msg_id,
         model_key=model_key,

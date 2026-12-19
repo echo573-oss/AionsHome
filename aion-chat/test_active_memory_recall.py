@@ -637,6 +637,9 @@ class ActiveMemoryRecallTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _FakeCursor:
+    lastrowid = 1
+    rowcount = 1
+
     def __init__(self, row=None):
         self.row = row
 

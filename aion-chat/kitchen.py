@@ -285,13 +285,19 @@ async def _attach_record_marker(db, source_id):
     table = {'private':'messages','chatroom':'chatroom_messages'}.get(scope)
     if not table or not await (await db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',('table',table))).fetchone():
         return
-    row = await (await db.execute(f'SELECT attachments FROM {table} WHERE id=?',(message_id,))).fetchone()
+    row = await (await db.execute(f'SELECT * FROM {table} WHERE id=?',(message_id,))).fetchone()
     if not row:
         return
-    attachments = json.loads(row[0] or '[]')
-    if not any(isinstance(a,dict) and a.get('type')=='kitchen_updated' for a in attachments):
-        attachments.append({'type':'kitchen_updated'})
-        await db.execute(f'UPDATE {table} SET attachments=? WHERE id=?',(json.dumps(attachments,ensure_ascii=False),message_id))
+    attachments = json.loads(row['attachments'] or '[]')
+    if any(isinstance(a, dict) and a.get('type') == 'kitchen_updated' for a in attachments):
+        return None
+    attachments.append({'type': 'kitchen_updated'})
+    if scope == 'private':
+        from private_messages import update_private_message
+        return await update_private_message(db, message_id, attachments=attachments)
+    await db.execute('UPDATE chatroom_messages SET attachments=? WHERE id=?',
+                     (json.dumps(attachments, ensure_ascii=False), message_id))
+    return {'type': 'chatroom_msg_updated', 'data': dict(row, attachments=attachments)}
 
 
 async def recorded_result(source_id):
@@ -360,7 +366,7 @@ async def apply_changes(source_id: str, changes: list, *, epoch: int, source_ts:
                 await db.execute('UPDATE kitchen_pending SET resolved_at=? WHERE name=? AND resolved_at IS NULL',(time.time(),name))
             result['updated'] = True
         if result['updated']:
-            await _attach_record_marker(db, source_id)
+            result['message_event'] = await _attach_record_marker(db, source_id)
         await db.execute('INSERT INTO kitchen_events VALUES (?,?,?,?,?)',
                          (source_id, epoch, source_ts, json.dumps({'changes':changes,'updated':result['updated']}, ensure_ascii=False), time.time()))
         await db.commit()

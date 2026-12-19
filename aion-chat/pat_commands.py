@@ -1,5 +1,6 @@
 """AI-authored avatar pats. Display names and authorship come from the app."""
 
+import json
 import re
 
 
@@ -95,3 +96,18 @@ async def process_pat_commands(
         if message and on_saved:
             await on_saved(message)
     return cleaned
+
+async def insert_pat_message(db, message):
+    """完成参与者与权限检查后，在调用方事务中写入拍一拍。"""
+    if "conv_id" in message:
+        from private_messages import insert_private_message
+        return await insert_private_message(db, message)
+    await db.execute(
+        "INSERT INTO chatroom_messages (id, room_id, sender, content, created_at, attachments) "
+        "VALUES (?,?,?,?,?,?)",
+        (message["id"], message["room_id"], "system", message["content"], message["created_at"],
+         json.dumps(message["attachments"], ensure_ascii=False)),
+    )
+    await db.execute("UPDATE chatroom_rooms SET updated_at=? WHERE id=?",
+                     (message["created_at"], message["room_id"]))
+    return {"type": "chatroom_msg_created", "data": message}

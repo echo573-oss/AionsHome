@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
+from database import ensure_sync_events
 
 
 class RpsTests(unittest.IsolatedAsyncioTestCase):
@@ -25,6 +26,7 @@ class RpsTests(unittest.IsolatedAsyncioTestCase):
                 INSERT INTO conversations VALUES ('private', 0);
                 INSERT INTO chatroom_rooms VALUES ('group', 'group', 0), ('companion', 'connor_1v1', 0);
             ''')
+            await ensure_sync_events(db)
             await self.rps.ensure_rps_tables(db)
             await db.commit()
         self.notify = AsyncMock()

@@ -704,14 +704,14 @@ async def sync_session(session_id: str, body: DateSyncRequest | None = None):
             "UPDATE date_sessions SET synced_at=?, synced_target=?, updated_at=? WHERE id=?",
             (time.time(), target_key, time.time(), session_id),
         )
+        data = {k: v for k, v in msg.items() if k != "target_type"}
+        if msg.get("target_type") == "chatroom":
+            event = {"type": "chatroom_msg_created", "data": data}
+        else:
+            from private_messages import private_event
+            event = await private_event(db, "msg_created", data)
         await db.commit()
-
-    if msg.get("target_type") == "chatroom":
-        data = {k: v for k, v in msg.items() if k != "target_type"}
-        await manager.broadcast({"type": "chatroom_msg_created", "data": data})
-    else:
-        data = {k: v for k, v in msg.items() if k != "target_type"}
-        await manager.broadcast({"type": "msg_created", "data": data})
+    await manager.broadcast(event)
     return {"ok": True, "target": target, "message": msg}
 
 

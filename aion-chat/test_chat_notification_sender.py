@@ -23,7 +23,7 @@ class WebSocketNotificationSenderTests(unittest.TestCase):
             },
         }
 
-        with patch("ws.load_worldbook", return_value={"ai_name": "Configured Companion"}):
+        with patch("config.load_worldbook", return_value={"ai_name": "Configured Companion"}):
             enriched = ws_module._with_private_notification_sender(event)
 
         self.assertEqual(enriched["data"]["sender"], "Configured Companion")

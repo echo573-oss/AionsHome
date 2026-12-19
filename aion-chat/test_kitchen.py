@@ -443,6 +443,8 @@ class KitchenSentinelTests(KitchenFixture):
 
     async def event(self, text, msg_id='user-one'):
         async with self.connect() as db:
+            from database import ensure_sync_events
+            await ensure_sync_events(db)
             await db.execute('CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY,conv_id TEXT,role TEXT,content TEXT,created_at REAL,attachments TEXT)')
             now = time.time()
             await db.execute('INSERT INTO messages VALUES (?,?,?,?,?,?)', (msg_id, 'room', 'user', text, now, '[]'))
@@ -452,13 +454,19 @@ class KitchenSentinelTests(KitchenFixture):
 
     async def test_background_record_updates_inventory_and_original_message(self):
         import kitchen_sentinel as sentinel
+        from test_private_sync import FrameSink
+        sink = FrameSink()
+        self.enterContext(patch("ws.manager.active", [sink]))
+        self.enterContext(patch("sentinel_dispatch.observe_message_event"))
+        self.enterContext(patch("ws._offer_wechat_mode_event"))
         event = await self.event('刚买了两根黄瓜')
         await sentinel.enqueue_event(event)
         await sentinel.enqueue_event(event)
         with patch.object(sentinel, '_call_model', AsyncMock(return_value={'changes': [
                 {'op': 'add', 'name': '黄瓜', 'amount': 2, 'unit': '根', 'evidence':'买了两根黄瓜'}]})), \
-             patch.object(sentinel, '_broadcast', AsyncMock()), patch.object(self.k, 'notify', AsyncMock()):
+             patch.object(self.k, 'notify', AsyncMock()):
             await sentinel.run_pending_once()
+        self.assertEqual([(f["type"], f["sync_seq"]) for f in sink.frames], [("msg_updated", 1)])
         data = await self.k.snapshot()
         self.assertEqual(data['items'][0]['quantity'], 2)
         async with self.connect() as db:
@@ -519,7 +527,7 @@ class KitchenSentinelTests(KitchenFixture):
             await sentinel.run_pending_once()
         self.assertEqual(calls,[])
 
-    async def test_committed_record_recovers_missing_source_marker_without_recalling_model(self):
+    async def test_interrupted_delivery_preserves_one_marker_and_event_without_recalling_model(self):
         import asyncio
         import kitchen_sentinel as sentinel
         await sentinel.enqueue_event(await self.event('买了两根黄瓜'))
@@ -527,14 +535,20 @@ class KitchenSentinelTests(KitchenFixture):
         async def model(_):
             calls.append(True)
             return {'changes':[{'op':'add','name':'黄瓜','amount':2,'unit':'根','evidence':'买了两根黄瓜'}]}
-        with patch.object(sentinel,'_call_model',model), patch.object(sentinel,'_broadcast',AsyncMock()), patch.object(self.k,'notify',AsyncMock()):
-            with patch.object(sentinel,'_mark_message',AsyncMock(side_effect=asyncio.CancelledError)):
+        class InterruptedClient:
+            async def send_text(self, text):
+                raise asyncio.CancelledError()
+
+        with (patch.object(sentinel, '_call_model', model), patch.object(self.k, 'notify', AsyncMock()),
+              patch("ws._offer_wechat_mode_event"), patch("sentinel_dispatch.observe_message_event")):
+            with patch("ws.manager.active", [InterruptedClient()]):
                 with self.assertRaises(asyncio.CancelledError):
                     await sentinel.run_pending_once()
             await sentinel.run_pending_once()
         self.assertEqual(len(calls),1)
         self.assertEqual((await self.k.snapshot())['items'][0]['quantity'],2)
         async with self.connect() as db:
+            self.assertEqual((await (await db.execute("SELECT count(*) FROM sync_events")).fetchone())[0], 1)
             self.assertEqual(json.loads((await (await db.execute('SELECT attachments FROM messages')).fetchone())[0]),[{'type':'kitchen_updated'}])
 
     async def test_creative_messages_are_not_recorded_as_real_food(self):

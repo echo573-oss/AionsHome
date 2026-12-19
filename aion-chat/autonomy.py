@@ -14,6 +14,8 @@ from album import get_album_store
 from config import DEFAULT_MODEL, SETTINGS, load_worldbook, save_settings
 from context_builder import fetch_merged_timeline, render_merged_timeline
 from database import get_db
+from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from link_preview import build_link_preview_attachments, strip_urls_for_message
 from lounge_friends import LoungeFriend, redact_visitor_key
 from lounge_visit_reporting import publish_outbound_report
@@ -718,20 +720,17 @@ async def _save_autonomy_monitor_card(actor: str, monitor_context) -> dict | Non
     now = time.time()
     message_id = f"msg_{int(now * 1000)}_aw_sys"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (message_id, conv_id, "system", content, now, json.dumps(attachments, ensure_ascii=False)),
-        )
+        message = {
+            "id": message_id,
+            "conv_id": conv_id,
+            "role": "system",
+            "content": content,
+            "created_at": now,
+            "attachments": attachments,
+        }
+        event = await insert_private_message(db, message, touch=False)
         await db.commit()
-    message = {
-        "id": message_id,
-        "conv_id": conv_id,
-        "role": "system",
-        "content": content,
-        "created_at": now,
-        "attachments": attachments,
-    }
-    await manager.broadcast({"type": "msg_created", "data": message})
+    await manager.broadcast(event)
     return message
 
 
@@ -989,19 +988,17 @@ async def _save_aion_private_message(
         sender="aion", source_msg_id=msg_id,
     )
     async with get_db() as db:
+        msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": content, "created_at": now, "attachments": att_list}
+        msg, next_chat = prepare_private_reply(msg)
         await check_wake_delivery(db, lock_for_write=True)
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", content, now, json.dumps(att_list, ensure_ascii=False)),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        event = await insert_private_message(db, msg)
         await db.commit()
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": content, "created_at": now, "attachments": att_list}
-    await manager.broadcast({"type": "msg_created", "data": msg})
+    msg = event["data"]
+    await manager.broadcast(event, next_chat=next_chat)
     if auto_tts and manager.any_tts_enabled():
         voice = manager.get_tts_voice()
         if voice:
-            synthesize_message_tts_later(msg_id, content, voice, manager)
+            synthesize_message_tts_later(msg_id, msg["content"], voice, manager)
     try:
         from routes.files import export_conversation
         await export_conversation(conv_id)
@@ -1310,10 +1307,10 @@ async def _create_autonomy_lounge_status(actor: str, friend_name: str):
         if not conv_id:
             return None
         async with get_db() as db:
-            handle, message = await create_private_status(
+            handle, event = await create_private_status(
                 db, conv_id, actor_name, friend_name, ""
             )
-        await manager.broadcast({"type": "msg_created", "data": message})
+        await manager.broadcast(event)
         return handle
 
     room_id = manager.get_connor_last_active() or await _latest_connor_room_id()
@@ -1330,39 +1327,16 @@ async def _create_autonomy_lounge_status(actor: str, friend_name: str):
 
 
 async def _settle_autonomy_lounge_status(handle, report_message: dict | None) -> None:
-    from lounge_visit_status import downgrade_status, remove_status
+    from lounge_visit_status import settle_status
     from sync_events import broadcast_synced
 
     async with get_db() as db:
-        if report_message:
-            removed = await remove_status(db, handle)
-            if not removed:
-                return
-            if handle.channel == "private":
-                await manager.broadcast(
-                    {
-                        "type": "msg_deleted",
-                        "data": {"id": handle.message_id, "conv_id": handle.scope_id},
-                    }
-                )
-            else:
-                await broadcast_synced(
-                    manager,
-                    {
-                        "type": "chatroom_msg_deleted",
-                        "data": {"id": handle.message_id, "room_id": handle.scope_id},
-                    },
-                )
-            return
-        updated = await downgrade_status(db, handle)
-    if not updated:
-        return
-    if handle.channel == "private":
-        await manager.broadcast({"type": "msg_updated", "data": updated})
-    else:
-        await broadcast_synced(
-            manager, {"type": "chatroom_msg_updated", "data": updated}
-        )
+        event = await settle_status(db, handle, bool(report_message))
+    if event:
+        if handle.channel == "private":
+            await manager.broadcast(event)
+        else:
+            await broadcast_synced(manager, event)
 
 
 async def _run_friend_visit(actor: str) -> dict[str, object]:

@@ -19,6 +19,8 @@ from config import (
     atomic_write_json, load_worldbook,
 )
 from database import get_db
+from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from db_connection import connect_db
 from ws import manager
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
@@ -403,26 +405,20 @@ async def run_fund_analysis(manual: bool = False):
     sys_msg_id = f"msg_{int(now*1000)}_fs"
     sys_content = "💰 奥罗斯财团 — 基金持仓分析"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (sys_msg_id, conv_id, "system", sys_content, now, "[]"),
-        )
+        sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
+                   "content": sys_content, "created_at": now, "attachments": []}
+        event = await insert_private_message(db, sys_msg, touch=False)
         await db.commit()
-    sys_msg = {"id": sys_msg_id, "conv_id": conv_id, "role": "system",
-               "content": sys_content, "created_at": now, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": sys_msg})
+    await manager.broadcast(event)
 
     now2 = time.time()
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (ai_msg_id, conv_id, "assistant", full_text, now2, "[]"),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now2, conv_id))
+        ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
+                  "content": full_text, "created_at": now2, "attachments": []}
+        ai_msg, next_chat = prepare_private_reply(ai_msg)
+        event = await insert_private_message(db, ai_msg)
         await db.commit()
-    ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
-              "content": full_text, "created_at": now2, "attachments": []}
-    await manager.broadcast({"type": "msg_created", "data": ai_msg})
+    await manager.broadcast(event, next_chat=next_chat)
 
     if fund_tts:
         try:

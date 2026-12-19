@@ -1,6 +1,5 @@
 """Sender-authored avatar pats, stored as ordinary transcript notices."""
 
-import json
 import time
 from typing import Literal
 from uuid import uuid4
@@ -11,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 from chatroom import get_chatroom_names
 from capabilities import is_capability_enabled
 from database import get_db
+from pat_commands import insert_pat_message
 from ws import manager
 
 
@@ -69,7 +69,6 @@ async def save_pat(
     msg_id = f"pat_{uuid4().hex}"
     private = body.scope == "private"
     parent_table = "conversations" if private else "chatroom_rooms"
-    message_table = "messages" if private else "chatroom_messages"
     source_key = "conv_id" if private else "room_id"
     role_key = "role" if private else "sender"
     async with get_db() as db:
@@ -87,16 +86,11 @@ async def save_pat(
             raise HTTPException(400, "这个人不在当前聊天里")
         if actor != "user" and not is_capability_enabled("pat"):
             return None
-        await db.execute(
-            f"INSERT INTO {message_table} (id, {source_key}, {role_key}, content, created_at, attachments) "
-            "VALUES (?,?,?,?,?,?)",
-            (msg_id, body.source_id, "system", content, now, json.dumps(attachments, ensure_ascii=False)),
-        )
-        await db.execute(f"UPDATE {parent_table} SET updated_at=? WHERE id=?", (now, body.source_id))
+        message = {
+            "id": msg_id, source_key: body.source_id, role_key: "system",
+            "content": content, "created_at": now, "attachments": attachments,
+        }
+        event = await insert_pat_message(db, message)
         await db.commit()
-    message = {
-        "id": msg_id, source_key: body.source_id, role_key: "system",
-        "content": content, "created_at": now, "attachments": attachments,
-    }
-    await manager.broadcast({"type": "msg_created" if private else "chatroom_msg_created", "data": message})
+    await manager.broadcast(event)
     return message

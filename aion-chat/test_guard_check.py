@@ -100,6 +100,22 @@ class GuardCheckTests(unittest.TestCase):
             bad_paths = {v.path for v in violations}
             self.assertEqual(bad_paths, {"aion-chat/bad_chat.py", "aion-chat/bad_dict.py"})
 
+    def test_private_broadcast_requires_transaction_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel = "aion-chat/routes/cards.py"
+            self._write(root, rel, """
+async def edit(scope, db, data):
+    kind = "msg_updated" if scope == "private" else "chatroom_msg_updated"
+    await manager.broadcast({"type": kind, "data": data})
+    await manager.broadcast({"type": "msg_deleted", "data": data})
+    await manager.broadcast({"type": "chatroom_msg_updated", "data": data})
+    event = await update_private_message(db, "m", content="ok")
+    await manager.broadcast(event)
+""")
+            hits = self.guard.check_private_broadcast(root, [rel])
+            self.assertEqual([hit.line for hit in hits], [4, 5])
+
     def test_bare_sqlite_db_path_and_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -18,6 +18,8 @@ from pydantic import BaseModel, Field
 
 from config import DEFAULT_MODEL, DATA_DIR, CODEX_UPLOADS_DIR, ALBUM_IMAGES_DIR, MODELS, SETTINGS, get_sentinel_config, resolve_model_key, resolve_model_transport_mode, load_codex_custom_instructions
 from database import get_db
+from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from ws import manager
 from memory_observability import RecallTrace
 import native_working_memory
@@ -796,15 +798,11 @@ async def _send_aion_private_whisper(content: str):
     now = time.time()
     msg_id = f"msg_{time.time_ns()}_whisper"
     async with get_db() as db:
-        await db.execute(
-            "INSERT INTO messages (id, conv_id, role, content, created_at, attachments) VALUES (?,?,?,?,?,?)",
-            (msg_id, conv_id, "assistant", content, now, "[]"),
-        )
-        await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+        msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": content, "created_at": now, "attachments": []}
+        msg, next_chat = prepare_private_reply(msg)
+        event = await insert_private_message(db, msg)
         await db.commit()
-
-    msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": content, "created_at": now, "attachments": []}
-    await broadcast_synced(manager, {"type": "msg_created", "data": msg})
+    await manager.broadcast(event, next_chat=next_chat)
     return {"target_type": "conversation", "target_id": conv_id}
 
 
@@ -1408,8 +1406,7 @@ async def _start_chatroom_lounge_visit(
     from lounge_visit_reporting import publish_outbound_report
     from lounge_visit_status import (
         create_chatroom_status,
-        downgrade_status,
-        remove_status,
+        settle_status,
     )
     from mcp_client import mcp_manager
     from routes.lounge_friends import (
@@ -1477,26 +1474,9 @@ async def _start_chatroom_lounge_visit(
                 return
             try:
                 async with get_db() as db:
-                    if report_message:
-                        removed = await remove_status(db, status_handle)
-                        if removed:
-                            await broadcast_synced(
-                                manager,
-                                {
-                                    "type": "chatroom_msg_deleted",
-                                    "data": {
-                                        "id": status_handle.message_id,
-                                        "room_id": status_handle.scope_id,
-                                    },
-                                },
-                            )
-                    else:
-                        updated = await downgrade_status(db, status_handle)
-                        if updated:
-                            await broadcast_synced(
-                                manager,
-                                {"type": "chatroom_msg_updated", "data": updated},
-                            )
+                    event = await settle_status(db, status_handle, bool(report_message))
+                if event:
+                    await broadcast_synced(manager, event)
             except Exception:
                 pass
 

@@ -176,6 +176,9 @@ class TestChatSvgAttachments(unittest.TestCase):
         import json
         from unittest.mock import AsyncMock, patch
         import database
+        import tempfile
+        from pathlib import Path
+        from test_private_sync import FrameSink
         from routes import web_cards as web_card_routes
 
         anim_svg = (
@@ -206,7 +209,8 @@ class TestChatSvgAttachments(unittest.TestCase):
                 )
                 await db.commit()
 
-            with patch("ws.manager.broadcast", new=AsyncMock()):
+            sink = FrameSink()
+            with patch("ws.manager.active", [sink]), patch("sentinel_dispatch.observe_message_event"), patch("ws._offer_wechat_mode_event"):
                 res1 = await web_card_routes.change_card(
                     "private",
                     "msg_wc",
@@ -227,7 +231,10 @@ class TestChatSvgAttachments(unittest.TestCase):
                 self.assertEqual(res2["card"]["revision"], 3)
                 self.assertNotEqual(res2["card"]["url"], card["url"])
 
-        asyncio.run(_run())
+            self.assertEqual([frame["sync_seq"] for frame in sink.frames], [1, 2])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(database, "DB_PATH", Path(tmp) / "cards.db"):
+            asyncio.run(_run())
 
 
 if __name__ == "__main__":
