@@ -232,6 +232,7 @@ body[data-theme="light"] .ember-header-popover .header-actions > button:hover {
 .ember-header-popover .header-actions > :is(.chat-quota-trigger, .config-btn, .room-settings-btn) {
   flex: none !important;
   justify-content: flex-start !important;
+  gap: 0 !important;
   font-size: 0 !important;
 }
 .ember-header-popover .chat-quota-trigger svg {
