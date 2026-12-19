@@ -163,6 +163,19 @@
     const headerActions = header.querySelector('#headerActions');
     if (headerActions) {
       slot.appendChild(headerActions);
+      // 去掉「让他们聊」文案前的 emoji 小图标（如 💬 / ⏳），同步监听动态更新
+      const aiChatBtn = headerActions.querySelector('#aiChatBtn');
+      if (aiChatBtn) {
+        const stripLeadingIcon = () => {
+          const raw = aiChatBtn.textContent || '';
+          const cleaned = raw.replace(/^\s*(?:💬|⏳)\s*/, '');
+          if (cleaned && cleaned !== raw) aiChatBtn.textContent = cleaned;
+        };
+        stripLeadingIcon();
+        if (typeof root.MutationObserver === 'function') {
+          new root.MutationObserver(stripLeadingIcon).observe(aiChatBtn, { childList: true, characterData: true, subtree: true });
+        }
+      }
     } else {
       const ttsToggle = header.querySelector('.tts-toggle');
       const quotaTrigger = header.querySelector('[data-chat-quota]');

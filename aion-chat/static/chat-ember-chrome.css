@@ -156,7 +156,7 @@ body[data-theme="light"]:not(.letter) .ember-header-more-btn[aria-expanded="true
 }
 .ember-header-popover[hidden] { display: none !important; }
 body[data-theme="light"] .ember-header-popover {
-  background: rgba(254, 250, 244, 0.94);
+  background: rgba(254, 250, 244, 0.96);
   border-color: rgba(154, 118, 86, 0.22);
   box-shadow: 0 12px 32px rgba(108, 76, 48, 0.16);
   color: #463324;
@@ -198,7 +198,8 @@ body.letter .ember-pure-restore-zone {
   font-size: 14px !important;
   font-weight: 400 !important;
   line-height: 1.4 !important;
-  display: flex !important;
+  text-decoration: none !important;
+  display: flex;
   flex-direction: row !important;
   align-items: center !important;
   justify-content: space-between !important;
@@ -208,6 +209,8 @@ body.letter .ember-pure-restore-zone {
   touch-action: manipulation;
   transition: background 0.16s ease;
 }
+/* 严格尊重原按钮的隐藏状态（含无空格 style="display:none" 与有空格 style="display: none"） */
+.ember-header-popover .header-actions > button[style*="display:none"],
 .ember-header-popover .header-actions > button[style*="display: none"],
 .ember-header-popover .header-actions > button[hidden] {
   display: none !important;
@@ -224,8 +227,9 @@ body[data-theme="light"] .ember-header-popover .ember-menu-slot > button:hover,
 body[data-theme="light"] .ember-header-popover .header-actions > button:hover {
   background: rgba(154, 112, 74, 0.10) !important;
 }
-/* 去掉收纳菜单里的仪表盘与齿轮小图标，改用纯净左对齐文字 */
-.ember-header-popover :is(.chat-quota-trigger, .config-btn, .room-settings-btn) {
+/* 去掉收纳菜单里的仪表盘与齿轮小图标（权重须高于上方通用 button 规则），改用纯净左对齐文字 */
+.ember-header-popover .ember-menu-slot > :is(.chat-quota-trigger, .config-btn, .room-settings-btn),
+.ember-header-popover .header-actions > :is(.chat-quota-trigger, .config-btn, .room-settings-btn) {
   flex: none !important;
   justify-content: flex-start !important;
   font-size: 0 !important;
