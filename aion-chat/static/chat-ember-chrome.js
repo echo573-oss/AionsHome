@@ -83,13 +83,32 @@
     let lastKeyboardOpen = false;
     const msgEl = doc.getElementById('messages');
 
+    function resetWindowScroll() {
+      try {
+        if (targetWin.scrollY || targetWin.scrollX) targetWin.scrollTo(0, 0);
+      } catch (_) {}
+      try {
+        if (targetWin.parent && targetWin.parent !== targetWin) {
+          if (targetWin.parent.scrollY || targetWin.parent.scrollX) {
+            targetWin.parent.scrollTo(0, 0);
+          }
+        }
+      } catch (_) {}
+    }
+
     function syncViewport() {
       const height = Math.round(vv.height || 0);
+      const offsetTop = Math.max(0, Math.round(vv.offsetTop || 0));
       if (height > 0) {
         doc.documentElement.style.setProperty('--ember-app-height', height + 'px');
       }
+      doc.documentElement.style.setProperty('--ember-app-top', offsetTop + 'px');
       const isKbOpen = computeKeyboardOpen(targetWin.innerHeight, height);
       doc.body.classList.toggle('ember-keyboard-open', isKbOpen);
+
+      if (isKbOpen) {
+        resetWindowScroll();
+      }
 
       // 软键盘刚弹起且原本在底部附近时，自动保持最新消息在输入框正上方
       if (isKbOpen && !lastKeyboardOpen && msgEl) {
@@ -105,8 +124,17 @@
 
     vv.addEventListener('resize', syncViewport);
     vv.addEventListener('scroll', syncViewport);
+    targetWin.addEventListener('scroll', resetWindowScroll, { passive: true });
+    const inputEl = doc.getElementById('input');
+    if (inputEl) {
+      inputEl.addEventListener('focus', () => {
+        resetWindowScroll();
+        setTimeout(() => { resetWindowScroll(); syncViewport(); }, 80);
+        setTimeout(() => { resetWindowScroll(); syncViewport(); }, 280);
+      });
+    }
     syncViewport();
-    return { syncViewport };
+    return { syncViewport, resetWindowScroll };
   }
 
   function initHeaderChrome(doc, storage) {

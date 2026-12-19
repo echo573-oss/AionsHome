@@ -713,7 +713,26 @@ body[data-theme="light"]:not(.letter) .chat-area .voice-mode-row.active {
    手机端安全区、系统手势条与软键盘弹起适配（<= 768px）
    ========================================================================== */
 @media (max-width: 768px) {
+  html:has(body:not(.letter)),
+  body:not(.letter) {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
   body:not(.letter) .app {
+    position: fixed;
+    top: var(--ember-app-top, 0px);
+    left: 0;
+    right: 0;
+    height: var(--ember-app-height, 100dvh);
+  }
+  /* 软键盘弹起时外层子页浮层同步跟随可视视口，守住 34px 系统状态栏安全区不被卷出屏幕 */
+  body:not(.letter) #subPageOverlay.show {
+    top: var(--ember-app-top, 0px);
+    bottom: auto;
     height: var(--ember-app-height, 100dvh);
   }
   body:not(.letter) .chat-area {
