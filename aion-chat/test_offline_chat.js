@@ -144,3 +144,25 @@ test('已断网时从原聊天室分页，鉴权失败时不暴露本机数据',
   await assert.rejects(locked.archive.read('/api/conversations', async () => ({detail: '<html>登录</html>'})), /非预期/);
   assert.equal(locked.reads.length, 0);
 });
+
+test('保存就绪的主动语音并在联网加载时预缓存最近语音', () => {
+  const saved = [];
+  const prefetched = [];
+  const window = {
+    AionOfflineChatSink: {postMessage: data => saved.push(JSON.parse(data))},
+    AionTtsAudio: {prefetch: url => prefetched.push(url)},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'static/offline-chat.js'), 'utf8'), {window});
+  window.AionOfflineChat.page('private:abc', '家', [{
+    id: 'msg-ev', conv_id: 'abc', role: 'assistant', created_at: 200,
+    content: '文字正文',
+    attachments: [
+      {type: 'expressive_voice', status: 'ready', url: '/api/tts/audio/msg-ev_expressive', text: '语音台词'},
+      {type: 'expressive_voice', status: 'pending', url: '/api/tts/audio/msg-wait_expressive', text: '未完成'},
+      {type: 'voice', url: '/uploads/999.wav'},
+    ],
+  }]);
+  assert.deepEqual(saved[0].messages[0].voices, ['/api/tts/audio/msg-ev_expressive', '/uploads/999.wav']);
+  assert.equal(saved[0].messages[0].text, '文字正文\n语音台词');
+  assert.deepEqual(prefetched, ['/api/tts/audio/msg-ev_expressive', '/uploads/999.wav']);
+});

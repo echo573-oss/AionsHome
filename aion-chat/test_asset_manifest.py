@@ -88,3 +88,13 @@ def test_music_samples_are_verified_but_do_not_block_frontend_startup():
     path = '/static/vendor/strudel-1.3.0/samples/piano/C4v8.mp3'
     assert files[path]['category'] == 'audio'
     assert files[path]['sha256'] == hashlib.sha256((BASE_DIR / path.lstrip('/')).read_bytes()).hexdigest()
+
+
+def test_home_board_notice_script_is_cached_with_frontend_bundle():
+    notice = BASE_DIR.parent / 'AionsHome-Visitor-Lounge' / 'src' / 'visitor_lounge' / 'assets' / 'home_board_notice.js'
+    if not notice.is_file():
+        return
+    files = get_client_asset_manifest()['files']
+    entry = files['/lounge-board/assets/home_board_notice.js']
+    assert entry['category'] == 'frontend'
+    assert entry['sha256'] == hashlib.sha256(notice.read_bytes()).hexdigest()

@@ -40,6 +40,12 @@ public class OfflineVoiceLibraryTest {
         assertTrue(OfflineVoiceLibrary.validPlaylist("", Collections.singletonList("/cr-uploads/2026-11-20/123.webm")));
         assertTrue(OfflineVoiceLibrary.validPlaylist("msg_a_expressive",
                 Collections.singletonList("/api/tts/audio/msg_a_expressive")));
+        assertTrue(OfflineVoiceLibrary.isExpressiveVoicePath("/api/tts/audio/msg_a_expressive"));
+        assertFalse(OfflineVoiceLibrary.isExpressiveVoicePath("/api/tts/audio/msg_a_s0"));
+        assertEquals("主动语音", new OfflineVoiceLibrary.Entry(
+                "msg_a_expressive", Collections.singletonList("/api/tts/audio/msg_a_expressive"), 1L).label());
+        assertEquals("聊天室主动语音", new OfflineVoiceLibrary.Entry(
+                "cm_a_expressive", Collections.singletonList("/api/tts/audio/cm_a_expressive"), 1L).label());
         assertFalse(OfflineVoiceLibrary.validPlaylist("", Collections.singletonList("https://home.test/uploads/123.wav")));
         assertFalse(OfflineVoiceLibrary.validPlaylist("", Collections.singletonList("/uploads/../123.wav")));
         assertFalse(OfflineVoiceLibrary.validPlaylist("msg_a", Arrays.asList(

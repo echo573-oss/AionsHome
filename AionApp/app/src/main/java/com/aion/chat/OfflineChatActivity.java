@@ -104,8 +104,12 @@ public final class OfflineChatActivity extends AppCompatActivity {
         if (older != null) older.setEnabled(false);
         load(generation, () -> {
             List<OfflineChatStore.Message> page = store.page(chat.id, before);
-            java.util.Map<String, List<String>> speech = OfflineVoiceLibrary.shared(this).playlists(
-                    page.stream().map(message -> message.id).collect(java.util.stream.Collectors.toList()));
+            List<String> lookupIds = new java.util.ArrayList<>(page.size() * 2);
+            for (OfflineChatStore.Message message : page) {
+                lookupIds.add(message.id);
+                lookupIds.add(message.id + "_expressive");
+            }
+            java.util.Map<String, List<String>> speech = OfflineVoiceLibrary.shared(this).playlists(lookupIds);
             return new ChatPage(page, speech);
         }, page -> {
             if (older != null) rows.removeView(older);
@@ -136,6 +140,10 @@ public final class OfflineChatActivity extends AppCompatActivity {
             row.addView(body);
             for (String path : message.voices) {
                 addAudioButton(row, "播放语音", Collections.singletonList(path));
+            }
+            List<String> expressive = page.speech.get(message.id + "_expressive");
+            if (expressive != null && !expressive.isEmpty() && !message.voices.contains(expressive.get(0))) {
+                addAudioButton(row, "播放语音", expressive);
             }
             List<String> speech = page.speech.get(message.id);
             if (speech != null) addAudioButton(row, "重听朗读", speech);

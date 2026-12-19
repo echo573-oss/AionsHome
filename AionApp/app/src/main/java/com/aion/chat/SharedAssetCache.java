@@ -43,6 +43,7 @@ import okhttp3.ResponseBody;
 final class SharedAssetCache {
     enum RefreshResult {
         REFRESHED,
+        UP_TO_DATE,
         NOT_REFRESHED,
         AUTH_REQUIRED
     }
@@ -133,7 +134,7 @@ final class SharedAssetCache {
                     JSONObject json = new JSONObject(body.string());
                     ParsedManifest parsed = parseManifest(json);
                     if (parsed.version.equals(activeVersion)) {
-                        completion.onComplete(RefreshResult.NOT_REFRESHED);
+                        completion.onComplete(RefreshResult.UP_TO_DATE);
                         return;
                     }
                     if (!stageEssentialAssets(pageUrl, parsed)) {
@@ -151,7 +152,21 @@ final class SharedAssetCache {
         });
     }
 
+    boolean hasCachedDocument(Uri uri) {
+        if (uri == null || activeEntries.isEmpty()) return false;
+        String path = canonicalPath(uri);
+        if (path == null) return false;
+        Entry entry = activeEntries.get(path);
+        if (entry == null) return false;
+        File objectFile = new File(objectDir, entry.sha256);
+        return objectFile.isFile() && objectFile.length() == entry.size;
+    }
+
     WebResourceResponse intercept(Uri uri, Map<String, String> requestHeaders) {
+        return intercept(uri, requestHeaders, true);
+    }
+
+    WebResourceResponse intercept(Uri uri, Map<String, String> requestHeaders, boolean allowNetwork) {
         if (uri == null || activeEntries.isEmpty()) return null;
         String path = canonicalPath(uri);
         if (path == null) return null;
@@ -162,7 +177,7 @@ final class SharedAssetCache {
         try {
             if (!isVerified(objectFile, entry)) {
                 if (!copyBundledAsset(path, objectFile, entry)
-                        && !downloadVerified(uri.toString(), requestHeaders, objectFile, entry)) {
+                        && (!allowNetwork || !downloadVerified(uri.toString(), requestHeaders, objectFile, entry))) {
                     return null;
                 }
             }

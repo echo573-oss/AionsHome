@@ -48,7 +48,13 @@
         if (!q.offlineDone || !q.offlinePlayed?.size) return;
         const seqs = Object.keys(q.chunks).map(Number).sort((a, b) => a - b);
         if (!seqs.every((seq, i) => seq === i && q.offlinePlayed.has(seq))) return;
-        rememberOffline(msgId, seqs.map(seq => q.chunks[seq]?.url || q.chunks[seq]));
+        const urls = seqs.map(seq => q.chunks[seq]?.url || q.chunks[seq]);
+        let effectiveId = msgId;
+        if (urls.length === 1) {
+          const match = String(urls[0] || '').match(/^\/api\/tts\/audio\/([A-Za-z0-9_-]+_expressive)$/);
+          if (match) effectiveId = match[1];
+        }
+        rememberOffline(effectiveId, urls);
       },
       async load(msgId, legacyDiscover) {
         const cached = readPlaylists()[msgId];

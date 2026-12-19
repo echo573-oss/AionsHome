@@ -43,6 +43,12 @@ final class OfflineVoiceLibrary {
         return path != null && UPLOAD.matcher(path).matches();
     }
 
+    static boolean isExpressiveVoicePath(String path) {
+        if (path == null || !path.startsWith(TTS)) return false;
+        String id = path.substring(TTS.length());
+        return id.endsWith("_expressive") && ID.matcher(id).matches();
+    }
+
     static boolean isLocalAudioPath(String path) {
         return isVoiceUpload(path) || (path != null && path.startsWith(TTS)
                 && ID.matcher(path.substring(TTS.length())).matches());
@@ -73,6 +79,7 @@ final class OfflineVoiceLibrary {
 
         String label() {
             if (id.isEmpty()) return paths.get(0).startsWith("/cr-uploads/") ? "聊天室语音消息" : "私聊语音消息";
+            if (id.endsWith("_expressive")) return id.startsWith("cm_") ? "聊天室主动语音" : "主动语音";
             return id.startsWith("cm_") ? "聊天室朗读" : "朗读";
         }
     }

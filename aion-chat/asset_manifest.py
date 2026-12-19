@@ -112,6 +112,9 @@ def _iter_client_assets():
     lounge = lounge if lounge.is_file() else static_dir / "playground.html"
     if lounge.is_file():
         yield "/playground", lounge, "document"
+    board_notice = BASE_DIR.parent / "AionsHome-Visitor-Lounge" / "src" / "visitor_lounge" / "assets" / "home_board_notice.js"
+    if board_notice.is_file():
+        yield "/lounge-board/assets/home_board_notice.js", board_notice, "frontend"
     pool = BASE_DIR / "billiards" / "static"
     if _BILLIARDS_ENABLED and (pool / "index.html").is_file():
         yield "/billiards", pool / "index.html", "document"

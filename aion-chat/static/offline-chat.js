@@ -2,6 +2,8 @@
   'use strict';
   const scopePattern = /^(?:private|room):[A-Za-z0-9_-]{1,160}$/;
   const voicePattern = /^\/(?:uploads\/|cr-uploads\/(?:\d{4}-\d{2}-\d{2}\/)?)[A-Za-z0-9_-]{1,100}\.[A-Za-z0-9]{2,8}$/;
+  const expressivePattern = /^\/api\/tts\/audio\/[A-Za-z0-9_-]{1,150}_expressive$/;
+  const prefetchedVoices = new Set();
   const requests = new Map();
   const reader = root.AionOfflineChatReadV2 || root.AionOfflineChatRead;
   let sequence = 0;
@@ -99,9 +101,15 @@
       const voices = [];
       const transcripts = [];
       for (const attachment of Array.isArray(row.attachments) ? row.attachments : []) {
-        if (attachment?.type !== 'voice' || voices.length >= 6 || !voicePattern.test(attachment.url)) continue;
-        voices.push(attachment.url);
-        if (attachment.transcript) transcripts.push(clean(attachment.transcript));
+        if (voices.length >= 6) continue;
+        if (attachment?.type === 'voice' && voicePattern.test(attachment.url)) {
+          voices.push(attachment.url);
+          if (attachment.transcript) transcripts.push(clean(attachment.transcript));
+        } else if (attachment?.type === 'expressive_voice' && attachment.status === 'ready'
+            && expressivePattern.test(attachment.url)) {
+          voices.push(attachment.url);
+          if (attachment.text) transcripts.push(clean(attachment.text));
+        }
       }
       const sender = ({user: '我', assistant: '岚', aion: '岚', connor: 'Connor', system: '系统'})[row.sender || row.role] || '消息';
       let text = [clean(row.content), ...transcripts].filter(Boolean).join('\n');
@@ -113,6 +121,22 @@
     if (messages.length !== rows.length && mode === 'head') return;
     if (mode !== 'head' && !messages.length) return;
     post({scope, title: String(title || '聊天').slice(0, 120), mode, all: !!all, messages, roomType});
+    prefetchRecentVoices(messages);
+  }
+  function prefetchRecentVoices(messages) {
+    if (offline) return;
+    const bridge = root.AionTtsAudio;
+    if (typeof bridge?.prefetch !== 'function') return;
+    let queued = 0;
+    for (let i = messages.length - 1; i >= 0 && queued < 6; i--) {
+      for (const url of messages[i].voices || []) {
+        if (queued >= 6) break;
+        if (prefetchedVoices.has(url)) continue;
+        prefetchedVoices.add(url);
+        try { bridge.prefetch(url); } catch (_) {}
+        queued++;
+      }
+    }
   }
   const api = {
     isOffline: () => offline,

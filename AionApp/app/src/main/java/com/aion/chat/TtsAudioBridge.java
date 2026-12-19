@@ -43,10 +43,18 @@ public final class TtsAudioBridge {
     public void prefetch(String playbackUrl) {
         webView.post(() -> {
             String url = TtsAudioUrlResolver.resolve(webView.getUrl(), playbackUrl);
-            if (url != null && java.net.URI.create(url).getPath().startsWith("/api/tts/audio/")) {
+            if (url == null) return;
+            String path = java.net.URI.create(url).getPath();
+            if (OfflineVoiceLibrary.isLocalAudioPath(path)) {
                 MediaCacheStore.shared(context).loadAudio(url, audioHeaders(url), true, file -> {});
             }
         });
+    }
+
+    @JavascriptInterface
+    public boolean hasLocalAudio(String path) {
+        return OfflineVoiceLibrary.isLocalAudioPath(path)
+                && MediaCacheStore.shared(context).cachedAudio(path, false) != null;
     }
 
     private Map<String, String> audioHeaders(String url) {
@@ -255,13 +263,23 @@ public final class TtsAudioBridge {
         }
     }
 
+    private boolean isDeviceOffline() {
+        try {
+            android.net.ConnectivityManager cm = context.getSystemService(android.net.ConnectivityManager.class);
+            return cm != null && cm.getActiveNetwork() == null;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     private void preparePlayer(String playerId, MediaPlayer player, String resolvedUrl, boolean autoPlay) {
         Map<String, String> headers = audioHeaders(resolvedUrl);
         String path = java.net.URI.create(resolvedUrl).getPath();
         if (path.startsWith("/api/tts/audio/") || OfflineVoiceLibrary.isVoiceUpload(path)) {
             MediaCacheStore.shared(context).loadAudio(resolvedUrl, headers, false, file -> webView.post(() -> {
                 if (players.get(playerId) != player) return;
-                prepareSource(playerId, player, resolvedUrl, autoPlay, headers, file);
+                String fallbackUrl = (file == null && isDeviceOffline()) ? null : resolvedUrl;
+                prepareSource(playerId, player, fallbackUrl, autoPlay, headers, file);
             }));
         } else prepareSource(playerId, player, resolvedUrl, autoPlay, headers, null);
     }

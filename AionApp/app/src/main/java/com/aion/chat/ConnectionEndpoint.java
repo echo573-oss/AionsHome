@@ -191,4 +191,51 @@ final class ConnectionEndpoint {
             return false;
         }
     }
+
+    static String offlineOrigin(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return "";
+        try {
+            URI uri = new URI(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (host == null || scheme == null) return "";
+            String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+            int port = uri.getPort();
+            if (port < 0) {
+                if ("https".equals(lowerScheme)) port = 443;
+                else if ("http".equals(lowerScheme)) port = 80;
+                else return "";
+            } else if (!("http".equals(lowerScheme) || "https".equals(lowerScheme))) {
+                return "";
+            }
+            return lowerScheme + "://" + host.toLowerCase(Locale.ROOT) + ":" + port;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    static String offlineArchiveKey(String rawUrl, String configuredCloudflareUrl, String pairedLanUrl) {
+        String origin = offlineOrigin(rawUrl);
+        if (origin.isEmpty()) return "";
+        // 本机配置的同一小家入口（局域网 / 内网 HTTPS / Cloudflare / Tailscale）共用同一份离线副本。
+        for (String route : new String[]{
+                LauncherActivity.URL_HOME,
+                CLOUDFLARE_PAGE_URL,
+                LauncherActivity.URL_OUTDOOR,
+                configuredCloudflareUrl,
+                pairedLanUrl}) {
+            if (route != null && !route.isEmpty() && origin.equals(offlineOrigin(route))) {
+                return "builtin-home";
+            }
+        }
+        return origin;
+    }
+
+    static String normalizeBoundArchiveKey(String boundKey, String configuredCloudflareUrl, String pairedLanUrl) {
+        if (boundKey == null || boundKey.isEmpty() || "builtin-home".equals(boundKey)) {
+            return boundKey == null ? "" : boundKey;
+        }
+        String mapped = offlineArchiveKey(boundKey, configuredCloudflareUrl, pairedLanUrl);
+        return mapped.isEmpty() ? boundKey : mapped;
+    }
 }

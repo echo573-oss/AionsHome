@@ -186,7 +186,14 @@ final class OfflineChatStore extends SQLiteOpenHelper {
             String sender = "我".equals(message.sender) ? "user" : "系统".equals(message.sender) ? "system"
                     : "Connor".equals(message.sender) && room ? "connor" : room ? "aion" : "assistant";
             JSONArray attachments = new JSONArray();
-            for (String path : message.voices) attachments.put(new JSONObject().put("type", "voice").put("url", path));
+            for (String path : message.voices) {
+                if (OfflineVoiceLibrary.isExpressiveVoicePath(path)) {
+                    attachments.put(new JSONObject().put("type", "expressive_voice")
+                            .put("status", "ready").put("url", path).put("msg_id", message.id));
+                } else {
+                    attachments.put(new JSONObject().put("type", "voice").put("url", path));
+                }
+            }
             result.put(new JSONObject().put("id", message.id).put(room ? "room_id" : "conv_id", owner)
                     .put(room ? "sender" : "role", sender).put("content", message.body)
                     .put("created_at", message.sent).put("attachments", attachments));
@@ -198,7 +205,9 @@ final class OfflineChatStore extends SQLiteOpenHelper {
         if (items == null) return paths;
         for (int i = 0; i < Math.min(items.length(), 6); i++) {
             String path = items.optString(i);
-            if (OfflineVoiceLibrary.isVoiceUpload(path)) paths.add(path);
+            if (OfflineVoiceLibrary.isVoiceUpload(path) || OfflineVoiceLibrary.isExpressiveVoicePath(path)) {
+                paths.add(path);
+            }
         }
         return paths;
     }
