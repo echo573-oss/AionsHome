@@ -1746,6 +1746,7 @@ window.AionMessageNotifications?.watchHome(badges => {
 <script src="/static/home-popups.js?v=20261126-4281db"></script>
 <script src="/static/kitchen-cards.js?v=20261106-75cf44"></script>
 <script>setInterval(() => window.KitchenCards?.refreshBadge(), 60000); window.addEventListener('focus', () => window.KitchenCards?.refreshBadge());</script>
+<script>try { if (window.frameElement) window.parent?.AionSubPageNavigation?.ready?.(window.frameElement); } catch (_) {}</script>
 <script src="/lounge-board/assets/home_board_notice.js?v=20260925"></script>
 </body>
 </html>

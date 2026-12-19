@@ -80,6 +80,8 @@ public class LauncherActivity extends AppCompatActivity {
         Button   btnCloudflare= findViewById(R.id.btnCloudflare);
         Button   btnOutdoor   = findViewById(R.id.btnOutdoor);
         Button   btnHomecoming= findViewById(R.id.btnHomecoming);
+        Button   btnOfflineChat = findViewById(R.id.btnOfflineChat);
+        Button   btnOfflineVoice = findViewById(R.id.btnOfflineVoice);
         CheckBox cbRemember   = findViewById(R.id.cbRemember);
 
         tvHome.setText(homeAddress(prefs) + "\n点击设置内网 HTTPS 地址");
@@ -132,6 +134,9 @@ public class LauncherActivity extends AppCompatActivity {
             intent.putExtra(HomecomingActivity.EXTRA_OPEN_RETURN, hasPendingReturn);
             startActivity(intent);
         });
+
+        btnOfflineChat.setOnClickListener(v -> startActivity(new Intent(this, OfflineChatActivity.class)));
+        btnOfflineVoice.setOnClickListener(v -> startActivity(new Intent(this, OfflineVoiceActivity.class)));
     }
 
     private String cloudflareAddress(SharedPreferences prefs) {

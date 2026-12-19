@@ -99,3 +99,26 @@ test('在原聊天离线点录音时只能走本机播放器', async () => {
   await root.createAionVoiceMessageAudio('/uploads/123.wav').play();
   assert.deepEqual(local, ['/uploads/123.wav']);
 });
+
+test('手动点播主动语音播完后按真实 *_expressive ID 登记到离线语音库', () => {
+  const saved = [];
+  const root = {AionTtsAudio: {rememberOfflineVoice: (id, json) => saved.push([id, JSON.parse(json)])}};
+  installAionTtsAudio(root);
+  const q = {
+    chunks: {0: {url: '/api/tts/audio/msg_42_expressive'}},
+    offlineDone: true,
+    offlinePlayed: new Set([0]),
+  };
+  root.AionTtsReplayPlaylist.rememberFinished('ev_1700000000_1', q);
+  assert.deepEqual(saved, [['msg_42_expressive', ['/api/tts/audio/msg_42_expressive']]]);
+});
+
+test('离线渲染主动语音时不插入网络时长探测 audio 标签', () => {
+  const window = {AionOfflineChat: {isOffline: () => true}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'static/expressive-voice.js'), 'utf8'), {window});
+  const html = window.ExpressiveVoice.render({
+    type: 'expressive_voice', status: 'ready', url: '/api/tts/audio/msg_42_expressive', text: '早安',
+  });
+  assert.equal(html.includes('<audio '), false);
+  assert.ok(html.includes('data-voice-url="/api/tts/audio/msg_42_expressive"'));
+});

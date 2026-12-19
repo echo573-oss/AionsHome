@@ -100,4 +100,33 @@ public class MediaCacheAudioTest {
             for (File f : dir.listFiles()) f.delete(); dir.delete();
         }
     }
+
+    @Test public void webmAndMp4VoiceUploadsRemainPlayableFromOfflineCache() throws Exception {
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            String p = chain.request().url().encodedPath();
+            String ct = p.endsWith(".webm") ? "video/webm" : "video/mp4";
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").header("Content-Type", ct)
+                    .body(ResponseBody.create("voice-bytes", MediaType.get(ct))).build();
+        }).build();
+        File dir = Files.createTempDirectory("aion-voice-webm").toFile();
+        MediaCacheStore cache = new MediaCacheStore(dir, null, client);
+        CountDownLatch loaded = new CountDownLatch(2);
+        try {
+            cache.loadAudio("https://home.test/uploads/123.webm", Collections.emptyMap(), false, file -> {
+                assertNotNull(file); loaded.countDown();
+            });
+            cache.loadAudio("https://home.test/cr-uploads/2026-12-19/456.mp4", Collections.emptyMap(), false, file -> {
+                assertNotNull(file); loaded.countDown();
+            });
+            assertTrue(loaded.await(3, TimeUnit.SECONDS));
+            assertNotNull(cache.cachedAudio("/uploads/123.webm", true));
+            assertNotNull(cache.cachedAudio("/cr-uploads/2026-12-19/456.mp4", true));
+            assertFalse(MediaCacheStore.isPlayableAudioType("/api/tts/audio/m_s0", "video/mp4"));
+        } finally {
+            cache.shutdown();
+            for (File f : dir.listFiles()) f.delete();
+            dir.delete();
+        }
+    }
 }

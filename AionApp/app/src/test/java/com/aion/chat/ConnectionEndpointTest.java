@@ -127,4 +127,20 @@ public class ConnectionEndpointTest {
         assertFalse(ConnectionEndpoint.isAllowedContentHost(
                 "evil192.168.1.100.example", "http://192.168.1.100:8080/chat"));
     }
+
+    @Test
+    public void configuredCloudflareAndPairedLanShareOfflineArchiveKey() {
+        String cf = "https://family.example.net/chat";
+        String lan = "https://lan.example.test/chat";
+        assertEquals("builtin-home", ConnectionEndpoint.offlineArchiveKey(LauncherActivity.URL_HOME, cf, lan));
+        assertEquals("builtin-home", ConnectionEndpoint.offlineArchiveKey(LauncherActivity.URL_OUTDOOR, cf, lan));
+        assertEquals("builtin-home", ConnectionEndpoint.offlineArchiveKey(cf, cf, lan));
+        assertEquals("builtin-home", ConnectionEndpoint.offlineArchiveKey(lan, cf, lan));
+        assertEquals("builtin-home", ConnectionEndpoint.normalizeBoundArchiveKey("https://family.example.net:443", cf, lan));
+        assertEquals("builtin-home", ConnectionEndpoint.normalizeBoundArchiveKey("https://lan.example.test:443", cf, lan));
+        assertEquals("https://other.example.org:443",
+                ConnectionEndpoint.offlineArchiveKey("https://other.example.org/chat", cf, lan));
+        assertEquals("https://other.example.org:443",
+                ConnectionEndpoint.normalizeBoundArchiveKey("https://other.example.org:443", cf, lan));
+    }
 }

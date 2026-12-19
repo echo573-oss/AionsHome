@@ -16,8 +16,8 @@ android {
         applicationId "com.aion.chat"
         minSdk 24
         targetSdk 34
-        versionCode 28
-        versionName "1.27"
+        versionCode 29
+        versionName "1.28"
         buildConfigField 'String', 'AION_CLOUDFLARE_HOST', "\"${cloudflarePresetHost}\""
     }
 
@@ -35,6 +35,13 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    packaging {
+        jniLibs {
+            // AGP 8.2.2 未压缩 .so 按 4KB 对齐，Android 15+ 16KB 检查会弹窗；改为压缩安装解压可同时通过校验并缩小包体。
+            useLegacyPackaging = true
+        }
     }
 }
 

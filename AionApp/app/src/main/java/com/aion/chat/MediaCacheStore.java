@@ -57,11 +57,29 @@ final class MediaCacheStore {
     }
 
     MediaCacheStore(Context context) {
-        this(new File(context.getApplicationContext().getCacheDir(), "media-v1"),
+        this(resolveStorageDir(context.getApplicationContext()),
                 context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE),
                 new OkHttpClient.Builder().connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                     .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS).build());
+    }
+
+    private static File resolveStorageDir(Context appContext) {
+        // 放到 no_backup 目录避免被系统“清理缓存”抹掉离线语音，同时不进入云备份。
+        File target = new File(appContext.getNoBackupFilesDir(), "media-v1");
+        if (!target.exists()) target.mkdirs();
+        File legacy = new File(appContext.getCacheDir(), "media-v1");
+        if (legacy.isDirectory() && !legacy.equals(target)) {
+            File[] files = legacy.listFiles();
+            if (files != null) {
+                for (File file : files) {
+                    if (!file.isFile() || file.getName().endsWith(".part")) continue;
+                    File dest = new File(target, file.getName());
+                    if (!dest.exists()) file.renameTo(dest);
+                }
+            }
+        }
+        return target;
     }
 
     MediaCacheStore(File directory, SharedPreferences prefs, OkHttpClient httpClient) {
@@ -80,7 +98,7 @@ final class MediaCacheStore {
         File data = new File(cacheDir, key + ".data");
         File meta = new File(cacheDir, key + ".json");
         String type = readContentType(meta);
-        if (!data.isFile() || data.length() == 0 || type == null || !type.startsWith("audio/")) return null;
+        if (!data.isFile() || data.length() == 0 || !isPlayableAudioType(path, type)) return null;
         if (touchFile) touch(data, meta);
         return data;
     }
@@ -88,15 +106,17 @@ final class MediaCacheStore {
     void loadAudio(String url, Map<String, String> headers, boolean prefetch,
                    java.util.function.Consumer<File> completion) {
         final String key;
+        final String path;
         try {
             java.net.URI uri = java.net.URI.create(url);
-            if (!isCacheablePath(uri.getPath())) { completion.accept(null); return; }
-            key = sha256(uri.getPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()));
+            path = uri.getPath();
+            if (!isCacheablePath(path)) { completion.accept(null); return; }
+            key = sha256(path + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()));
         } catch (Exception ignored) { completion.accept(null); return; }
         // A cached replay must never queue behind unrelated slow prefetches.
         File cachedData = new File(cacheDir, key + ".data"), cachedMeta = new File(cacheDir, key + ".json");
         String cachedType = readContentType(cachedMeta);
-        if (cachedData.isFile() && cachedType != null && cachedType.startsWith("audio/")) {
+        if (cachedData.isFile() && isPlayableAudioType(path, cachedType)) {
             touch(cachedData, cachedMeta);
             completion.accept(cachedData);
             return;
@@ -115,11 +135,11 @@ final class MediaCacheStore {
             synchronized (downloadLocks[(key.hashCode() & Integer.MAX_VALUE) % downloadLocks.length]) {
                 File data = new File(cacheDir, key + ".data"), meta = new File(cacheDir, key + ".json");
                 String type = readContentType(meta);
-                if (data.isFile() && type != null && type.startsWith("audio/")) {
+                if (data.isFile() && isPlayableAudioType(path, type)) {
                     touch(data, meta); result = data;
                 } else if (download(url, headers, data, meta)) {
                     type = readContentType(meta);
-                    if (type != null && type.startsWith("audio/")) result = data;
+                    if (isPlayableAudioType(path, type)) result = data;
                     maintenance.execute(this::enforceLimit);
                 }
             }
@@ -130,6 +150,10 @@ final class MediaCacheStore {
     }
 
     WebResourceResponse intercept(WebResourceRequest webRequest) {
+        return intercept(webRequest, true);
+    }
+
+    WebResourceResponse intercept(WebResourceRequest webRequest, boolean allowNetwork) {
         if (webRequest == null || !"GET".equalsIgnoreCase(webRequest.getMethod())) return null;
         Uri uri = webRequest.getUrl();
         String path = uri.getPath();
@@ -146,7 +170,7 @@ final class MediaCacheStore {
                 touch(data, meta);
                 return response(data, contentType, "hit");
             }
-            if (!download(webRequest, data, meta)) return null;
+            if (!allowNetwork || !download(webRequest, data, meta)) return null;
             contentType = readContentType(meta);
             if (contentType == null) return null;
             maintenance.execute(this::enforceLimit);
@@ -301,6 +325,15 @@ final class MediaCacheStore {
                 || path.startsWith("/api/theater/tts/audio/")
                 || path.startsWith("/api/gift/thumbnail/")
                 || (path.startsWith("/api/diaries/") && path.endsWith("/tts/audio"));
+    }
+
+    static boolean isPlayableAudioType(String path, String value) {
+        if (value == null) return false;
+        String type = value.toLowerCase(Locale.ROOT);
+        if (type.startsWith("audio/")) return true;
+        // Windows Python mimetypes 将录音 .webm/.mp4 识别为 video/webm、video/mp4。
+        return ("video/webm".equals(type) || "video/mp4".equals(type))
+                && OfflineVoiceLibrary.isVoiceUpload(path);
     }
 
     private static boolean isMediaContentType(String value) {

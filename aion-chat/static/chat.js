@@ -1476,6 +1476,7 @@ async function playNextTTSChunk() {
     ttsManualStop = false;
     clearTTSResumeTimer();
 	    try {
+	      const localOnly = !!(q.expressive && window.AionOfflineChat?.isOffline?.() && typeof ttsAudio.playLocal === 'function');
 	      ttsAudio.beginSpeech?.();
 	      ttsAudio.src = url;
 	      _notifyVoiceCallPrivateTTSStart(msgId, q.nextPlay, chunk);
@@ -1493,6 +1494,7 @@ async function playNextTTSChunk() {
 	        playNextTTSChunk();
 	      };
 	      ttsAudio.onerror = () => {
+	        if (localOnly && typeof showToast === 'function') showToast('这条语音没有缓存在手机上');
 	        clearTTSResumeTimer();
 	        ttsPlaying = false;
 	        q.nextPlay++;
@@ -1516,7 +1518,15 @@ async function playNextTTSChunk() {
         if (ttsAudio.ended) return;
         scheduleTTSResume();
       };
-      await ttsAudio.play().catch(() => {
+      await (localOnly ? ttsAudio.playLocal() : ttsAudio.play()).catch(() => {
+        if (localOnly) {
+          if (typeof showToast === 'function') showToast('这条语音没有缓存在手机上');
+          clearTTSResumeTimer();
+          ttsPlaying = false;
+          q.nextPlay++;
+          playNextTTSChunk();
+          return;
+        }
         // 外部 App 抢占音频焦点时，play() 可能会短暂失败；保留当前分片，等待焦点恢复。
         scheduleTTSResume();
       });

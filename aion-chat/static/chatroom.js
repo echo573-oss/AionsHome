@@ -397,6 +397,9 @@ const _ttsEngine = (function() {
 	          crNotifyVoiceCallTTSChunkEnd(msgId);
 	          eng._next();
 	        };
+	        const localOnly = /^\/api\/tts\/audio\/[A-Za-z0-9_-]+_expressive$/.test(url)
+	          && !!window.AionOfflineChat?.isOffline?.()
+	          && typeof eng.audio.playLocal === 'function';
 	        eng.audio.beginSpeech?.();
 	        eng.audio.src = url;
 	        eng.audio.onended = () => {
@@ -406,7 +409,10 @@ const _ttsEngine = (function() {
 	          window.VoiceCall?.reportTTSPlayed?.(msgId, seq, { ws: typeof crWs !== 'undefined' ? crWs : null });
 	          advance();
 	        };
-	        eng.audio.onerror = advance;
+	        eng.audio.onerror = () => {
+	          if (localOnly) toast('这条语音没有缓存在手机上');
+	          advance();
+	        };
 	        eng.audio.onplaying = () => {
 	          clearResumeTimer();
 	          notifyStart();
@@ -415,7 +421,12 @@ const _ttsEngine = (function() {
           if (myId !== _cbId || eng.audio.ended) return;
           scheduleResume();
         };
-	        eng.audio.play().then(notifyStart).catch((err) => {
+	        (localOnly ? eng.audio.playLocal() : eng.audio.play()).then(notifyStart).catch((err) => {
+          if (localOnly) {
+            toast('这条语音没有缓存在手机上');
+            advance();
+            return;
+          }
           // 外部 App 抢占音频焦点时，play() 可能会短暂失败；保留当前分片，等待焦点恢复。
           crReportAudioPlayFailure('live chunk', err, eng.audio);
           scheduleResume();
@@ -8660,6 +8671,7 @@ function crToyCloseEditor() { document.getElementById('crToyEditorOverlay').clas
     rooms = [];
     renderRoomList();
   }
+  try { if (window.frameElement) window.parent?.AionSubPageNavigation?.ready?.(window.frameElement); } catch (_) {}
 function consumeLaunchQueryParams(keys) {
   const url = new URL(location.href);
   const consumed = {};

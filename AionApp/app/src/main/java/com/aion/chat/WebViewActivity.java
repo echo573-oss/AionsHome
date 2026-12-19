@@ -102,6 +102,7 @@ public class WebViewActivity extends AppCompatActivity
     private String configuredCloudflareUrl;
     private String pairedLanUrl;
     private boolean lanSessionReady;
+    private volatile boolean preferCachedMainDocument = false;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -434,6 +435,7 @@ public class WebViewActivity extends AppCompatActivity
                     } else if ("retry".equals(host)) {
                         retryCount = 0;
                         pageLoaded = false;
+                        preferCachedMainDocument = false;
                         webView.loadUrl(targetUrl);
                     } else if ("switch".equals(host)) {
                         SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
@@ -453,16 +455,17 @@ public class WebViewActivity extends AppCompatActivity
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String requestUrl = request.getUrl().toString();
-                // 内网配对的顶层页面要向服务器确认，别让缓存盖住首次配对或撤销提示。
-                if (request.isForMainFrame() && ConnectionEndpoint.isPairedLanUrl(targetUrl, pairedLanUrl)
+                boolean offlineMode = isDeviceOffline() || preferCachedMainDocument;
+                // 内网配对的顶层页面在线时要向服务器确认，别让缓存盖住首次配对或撤销提示；离线时回退本机已验证副本。
+                if (!offlineMode && request.isForMainFrame() && ConnectionEndpoint.isPairedLanUrl(targetUrl, pairedLanUrl)
                         && ConnectionEndpoint.isPairedLanUrl(requestUrl, pairedLanUrl)) {
                     return super.shouldInterceptRequest(view, request);
                 }
-                if (cloudflareReauthState.shouldBypass(
+                if (!offlineMode && (cloudflareReauthState.shouldBypass(
                         targetUrl, requestUrl, request.isForMainFrame(), configuredCloudflareUrl)
                         || (ConnectionEndpoint.shouldBypassCloudflareMainDocument(
                                 targetUrl, requestUrl, request.isForMainFrame(), configuredCloudflareUrl)
-                                && !hasCloudflareSession(requestUrl))) {
+                                && !hasCloudflareSession(requestUrl)))) {
                     android.util.Log.i("AionWebView",
                             "Bypassing cached Cloudflare document for Access authentication");
                     return super.shouldInterceptRequest(view, request);
@@ -472,9 +475,9 @@ public class WebViewActivity extends AppCompatActivity
                 if (path == null) return super.shouldInterceptRequest(view, request);
                 if (!isAionContentHost(host)) return super.shouldInterceptRequest(view, request);
                 WebResourceResponse cached = sharedAssetCache.intercept(
-                        request.getUrl(), request.getRequestHeaders());
+                        request.getUrl(), request.getRequestHeaders(), !offlineMode);
                 if (cached != null) return cached;
-                WebResourceResponse media = mediaCacheStore.intercept(request);
+                WebResourceResponse media = mediaCacheStore.intercept(request, !offlineMode);
                 if (media != null) return media;
                 return super.shouldInterceptRequest(view, request);
             }
@@ -518,6 +521,16 @@ public class WebViewActivity extends AppCompatActivity
                 if (request.isForMainFrame()) {
                     pageLoaded = false;
                     cloudflareReauthState.reset();
+                    if (!preferCachedMainDocument
+                            && request.getUrl() != null
+                            && isAionContentHost(request.getUrl().getHost())
+                            && sharedAssetCache != null
+                            && sharedAssetCache.hasCachedDocument(request.getUrl())) {
+                        preferCachedMainDocument = true;
+                        android.util.Log.i("AionWebView", "主页面连不上服务器，回退到本机缓存副本");
+                        view.loadUrl(request.getUrl().toString());
+                        return;
+                    }
                     android.util.Log.e("AionWebView", "页面加载失败: " + error.getDescription());
                     showErrorPage(view, error.getDescription().toString());
                 }
@@ -630,11 +643,16 @@ public class WebViewActivity extends AppCompatActivity
         maybeRefreshClientAssets(true);
     }
 
+    private boolean isDeviceOffline() {
+        android.net.ConnectivityManager connectivity = getSystemService(android.net.ConnectivityManager.class);
+        return connectivity != null && connectivity.getActiveNetwork() == null;
+    }
+
     private void loadTargetUrlOnce() {
         if (initialPageLoadStarted || webView == null) return;
         initialPageLoadStarted = true;
         sharedAssetCache.freezeForPageLoad();
-        if (!hasCloudflareSession(targetUrl)) {
+        if (!isDeviceOffline() && !hasCloudflareSession(targetUrl)) {
             // 首次由页面进入登录，后台清单检查不要并发重开同一个登录页。
             cloudflareReauthState.begin(targetUrl, configuredCloudflareUrl);
         }
@@ -980,6 +998,12 @@ public class WebViewActivity extends AppCompatActivity
         if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) return;
         SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
         String archiveOrigin = prefs.getString("offline_chat_archive_origin", "");
+        String normalizedOrigin = ConnectionEndpoint.normalizeBoundArchiveKey(
+                archiveOrigin, configuredCloudflareUrl, pairedLanUrl);
+        if (!normalizedOrigin.equals(archiveOrigin)) {
+            archiveOrigin = normalizedOrigin;
+            prefs.edit().putString("offline_chat_archive_origin", archiveOrigin).apply();
+        }
         if (archiveOrigin.isEmpty()) {
             String saved = prefs.getString("saved_url", "");
             archiveOrigin = offlineArchiveKey(Uri.parse(saved));
@@ -992,10 +1016,14 @@ public class WebViewActivity extends AppCompatActivity
                     if (message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING) return;
                     String payload = message.getData();
                     if (payload == null || payload.length() > 1_600_000) return;
-                    String bound = prefs.getString("offline_chat_archive_origin", "");
+                    String bound = ConnectionEndpoint.normalizeBoundArchiveKey(
+                            prefs.getString("offline_chat_archive_origin", ""),
+                            configuredCloudflareUrl, pairedLanUrl);
                     String key = offlineArchiveKey(origin);
                     if (!bound.isEmpty() && !bound.equals(key)) return;
-                    if (bound.isEmpty()) prefs.edit().putString("offline_chat_archive_origin", key).apply();
+                    if (!key.isEmpty() && !key.equals(prefs.getString("offline_chat_archive_origin", ""))) {
+                        prefs.edit().putString("offline_chat_archive_origin", key).apply();
+                    }
                     OfflineChatStore.IO.execute(() -> {
                         try { OfflineChatStore.shared(getApplicationContext()).apply(payload); }
                         catch (Exception error) { android.util.Log.w("OfflineChat", "保存离线聊天副本失败", error); }
@@ -1005,7 +1033,10 @@ public class WebViewActivity extends AppCompatActivity
                     if (!isOfflineChatOrigin(view, origin) || message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING) return;
                     String payload = message.getData();
                     if (payload == null || payload.length() > 2048) return;
-                    boolean bound = offlineArchiveKey(origin).equals(prefs.getString("offline_chat_archive_origin", ""));
+                    String boundKey = ConnectionEndpoint.normalizeBoundArchiveKey(
+                            prefs.getString("offline_chat_archive_origin", ""),
+                            configuredCloudflareUrl, pairedLanUrl);
+                    boolean bound = !boundKey.isEmpty() && offlineArchiveKey(origin).equals(boundKey);
                     OfflineChatStore.IO.execute(() -> {
                         try {
                             org.json.JSONObject request = new org.json.JSONObject(payload);
@@ -1044,14 +1075,9 @@ public class WebViewActivity extends AppCompatActivity
         return uri.getScheme() + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + ":" + port;
     }
 
-    private static String offlineArchiveKey(Uri uri) {
-        String origin = offlineOrigin(uri);
-        // 保留原有内建地址的归档别名；用户新填的域名不共享旧地址的聊天副本。
-        for (String route : new String[]{LauncherActivity.URL_HOME,
-                ConnectionEndpoint.CLOUDFLARE_PAGE_URL, LauncherActivity.URL_OUTDOOR}) {
-            if (origin.equals(offlineOrigin(Uri.parse(route)))) return "builtin-home";
-        }
-        return origin;
+    private String offlineArchiveKey(Uri uri) {
+        return uri == null ? "" : ConnectionEndpoint.offlineArchiveKey(
+                uri.toString(), configuredCloudflareUrl, pairedLanUrl);
     }
 
     private static int offlineOriginPort(Uri uri) {
@@ -1238,12 +1264,11 @@ public class WebViewActivity extends AppCompatActivity
 
     private void maybeRefreshClientAssets(boolean force) {
         if (sharedAssetCache == null || targetUrl == null || targetUrl.isEmpty()
-                || clientAssetRefreshInFlight) return;
+                || clientAssetRefreshInFlight || isDeviceOffline()) return;
         SharedPreferences prefs = getSharedPreferences("aion_prefs", MODE_PRIVATE);
         long now = System.currentTimeMillis();
         long last = prefs.getLong(CLIENT_ASSET_LAST_CHECK, 0L);
         if (!force && now - last < CLIENT_ASSET_CHECK_INTERVAL_MS) return;
-        prefs.edit().putLong(CLIENT_ASSET_LAST_CHECK, now).apply();
         clientAssetRefreshInFlight = true;
         sharedAssetCache.refreshManifest(targetUrl, configuredCloudflareUrl,
                 result -> mainHandler.post(() -> {
@@ -1251,6 +1276,11 @@ public class WebViewActivity extends AppCompatActivity
                     if (result == SharedAssetCache.RefreshResult.AUTH_REQUIRED) {
                         beginCloudflareReauthentication();
                         return;
+                    }
+                    if (result == SharedAssetCache.RefreshResult.REFRESHED
+                            || result == SharedAssetCache.RefreshResult.UP_TO_DATE) {
+                        prefs.edit().putLong(CLIENT_ASSET_LAST_CHECK, System.currentTimeMillis()).apply();
+                        preferCachedMainDocument = false;
                     }
                     if (result == SharedAssetCache.RefreshResult.REFRESHED) {
                         pendingClientUpdateReady = true;
