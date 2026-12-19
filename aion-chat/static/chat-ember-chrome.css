@@ -1,0 +1,675 @@
+/* ==========================================================================
+   共享聊天空间精修：
+   1. 顶栏去横栏极轻悬浮角标 + 右上 ··· 收纳 + 「纯净阅读」一键隐藏
+   2. 底部第一版简约《余烬与光缝》无框开放输入区 + C 档 16px 余烬/赤茶发送点
+   适用：私聊（chat.html）与聊天室（chatroom.html），避开信纸模式（body.letter）
+   ========================================================================== */
+
+/* ── 顶栏：去横栏，极轻悬浮角标 ── */
+body:not(.letter) .chat-area > .chat-header {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  padding-left: 14px;
+  padding-right: 14px;
+  transition: opacity 0.24s ease, transform 0.24s ease;
+}
+
+/* 顶缘极轻空气渐隐，防止聊天滚过顶部时与悬浮文字打架 */
+body:not(.letter) .chat-area > .chat-header::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 -18px 0;
+  pointer-events: none;
+  z-index: -1;
+  background: linear-gradient(180deg, rgba(16, 11, 8, 0.36) 0%, rgba(16, 11, 8, 0.10) 58%, transparent 100%);
+  transition: opacity 0.24s ease;
+}
+body[data-theme="light"]:not(.letter) .chat-area > .chat-header::before {
+  background: linear-gradient(180deg, rgba(252, 246, 238, 0.48) 0%, rgba(252, 246, 238, 0.14) 58%, transparent 100%);
+}
+
+/* 去除顶栏按钮的旧冷紫蓝方框底座，改为极轻无框图标 + 舒适点击热区 */
+body:not(.letter) .chat-area > .chat-header :is(.home-btn, .menu-btn, .ember-header-more-btn) {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: 50%;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(244, 232, 218, 0.82);
+  text-shadow: 0 1px 10px rgba(10, 6, 3, 0.52);
+  touch-action: manipulation;
+  transition: background 0.18s ease, color 0.18s ease, opacity 0.18s ease;
+}
+body[data-theme="light"]:not(.letter) .chat-area > .chat-header :is(.home-btn, .menu-btn, .ember-header-more-btn) {
+  color: rgba(66, 46, 32, 0.80);
+  text-shadow: 0 1px 8px rgba(255, 250, 242, 0.86);
+}
+@media (hover: hover) and (pointer: fine) {
+  body:not(.letter) .chat-area > .chat-header :is(.home-btn, .menu-btn, .ember-header-more-btn):hover {
+    background: rgba(240, 206, 168, 0.14) !important;
+    color: rgba(252, 244, 232, 0.98);
+  }
+  body[data-theme="light"]:not(.letter) .chat-area > .chat-header :is(.home-btn, .menu-btn, .ember-header-more-btn):hover {
+    background: rgba(132, 92, 58, 0.10) !important;
+    color: rgba(46, 30, 18, 0.96);
+  }
+}
+body:not(.letter) .chat-area > .chat-header :is(.home-btn, .menu-btn, .ember-header-more-btn):focus-visible {
+  outline: 1.5px solid rgba(238, 198, 148, 0.65);
+  outline-offset: -2px;
+}
+body[data-theme="light"]:not(.letter) .chat-area > .chat-header :is(.home-btn, .menu-btn, .ember-header-more-btn):focus-visible {
+  outline-color: rgba(138, 94, 62, 0.55);
+}
+
+body:not(.letter) .chat-area > .chat-header :is(.title, .room-title) {
+  color: rgba(246, 236, 224, 0.88);
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 10px rgba(10, 6, 3, 0.52);
+  background: transparent;
+  border: 0;
+  text-align: left;
+}
+body[data-theme="light"]:not(.letter) .chat-area > .chat-header :is(.title, .room-title) {
+  color: rgba(58, 40, 28, 0.88);
+  text-shadow: 0 1px 8px rgba(255, 250, 242, 0.86);
+}
+
+body:not(.letter) .ember-header-more-btn {
+  margin-left: auto;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 2px;
+  cursor: pointer;
+}
+body:not(.letter) .ember-header-more-btn[aria-expanded="true"] {
+  background: rgba(240, 206, 168, 0.16) !important;
+}
+body[data-theme="light"]:not(.letter) .ember-header-more-btn[aria-expanded="true"] {
+  background: rgba(132, 92, 58, 0.11) !important;
+}
+
+/* ── 右上 ··· 轻收纳弹层 ── */
+.ember-header-popover {
+  position: absolute;
+  top: calc(56px + env(safe-area-inset-top, 0px));
+  right: 14px;
+  min-width: 176px;
+  max-width: min(240px, calc(100vw - 24px));
+  padding: 6px;
+  border-radius: 13px;
+  background: rgba(28, 20, 15, 0.86);
+  border: 1px solid rgba(226, 188, 148, 0.20);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.40);
+  backdrop-filter: blur(22px) saturate(1.12);
+  -webkit-backdrop-filter: blur(22px) saturate(1.12);
+  color: #efe2d2;
+  z-index: 32;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ember-header-popover[hidden] { display: none !important; }
+body[data-theme="light"] .ember-header-popover {
+  background: rgba(254, 250, 244, 0.92);
+  border-color: rgba(154, 118, 86, 0.22);
+  box-shadow: 0 12px 32px rgba(108, 76, 48, 0.16);
+  color: #463324;
+}
+body.letter .ember-header-popover,
+body.letter .ember-header-more-btn,
+body.letter .ember-pure-restore-zone {
+  display: none !important;
+}
+
+/* 弹层内收纳的原有按钮与菜单项统一风格 */
+.ember-header-popover .ember-menu-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ember-header-popover .header-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+}
+.ember-header-popover .ember-menu-row,
+.ember-header-popover .ember-menu-btn,
+.ember-header-popover .header-actions > button {
+  width: 100%;
+  min-height: 40px;
+  height: auto;
+  padding: 8px 11px;
+  border: 0 !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: inherit !important;
+  font-size: 13px;
+  font-weight: 400;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.16s ease;
+}
+.ember-header-popover .header-actions > button[style*="display: none"],
+.ember-header-popover .header-actions > button[hidden] {
+  display: none !important;
+}
+.ember-header-popover .ember-menu-row:hover,
+.ember-header-popover .ember-menu-btn:hover,
+.ember-header-popover .header-actions > button:hover {
+  background: rgba(226, 182, 134, 0.13) !important;
+}
+body[data-theme="light"] .ember-header-popover .ember-menu-row:hover,
+body[data-theme="light"] .ember-header-popover .ember-menu-btn:hover,
+body[data-theme="light"] .ember-header-popover .header-actions > button:hover {
+  background: rgba(154, 112, 74, 0.10) !important;
+}
+/* 收纳进菜单的图标型按钮（额度、齿轮）恢复文字标签与整行可点 */
+.ember-header-popover :is(.chat-quota-trigger, .config-btn, .room-settings-btn) {
+  flex: none !important;
+  width: 100% !important;
+  justify-content: flex-start !important;
+}
+.ember-header-popover .chat-quota-trigger::after {
+  content: "账号额度";
+  font-size: 13px;
+  margin-left: 8px;
+}
+.ember-header-popover .config-btn::after,
+.ember-header-popover .room-settings-btn::after {
+  content: "聊天设置";
+  font-size: 13px;
+  margin-left: 8px;
+}
+.ember-header-popover .room-settings-btn::after {
+  content: "聊天室设置";
+}
+.ember-header-popover .tts-toggle {
+  width: auto !important;
+  flex: none !important;
+  overflow: visible !important;
+  padding: 0 !important;
+  margin: 0 !important;
+}
+.ember-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(220, 186, 148, 0.16);
+}
+body[data-theme="light"] .ember-menu-sep {
+  background: rgba(146, 108, 76, 0.16);
+}
+.ember-menu-sub {
+  font-size: 11px;
+  opacity: 0.62;
+}
+
+/* ── 「纯净阅读」模式：一键隐藏整个顶栏，轻点顶部空白恢复 ── */
+body.ember-chrome-ready.ember-pure-reading:not(.letter) .chat-area > .chat-header {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-10px);
+}
+body.ember-chrome-ready.ember-pure-reading:not(.letter) .chat-area > .chat-header::before {
+  opacity: 0;
+}
+
+.ember-pure-restore-zone {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: calc(44px + env(safe-area-inset-top, 0px));
+  z-index: 15;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  display: none;
+  touch-action: manipulation;
+}
+body.ember-chrome-ready.ember-pure-reading:not(.letter) .ember-pure-restore-zone {
+  display: block;
+}
+
+/* ==========================================================================
+   底部输入框：第一版简约《余烬与光缝》 + C 档 16px 发送小光点 / 赤茶墨点
+   ========================================================================== */
+
+/* 去掉移动端旧版发蓝的 .chat-area::after 顶罩，改由 .chat-header::before 统一柔化 */
+body:not(.letter) .chat-area::after {
+  background: none !important;
+}
+
+/* 弱化旧版灰色底部渐隐遮罩，避免与暖光雾叠加发灰 */
+body:not(.letter) .chat-area > .bottom-fade-overlay {
+  display: none !important;
+}
+
+/* 私聊外层 .input-area & 聊天室外层 #composer 彻底去框、去背景盒、与消息区左右齐平 */
+body:not(.letter) .chat-area > .input-area,
+body:not(.letter) .chat-area > form.composer {
+  position: relative;
+  margin: 0 !important;
+  width: 100%;
+  max-width: none;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  padding: 12px 24px calc(20px + env(safe-area-inset-bottom, 0px)) !important;
+  overflow: visible;
+}
+
+/* 私聊内部 .input-row 与聊天室 form.composer 本身对齐 */
+body:not(.letter) .chat-area > .input-area .input-row {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding-bottom: 8px;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+body:not(.letter) .chat-area > form.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+body:not(.letter) .chat-area > form.composer[style*="display: none"],
+body:not(.letter) .chat-area > form.composer[style*="display:none"] {
+  display: none !important;
+}
+
+/* 底部空气托底与暖光雾（限定在输入区底端，绝不向上压暗最末条气泡） */
+body:not(.letter) .chat-area > .input-area::before,
+body:not(.letter) .chat-area > form.composer::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 110px;
+  pointer-events: none;
+  z-index: -1;
+  background:
+    radial-gradient(ellipse 56% 88% at 50% 100%, rgba(235, 168, 96, 0.14) 0%, rgba(205, 128, 62, 0.04) 55%, transparent 100%),
+    linear-gradient(180deg, rgba(16, 11, 8, 0) 0%, rgba(16, 11, 8, 0.42) 48%, rgba(12, 8, 5, 0.72) 100%);
+  opacity: 0.78;
+  transition: opacity 0.35s ease, height 0.35s ease;
+}
+body:not(.letter) .chat-area > :is(.input-area, form.composer):is(.ember-focused, .ember-has-content)::before {
+  opacity: 1;
+  height: 132px;
+}
+body[data-theme="light"]:not(.letter) .chat-area > .input-area::before,
+body[data-theme="light"]:not(.letter) .chat-area > form.composer::before {
+  background:
+    radial-gradient(ellipse 58% 85% at 50% 100%, rgba(255, 250, 240, 0.50) 0%, transparent 72%),
+    linear-gradient(180deg, rgba(248, 242, 233, 0) 0%, rgba(248, 242, 233, 0.48) 50%, rgba(243, 235, 223, 0.80) 100%);
+  opacity: 0.80;
+}
+
+/* 底部建筑光缝（黑夜暖光缝 / 白天柔和暖茶细影，纯 CSS，无复杂动画） */
+body:not(.letter) .chat-area > .input-area .input-row::after,
+body:not(.letter) .chat-area > form.composer::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(236, 184, 126, 0.26) 18%,
+    rgba(252, 214, 164, 0.70) 52%,
+    rgba(236, 184, 126, 0.24) 84%,
+    transparent 100%
+  );
+  box-shadow: 0 0 6px rgba(255, 206, 146, 0.34);
+  transition: opacity 0.3s ease, box-shadow 0.3s ease;
+}
+body:not(.letter) .chat-area > form.composer::after {
+  left: 20px;
+  right: 20px;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+}
+body:not(.letter) .chat-area > .input-area:is(.ember-focused, .ember-has-content) .input-row::after,
+body:not(.letter) .chat-area > form.composer:is(.ember-focused, .ember-has-content)::after {
+  box-shadow: 0 0 10px rgba(255, 206, 146, 0.56);
+}
+body[data-theme="light"]:not(.letter) .chat-area > .input-area .input-row::after,
+body[data-theme="light"]:not(.letter) .chat-area > form.composer::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(148, 114, 84, 0.22) 18%,
+    rgba(132, 98, 70, 0.42) 50%,
+    rgba(148, 114, 84, 0.22) 82%,
+    transparent 100%
+  );
+  box-shadow: 0 1px 0 rgba(255, 253, 248, 0.80);
+}
+body[data-theme="light"]:not(.letter) .chat-area > .input-area:is(.ember-focused, .ember-has-content) .input-row::after,
+body[data-theme="light"]:not(.letter) .chat-area > form.composer:is(.ember-focused, .ember-has-content)::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(142, 106, 76, 0.30) 16%,
+    rgba(124, 88, 60, 0.54) 50%,
+    rgba(142, 106, 76, 0.30) 84%,
+    transparent 100%
+  );
+}
+
+/* AI 主动思考态：仅让光缝缓慢呼吸 */
+body:not(.letter) .chat-area > .input-area.ember-thinking .input-row::after,
+body:not(.letter) .chat-area > form.composer.ember-thinking::after {
+  animation: emberSlitBreath 2.6s ease-in-out infinite;
+}
+@keyframes emberSlitBreath {
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  body:not(.letter) .chat-area > .input-area.ember-thinking .input-row::after,
+  body:not(.letter) .chat-area > form.composer.ember-thinking::after {
+    animation: none;
+  }
+}
+
+/* 隐藏旧版霓虹绕圈框，保留语义呼吸 */
+body:not(.letter) .proactive-orbit {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 左侧 + 附物触点：无框极轻 + 44x44 热区 */
+body:not(.letter) .chat-area :is(.input-row .upload-btn, form.composer .plus-btn) {
+  width: 44px !important;
+  height: 44px !important;
+  min-width: 44px;
+  min-height: 44px;
+  margin-left: -8px;
+  margin-bottom: -4px;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  color: rgba(226, 194, 158, 0.46) !important;
+  font-size: 20px !important;
+  font-weight: 300;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
+  transition: color 0.22s ease;
+}
+body:not(.letter) .chat-area :is(.input-row .upload-btn, form.composer .plus-btn):hover {
+  color: rgba(248, 224, 192, 0.90) !important;
+}
+body[data-theme="light"]:not(.letter) .chat-area :is(.input-row .upload-btn, form.composer .plus-btn) {
+  color: rgba(112, 84, 60, 0.46) !important;
+}
+body[data-theme="light"]:not(.letter) .chat-area :is(.input-row .upload-btn, form.composer .plus-btn):hover {
+  color: rgba(68, 46, 30, 0.88) !important;
+}
+
+/* 无框浮空输入文本域 */
+body:not(.letter) .chat-area :is(.input-row textarea, form.composer textarea) {
+  flex: 1;
+  min-width: 0;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  outline: none !important;
+  min-height: 32px !important;
+  max-height: 148px;
+  padding: 5px 2px !important;
+  font-size: 16px !important;
+  line-height: 1.62;
+  letter-spacing: 0.015em;
+  color: #f8eee2 !important;
+  caret-color: #f0be84;
+  text-shadow: 0 1px 12px rgba(8, 4, 2, 0.52);
+  resize: none;
+}
+body:not(.letter) .chat-area :is(.input-row textarea, form.composer textarea)::placeholder {
+  color: rgba(218, 192, 164, 0.36) !important;
+}
+body[data-theme="light"]:not(.letter) .chat-area :is(.input-row textarea, form.composer textarea) {
+  color: #38271b !important;
+  caret-color: #9e6b48;
+  text-shadow: 0 1px 10px rgba(255, 250, 242, 0.72);
+}
+body[data-theme="light"]:not(.letter) .chat-area :is(.input-row textarea, form.composer textarea)::placeholder {
+  color: rgba(114, 86, 62, 0.40) !important;
+}
+body:not(.letter) .chat-area :is(.input-row textarea, form.composer textarea).ember-scrollable {
+  mask-image: linear-gradient(180deg, transparent 0%, #000 18px, #000 100%);
+  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 18px, #000 100%);
+}
+
+/* ==========================================================================
+   发送按钮：选定 C 档 16px 小光点 / 赤茶晕墨点（纯 CSS，保留 44x44 热区）
+   - 无箭头、无实体圆形底座、无球面质感、无明显外圈、无夸张光晕
+   - 生成中（.stop-mode）保留清晰停止图标，不丢失打断能力
+   ========================================================================== */
+body:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn):not(.stop-mode) {
+  position: relative;
+  width: 44px !important;
+  height: 44px !important;
+  min-width: 44px;
+  min-height: 44px;
+  margin-right: -8px;
+  margin-bottom: -4px;
+  padding: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  font-size: 0 !important;
+  color: transparent !important;
+  opacity: 1 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  outline: none;
+}
+body:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn):not(.stop-mode):disabled {
+  cursor: default;
+}
+body:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn):not(.stop-mode):focus-visible::after {
+  content: "";
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid rgba(238, 198, 148, 0.48);
+}
+body[data-theme="light"]:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn):not(.stop-mode):focus-visible::after {
+  border-color: rgba(138, 94, 62, 0.44);
+}
+
+/* 黑夜空态：15px 微暗余烬小光点 */
+body:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn):not(.stop-mode)::before {
+  content: "";
+  display: block;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(246, 218, 184, 0.48) 0%,
+    rgba(218, 154, 92, 0.24) 42%,
+    rgba(196, 120, 58, 0) 100%
+  );
+  box-shadow: 0 0 9px 2px rgba(216, 146, 78, 0.16);
+  transition: width 0.25s ease, height 0.25s ease, background 0.32s ease, box-shadow 0.32s ease, transform 0.22s ease;
+}
+
+/* 黑夜有字（C 档 16px）：细微暖白光芯 → 淡琥珀内晕 → 自然消散外晕 */
+body:not(.letter) .chat-area > .input-area.ember-has-content .send-btn:not(.stop-mode)::before,
+body:not(.letter) .chat-area > form.composer.ember-has-content .send-btn:not(.stop-mode)::before {
+  width: 16px;
+  height: 16px;
+  background: radial-gradient(
+    circle,
+    rgba(255, 251, 242, 0.98) 0%,
+    rgba(253, 226, 184, 0.84) 24%,
+    rgba(232, 164, 92, 0.44) 54%,
+    rgba(208, 126, 54, 0) 100%
+  );
+  box-shadow:
+    0 0 8px 2px rgba(252, 222, 174, 0.48),
+    0 0 18px 5px rgba(232, 158, 86, 0.28),
+    0 0 32px 9px rgba(204, 118, 50, 0.12);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  body:not(.letter) .chat-area > :is(.input-area, form.composer).ember-has-content .send-btn:not(.stop-mode):hover::before {
+    transform: scale(1.1);
+  }
+}
+body:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn):not(.stop-mode):active::before {
+  transform: scale(0.92);
+}
+
+/* 白天空态（C 档 15px 浅赤茶墨点） */
+body[data-theme="light"]:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn):not(.stop-mode)::before {
+  width: 15px;
+  height: 15px;
+  background: radial-gradient(
+    circle,
+    rgba(128, 86, 58, 0.64) 0%,
+    rgba(154, 112, 82, 0.34) 42%,
+    rgba(174, 134, 98, 0.12) 72%,
+    rgba(174, 134, 98, 0) 100%
+  );
+  box-shadow: 0 0 8px 1px rgba(154, 112, 80, 0.12);
+}
+
+/* 白天有字（C 档 16px 赤茶晕墨：焦赤茶芯 → 暖赭中晕 → 宣纸淡散外晕） */
+body[data-theme="light"]:not(.letter) .chat-area > .input-area.ember-has-content .send-btn:not(.stop-mode)::before,
+body[data-theme="light"]:not(.letter) .chat-area > form.composer.ember-has-content .send-btn:not(.stop-mode)::before {
+  width: 16px;
+  height: 16px;
+  background: radial-gradient(
+    circle,
+    rgba(96, 48, 28, 0.98) 0%,
+    rgba(148, 82, 48, 0.80) 32%,
+    rgba(186, 124, 78, 0.38) 62%,
+    rgba(196, 144, 98, 0) 100%
+  );
+  box-shadow:
+    0 0 10px 2.5px rgba(162, 98, 58, 0.24),
+    0 0 22px 5px rgba(186, 132, 86, 0.13);
+}
+
+/* 停止生成态：清晰克制的暗红/赤茶停止钮 */
+body:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn).stop-mode {
+  width: 44px !important;
+  height: 44px !important;
+  min-width: 44px;
+  min-height: 44px;
+  margin-right: -8px;
+  margin-bottom: -4px;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  color: #e88b76 !important;
+  font-size: 15px !important;
+}
+body[data-theme="light"]:not(.letter) .chat-area :is(.input-row .send-btn, form.composer .send-btn).stop-mode {
+  color: #a64632 !important;
+}
+
+/* ── 附件预览轻量化，与光缝空间融合 ── */
+body:not(.letter) .chat-area .preview-area.has-files {
+  background: rgba(28, 20, 15, 0.62) !important;
+  border: 1px solid rgba(226, 188, 148, 0.18) !important;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32), inset 0 -1px 0 rgba(250, 208, 150, 0.28) !important;
+  border-radius: 12px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+body[data-theme="light"]:not(.letter) .chat-area .preview-area.has-files {
+  background: rgba(255, 252, 247, 0.84) !important;
+  border-color: rgba(154, 118, 86, 0.20) !important;
+  box-shadow: 2px 8px 20px rgba(118, 84, 54, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.92) !important;
+}
+
+/* ── 语音按住说模式保持轻盈可读 ── */
+body:not(.letter) .chat-area .voice-mode-row.active {
+  background: rgba(28, 20, 15, 0.72) !important;
+  border: 1px solid rgba(226, 188, 148, 0.20) !important;
+  border-radius: 16px;
+}
+body[data-theme="light"]:not(.letter) .chat-area .voice-mode-row.active {
+  background: rgba(254, 250, 244, 0.86) !important;
+  border-color: rgba(154, 118, 86, 0.22) !important;
+}
+
+/* ── 移动端适配与安全区保护（<= 768px） ── */
+@media (max-width: 768px) {
+  body:not(.letter) .chat-area > .chat-header {
+    padding-left: 8px !important;
+    padding-right: 8px !important;
+  }
+  body:not(.letter) .chat-area > .input-area,
+  body:not(.letter) .chat-area > form.composer {
+    position: fixed !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    max-width: none !important;
+    padding: 8px 14px calc(14px + env(safe-area-inset-bottom, 0px)) !important;
+    z-index: 8;
+  }
+  body:not(.letter) .chat-area > form.composer::after {
+    left: 14px;
+    right: 14px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+  body:not(.letter) .chat-area .messages {
+    padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  }
+  html.aion-app:not(.aion-iframe) body:not(.letter) .chat-area > .chat-header {
+    padding-top: max(34px, env(safe-area-inset-top, 0px)) !important;
+  }
+  html.aion-app:not(.aion-iframe) .ember-header-popover {
+    top: calc(max(34px, env(safe-area-inset-top, 0px)) + 48px);
+  }
+  html.aion-app:not(.aion-iframe) .ember-pure-restore-zone {
+    height: calc(max(34px, env(safe-area-inset-top, 0px)) + 44px);
+  }
+}
