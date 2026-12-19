@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>相册</title>
   <link rel="icon" href="/public/album-icon.png" type="image/png">
-  <link rel="stylesheet" href="/static/album.css?v=20260905-52a9ae">
+  <link rel="stylesheet" href="/static/album.css?v=20261219-c06fae">
   <link rel="stylesheet" href="/static/theme.css?v=20261114-953757">
 <link rel="stylesheet" href="/static/image-viewer.css?v=20261218-6b5f1f">
 <script src="/static/image-viewer.js?v=20261217-203083"></script>
@@ -37,7 +37,7 @@
     <div id="emptyState" class="empty-state" hidden>
       <div class="empty-frame" aria-hidden="true">＋</div>
       <h2 id="emptyTitle">相册的第一页，留给下一次心动</h2>
-      <p id="emptyHint">AI 新生成的照片会自动收进来，也可以上传你想留下的照片。聊天里发送的图片不会自动收录。</p>
+      <p id="emptyHint">AI 新生成的照片和 SVG 绘图会自动收进来，也可以上传你想留下的照片。聊天里发送的普通图片不会自动收录。</p>
       <button id="emptyUploadButton" type="button">上传第一张照片</button>
     </div>
     <button id="loadMoreButton" class="load-more" type="button" hidden>查看更多照片</button>
@@ -62,14 +62,14 @@
   <dialog id="photoDialog" class="photo-dialog" aria-label="照片大图" aria-describedby="viewerHelp">
     <section class="viewer" aria-label="全屏看图">
       <p id="viewerHelp" class="sr-only">轻点图片显示操作栏，双指缩放，放大后拖动查看细节；原始大小时左右滑动切换照片，下滑关闭。键盘可用左右方向键切图、Escape 关闭、Tab 显示操作栏。</p>
-      <div class="image-stage" id="imageStage" tabindex="0" aria-label="轻点显示操作栏"><img id="fullImage" alt="" draggable="false"><p id="missingImage" hidden>无法加载原图，文件可能已被手动移走或删除。</p></div>
+      <div class="image-stage" id="imageStage" tabindex="0" aria-label="轻点显示操作栏"><img id="fullImage" alt="" draggable="false"><div id="interactiveSvgStage" class="interactive-svg-stage" hidden></div><p id="missingImage" hidden>无法加载原图，文件可能已被手动移走或删除。</p></div>
       <div id="viewerControls" class="viewer-controls" inert>
         <div class="viewer-top"><span id="photoPosition"></span><button id="closePhotoButton" type="button" aria-label="关闭大图">×</button></div>
         <button id="previousButton" class="photo-nav previous" type="button" aria-label="上一张">‹</button>
         <button id="nextButton" class="photo-nav next" type="button" aria-label="下一张">›</button>
         <div class="viewer-bottom">
           <p id="viewerMessage" role="status"></p>
-          <div class="viewer-actions"><button id="favoriteButton" type="button" aria-label="收藏照片" aria-pressed="false">♡</button><button id="detailsButton" type="button">详情</button><a id="downloadLink">下载</a><button id="removeButton" type="button">移出相册</button></div>
+          <div class="viewer-actions"><button id="favoriteButton" type="button" aria-label="收藏照片" aria-pressed="false">♡</button><button id="replaySvgButton" type="button" hidden>重来</button><button id="detailsButton" type="button">详情</button><a id="downloadLink">下载</a><button id="removeButton" type="button">移出相册</button></div>
         </div>
       </div>
     </section>
@@ -93,8 +93,8 @@
   <dialog id="uploadDialog" class="small-dialog" aria-labelledby="uploadHeading">
     <form id="uploadForm">
       <h2 id="uploadHeading">把照片放进相册</h2>
-      <p>支持 JPG、PNG、WebP、GIF，每张最多 40 MB。聊天图片也可以通过长按菜单手动添加。</p>
-      <label class="file-picker">选择照片<input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple required></label>
+      <p>支持 JPG、PNG、WebP、GIF、SVG，每张最多 40 MB。聊天图片也可以通过长按菜单手动添加。</p>
+      <label class="file-picker">选择照片<input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml,.svg" multiple required></label>
       <p id="selectedFiles" class="selected-files">可一次选择多张照片</p>
       <label>照片日期（可选）<input id="uploadDate" type="date"></label>
       <label>放入相册<select id="uploadAlbum"><option value="family">家庭相册</option></select></label>
@@ -108,6 +108,7 @@
     <div class="dialog-actions"><button id="cancelRemoveButton" type="button">取消</button><button id="confirmRemoveButton" class="danger" type="button">确认移出</button></div>
   </dialog>
   <script src="/static/theme.js?v=20261121-29d87e"></script>
-  <script src="/static/album.js?v=20261025-7a5c0c"></script>
+  <script src="/static/chat-web-cards.js?v=20261218-112b9d"></script>
+  <script src="/static/album.js?v=20261219-9bae13"></script>
 </body>
 </html>

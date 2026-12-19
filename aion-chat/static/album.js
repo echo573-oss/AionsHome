@@ -5,7 +5,9 @@
   state.selecting = false;
   state.selected = new Set();
   state.moving = false;
-  const kindNames = { selfie: '自拍', draw: '绘画', gift: '礼物' };
+  const kindNames = { selfie: '自拍', draw: '绘画', gift: '礼物', svg: 'SVG 绘图', svg_interactive: '互动小动画' };
+  const isSvgPhoto = photo => Boolean(photo && String(photo.filename || '').toLowerCase().endsWith('.svg'));
+  const isInteractiveSvgPhoto = photo => Boolean(isSvgPhoto(photo) && photo.kind === 'svg_interactive');
   const titleOf = photo => photo.title || (photo.source === 'upload' ? '上传的照片' : kindNames[photo.kind] || '生成的照片');
   const current = () => state.viewPhoto;
   const el = (tag, className, text) => {
@@ -110,7 +112,7 @@
     if (!appendFrom) list.replaceChildren();
     state.photos.slice(appendFrom).forEach((photo, offset) => {
         const index = appendFrom + offset;
-        const button = el('button', 'photo-card');
+        const button = el('button', isSvgPhoto(photo) ? 'photo-card is-svg' : 'photo-card');
         button.type = 'button';
         button.dataset.photoId = photo.id;
         button.dataset.photoLabel = `${titleOf(photo)}，${photo.taken_on}`;
@@ -141,7 +143,7 @@
     $('emptyState').hidden = state.photos.length > 0;
     const filtered = state.album || state.filter !== 'all' || $('searchInput').value.trim();
     $('emptyTitle').textContent = filtered ? '这里暂时还没有照片' : '相册的第一页，留给下一次心动';
-    $('emptyHint').textContent = filtered ? '试试其他分类或关键词，或者收藏一张喜欢的照片。' : 'AI 新生成的照片会自动收进来，也可以上传你想留下的照片。聊天里发送的图片不会自动收录。';
+    $('emptyHint').textContent = filtered ? '试试其他分类或关键词，或者收藏一张喜欢的照片。' : 'AI 新生成的照片和 SVG 绘图会自动收进来，也可以上传你想留下的照片。聊天里发送的普通图片不会自动收录。';
     $('emptyUploadButton').hidden = Boolean(filtered);
     $('loadMoreButton').hidden = state.photos.length >= state.total;
     updateSelection();
@@ -207,6 +209,46 @@
     }
   }
 
+  let svgRenderVersion = 0;
+  function clearInteractiveSvg() {
+    svgRenderVersion++;
+    const container = $('interactiveSvgStage');
+    container.hidden = true;
+    container.style.aspectRatio = '4 / 3';
+    if (container.shadowRoot) container.shadowRoot.innerHTML = '';
+    $('replaySvgButton').hidden = true;
+  }
+
+  async function renderInteractiveSvg(photo) {
+    const version = ++svgRenderVersion;
+    const container = $('interactiveSvgStage');
+    container.hidden = false;
+    $('missingImage').hidden = true;
+    $('viewerMessage').textContent = '正在加载互动小动画…';
+    try {
+      const response = await fetch(photo.url, { credentials: 'same-origin' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const svgText = await response.text();
+      if (version !== svgRenderVersion || !$('photoDialog').open || current()?.id !== photo.id) return;
+      const parser = window.ChatWebCards?.parseSvgSource;
+      if (typeof parser !== 'function') throw new Error('互动查看器未就绪');
+      const { root, ratio } = parser(svgText);
+      if (!root) throw new Error('SVG 内容无法显示');
+      container.style.aspectRatio = ratio || '4 / 3';
+      const shadow = container.shadowRoot || container.attachShadow({ mode: 'open' });
+      shadow.innerHTML = '';
+      const style = document.createElement('style');
+      style.textContent = ':host>svg{display:block!important;width:100%!important;height:100%!important;position:static!important}';
+      shadow.append(style, root);
+      $('viewerMessage').textContent = '';
+    } catch (_) {
+      if (version !== svgRenderVersion || !$('photoDialog').open || current()?.id !== photo.id) return;
+      container.hidden = true;
+      $('missingImage').hidden = false;
+      $('viewerMessage').textContent = '';
+    }
+  }
+
   function openPhoto(index) {
     if (state.detailBusy) return;
     if (index < 0 || index >= state.photos.length) return;
@@ -215,20 +257,31 @@
     state.dirty = false;
     const photo = current();
     $('viewerMessage').textContent = '';
-    $('fullImage').hidden = false;
     $('missingImage').hidden = true;
-    $('fullImage').alt = titleOf(photo);
     imageGestures.reset();
-    $('fullImage').src = photo.url;
     $('downloadLink').href = `/api/album/photos/${photo.id}/download`;
     updateNavigation();
     updateFavorite();
-    setControls(false);
+    if (isInteractiveSvgPhoto(photo)) {
+      $('fullImage').hidden = true;
+      $('fullImage').removeAttribute('src');
+      $('replaySvgButton').hidden = false;
+      setControls(true);
+    } else {
+      clearInteractiveSvg();
+      $('fullImage').hidden = false;
+      $('fullImage').alt = titleOf(photo);
+      $('fullImage').src = photo.url;
+      setControls(false);
+    }
     if (!$('photoDialog').open) {
       state.scrollTop = $('photoScroll').scrollTop;
       document.documentElement.classList.add('viewing-photo');
       setParentImmersive(true);
       $('photoDialog').showModal();
+    }
+    if (isInteractiveSvgPhoto(photo)) {
+      renderInteractiveSvg(photo);
     }
     $('imageStage').focus({ preventScroll: true });
   }
@@ -271,6 +324,7 @@
   function closePhoto() {
     if (state.detailBusy) return;
     if ($('detailsDialog').open && !closeDetails()) return;
+    clearInteractiveSvg();
     $('photoDialog').close();
     $('fullImage').removeAttribute('src');
     setParentImmersive(false);
@@ -281,6 +335,13 @@
     if (state.photos.length < state.total) moreObserver.observe($('loadMoreButton'));
   }
   $('closePhotoButton').onclick = closePhoto;
+  $('replaySvgButton').onclick = () => {
+    const photo = current();
+    if (isInteractiveSvgPhoto(photo)) renderInteractiveSvg(photo);
+  };
+  ['click', 'pointerdown', 'touchstart'].forEach(evt => {
+    $('interactiveSvgStage').addEventListener(evt, event => { event.stopPropagation(); });
+  });
   $('photoDialog').addEventListener('cancel', event => { event.preventDefault(); closePhoto(); });
   $('fullImage').onerror = () => { $('fullImage').hidden = true; $('missingImage').hidden = false; };
   $('previousButton').onclick = () => stepPhoto(-1);

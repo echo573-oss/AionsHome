@@ -130,6 +130,56 @@ class AlbumTests(unittest.TestCase):
         migrated.update_photo(photo["id"], album_id="family")
         self.assertEqual(AlbumStore(Path(self.temp.name)).get_photo(photo["id"])["album_id"], "family")
 
+    def test_svg_upload_and_generated_auto_save_dedupe_and_skip_unseen(self):
+        import asyncio
+        from unittest.mock import patch
+        import album
+        from routes import album as album_routes
+
+        static_svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><rect width="320" height="180" fill="#fff"/></svg>'
+        interactive_svg = (
+            b'<svg viewBox="0 0 240 160"><title>\xe7\x82\xb9\xe4\xba\xae\xe5\xb0\x8f\xe7\x81\xaf</title>'
+            b'<script>alert(1)</script>'
+            b'<circle id="lamp" cx="120" cy="80" r="24" fill="#444">'
+            b'<animate attributeName="fill" values="#444;#ffd166" dur="0.4s" begin="lamp.click"/></circle></svg>'
+        )
+
+        # 手动上传 SVG（含静态与互动）均通过清洗入册，且不进入 AI 自主翻看候选
+        uploaded_static = self.store.save_photo(static_svg, source="upload", original_name="old_sketch.svg")
+        self.assertTrue(uploaded_static["filename"].endswith(".svg"))
+        self.assertEqual(uploaded_static["kind"], "svg")
+        self.assertEqual((uploaded_static["width"], uploaded_static["height"]), (320, 180))
+        self.assertEqual(self.store.random_unseen_photos("aion"), [])
+
+        uploaded_anim = self.store.save_photo(interactive_svg, source="upload", original_name="old_anim.svg")
+        self.assertTrue(uploaded_anim["filename"].endswith(".svg"))
+        self.assertEqual(uploaded_anim["kind"], "svg_interactive")
+        self.assertEqual(uploaded_anim["title"], "点亮小灯")
+        saved_anim_bytes = (self.store.images_dir / uploaded_anim["filename"]).read_bytes()
+        self.assertNotIn(b"<script", saved_anim_bytes.lower())
+
+        # AI 自动保存按角色归类并按 original_name 去重（移出相册后也不自动重入）
+        with patch.object(album, "get_album_store", return_value=self.store):
+            aion_svg = album.save_generated_svg(static_svg, actor="aion", interactive=False, original_name="svg_abc123.svg")
+            self.assertIsNotNone(aion_svg)
+            self.assertEqual(aion_svg["album_id"], "aion")
+            self.assertIsNone(album.save_generated_svg(static_svg, actor="aion", interactive=False, original_name="svg_abc123.svg"))
+            self.store.remove_photo(aion_svg["id"])
+            self.assertIsNone(album.save_generated_svg(static_svg, actor="aion", interactive=False, original_name="svg_abc123.svg"))
+
+            connor_anim = album.save_generated_svg(
+                interactive_svg, actor="connor", interactive=True, title="点亮小灯", original_name="svg_anim_def456.svg"
+            )
+            self.assertIsNotNone(connor_anim)
+            self.assertEqual(connor_anim["album_id"], "connor")
+            self.assertEqual(connor_anim["kind"], "svg_interactive")
+
+        # 缩略图接口对 .svg 直接返回原矢量文件并带安全头
+        with patch.object(album_routes, "get_album_store", return_value=self.store):
+            resp = asyncio.run(album_routes.thumbnail(uploaded_static["id"]))
+        self.assertEqual(resp.media_type, "image/svg+xml")
+        self.assertIn("default-src 'none'", resp.headers.get("content-security-policy", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

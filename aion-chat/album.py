@@ -3,9 +3,11 @@
 import asyncio
 import hashlib
 import io
+import re
 import sqlite3
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import date
 from functools import lru_cache
@@ -13,11 +15,70 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from config import ALBUM_DIR
+import config
 
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
 IMAGE_EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}
 ALBUM_IDS = ("family", "aion", "connor")
+_SVG_LEADING_RE = re.compile(r"^(?:\ufeff)?\s*(?:<\?xml\b[^>]*>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE\s+svg\b[^>]*>\s*)*<svg\b", re.IGNORECASE)
+
+
+def _looks_like_svg(data: bytes, original_name: str = "") -> bool:
+    if not data or b"<svg" not in data[:4096].lower():
+        return False
+    try:
+        head = data[:4096].decode("utf-8", errors="ignore")
+    except Exception:
+        return False
+    if _SVG_LEADING_RE.match(head):
+        return True
+    return original_name.lower().endswith(".svg") and "<svg" in head.lower()
+
+
+def _parse_svg_dimensions(svg_text: str) -> tuple[int, int]:
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return 800, 600
+    view_box = (root.attrib.get("viewBox") or root.attrib.get("viewbox") or "").strip()
+    if view_box:
+        parts = re.split(r"[\s,]+", view_box)
+        if len(parts) == 4:
+            try:
+                vb_w, vb_h = float(parts[2]), float(parts[3])
+                if vb_w > 0 and vb_h > 0:
+                    return max(1, int(round(vb_w))), max(1, int(round(vb_h)))
+            except ValueError:
+                pass
+    def _num(raw: str) -> float:
+        m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)", str(raw or ""))
+        return float(m.group(1)) if m else 0.0
+    w, h = _num(root.attrib.get("width", "")), _num(root.attrib.get("height", ""))
+    if w > 0 and h > 0:
+        return max(1, int(round(w))), max(1, int(round(h)))
+    return 800, 600
+
+
+def _sanitize_svg_for_album(data: bytes, *, kind: str = "", title: str = "") -> tuple[bytes, int, int, str, str]:
+    try:
+        raw_text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("SVG 文件必须是 UTF-8 编码") from exc
+    from chat_web_cards import is_interactive_svg, sanitize_interactive_svg
+    from future_letters.svg_sanitizer import sanitize_svg_illustration
+
+    interactive = (kind == "svg_interactive") or is_interactive_svg(raw_text)
+    if interactive:
+        sanitized_svg, parsed_title = sanitize_interactive_svg(raw_text)
+        final_kind = kind or "svg_interactive"
+        final_title = title.strip()[:160] if title and title.strip() else (parsed_title if parsed_title and parsed_title != "小动画" else "")
+    else:
+        result = sanitize_svg_illustration(raw_text)
+        sanitized_svg = result.sanitized_svg
+        final_kind = kind or "svg"
+        final_title = title.strip()[:160] if title and title.strip() else ""
+    width, height = _parse_svg_dimensions(sanitized_svg)
+    return sanitized_svg.encode("utf-8"), width, height, final_kind, final_title
 
 
 class AlbumStore:
@@ -81,7 +142,8 @@ class AlbumStore:
 
     def save_photo(self, data: bytes, *, source: str, actor: str = "", kind: str = "",
                    prompt: str = "", model: str = "", original_name: str = "",
-                   taken_on: str = "", reference_bytes: bytes | None = None, album_id: str = "") -> dict:
+                   taken_on: str = "", reference_bytes: bytes | None = None, album_id: str = "",
+                   title: str = "") -> dict:
         if source not in ("generated", "upload"):
             raise ValueError("未知照片来源")
         taken_on = self._date(taken_on)
@@ -90,29 +152,37 @@ class AlbumStore:
             raise ValueError("未知相册分类")
         if not data or len(data) > MAX_IMAGE_BYTES:
             raise ValueError("单张照片不能超过 40 MB，也不能为空")
-        try:
-            with Image.open(io.BytesIO(data)) as image:
-                ext = IMAGE_EXTENSIONS.get(image.format)
-                if not ext:
-                    raise ValueError("支持 JPG、PNG、WebP 和 GIF 图片")
-                if image.width * image.height > 40_000_000:
-                    raise ValueError("照片像素过大，请缩小后上传")
-                image.load()
-                thumbnail = ImageOps.exif_transpose(image)
-                width, height = thumbnail.size
-                thumbnail.thumbnail((480, 480), Image.Resampling.LANCZOS)
-                if thumbnail.mode not in ("RGB", "RGBA"):
-                    thumbnail = thumbnail.convert("RGB")
-                thumb_bytes = io.BytesIO()
-                thumbnail.save(thumb_bytes, "WEBP", quality=78)
-        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
-            raise ValueError("无法读取图片，请上传完整的 JPG、PNG、WebP 或 GIF")
+        thumb_payload: bytes | None = None
+        final_title = (title or "").strip()[:160]
+        if _looks_like_svg(data, original_name):
+            data, width, height, kind, final_title = _sanitize_svg_for_album(data, kind=kind, title=final_title)
+            ext = "svg"
+        else:
+            try:
+                with Image.open(io.BytesIO(data)) as image:
+                    ext = IMAGE_EXTENSIONS.get(image.format)
+                    if not ext:
+                        raise ValueError("支持 JPG、PNG、WebP、GIF 和 SVG 图片")
+                    if image.width * image.height > 40_000_000:
+                        raise ValueError("照片像素过大，请缩小后上传")
+                    image.load()
+                    thumbnail = ImageOps.exif_transpose(image)
+                    width, height = thumbnail.size
+                    thumbnail.thumbnail((480, 480), Image.Resampling.LANCZOS)
+                    if thumbnail.mode not in ("RGB", "RGBA"):
+                        thumbnail = thumbnail.convert("RGB")
+                    thumb_bytes = io.BytesIO()
+                    thumbnail.save(thumb_bytes, "WEBP", quality=78)
+                    thumb_payload = thumb_bytes.getvalue()
+            except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+                raise ValueError("无法读取图片，请上传完整的 JPG、PNG、WebP、GIF 或 SVG")
 
         photo_id = uuid.uuid4().hex
         filename = photo_id + "." + ext
-        # 原图保持字节不变，包括上传照片的 EXIF 信息；不经过压缩或覆盖。
+        # 原图保持字节不变（SVG 为安全清洗后的完整矢量源），不经过压缩或覆盖。
         (self.images_dir / filename).write_bytes(data)
-        (self.thumbnails_dir / (photo_id + ".webp")).write_bytes(thumb_bytes.getvalue())
+        if thumb_payload is not None:
+            (self.thumbnails_dir / (photo_id + ".webp")).write_bytes(thumb_payload)
         reference_filename = ""
         if reference_bytes:
             reference_filename = hashlib.sha256(reference_bytes).hexdigest() + ".jpg"
@@ -121,12 +191,22 @@ class AlbumStore:
                 reference_path.write_bytes(reference_bytes)
         with self._connect() as db:
             db.execute("""INSERT INTO photos
-                (id, filename, source, actor, kind, prompt, model, original_name, taken_on,
+                (id, filename, source, actor, kind, prompt, model, original_name, title, taken_on,
                  created_at, width, height, size_bytes, reference_filename, album_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (photo_id, filename, source, actor, kind, prompt, model, original_name,
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (photo_id, filename, source, actor, kind, prompt, model, original_name, final_title,
                  taken_on, time.time(), width, height, len(data), reference_filename, album_id))
         return self.get_photo(photo_id)
+
+    def has_generated_original(self, *, actor: str, original_name: str) -> bool:
+        if not original_name:
+            return False
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM photos WHERE source='generated' AND actor=? AND original_name=? LIMIT 1",
+                (actor, original_name),
+            ).fetchone()
+        return row is not None
 
     def get_photo(self, photo_id: str) -> dict | None:
         with self._connect() as db:
@@ -197,6 +277,8 @@ class AlbumStore:
                 AND NOT EXISTS (SELECT 1 FROM photo_views v WHERE v.actor=? AND v.photo_id=p.id)
                 ORDER BY RANDOM()""", (actor,))
             for row in rows:
+                if row["filename"].lower().endswith(".svg"):
+                    continue
                 if not (self.images_dir / row["filename"]).is_file():
                     continue
                 selected.append(self._photo(row))
@@ -222,15 +304,36 @@ class AlbumStore:
                 [(actor, time.time(), photo_id) for photo_id in photo_ids])
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
+def _album_store_for_dir(root: str) -> AlbumStore:
+    return AlbumStore(Path(root))
+
+
 def get_album_store() -> AlbumStore:
-    return AlbumStore(ALBUM_DIR)
+    return _album_store_for_dir(str(config.ALBUM_DIR))
 
 
 async def save_generated_image(data: bytes, *, prompt: str, model: str, actor: str = "",
                                kind: str = "draw", reference_bytes: bytes | None = None) -> str:
     photo = await asyncio.to_thread(get_album_store().save_photo, data, source="generated",
-                                   actor=actor or "aion", kind=kind, prompt=prompt, model=model,
-                                   reference_bytes=reference_bytes)
+                                    actor=actor or "aion", kind=kind, prompt=prompt, model=model,
+                                    reference_bytes=reference_bytes)
     # 保留现有调用者 /uploads/{filename} 的契约，实际目录独立挂载。
     return "album/" + photo["filename"]
+
+
+def save_generated_svg(data: bytes, *, actor: str = "aion", interactive: bool = False,
+                       title: str = "", original_name: str = "") -> dict | None:
+    """将聊天生成的 SVG 同步收录进对应角色相册；同一角色同内容哈希自动去重。"""
+    norm_actor = "connor" if actor == "connor" else "aion"
+    store = get_album_store()
+    if original_name and store.has_generated_original(actor=norm_actor, original_name=original_name):
+        return None
+    return store.save_photo(
+        data,
+        source="generated",
+        actor=norm_actor,
+        kind="svg_interactive" if interactive else "svg",
+        original_name=original_name,
+        title=title,
+    )

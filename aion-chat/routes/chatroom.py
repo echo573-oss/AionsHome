@@ -4396,14 +4396,16 @@ async def _save_msg(
     if not msg_id:
         msg_id = f"cm_{int(now * 1000)}_{sender[:1]}"
     att_list = attachments or []
+    extracted_svg_atts: list[str] = []
+    extracted_web_cards: list[dict] = []
     if sender != "system":
         from capabilities import is_capability_enabled
         from chat_svg_attachments import extract_svg_media
-        content, svg_atts, web_cards = extract_svg_media(
+        content, extracted_svg_atts, extracted_web_cards = extract_svg_media(
             content,
             allow_interactive=(sender in ("aion", "connor") and is_capability_enabled("web_cards")),
         )
-        extra_svg = list(svg_atts) + list(web_cards)
+        extra_svg = list(extracted_svg_atts) + list(extracted_web_cards)
         if extra_svg:
             att_list = _dedupe_chatroom_attachments(list(att_list) + extra_svg)
         att_list = await _with_link_previews(content, att_list)
@@ -4458,6 +4460,9 @@ async def _save_msg(
         await db.commit()
     if duplicate_msg:
         return duplicate_msg
+    if sender in ("aion", "connor") and (extracted_svg_atts or extracted_web_cards):
+        from chat_svg_attachments import archive_chat_svgs_to_album
+        await asyncio.to_thread(archive_chat_svgs_to_album, extracted_svg_atts, extracted_web_cards, actor=sender)
     scope = current_generation()
     if scope and msg_id in scope.partials:
         scope.partials[msg_id]["saved"] = True

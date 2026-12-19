@@ -8,10 +8,14 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+from pathlib import Path
 
 import config
 from future_letters.svg_sanitizer import sanitize_svg_illustration
+
+logger = logging.getLogger(__name__)
 
 MAX_CHAT_SVG_ATTACHMENTS = 4
 
@@ -150,3 +154,72 @@ def extract_svg_attachments(text: str, *, max_items: int = MAX_CHAT_SVG_ATTACHME
     """
     cleaned, urls, _ = extract_svg_media(text, max_items=max_items, allow_interactive=False)
     return cleaned, urls
+
+
+def _read_uploaded_svg_bytes(url: str) -> tuple[str, bytes] | None:
+    raw_url = str(url or "").strip()
+    if not raw_url.startswith("/uploads/"):
+        return None
+    rel = raw_url[len("/uploads/"):].lstrip("/\\")
+    if not rel or not rel.lower().endswith(".svg"):
+        return None
+    uploads_root = Path(config.UPLOADS_DIR).resolve()
+    candidate = (uploads_root / rel).resolve()
+    if not candidate.is_relative_to(uploads_root) or not candidate.is_file():
+        return None
+    try:
+        return candidate.name, candidate.read_bytes()
+    except OSError:
+        return None
+
+
+def archive_chat_svgs_to_album(
+    static_svg_urls: list[str] | None,
+    web_cards: list[dict] | None,
+    *,
+    actor: str = "aion",
+) -> list[dict]:
+    """将聊天里 AI 生成的静态 SVG 与互动小动画同步收录到对应角色相册（容错不阻断发消息）。"""
+    if not static_svg_urls and not web_cards:
+        return []
+    from album import save_generated_svg
+
+    saved: list[dict] = []
+    for url in (static_svg_urls or []):
+        loaded = _read_uploaded_svg_bytes(url)
+        if not loaded:
+            continue
+        filename, payload = loaded
+        try:
+            photo = save_generated_svg(
+                payload,
+                actor=actor,
+                interactive=False,
+                original_name=filename,
+            )
+            if photo:
+                saved.append(photo)
+        except Exception as exc:
+            logger.warning("自动保存聊天静态 SVG 到相册失败 (%s): %s", filename, exc)
+
+    for card in (web_cards or []):
+        if not isinstance(card, dict) or card.get("type") != "web_card" or card.get("format") != "svg":
+            continue
+        loaded = _read_uploaded_svg_bytes(card.get("url") or "")
+        if not loaded:
+            continue
+        filename, payload = loaded
+        title = str(card.get("title") or "").strip()
+        try:
+            photo = save_generated_svg(
+                payload,
+                actor=actor,
+                interactive=True,
+                title=title,
+                original_name=filename,
+            )
+            if photo:
+                saved.append(photo)
+        except Exception as exc:
+            logger.warning("自动保存聊天互动 SVG 到相册失败 (%s): %s", filename, exc)
+    return saved

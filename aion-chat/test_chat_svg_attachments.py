@@ -171,6 +171,34 @@ class TestChatSvgAttachments(unittest.TestCase):
         self.assertNotIn("<script", saved_source.lower())
         self.assertNotIn("onclick", saved_source.lower())
 
+    def test_chat_svgs_auto_archive_to_actor_album(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import album
+        from routes import chat as chat_route
+
+        anim_svg = (
+            '<svg viewBox="0 0 120 80"><title>闪光星星</title>'
+            '<circle id="star" cx="60" cy="40" r="18" fill="#ffd166">'
+            '<animate attributeName="r" values="18;24;18" dur="0.8s" begin="star.click"/></circle></svg>'
+        )
+        with tempfile.TemporaryDirectory() as album_tmp:
+            store = album.AlbumStore(Path(album_tmp))
+            with patch.object(album, "get_album_store", return_value=store):
+                _, atts = chat_route._extract_reply_image_attachments(f"送你两张：\n{SIMPLE_SVG}\n{anim_svg}")
+                self.assertEqual(len(atts), 2)
+                aion_photos = store.list_photos(album_id="aion")["photos"]
+                self.assertEqual(len(aion_photos), 2)
+                self.assertEqual({p["kind"] for p in aion_photos}, {"svg", "svg_interactive"})
+
+                # 聊天室 Connor 归档进 Connor 相册
+                _, static_urls, cards = chat_svg_attachments.extract_svg_media(f"{SIMPLE_SVG}\n{anim_svg}", allow_interactive=True)
+                chat_svg_attachments.archive_chat_svgs_to_album(static_urls, cards, actor="connor")
+                connor_photos = store.list_photos(album_id="connor")["photos"]
+                self.assertEqual(len(connor_photos), 2)
+                self.assertEqual({p["kind"] for p in connor_photos}, {"svg", "svg_interactive"})
+
     def test_web_cards_rename_and_edit_endpoint(self):
         import asyncio
         import json

@@ -1,6 +1,7 @@
 """即兴互动 SVG 小动画卡片的改名、原地修改与上下文辅助接口。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Literal
@@ -171,5 +172,9 @@ async def change_card(scope: Literal['private', 'chatroom'], msg_id: str, card_i
                 'id': msg_id, parent_col: parent_id, 'attachments': fresh_atts,
             }}
         await db.commit()
+    if not rename:
+        from chat_svg_attachments import archive_chat_svgs_to_album
+        actor = 'connor' if (scope == 'chatroom' and sender == 'connor') else 'aion'
+        await asyncio.to_thread(archive_chat_svgs_to_album, [], [updated_card], actor=actor)
     await manager.broadcast(event)
     return {'ok': True, 'card': updated_card}

@@ -112,6 +112,19 @@ async def thumbnail(photo_id: str):
     photo = await asyncio.to_thread(store.get_photo, photo_id)
     if not photo:
         raise HTTPException(404, "照片不存在")
+    if photo["filename"].lower().endswith(".svg"):
+        path = store.images_dir / photo["filename"]
+        if not path.is_file():
+            raise HTTPException(404, "原图文件已被手动删除")
+        return FileResponse(
+            path,
+            media_type="image/svg+xml",
+            headers={
+                "Cache-Control": "private, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            },
+        )
     path = store.thumbnails_dir / (photo["id"] + ".webp")
     if not path.is_file():
         raise HTTPException(404, "缩略图文件已被手动删除")
