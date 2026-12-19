@@ -493,6 +493,16 @@ CUSTOM_REASONING_EFFORTS = {"low", "high", "max"}
 MODEL_TRANSPORT_MODES = {"legacy", "safe_live"}
 DEPRECATED_MODEL_PROVIDERS = {"gemini_cli"}
 DEPRECATED_MODEL_KEYS = {"CLI-3.1pro", "AGY-3.1pro"}
+# 暂时隐藏、不在下拉框展示的线路（保留 MODELS 注册与调用兼容，便于后续重新放出）
+HIDDEN_MODEL_PROVIDERS = {"antigravity_cli", "siwc"}
+HIDDEN_MODEL_KEYS = {
+    "硅基GLM-5.2",
+    "官Gem3.8flash",
+    "官4-Argon",
+    "ChatGPT-6.1-Sol",
+    "ChatGPT-5.6-Sol",
+    "ChatGPT-6-Astra",
+}
 ANTIGRAVITY_MODELS_PATH = DATA_DIR / "antigravity_models.json"
 
 # AGY 模型开关：只展示未注释的基础模型（推理强度由「推理强度」选项单独控制）。
@@ -720,18 +730,24 @@ def normalize_custom_model_routes(value) -> list[dict]:
 
 
 DEFAULT_MODEL = "AGY · Gemini 4 Hydrogen"
-AGY_ACP_EXPERIMENT_MODELS = {
-    "AGY ACP · 实验（Argon）": "gemini-4-argon",
-    "AGY ACP · 实验（Hydrogen）": "gemini-4-hydrogen",
-    "AGY ACP · 实验（Neon）": "gemini-4-neon",
-    "AGY ACP · 实验（Carbon）": "gemini-4-carbon",
+AGY_ACP_MODELS = {
+    "AGY ACP · Gemini Argon": "gemini-4-argon",
+    "AGY ACP · Gemini Neon": "gemini-4-neon",
+    "AGY ACP · Gemini Carbon": "gemini-4-carbon",
+    "AGY ACP · Claude Opus 5.5": "claude-opus-5-5",
+}
+AGY_ACP_EXPERIMENT_MODELS = AGY_ACP_MODELS
+_LEGACY_MODEL_KEY_ALIASES = {
+    "AGY ACP · 实验（Argon）": "AGY ACP · Gemini Argon",
+    "AGY ACP · 实验（Neon）": "AGY ACP · Gemini Neon",
+    "AGY ACP · 实验（Carbon）": "AGY ACP · Gemini Carbon",
 }
 
 
-def _sync_agy_acp_experiment() -> None:
-    """镜像官方目录中已有的实验型号，不改变默认值。"""
+def _sync_agy_acp_models() -> None:
+    """镜像官方目录中已有的 AGY 模型到 ACP 线路，不改变默认值。"""
     available_slugs = {config["model"] for config in ANTIGRAVITY_MODELS.values()}
-    for key, slug in AGY_ACP_EXPERIMENT_MODELS.items():
+    for key, slug in AGY_ACP_MODELS.items():
         MODELS.pop(key, None)
         if slug in available_slugs:
             MODELS[key] = {
@@ -768,7 +784,7 @@ def refresh_custom_models() -> None:
                 "route_id": route["id"],
                 "route_name": route["name"],
             }
-    _sync_agy_acp_experiment()
+    _sync_agy_acp_models()
 
 
 def replace_antigravity_models(models: dict, *, persist: bool = False) -> None:
@@ -779,7 +795,7 @@ def replace_antigravity_models(models: dict, *, persist: bool = False) -> None:
     ANTIGRAVITY_MODELS.clear()
     ANTIGRAVITY_MODELS.update(models)
     MODELS.update(ANTIGRAVITY_MODELS)
-    _sync_agy_acp_experiment()
+    _sync_agy_acp_models()
     if persist:
         temporary = ANTIGRAVITY_MODELS_PATH.with_suffix(".tmp")
         temporary.write_text(json.dumps(models, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -808,15 +824,26 @@ def is_model_deprecated(model_key: str | dict | None) -> bool:
     return (MODELS.get(key) or {}).get("provider", "") in DEPRECATED_MODEL_PROVIDERS
 
 
+def is_model_hidden(model_key: str | dict | None) -> bool:
+    if isinstance(model_key, dict):
+        return (model_key.get("provider") or "") in HIDDEN_MODEL_PROVIDERS
+    key = _clean_text(model_key)
+    if key in HIDDEN_MODEL_KEYS:
+        return True
+    return (MODELS.get(key) or {}).get("provider", "") in HIDDEN_MODEL_PROVIDERS
+
+
 def iter_visible_models():
     for key, cfg in MODELS.items():
-        if not is_model_deprecated(key):
+        if not is_model_deprecated(key) and not is_model_hidden(key):
             yield key, cfg
 
 
 def resolve_model_key(model_key: str | None) -> str:
     cleaned = _clean_text(model_key)
     candidates = [cleaned]
+    if cleaned in _LEGACY_MODEL_KEY_ALIASES:
+        candidates.append(_LEGACY_MODEL_KEY_ALIASES[cleaned])
     if cleaned.startswith("AGY · "):
         stripped = normalize_antigravity_display_name(cleaned)
         if stripped and stripped != cleaned:

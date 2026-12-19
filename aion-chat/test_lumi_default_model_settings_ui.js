@@ -30,7 +30,7 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
           if (url.pathname === '/api/models') return route.fulfill({ json: [
             { key: 'AGY · 新模型', provider: 'antigravity_cli' }, { key: 'Codex', provider: 'codex_cli' },
             { key: '已接好的 API', provider: 'custom_openai' },
-            { key: 'AGY ACP · 实验（Carbon）', provider: 'antigravity_acp' },
+            { key: 'AGY ACP · Gemini Carbon', provider: 'antigravity_acp' },
             { key: 'Vertex · 4 Argon', provider: 'vertex' },
           ] });
           if (url.pathname.startsWith('/api/')) return route.fulfill({ json: {} });
@@ -49,7 +49,7 @@ test('设置页保留失效的 Lumi 默认模型，只有明确保存才更新�
         assert.match(await panel.innerText(), /星云不支持这条线路/);
         await select.selectOption('已接好的 API');
         assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);
-        await select.selectOption('AGY ACP · 实验（Carbon）');
+        await select.selectOption('AGY ACP · Gemini Carbon');
         assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);
         await select.selectOption('Vertex · 4 Argon');
         assert.doesNotMatch(await panel.innerText(), /星云不支持这条线路/);

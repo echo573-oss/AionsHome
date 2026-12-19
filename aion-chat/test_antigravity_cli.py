@@ -417,11 +417,12 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
             ])):
                 rows = await settings.list_models()
                 self.assertEqual(len(config._read_antigravity_models()), 3)
-            route = next(row for row in rows if row['key'] == 'AGY · Gemini 3.8 Flash')
-            self.assertEqual(route['provider'], 'antigravity_cli')
-            self.assertEqual([row['key'] for row in rows if row['provider'] == 'antigravity_cli'],
+            self.assertEqual([row['key'] for row in rows if row['provider'] == 'antigravity_cli'], [])
+            self.assertIn('AGY ACP · Claude Opus 5.5', {row['key'] for row in rows})
+            self.assertEqual(list(config.ANTIGRAVITY_MODELS.keys()),
                              ['AGY · Gemini 4 Hydrogen', 'AGY · Gemini 3.8 Flash', 'AGY · Claude Opus 5.5'])
-            key = route['key']
+            key = 'AGY · Gemini 3.8 Flash'
+            self.assertEqual(config.MODELS[key]['provider'], 'antigravity_cli')
             self.assertEqual(config.resolve_model_key(key), key)
             self.assertEqual(config.resolve_model_key('AGY · Claude Opus 5.5 (Medium)'), 'AGY · Claude Opus 5.5')
             config.refresh_custom_models()
@@ -475,8 +476,9 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
                 config, 'ANTIGRAVITY_MODELS_PATH', Path(directory) / 'models.json'
             ), patch.object(agy, 'discover_models', AsyncMock(return_value=catalog)):
                 rows = await settings.list_models(refresh=True)
-            agy_keys = [row['key'] for row in rows if row['provider'] == 'antigravity_cli']
-            self.assertEqual(agy_keys, ['AGY · Gemini 4 Neon', 'AGY · Gemini 4 Carbon'])
+            acp_keys = [row['key'] for row in rows if row['provider'] == 'antigravity_acp']
+            self.assertEqual(acp_keys, ['AGY ACP · Gemini Neon', 'AGY ACP · Gemini Carbon'])
+            self.assertEqual(list(config.ANTIGRAVITY_MODELS.keys()), ['AGY · Gemini 4 Neon', 'AGY · Gemini 4 Carbon'])
             self.assertEqual(config.MODELS['AGY · Gemini 4 Neon']['model'], 'gemini-4-neon')
             self.assertEqual(config.MODELS['AGY · Gemini 4 Carbon']['model'], 'gemini-4-carbon')
             self.assertTrue(config.MODELS['AGY · Gemini 4 Neon']['vision'])
@@ -837,7 +839,8 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
                     'AGY · Gemini 4 Argon (Medium)': {'provider': 'antigravity_cli', 'model': 'gemini-4-argon-medium'}
                 })
                 rows = await asyncio.wait_for(settings.list_models(), timeout=0.5)
-                self.assertIn('AGY · Gemini 4 Argon', {row['key'] for row in rows})
+                self.assertIn('AGY ACP · Gemini Argon', {row['key'] for row in rows})
+                self.assertIn('AGY · Gemini 4 Argon', config.ANTIGRAVITY_MODELS)
                 gate.set()
                 if settings._antigravity_refresh_task is not None:
                     await settings._antigravity_refresh_task

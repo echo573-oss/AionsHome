@@ -202,33 +202,57 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
 
     def test_catalog_preserves_the_normal_default(self):
         with patch.dict(config.MODELS, clear=True), patch.dict(config.ANTIGRAVITY_MODELS, clear=True):
-            hydrogen = "AGY ACP · 实验（Hydrogen）"
-            argon = "AGY ACP · 实验（Argon）"
+            argon = "AGY ACP · Gemini Argon"
+            opus = "AGY ACP · Claude Opus 5.5"
             normal = {"provider": "antigravity_cli", "model": "gemini-4-hydrogen"}
             official_argon = {"provider": "antigravity_cli", "model": "gemini-4-argon"}
+            official_opus = {"provider": "antigravity_cli", "model": "claude-opus-5-5"}
             extra = {f"AGY · Gemini 4 {label}": {"provider": "antigravity_cli", "model": f"gemini-4-{label.lower()}"}
                      for label in ("Neon", "Carbon")}
-            config.replace_antigravity_models({config.DEFAULT_MODEL: normal, "AGY · Gemini 4 Argon": official_argon, **extra})
+            config.replace_antigravity_models({
+                config.DEFAULT_MODEL: normal,
+                "AGY · Gemini 4 Argon": official_argon,
+                "AGY · Claude Opus 5.5": official_opus,
+                **extra,
+            })
             self.assertEqual(config.resolve_model_key(None), config.DEFAULT_MODEL)
             self.assertEqual(config.MODELS[config.DEFAULT_MODEL]["provider"], "antigravity_cli")
             self.assertTrue(config.MODELS[config.DEFAULT_MODEL]["audio"])
-            self.assertEqual(config.MODELS[hydrogen]["provider"], "antigravity_acp")
+            self.assertFalse(any(k.startswith("AGY ACP · ") and "Hydrogen" in k for k in config.MODELS))
             self.assertEqual(config.MODELS[argon]["provider"], "antigravity_acp")
             self.assertEqual(config.MODELS[argon]["model"], "gemini-4-argon")
             self.assertTrue(config.MODELS[argon]["vision"])
             self.assertTrue(config.MODELS[argon]["audio"])
+            self.assertEqual(config.MODELS[opus]["provider"], "antigravity_acp")
+            self.assertEqual(config.MODELS[opus]["model"], "claude-opus-5-5")
+            self.assertTrue(config.MODELS[opus]["vision"])
+            self.assertFalse(config.MODELS[opus]["audio"])
             for label in ("Neon", "Carbon"):
-                route = config.MODELS[f"AGY ACP · 实验（{label}）"]
+                route = config.MODELS[f"AGY ACP · Gemini {label}"]
                 self.assertEqual((route["provider"], route["model"], route["audio"]),
                                  ("antigravity_acp", f"gemini-4-{label.lower()}", True))
+            self.assertEqual(config.resolve_model_key("AGY ACP · 实验（Neon）"), "AGY ACP · Gemini Neon")
+            self.assertEqual(config.resolve_model_key("AGY ACP · 实验（Carbon）"), "AGY ACP · Gemini Carbon")
+            self.assertEqual(config.resolve_model_key("AGY ACP · 实验（Argon）"), argon)
+            visible_keys = {key for key, _ in config.iter_visible_models()}
+            self.assertIn(opus, visible_keys)
+            self.assertIn("AGY ACP · Gemini Neon", visible_keys)
+            self.assertIn("AGY ACP · Gemini Carbon", visible_keys)
+            for hidden_key in (
+                "硅基GLM-5.2", "官Gem3.8flash", "官4-Argon",
+                "ChatGPT-6.1-Sol", "ChatGPT-5.6-Sol", "ChatGPT-6-Astra",
+                "AGY · Claude Opus 5.5", config.DEFAULT_MODEL,
+            ):
+                self.assertNotIn(hidden_key, visible_keys)
             config.refresh_custom_models()
             self.assertIn(argon, config.MODELS)
+            self.assertIn(opus, config.MODELS)
             config.replace_antigravity_models({config.DEFAULT_MODEL: normal})
             self.assertNotIn(argon, config.MODELS)
-            self.assertNotIn("AGY ACP · 实验（Carbon）", config.MODELS)
-            self.assertIn(hydrogen, config.MODELS)
+            self.assertNotIn(opus, config.MODELS)
+            self.assertNotIn("AGY ACP · Gemini Carbon", config.MODELS)
             config.replace_antigravity_models({})
-            self.assertNotIn(hydrogen, config.MODELS)
+            self.assertFalse(any(cfg.get("provider") == "antigravity_acp" for cfg in config.MODELS.values()))
 
     async def test_usage_counts_cached_reads_in_total_input_and_preserves_wire_fields(self):
         cases = (
@@ -258,7 +282,7 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         (uploads / "fixture.png").write_bytes(image)
         # 伪造上传路径不得把目录外的图片加入原生请求。
         (self.box / "outside.png").write_bytes(image)
-        model = "AGY ACP · 实验（Argon）"
+        model = "AGY ACP · Gemini Argon"
         config_entry = {"provider": "antigravity_acp", "model": "gemini-4-argon", "vision": True}
         for surface in ("private", "group"):
             with self.subTest(surface=surface):
@@ -314,7 +338,7 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         uploads.mkdir()
         voice = uploads / "voice.webm"
         voice.write_bytes(b"synthetic voice fixture")
-        model = "AGY ACP · 实验（Argon）"
+        model = "AGY ACP · Gemini Argon"
         route = {"provider": "antigravity_acp", "model": "gemini-4-argon", "vision": True, "audio": True}
         for surface in ("private", "group"):
             with self.subTest(surface=surface):
@@ -365,7 +389,7 @@ class AcpExperimentTests(unittest.IsolatedAsyncioTestCase):
         uploads = self.box / "uploads"
         uploads.mkdir()
         (uploads / "voice.wav").write_bytes(b"synthetic voice fixture")
-        model = "AGY ACP · 实验（Argon）"
+        model = "AGY ACP · Gemini Argon"
         route = {"provider": "antigravity_acp", "model": "gemini-4-argon", "vision": True, "audio": False}
         with patch.dict(config.MODELS, {model: route}, clear=True), patch.object(
             ai_providers, "UPLOADS_DIR", uploads,

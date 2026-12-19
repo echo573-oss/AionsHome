@@ -39,9 +39,9 @@ AGY（含 ACP）、Kiro ACP 和 Codex 热会话默认均为 32 轮，含完整�
 
 Codex 的 `codex_last_input_tokens` 是最近一次请求的输入，`codex_model_context_window` 是该次上报的窗口，缺失时不拿累计用量代替。`codex_compaction_observed` 只表示收到了压缩事件，未收到不代表没有压缩。AGY 原线路按累计用量差值观察，不能从输入下降断定压缩。以上指标只用于观察，不触发重建。
 
-### 试用 AGY ACP
+### 使用 AGY ACP
 
-官方 AGY 目录里可用的 Gemini 4 Argon、Hydrogen、Neon、Carbon，也可以在聊天里选择对应的 `AGY ACP · 实验` 线路。默认模型不变。实验线路沿用 AGY 的推理档位和「AGY 会话缓存复用」开关；有返回思考片段时，回完可点 💭 查看。图片由所选模型直接看，可在下一条消息追问；语音与音频附件会按模型能力直接传递原声。视频仍请用原线路。
+官方 AGY 目录里可用的 Gemini Argon、Neon、Carbon 与 Claude Opus 5.5，均可在聊天里选择对应的 `AGY ACP · …` 线路。线路沿用 AGY 的推理档位和「AGY 会话缓存复用」开关；有返回思考片段时，回完可点 💭 查看。图片由所选模型直接看，可在下一条消息追问；语音与音频附件会按模型能力直接传递原声。视频仍请用原线路。
 
 ACP 最多保留 4 个热会话，空闲满 30 分钟后下次不再复用。想对比速度时，两条线路选同样的思考档，各试一次新窗口和几轮续聊。在系统日志的运行环境里，可用 `session_reuse` 确认 ACP 是否复用，`acp_first_text_ms` 是 ACP 等到首段正文的耗时，并非整条回复时间。
 

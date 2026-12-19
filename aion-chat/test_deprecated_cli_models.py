@@ -27,6 +27,11 @@ class DeprecatedCliModelTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(
             config.MODELS,
             {
+                "AGY ACP · Gemini Argon": {
+                    "provider": "antigravity_acp",
+                    "model": "gemini-4-argon",
+                    "vision": True,
+                },
                 "AGY · Gemini 4 Argon (Medium)": {
                     "provider": "antigravity_cli",
                     "model": "gemini-4-argon-medium",
@@ -48,7 +53,8 @@ class DeprecatedCliModelTests(unittest.IsolatedAsyncioTestCase):
         providers = {row["provider"] for row in rows}
         keys = {row["key"] for row in rows}
         self.assertNotIn("gemini_cli", providers)
-        self.assertIn("antigravity_cli", providers)
+        self.assertNotIn("antigravity_cli", providers)
+        self.assertIn("antigravity_acp", providers)
         self.assertNotIn("CLI-3.1pro", keys)
         self.assertNotIn("AGY-3.1pro", keys)
 
@@ -56,6 +62,11 @@ class DeprecatedCliModelTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(
             date_theater_routes.MODELS,
             {
+                "AGY ACP · Gemini Argon": {
+                    "provider": "antigravity_acp",
+                    "model": "gemini-4-argon",
+                    "vision": True,
+                },
                 "AGY · Gemini 4 Argon (Medium)": {
                     "provider": "antigravity_cli",
                     "model": "gemini-4-argon-medium",
@@ -74,7 +85,8 @@ class DeprecatedCliModelTests(unittest.IsolatedAsyncioTestCase):
         providers = {row["provider"] for row in rows}
         keys = {row["key"] for row in rows}
         self.assertNotIn("gemini_cli", providers)
-        self.assertIn("antigravity_cli", providers)
+        self.assertNotIn("antigravity_cli", providers)
+        self.assertIn("antigravity_acp", providers)
         self.assertNotIn("CLI-3.1pro", keys)
         self.assertNotIn("AGY-3.1pro", keys)
 
@@ -93,6 +105,7 @@ class DeprecatedCliModelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_ai_falls_back_instead_of_calling_gemini_cli(self):
         with (
+            patch("ai_providers.call_deepseek", new=fake_siliconflow),
             patch("ai_providers.call_siliconflow", new=fake_siliconflow),
             patch("ai_providers.call_gemini_cli", new=fake_gemini_cli),
         ):
