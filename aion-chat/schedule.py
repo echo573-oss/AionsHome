@@ -13,6 +13,7 @@ import aiosqlite
 from config import DB_PATH, DEFAULT_MODEL, load_worldbook, SETTINGS, resolve_model_transport_mode
 from database import get_db
 from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from db_connection import connect_db
 from ws import manager
 from system_logs import room_log_context
@@ -445,9 +446,10 @@ class ScheduleManager:
             ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
                       "content": ai_text, "created_at": now2, "attachments": music_atts,
                       "reasoning_content": reasoning_content}
+            ai_msg, next_chat = prepare_private_reply(ai_msg)
             event = await insert_private_message(db, ai_msg)
             await db.commit()
-        await manager.broadcast(event)
+        await manager.broadcast(event, next_chat=next_chat)
 
         from routes.files import export_conversation
         await export_conversation(conv_id)

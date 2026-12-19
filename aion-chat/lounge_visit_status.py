@@ -140,17 +140,16 @@ def _status_marker(attachments: list[dict], status_id: str) -> dict | None:
     )
 
 
-async def _commit_status(db, handle, action, message):
-    if handle.channel == "private":
-        from private_messages import private_event
-        event = await private_event(db, "msg_" + action, message)
-    else:
-        event = {"type": "chatroom_msg_" + action, "data": message}
+async def _commit_chatroom_status(db, action, message):
+    event = {"type": "chatroom_msg_" + action, "data": message}
     await db.commit()
     return event
 
 
 async def remove_status(db, handle: VisitStatusHandle) -> dict | None:
+    own_transaction = not db.in_transaction
+    if own_transaction:
+        await db.execute("BEGIN IMMEDIATE")
     table, scope_column, sender_column = _storage(handle.channel)
     cursor = await db.execute(
         f"SELECT attachments FROM {table} WHERE id=? AND {scope_column}=? AND {sender_column}='system'",
@@ -158,15 +157,25 @@ async def remove_status(db, handle: VisitStatusHandle) -> dict | None:
     )
     row = await cursor.fetchone()
     if not row or _status_marker(_parse_attachments(row[0]), handle.status_id) is None:
+        if own_transaction:
+            await db.rollback()
         return None
+    if handle.channel == "private":
+        from private_messages import delete_private_message
+        event = await delete_private_message(db, handle.scope_id, handle.message_id)
+        await db.commit()
+        return event
     await db.execute(
-        f"DELETE FROM {table} WHERE id=? AND {scope_column}=?",
+        "DELETE FROM chatroom_messages WHERE id=? AND room_id=?",
         (handle.message_id, handle.scope_id),
     )
-    return await _commit_status(db, handle, "deleted", {"id": handle.message_id, scope_column: handle.scope_id})
+    return await _commit_chatroom_status(db, "deleted", {"id": handle.message_id, scope_column: handle.scope_id})
 
 
 async def downgrade_status(db, handle: VisitStatusHandle) -> dict | None:
+    own_transaction = not db.in_transaction
+    if own_transaction:
+        await db.execute("BEGIN IMMEDIATE")
     table, scope_column, sender_column = _storage(handle.channel)
     cursor = await db.execute(
         f"SELECT content, created_at, attachments FROM {table} WHERE id=? AND {scope_column}=? AND {sender_column}='system'",
@@ -174,16 +183,25 @@ async def downgrade_status(db, handle: VisitStatusHandle) -> dict | None:
     )
     row = await cursor.fetchone()
     if not row:
+        if own_transaction:
+            await db.rollback()
         return None
     attachments = _parse_attachments(row[2])
     marker = _status_marker(attachments, handle.status_id)
     if marker is None or marker.get("state") != "active":
+        if own_transaction:
+            await db.rollback()
         return None
     marker["state"] = "interrupted"
     actor_name = _clean(marker.get("actor_name"), 80) or "AI"
     content = f"{actor_name} 的这次拜访中断了，可在串门记录中查看。"
+    if handle.channel == "private":
+        from private_messages import update_private_message
+        event = await update_private_message(db, handle.message_id, content=content, attachments=attachments)
+        await db.commit()
+        return event
     await db.execute(
-        f"UPDATE {table} SET content=?, attachments=? WHERE id=? AND {scope_column}=?",
+        "UPDATE chatroom_messages SET content=?, attachments=? WHERE id=? AND room_id=?",
         (
             content,
             json.dumps(attachments, ensure_ascii=False),
@@ -197,11 +215,8 @@ async def downgrade_status(db, handle: VisitStatusHandle) -> dict | None:
         "created_at": row[1],
         "attachments": attachments,
     }
-    if handle.channel == "private":
-        message.update({"conv_id": handle.scope_id, "role": "system"})
-    else:
-        message.update({"room_id": handle.scope_id, "sender": "system"})
-    return await _commit_status(db, handle, "updated", message)
+    message.update({"room_id": handle.scope_id, "sender": "system"})
+    return await _commit_chatroom_status(db, "updated", message)
 
 
 async def settle_status(db, handle, reported):

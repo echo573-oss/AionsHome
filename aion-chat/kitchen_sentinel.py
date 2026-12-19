@@ -273,32 +273,6 @@ async def _waiting_for_profile(db, job):
     return bool(row and (row['status']=='running' or (row['status']=='pending' and not row['error'])))
 
 
-async def _mark_message(job):
-    private = job['scope'] == 'private'
-    table = 'messages' if private else 'chatroom_messages'
-    async with kitchen.get_db() as db:
-        db.row_factory = aiosqlite.Row
-        row = await (await db.execute(f'SELECT * FROM {table} WHERE id=?', (job['message_id'],))).fetchone()
-        if not row:
-            return
-        message = dict(row)
-        attachments = json.loads(message.get('attachments') or '[]')
-        message['attachments'] = attachments
-        changed = not any(isinstance(a, dict) and a.get('type') == 'kitchen_updated' for a in attachments)
-        if changed:
-            attachments.append({'type': 'kitchen_updated'})
-            await db.execute(f'UPDATE {table} SET attachments=? WHERE id=?', (json.dumps(attachments, ensure_ascii=False), job['message_id']))
-        if private:
-            if not changed:
-                return
-            from private_messages import private_event
-            event = await private_event(db, 'msg_updated', message)
-        else:
-            event = {'type': 'chatroom_msg_updated', 'data': message}
-        await db.commit()
-    await _broadcast(event)
-
-
 async def run_pending_once():
     if not kitchen.enabled():
         return False
@@ -345,7 +319,9 @@ async def run_pending_once():
                             result = await kitchen.apply_changes(job['source_id'], changes, epoch=job['epoch'], source_ts=job['source_ts'])
                 if result is not None:
                     if result['updated']:
-                        await _mark_message(job)
+                        event = result.get('message_event')
+                        if event:
+                            await _broadcast(event)
                         await kitchen.notify()
                     if (await kitchen.state())['epoch'] != job['epoch']:
                         status = 'skipped'

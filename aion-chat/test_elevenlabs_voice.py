@@ -17,6 +17,7 @@ from websockets.frames import Close
 from websockets.http11 import Response
 import elevenlabs_tts as provider
 import expressive_voice as voice
+from test_expressive_voice_provider import save_voice_reply
 import tts
 from ws import ConnectionManager
 
@@ -384,7 +385,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         async with connect() as db:
             from database import ensure_sync_events
             await ensure_sync_events(db)
-            await db.execute('CREATE TABLE messages (id TEXT PRIMARY KEY, content TEXT, attachments TEXT)')
+            await db.execute('CREATE TABLE messages (id TEXT PRIMARY KEY, content TEXT, attachments TEXT, conv_id TEXT, role TEXT, created_at REAL)')
             await db.commit()
         self.db_patch = patch.object(voice, 'get_db', connect)
         self.db_patch.start()
@@ -411,15 +412,12 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
 
     async def message(self):
         data = {'id':'fixture', 'role':'assistant','content':'正文。【语音】【softly, with a smile】先歇一会儿。[/语音]', 'attachments':[]}
-        async with self.connect() as db:
-            await db.execute('INSERT INTO messages VALUES (?,?,?)', (data['id'], data['content'], '[]'))
-            await db.commit()
-        return {'type':'msg_created', 'data':data}
+        return {"type": "msg_created", "data": data}
 
     async def test_disabled_still_removes_directive_but_does_not_schedule(self):
         event = await self.message()
         with patch.object(voice, 'enabled', return_value=False), patch.object(voice, 'spawn_generation_task') as spawn:
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             voice.start_message(event, AsyncMock())
         self.assertEqual(event['data']['content'], '正文。')
         self.assertEqual(event['data']['attachments'][0]['status'], 'unavailable')
@@ -428,7 +426,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_passive_has_replay_attachment_no_autoplay_and_no_duplicate_charge(self):
         event = await self.message(); manager = AsyncMock()
         with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, return_value=b'mp3') as synth:
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             await voice._produce(('messages','aion'), event['data'], manager, False)
             await voice._produce(('messages','aion'), event['data'], manager, False)
         synth.assert_awaited_once_with('[softly, with a smile]先歇一会儿。', 'fixture', model='eleven_v4_turbo')
@@ -463,7 +461,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduled_wakeup_opts_into_autoplay_without_chat_generation(self):
         event = await self.message(); manager = AsyncMock()
         with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'):
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             voice.start_message(event, manager, autoplay=True)
             await voice._tasks[event['data']['id']]
         self.assertEqual([c.args[0]['type'] for c in manager.send_tts_event.call_args_list], ['tts_chunk', 'tts_done'])
@@ -483,7 +481,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
             yield b'last'
         self.stream.side_effect = chunks
         with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'):
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             run = asyncio.create_task(voice._produce(('messages', 'aion'), event['data'], manager, True))
             try:
                 await asyncio.wait_for(announced.wait(), 2)
@@ -504,7 +502,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         event = await self.message(); manager = AsyncMock()
         streamer = tts.TTSStreamer('fixture', 'edge:fixture', cache_dir=Path(self.tmp.name))
         with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, return_value=b'mp3'):
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             task = asyncio.create_task(voice._produce(('messages','aion'), event['data'], manager, True))
             for _ in range(100):
                 if manager.broadcast.await_count:
@@ -520,7 +518,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         event = await self.message(); manager = AsyncMock()
         streamer = tts.TTSStreamer('fixture', 'edge:fixture', cache_dir=Path(self.tmp.name))
         with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, return_value=b'mp3'):
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             task = asyncio.create_task(voice._produce(('messages','aion'), event['data'], manager, True))
             for _ in range(100):
                 if manager.broadcast.await_count:
@@ -565,18 +563,15 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
         event = await self.message()
         manager = AsyncMock()
         with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, side_effect=provider.ElevenLabsError('ElevenLabs HTTP 429，请检查 Key、额度和音色权限')):
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             await voice._produce(('messages', 'aion'), event['data'], manager, False)
         clip = event['data']['attachments'][0]
         self.assertEqual(clip['status'], 'failed')
         self.assertEqual(clip['error'], 'ElevenLabs HTTP 429，请检查 Key、额度和音色权限')
 
-        async with self.connect() as db:
-            await db.execute('INSERT INTO messages VALUES (?,?,?)', ('fixture2', '正文。【语音】再试一次。[/语音]', '[]'))
-            await db.commit()
         event2 = {'type': 'msg_created', 'data': {'id': 'fixture2', 'role': 'assistant', 'content': '正文。【语音】再试一次。[/语音]', 'attachments': []}}
         with patch.object(voice, 'enabled', return_value=True), patch.object(voice, 'get_key', return_value='fixture'), patch.object(provider, 'voice_for', return_value='fixture'), patch.object(provider, 'request_audio', new_callable=AsyncMock, side_effect=RuntimeError('internal boom')):
-            await voice.prepare_message(event2)
+            await save_voice_reply(self.connect, event2)
             await voice._produce(('messages', 'aion'), event2['data'], manager, False)
         clip2 = event2['data']['attachments'][0]
         self.assertEqual(clip2['status'], 'failed')
@@ -585,8 +580,6 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_expressive_voice_regenerates_failed_private_and_chatroom_clips(self):
         from routes import settings
         async with self.connect() as db:
-            await db.execute('ALTER TABLE messages ADD COLUMN conv_id TEXT')
-            await db.execute('ALTER TABLE messages ADD COLUMN role TEXT')
             await db.execute(
                 'INSERT INTO messages (id, conv_id, role, content, attachments) VALUES (?,?,?,?,?)',
                 ('retry-priv', 'conv-1', 'assistant', '晚安。', json.dumps([{
@@ -656,8 +649,6 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_expressive_voice_rejects_ready_working_invalid_and_missing_clips(self):
         from routes import settings
         async with self.connect() as db:
-            await db.execute('ALTER TABLE messages ADD COLUMN conv_id TEXT')
-            await db.execute('ALTER TABLE messages ADD COLUMN role TEXT')
             rows = [
                 ('m-ready', 'conv-1', 'assistant', '好', [{'type': 'expressive_voice', 'status': 'ready', 'text': '好', 'url': '/api/tts/audio/m-ready_expressive'}]),
                 ('m-working', 'conv-1', 'assistant', '好', [{'type': 'expressive_voice', 'status': 'working', 'text': '好'}]),

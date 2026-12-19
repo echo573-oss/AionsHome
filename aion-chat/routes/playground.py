@@ -20,6 +20,7 @@ from context_blocks import (
 )
 from database import get_db
 from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from ws import manager
 from local_http import require_local_request
 from mcp_client import mcp_manager
@@ -458,9 +459,10 @@ async def _insert_system_message(conv_id: str, server_name: str, brief: str):
     async with get_db() as db:
         msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant",
                "content": content, "created_at": now, "attachments": []}
+        msg, next_chat = prepare_private_reply(msg)
         event = await insert_private_message(db, msg, touch=False)
         await db.commit()
-    await manager.broadcast(event)
+    await manager.broadcast(event, next_chat=next_chat)
 
 
 # ── 获取模型配置 ──

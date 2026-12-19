@@ -252,16 +252,23 @@ class GenerationControlTests(unittest.IsolatedAsyncioTestCase):
                     CREATE TABLE messages (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, created_at REAL, attachments TEXT);
                     INSERT INTO messages VALUES ('saved', 'conv', 'assistant', 'already saved', 1, '[]');
                 ''')
+                from database import ensure_sync_events
+                await ensure_sync_events(connection)
             scope = Generation('private', 'conv', 'save-test')
             scope.partials = {
                 'partial': {'id': 'partial', 'sender': 'assistant', 'content': '收到啦。[TOY:unfinished'},
                 'saved': {'id': 'saved', 'sender': 'assistant', 'content': 'stale partial'},
                 'empty': {'id': 'empty', 'sender': 'assistant', 'content': ''},
             }
-            with patch.object(cancelled_reply, 'get_db', db), patch('ws.manager.broadcast', AsyncMock()) as broadcast:
+            from test_private_sync import FrameSink
+            sink = FrameSink()
+            with patch.object(cancelled_reply, 'get_db', db), patch('ws.manager.active', [sink]):
                 messages = await cancelled_reply.save_cancelled_replies(scope, lambda text: text)
             self.assertEqual([m['content'] for m in messages], ['收到啦。', 'already saved'])
-            self.assertEqual(broadcast.await_args.args[0]['type'], 'generation_stopped')
+            self.assertEqual([frame['type'] for frame in sink.frames], ['generation_stopped'])
+            async with db() as connection:
+                events = await (await connection.execute("SELECT entity_id,event_type FROM sync_events")).fetchall()
+                self.assertEqual(events, [('partial', 'msg_created')])
             await cancel_generation('private', 'conv', 'save-test')
 
     async def test_cancellable_chat_endpoints_do_not_autoplay_expressive_voice(self):

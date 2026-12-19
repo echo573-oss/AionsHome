@@ -7,6 +7,7 @@ from collections import OrderedDict
 import contextlib
 import hashlib
 import weakref
+from uuid import uuid4
 import json, time, struct, math, asyncio, re, os
 from datetime import datetime, timedelta
 
@@ -148,6 +149,57 @@ def _source_ids_for_memory(mem: dict) -> list[str]:
 
 SUMMARY_MEMORY_TYPES = {"digest", "seeky_digest", "seeky_compressed", "daily"}
 LONG_TERM_MEMORY_TYPE = "important"
+
+
+async def insert_private_memory_records(
+    db, conv_id, user_msg_id, ai_msg_id, reply_ts, records,
+    *, cover: bool = True, source_label: str | None = None,
+):
+    if not records:
+        return []
+
+    sources = [source_label or f"private:{ai_msg_id}"]
+    start_ts = reply_ts
+    if user_msg_id:
+        cursor = await db.execute(
+            "SELECT created_at FROM messages WHERE id=? AND conv_id=? AND role='user'",
+            (user_msg_id, conv_id),
+        )
+        user_row = await cursor.fetchone()
+        if user_row:
+            sources.insert(0, f"private:{user_msg_id}")
+            start_ts = min(user_row[0], reply_ts)
+
+    source_json = json.dumps(sources)
+    saved = []
+    for kind, content, vector in records:
+        mem_id = f"mem_{uuid4().hex}"
+        # 主库用 type 表示分类；显式录入不再一律当「长期重要」。
+        mem_type = {"daily": "daily", "long_term": "important", "friend": "friend"}.get(
+            kind, "daily",
+        )
+        await db.execute(
+            "INSERT INTO memories (id, content, type, created_at, source_conv, embedding, keywords, "
+            "importance, source_start_ts, source_end_ts, unresolved, source_msg_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (mem_id, content, mem_type, reply_ts, conv_id, _pack_embedding(vector) if vector else None,
+             "", 0.5, start_ts, reply_ts, 0, source_json),
+        )
+        saved.append({
+            "id": mem_id, "content": content, "type": mem_type, "created_at": reply_ts,
+            "keywords": "", "importance": 0.5, "source_start_ts": start_ts,
+            "source_end_ts": reply_ts, "source_msg_id": source_json,
+            "memory_kind": memory_kind_for_type(mem_type),
+            "memory_kind_label": memory_kind_label(mem_type),
+        })
+        # 登记这轮消息已被覆盖，digest 再次取数时跳过，避免同一段对话被记两遍。
+        # 听歌在场记忆是额外一层，不把整轮对话标成已覆盖。
+        if not cover:
+            continue
+        await mark_covered(
+            db, OWNER_MAIN, sources, memory_id=mem_id, origin="explicit", now=reply_ts,
+        )
+    return saved
 
 
 def memory_kind_for_type(memory_type: str) -> str:

@@ -16,6 +16,7 @@ from config import (
 )
 from database import get_db
 from ws import manager
+from sync_log import append_sync_event, attach_sync_seq
 
 router = APIRouter()
 
@@ -287,6 +288,11 @@ async def save_chat_file(conv_id: str, body: FileContent):
                 "INSERT INTO messages (id, conv_id, role, content, created_at) VALUES (?,?,?,?,?)",
                 (msg_id, conv_id, m["role"], m["content"], m["created_at"])
             )
+        # 整窗替换只要求各端按既有 file_synced 重新取页，不把历史当作新消息。
+        changed = {"type": "conv_updated", "data": {"id": conv_id, "title": title, "model": model}}
+        refresh = {"type": "file_synced", "data": {"conv_id": conv_id}}
+        changed = attach_sync_seq(changed, await append_sync_event(db, changed))
+        refresh = attach_sync_seq(refresh, await append_sync_event(db, refresh))
         idx = load_file_index()
         fp = _chat_file_path(idx.get(conv_id))
         occupied = {name.casefold() for cid, name in idx.items() if cid != conv_id and isinstance(name, str)}
@@ -300,8 +306,8 @@ async def save_chat_file(conv_id: str, body: FileContent):
         await db.commit()
 
     window_toc.cancel_scope_runtime("private", conv_id)
-    await manager.broadcast({"type": "conv_updated", "data": {"id": conv_id, "title": title, "model": model}})
-    await manager.broadcast({"type": "file_synced", "data": {"conv_id": conv_id}})
+    await manager.broadcast(changed)
+    await manager.broadcast(refresh)
     if toc_changed:
         await window_toc.notify_toc_updated("private", conv_id)
     return {"ok": True}

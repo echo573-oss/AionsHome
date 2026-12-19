@@ -79,6 +79,13 @@ async def ensure_coverage_schema(db) -> None:
     )
 
 
+def _known_owner(owner_id: str) -> bool:
+    # 旧表归属仍是 main/second。宿主显式指定的居民使用独立命名空间，不映射到主库。
+    return owner_id in (OWNER_MAIN, OWNER_SECOND) or (
+        isinstance(owner_id, str) and re.fullmatch(r"resident:[a-z][a-z0-9_-]{0,63}", owner_id) is not None
+    )
+
+
 async def mark_covered(
     db,
     owner_id: str,
@@ -93,7 +100,7 @@ async def mark_covered(
     显式写入与 digest 共用同一张表：digest 写入的每条记忆也会登记它的来源，
     这样显式写入可以反过来避开 digest 已经记过的内容。
     """
-    if owner_id not in {OWNER_MAIN, OWNER_SECOND}:
+    if not _known_owner(owner_id):
         return 0
     ids = normalize_source_ids(message_ids)
     if not ids:
@@ -116,7 +123,7 @@ async def mark_covered(
 
 async def covered_message_ids(db, owner_id: str, message_ids) -> set[str]:
     """查出给定消息中已被覆盖的那些。表不存在时返回空集合（fail-open）。"""
-    if owner_id not in {OWNER_MAIN, OWNER_SECOND}:
+    if not _known_owner(owner_id):
         return set()
     ids = normalize_source_ids(message_ids)
     if not ids:

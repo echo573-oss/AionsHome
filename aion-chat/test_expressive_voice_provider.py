@@ -12,6 +12,15 @@ import tts
 from routes import settings
 
 
+async def save_voice_reply(connect, event):
+    from private_reply import prepare_private_reply
+    from private_messages import insert_private_message
+    data, _ = prepare_private_reply(dict(event["data"], conv_id="test", created_at=1))
+    async with connect() as db:
+        event.update(await insert_private_message(db, data, touch=False))
+        await db.commit()
+
+
 class DirectiveTranslationTests(unittest.TestCase):
     def test_known_tags_become_minimax_round_bracket_labels(self):
         text, emotion = voice.translate_minimax_directives(
@@ -138,7 +147,7 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
         async with connect() as db:
             from database import ensure_sync_events
             await ensure_sync_events(db)
-            await db.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, content TEXT, attachments TEXT)")
+            await db.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, content TEXT, attachments TEXT, conv_id TEXT, role TEXT, created_at REAL)")
             await db.commit()
         self.db_patch = patch.object(voice, "get_db", connect)
         self.db_patch.start()
@@ -155,9 +164,6 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
     async def _message(self, script):
         data = {"id": "fixture", "role": "assistant",
                 "content": f"正文。【语音】{script}【/语音】", "attachments": []}
-        async with self.connect() as db:
-            await db.execute("INSERT INTO messages VALUES (?,?,?)", (data["id"], data["content"], "[]"))
-            await db.commit()
         return {"type": "msg_created", "data": data}
 
     async def test_minimax_line_translates_directives_before_synthesis(self):
@@ -170,7 +176,7 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.8-hd"}), \
              patch.object(tts, "_request_minimax_tts_audio", new_callable=AsyncMock,
                           return_value=b"mp3") as synth:
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             self.assertEqual(event["data"]["attachments"][0]["status"], "pending")
             await voice._produce(("messages", "aion"), event["data"], manager, False)
 
@@ -193,7 +199,7 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.6-hd"}), \
              patch.object(tts, "_request_minimax_tts_audio", new_callable=AsyncMock,
                           return_value=b"mp3") as synth:
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             await voice._produce(("messages", "aion"), event["data"], AsyncMock(), False)
 
         self.assertEqual(synth.await_args.args[0], "晚安。")
@@ -208,7 +214,7 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.dict(tts.SETTINGS, {"minimax_tts_model": "speech-2.8-hd"}), \
              patch.object(tts, "_request_minimax_tts_audio", new_callable=AsyncMock,
                           return_value=b"mp3") as synth:
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             await voice._produce(("messages", "aion"), event["data"], AsyncMock(), False)
 
         self.assertIsNone(synth.await_args.kwargs["emotion"])
@@ -219,7 +225,7 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.object(voice, "get_key", return_value=""), \
              patch.dict(voice.SETTINGS, {"expressive_voice_provider": "minimax",
                                          "minimax_aion_voice_id": "male-qn-qingse"}):
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
         attachment = event["data"]["attachments"][0]
         self.assertEqual(attachment["status"], "unavailable")
         self.assertIn("MiniMax", attachment["error"])
@@ -233,7 +239,7 @@ class MiniMaxRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.object(voice.elevenlabs_tts, "model_for", return_value="eleven_v4") as model_for, \
              patch.object(voice.elevenlabs_tts, "request_audio", new_callable=AsyncMock,
                           return_value=b"mp3") as synth:
-            await voice.prepare_message(event)
+            await save_voice_reply(self.connect, event)
             await voice._produce(("messages", "aion"), event["data"], AsyncMock(), False)
 
         model_for.assert_called_with(expressive=True)

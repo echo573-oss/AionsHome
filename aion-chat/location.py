@@ -15,6 +15,7 @@ from config import (
 )
 from database import get_db
 from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from ws import manager
 from system_logs import room_log_context
 
@@ -1586,9 +1587,10 @@ async def _call_core_location(
                 "content": full_text, "created_at": now2, "attachments": [],
                 "reasoning_content": reasoning_content,
             }
+            core_msg, next_chat = prepare_private_reply(core_msg)
             event = await insert_private_message(db, core_msg)
             await db.commit()
-        await manager.broadcast(event)
+        await manager.broadcast(event, next_chat=next_chat)
 
         from routes.files import export_conversation
         await export_conversation(conv_id)

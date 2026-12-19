@@ -6,7 +6,7 @@
 3. 第 3 人格接入（身份、语音路由、记忆覆盖隔离）与核心无外围循环依赖验收标准。
 """
 import ast
-import importlib
+import asyncio
 import json
 import re
 import tempfile
@@ -19,34 +19,25 @@ import database
 import expressive_voice
 import memory_coverage
 import private_messages
+import private_reply
+import ws
+from test_private_sync import FrameSink
 from routes import sync as sync_routes
 
 
 # 第一阶段审定基线：允许存量直接写 messages SQL 的非测试文件集合（只减不增）。
 _AUDITED_PHASE1_MESSAGES_SQL_FILES = frozenset({
-    "autonomy_state.py",
-    "billiards/reports.py",
-    "camera.py",
-    "cancelled_reply.py",
-    "compositions.py",
-    "date_theater.py",
-    "expressive_voice.py",
-    "game_invites.py",
-    "homecoming/return_importer.py",
-    "kitchen.py",
-    "kitchen_sentinel.py",
-    "location.py",
-    "lounge_visit_status.py",
-    "monthly_chat_archive.py",
-    "private_messages.py",
-    "proactive_companionship.py",
-    "routes/chat.py",
-    "routes/files.py",
-    "routes/web_cards.py",
-    "rps.py",
-    "svakom_ai.py",
-    "taobao_notifications.py",
-    "wish_pool.py",
+    "private_messages.py",  # 普通创建/修改/删除的唯一事务入口
+    # 专用 SQL，已同事务登记事件：稳定 ID、冲突更新、归巢批次或跨域写入。
+    "billiards/reports.py", "compositions.py", "date_theater.py", "game_invites.py",
+    "homecoming/return_importer.py", "svakom_ai.py", "taobao_notifications.py",
+    "cancelled_reply.py",  # 补读中断片段，在线只发 generation_stopped
+    "routes/files.py",  # 整窗替换只重取，不逐条通知
+    # 非用户可见的内部状态，不当作新消息投递。
+    "camera.py", "location.py",  # cam_trigger
+    "expressive_voice.py",  # 领取合成任务，终态走统一更新
+    "rps.py",  # 启动时升级历史附件标记
+    "monthly_chat_archive.py",  # 离线改归属；未支持在线增量重放
 })
 
 # 独立卫星库也存在同名 messages 表，不计入主库私聊消息表。
@@ -78,6 +69,14 @@ def _find_direct_messages_sql_files(root: Path) -> set[str]:
             node.value for node in ast.walk(tree)
             if isinstance(node, ast.Constant) and isinstance(node.value, str)
         ]
+        # _produce 的表名是调用方传入；working 是防止重复合成的内部领取状态。
+        if rel == "expressive_voice.py" and any(
+            isinstance(f, ast.AsyncFunctionDef) and f.name == "_produce" and
+            any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _DYNAMIC_SQL_PREFIX.search(n.value)
+                for n in ast.walk(f))
+            for f in tree.body
+        ):
+            found.add(rel)
         if any(_STATIC_MESSAGES_SQL.search(text) for text in constants):
             found.add(rel)
             continue
@@ -115,11 +114,14 @@ class PrivateSyncEvolutionStressTests(unittest.IsolatedAsyncioTestCase):
         self.tmp_root = Path(tmp.name).resolve()
         self.db_path = self.tmp_root / "evolution.db"
         for item in (
+            patch.object(config, "DATA_DIR", self.tmp_root),
             patch.object(config, "DB_PATH", self.db_path),
             patch.object(database, "DB_PATH", self.db_path),
         ):
             item.start()
             self.addCleanup(item.stop)
+        assert Path(config.DATA_DIR).resolve() == self.tmp_root
+        assert Path(database.DB_PATH).resolve().is_relative_to(self.tmp_root)
         assert Path(config.DB_PATH).resolve().is_relative_to(self.tmp_root)
         await database.init_db()
 
@@ -155,6 +157,14 @@ class PrivateSyncEvolutionStressTests(unittest.IsolatedAsyncioTestCase):
             "id": "m_stale", "conv_id": "c1", "role": "assistant",
             "content": "late stale reply", "created_at": 10.0, "attachments": [],
         })
+        async with self.connect() as db:
+            await db.execute("UPDATE generation_leases SET status='stopped'")
+            await db.commit()
+        self.assertEqual(await commit_with_cas("c1", "gen_active", {}), (False, None))
+        async with self.connect() as db:
+            self.assertEqual(await (await db.execute("SELECT count(*) FROM messages")).fetchone(), (0,))
+            await db.execute("UPDATE generation_leases SET status='running'")
+            await db.commit()
         ok_fresh, ev_fresh = await commit_with_cas("c1", "gen_active", {
             "id": "m_fresh", "conv_id": "c1", "role": "assistant",
             "content": "fresh reply", "created_at": 11.0, "attachments": [],
@@ -204,11 +214,7 @@ class PrivateSyncEvolutionStressTests(unittest.IsolatedAsyncioTestCase):
         with patch("config.load_worldbook", return_value={"ai_name": "Aion"}), \
              patch.object(expressive_voice, "enabled", return_value=True), \
              patch.object(expressive_voice, "ready", return_value=True) as ready_mock:
-            try:
-                private_reply = importlib.import_module("private_reply")
-                prepared, next_chat = private_reply.prepare_private_reply(raw_msg)
-            except ModuleNotFoundError:
-                prepared, next_chat = raw_msg, None
+            prepared, next_chat = private_reply.prepare_private_reply(raw_msg)
 
             async with self.connect() as db:
                 event = await private_messages.insert_private_message(db, prepared)
@@ -216,7 +222,10 @@ class PrivateSyncEvolutionStressTests(unittest.IsolatedAsyncioTestCase):
                 covered = await memory_coverage.mark_covered(
                     db, "resident:lumina", refs, memory_id="mem_lumina_1", now=100.0,
                 )
+                self.assertEqual((await sync_routes.sync_changes(after=0, limit=5))["events"], [])
                 await db.commit()
+                for owner in ("second", "resident:other"):
+                    self.assertEqual(await memory_coverage.covered_message_ids(db, owner, refs), set())
                 main_cov = await memory_coverage.covered_message_ids(db, memory_coverage.OWNER_MAIN, refs)
                 lumina_cov = await memory_coverage.covered_message_ids(db, "resident:lumina", refs)
 
@@ -227,6 +236,23 @@ class PrivateSyncEvolutionStressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(covered, 1)
         self.assertEqual(main_cov, set())
         self.assertEqual(lumina_cov, {"private:m_lumina_1"})
+
+        sink = FrameSink()
+        with (patch.object(ws.manager, "active", [sink]),
+              patch("ws._offer_wechat_mode_event"), patch("sentinel_dispatch.observe_message_event"),
+              patch.object(expressive_voice, "_produce") as synth):
+            await ws.manager.broadcast(event)
+            await asyncio.sleep(0)
+            synth.assert_awaited_once()
+            self.assertEqual(synth.await_args.args[0], ("messages", "lumina"))
+        replay, = (await sync_routes.sync_changes(after=0, limit=10))["events"]
+        frame, = sink.frames
+        self.assertEqual(frame["data"], replay["data"])
+        self.assertEqual(frame["data"], event["data"])
+        self.assertNotIn("NEXT_CHAT", frame["data"]["content"])
+        async with self.connect() as db:
+            row = await (await db.execute("SELECT content,attachments FROM messages WHERE id='m_lumina_1'")).fetchone()
+            self.assertEqual((row[0], json.loads(row[1])), (frame["data"]["content"], frame["data"]["attachments"]))
 
 
 class PrivateSyncArchitectureBoundaries(unittest.TestCase):
@@ -253,6 +279,21 @@ class PrivateSyncArchitectureBoundaries(unittest.TestCase):
         periphery = {"expressive_voice", "proactive_companionship", "autonomy_state", "memory", "memory_coverage"}
         self.assertEqual(imported & periphery, set())
         self.assertNotIn("_next_chat_minutes", source)
+        # 同时检查 import、函数内懒导入和下层依赖，防止把环转移到中间模块。
+        for module, allowed in {
+            "private_messages": {"json", "sync_log"},
+            "sync_log": {"json", "copy", "time", "typing", "autonomy_markup"},
+            "autonomy_markup": {"json", "re"},
+        }.items():
+            with self.subTest(module=module):
+                tree = ast.parse((root / f"{module}.py").read_text("utf-8"))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        self.assertTrue(all(alias.name in allowed for alias in node.names))
+                    if isinstance(node, ast.ImportFrom):
+                        self.assertIn(node.module, allowed)
+                        self.assertEqual(node.level, 0)
+
 
 
 if __name__ == "__main__":

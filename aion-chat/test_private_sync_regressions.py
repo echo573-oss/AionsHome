@@ -15,6 +15,13 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastapi import FastAPI
 
+import autonomy
+import cancelled_reply
+import wish_pool
+from generation_control import Generation
+from routes import files
+from test_private_sync import FrameSink
+
 import chat_svg_attachments
 import config
 import database
@@ -38,7 +45,13 @@ class _IsolatedPrivateSyncCase(unittest.IsolatedAsyncioTestCase):
         self.uploads_dir = self.tmp_root / "uploads"
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
 
+        self.socket = FrameSink()
         for item in (
+            patch.object(ws.manager, "active", [self.socket]),
+            patch("ws._offer_wechat_mode_event"),
+            patch("sentinel_dispatch.observe_message_event"),
+            patch("proactive_companionship.DB_PATH", self.db_path),
+            patch.object(config, "DATA_DIR", self.tmp_root),
             patch.object(config, "DB_PATH", self.db_path),
             patch.object(database, "DB_PATH", self.db_path),
             patch.object(config, "UPLOADS_DIR", self.uploads_dir),
@@ -46,6 +59,7 @@ class _IsolatedPrivateSyncCase(unittest.IsolatedAsyncioTestCase):
             item.start()
             self.addCleanup(item.stop)
 
+        assert Path(config.DATA_DIR).resolve() == self.tmp_root
         assert Path(config.DB_PATH).resolve().is_relative_to(self.tmp_root)
         assert Path(database.DB_PATH).resolve().is_relative_to(self.tmp_root)
         await database.init_db()
@@ -81,25 +95,14 @@ class PrivateSyncBugRegressions(_IsolatedPrivateSyncCase):
             )
             await db.commit()
 
-        sent_frames = []
+        sent_frames = self.socket.frames
 
-        class _SpyWS:
-            headers = {"origin": "http://localhost:8080"}
-
-            async def send_text(self, text):
-                sent_frames.append(json.loads(text))
-
-        spy = _SpyWS()
-        ws.manager.active.append(spy)
-        self.addCleanup(ws.manager.disconnect, spy)
-
-        with patch("ws._offer_wechat_mode_event"), patch("sentinel_dispatch.observe_message_event"):
-            result = await web_card_routes.change_card(
-                "private",
-                "msg_wc",
-                card["id"],
-                web_card_routes.CardChange(revision=1, title="星星灯"),
-            )
+        result = await web_card_routes.change_card(
+            "private",
+            "msg_wc",
+            card["id"],
+            web_card_routes.CardChange(revision=1, title="星星灯"),
+        )
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["card"]["title"], "星星灯")
@@ -121,23 +124,32 @@ class PrivateSyncBugRegressions(_IsolatedPrivateSyncCase):
         self.assertEqual(msg_frames[0]["data"]["content"], "看动画")
         self.assertEqual(msg_frames[0]["data"]["attachments"][0]["title"], "星星灯")
 
-    async def test_kitchen_sentinel_private_update_emits_sync_event_and_broadcast(self):
-        sent_frames = []
+        self.assertEqual(msg_frames[0]["data"], payload)
+        self.assertEqual(payload["created_at"], 2.0)
+        app = FastAPI()
+        app.include_router(web_card_routes.router)
+        url = f"/api/web-cards/private/msg_wc/{card['id']}"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            conflict = await client.post(url, json={"revision": 1, "title": "旧编辑"})
+            self.assertEqual(conflict.status_code, 409)
+            await self.reject_updates()
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "sync fault"):
+                await client.post(url, json={"revision": 2, "title": "不能落盘"})
+        stored, = await self.rows("SELECT attachments FROM messages WHERE id='msg_wc'")
+        self.assertEqual(json.loads(stored[0]), payload["attachments"])
+        self.assertEqual(len(await self.rows("SELECT seq FROM sync_events")), 1)
+        self.assertEqual(len([f for f in sent_frames if f["type"] == "msg_updated"]), 1)
 
-        class _SpyWS:
-            headers = {"origin": "http://localhost:8080"}
+    async def reject_updates(self):
+        async with self.connect() as db:
+            await db.execute("""CREATE TRIGGER reject_updates BEFORE INSERT ON sync_events
+                                WHEN NEW.event_type='msg_updated'
+                                BEGIN SELECT RAISE(ABORT,'sync fault'); END""")
+            await db.commit()
 
-            async def send_text(self, text):
-                sent_frames.append(json.loads(text))
-
-        spy = _SpyWS()
-        ws.manager.active.append(spy)
-        self.addCleanup(ws.manager.disconnect, spy)
-
+    async def run_kitchen(self):
         with patch.object(kitchen, "get_db", side_effect=self.connect), \
-             patch.object(kitchen, "enabled", return_value=True), \
-             patch("ws._offer_wechat_mode_event"), \
-             patch("sentinel_dispatch.observe_message_event"):
+             patch.object(kitchen, "enabled", return_value=True):
             await kitchen.ensure_schema()
             async with self.connect() as db:
                 await db.execute("UPDATE kitchen_state SET enabled=1, activated_at=0 WHERE id=1")
@@ -166,6 +178,9 @@ class PrivateSyncBugRegressions(_IsolatedPrivateSyncCase):
             ), patch.object(kitchen, "notify", AsyncMock()):
                 await kitchen_sentinel.run_pending_once()
 
+    async def test_kitchen_sentinel_private_update_emits_sync_event_and_broadcast(self):
+        sent_frames = self.socket.frames
+        await self.run_kitchen()
         atts = json.loads((await self.rows("SELECT attachments FROM messages WHERE id='m_k1'"))[0][0])
         self.assertTrue(any(a.get("type") == "kitchen_updated" for a in atts))
 
@@ -181,6 +196,22 @@ class PrivateSyncBugRegressions(_IsolatedPrivateSyncCase):
         self.assertEqual(len(live_updates), 1)
         self.assertEqual(live_updates[0]["sync_seq"], seq)
 
+        self.assertEqual(live_updates[0]["data"], json.loads(raw_payload))
+        self.assertEqual(live_updates[0]["data"]["content"], "刚买了两根黄瓜")
+        self.assertEqual(live_updates[0]["data"]["attachments"], atts)
+        self.assertEqual(sum(a.get("type") == "kitchen_updated" for a in atts), 1)
+
+    async def test_kitchen_sync_failure_rolls_back_inventory_marker_and_receipt(self):
+        await self.reject_updates()
+        await self.run_kitchen()
+        self.assertEqual(await self.rows("SELECT status FROM kitchen_jobs"), [("failed",)])
+        self.assertEqual(await self.rows("SELECT * FROM kitchen_events"), [])
+        self.assertEqual(await self.rows("SELECT * FROM sync_events"), [])
+        self.assertEqual(await self.rows("SELECT attachments FROM messages WHERE id='m_k1'"), [("[]",)])
+        with patch.object(kitchen, "get_db", side_effect=self.connect):
+            self.assertEqual((await kitchen.snapshot())["items"], [])
+        self.assertFalse(any(f["type"] == "msg_updated" for f in self.socket.frames))
+
     async def test_stopped_chat_reply_sse_queue_matches_persisted_clean_content(self):
         async with self.connect() as db:
             await db.execute(
@@ -189,23 +220,94 @@ class PrivateSyncBugRegressions(_IsolatedPrivateSyncCase):
             await db.commit()
 
         queue = asyncio.Queue()
-        live = AsyncMock()
-        with patch.object(chat_routes.manager, "broadcast", live):
-            await chat_routes._save_stopped_chat_reply(
-                "c1",
-                "m_stop",
-                "hi [NEXT_CHAT:9] <autonomy_state>{}</autonomy_state>",
-                StreamSafetyResult(committed_text="hi", stop_reason="timeout", notice="已停止"),
-                queue,
-            )
+        await chat_routes._save_stopped_chat_reply(
+            "c1",
+            "m_stop",
+            "hi [NEXT_CHAT:9] <autonomy_state>{}</autonomy_state>",
+            StreamSafetyResult(committed_text="hi", stop_reason="timeout", notice="已停止"),
+            queue,
+        )
 
         sse_item = await queue.get()
-        ws_event = live.call_args.args[0]
+        ws_event, = [f for f in self.socket.frames if f["type"] == "msg_created"]
+        replay, = (await sync_routes.sync_changes(after=0, limit=10))["events"]
+        self.assertEqual(sse_item["message"], ws_event["data"])
+        self.assertEqual(replay["data"], ws_event["data"])
         db_content = (await self.rows("SELECT content FROM messages WHERE id='m_stop'"))[0][0]
         self.assertEqual(ws_event["data"]["content"], db_content)
         self.assertEqual(sse_item["message"]["content"], db_content)
         self.assertNotIn("NEXT_CHAT", sse_item["message"]["content"])
         self.assertNotIn("autonomy_state", sse_item["message"]["content"])
+
+    async def test_autonomy_returns_and_speaks_the_committed_reply(self):
+        async with self.connect() as db:
+            await db.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES('desk','t',1,1)")
+            await db.commit()
+        with (patch.object(autonomy, "_latest_conversation", return_value=("desk", "test")),
+              patch.object(ws.manager, "any_tts_enabled", return_value=True),
+              patch.object(ws.manager, "get_tts_voice", return_value="voice"),
+              patch.object(autonomy, "synthesize_message_tts_later") as tts,
+              patch.object(files, "export_conversation")):
+            result = await autonomy._save_aion_private_message("hi [NEXT_CHAT:9] <autonomy_state>{}</autonomy_state>")
+        self.assertEqual(result["content"], "hi")
+        tts.assert_called_once()
+        self.assertEqual(tts.call_args.args[1], result["content"])
+        self.assertEqual(result, (await sync_routes.sync_changes(after=0, limit=1))["events"][0]["data"])
+        frame, = [f for f in self.socket.frames if f["type"] == "msg_created"]
+        self.assertEqual(result, frame["data"])
+        self.assertEqual(await self.rows("SELECT content FROM messages"), [("hi",)])
+
+    async def test_cancelled_reply_replays_once_but_only_stops_live(self):
+        async with self.connect() as db:
+            await db.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES('desk','t',1,1)")
+            await db.commit()
+        scope = Generation("private", "desk", "partial")
+        scope.partials = {"r": {"id": "r", "content": "收到啦。[TOY:unfinished"}}
+        for _ in range(2):
+            await cancelled_reply.save_cancelled_replies(scope, chat_routes._visible_ai_text)
+        self.assertEqual([f["type"] for f in self.socket.frames], ["generation_stopped"] * 2)
+        replay, = (await sync_routes.sync_changes(after=0, limit=5))["events"]
+        self.assertEqual(replay["type"], "msg_created")
+        self.assertTrue(replay["data"]["interrupted"])
+        self.assertEqual(replay["data"]["content"], "收到啦。")
+        self.assertEqual(replay["data"], self.socket.frames[0]["data"]["messages"][0])
+
+    async def test_file_replace_replays_refresh_not_historical_notifications(self):
+        async with self.connect() as db:
+            await db.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES('desk','t',1,1)")
+            await db.execute("INSERT INTO messages(id,conv_id,role,content,created_at) VALUES('m','desk','user','old',2)")
+            await db.commit()
+        body = files.FileContent(content="### 你 · 2026-11-18 12:34:56\n改后的消息\n")
+        with (patch.object(files, "CHATS_DIR", self.tmp_root),
+              patch.object(config, "INDEX_PATH", self.tmp_root / "_index.json"),
+              patch.object(files, "load_worldbook", return_value={"user_name": "你", "ai_name": "AI"})):
+            await files.save_chat_file("desk", body)
+        events = (await sync_routes.sync_changes(after=0, limit=10))["events"]
+        self.assertEqual([e["type"] for e in events], ["conv_updated", "file_synced"])
+        self.assertEqual(events[-1]["data"], {"conv_id": "desk"})
+        self.assertEqual([f["sync_seq"] for f in self.socket.frames if "sync_seq" in f], [1, 2])
+        self.assertEqual(await self.rows("SELECT content FROM messages"), [("改后的消息",)])
+
+    async def test_wish_card_replays_full_message_once_and_rolls_back(self):
+        attachments = [{"type": "wish_fulfillment", "wish_id": "wish", "status": "active"}, "/uploads/keep.jpg"]
+        async with self.connect() as db:
+            await db.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES('desk','t',1,1)")
+            await db.execute("INSERT INTO messages(id,conv_id,role,content,created_at,attachments) "
+                             "VALUES('w','desk','assistant','wish text',2,?)", (json.dumps(attachments),))
+            await db.commit()
+        for _ in range(2):
+            await wish_pool._sync_wish_card_status("wish", "fulfilled")
+        await self.reject_updates()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "sync fault"):
+            await wish_pool._sync_wish_card_status("wish", "released")
+        event, = (await sync_routes.sync_changes(after=0, limit=10))["events"]
+        frame, = self.socket.frames
+        self.assertEqual(event["type"], "msg_updated")
+        self.assertEqual(event["data"], frame["data"])
+        self.assertEqual(event["data"]["content"], "wish text")
+        attachments[0]["status"] = "fulfilled"
+        self.assertEqual(event["data"]["attachments"], attachments)
+        self.assertEqual(json.loads((await self.rows("SELECT attachments FROM messages"))[0][0]), attachments)
 
 
 class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
@@ -229,13 +331,11 @@ class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
             )
             await db.commit()
 
-        live = AsyncMock()
-        with patch.object(chat_routes.manager, "broadcast", live), \
-             patch("window_toc.apply_messages_changed_in_tx", AsyncMock(return_value=False)):
+        with patch("window_toc.apply_messages_changed_in_tx", AsyncMock(return_value=False)):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "del fail"):
                 await chat_routes.delete_message("m_del")
 
-        live.assert_not_called()
+        self.assertEqual(self.socket.frames, [])
         self.assertEqual(await self.rows("SELECT id FROM messages WHERE id='m_del'"), [("m_del",)])
         self.assertEqual(await self.rows("SELECT id FROM memories WHERE id='mem1'"), [("mem1",)])
         self.assertEqual(await self.rows("SELECT count(*) FROM sync_events"), [(1,)])
@@ -254,16 +354,14 @@ class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
             )
             await db.commit()
 
-        live = AsyncMock()
-        with patch.object(chat_routes.manager, "broadcast", live), \
-             patch.object(chat_routes, "record_aion_private_active", AsyncMock()), \
+        with patch.object(chat_routes, "record_aion_private_active", AsyncMock()), \
              patch.object(chat_routes, "_with_link_previews", AsyncMock(return_value=[])), \
              patch.object(chat_routes, "fill_shared_preview", AsyncMock(return_value=[])), \
              patch.object(rps, "_names", return_value={"aion": "A", "user": "U"}):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "user sync fail"):
                 await chat_routes.send_message("c1", chat_routes.MsgCreate(content="play rps", rps_round_id="r1"))
 
-        live.assert_not_called()
+        self.assertEqual(self.socket.frames, [])
         self.assertEqual(await self.rows("SELECT status FROM rps_rounds WHERE id='r1'"), [("draft",)])
         self.assertEqual(await self.rows("SELECT id FROM messages"), [])
         self.assertEqual(await self.rows("SELECT * FROM message_ingress_dedupe"), [])
@@ -282,18 +380,19 @@ class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
             )
             await db.commit()
 
-        live = AsyncMock(side_effect=ConnectionError("stop_after_commit"))
-        with patch.object(chat_routes.manager, "broadcast", live), \
+        # 真正通过 WS 校验和发送后，在后置播放入口注入中断，避免继续进入模型。
+        with patch("expressive_voice.start_message", side_effect=ConnectionError("stop_after_commit")), \
              patch.object(chat_routes, "record_aion_private_active", AsyncMock()), \
              patch.object(chat_routes, "_with_link_previews", AsyncMock(return_value=[])), \
              patch.object(chat_routes, "fill_shared_preview", AsyncMock(return_value=[])):
             results = await asyncio.gather(
-                chat_routes.send_message("c1", chat_routes.MsgCreate(content="race_msg")),
-                chat_routes.send_message("c1", chat_routes.MsgCreate(content="race_msg")),
+                *(chat_routes.send_message("c1", chat_routes.MsgCreate(content="race_msg")) for _ in range(12)),
                 return_exceptions=True,
             )
 
         self.assertTrue(all(isinstance(r, ConnectionError) for r in results), results)
+        self.assertEqual(len(self.socket.frames), 12)
+        self.assertCountEqual([f["sync_seq"] for f in self.socket.frames], [1] + [None] * 11)
         self.assertEqual(await self.rows("SELECT count(*) FROM messages"), [(1,)])
         self.assertEqual(await self.rows("SELECT count(*) FROM sync_events"), [(1,)])
 
@@ -317,8 +416,7 @@ class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
                 })
                 await db.commit()
 
-        with patch.object(chat_routes.manager, "broadcast", AsyncMock()), \
-             patch.object(chat_routes, "export_conversation", AsyncMock()), \
+        with patch.object(chat_routes, "export_conversation", AsyncMock()), \
              patch("window_toc.apply_messages_changed_in_tx", AsyncMock(return_value=False)), \
              patch("post_sentinel.prune_sources", AsyncMock()):
             tasks = [insert_worker(i) for i in range(8)]
@@ -357,6 +455,7 @@ class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
         }
         seqs = [r[0] for r in await self.rows("SELECT seq FROM sync_events ORDER BY seq")]
         self.assertEqual(replayed, db_state)
+        self.assertEqual(len([f for f in self.socket.frames if f["type"].startswith("msg_")]), 4)
         self.assertEqual(seqs, list(range(1, len(seqs) + 1)))
 
     async def test_ws_partial_client_failure_evicts_broken_and_matches_replay(self):
@@ -398,7 +497,6 @@ class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
         mgr.active.extend([broken, healthy])
         with patch("ws._offer_wechat_mode_event"), \
              patch("sentinel_dispatch.observe_message_event"), \
-             patch("proactive_companionship.connect_db", side_effect=self.connect), \
              patch("proactive_companionship.is_proactive_enabled", return_value=False):
             if len(commit_result) > 2:
                 await mgr.broadcast(event, next_chat=next_chat)
@@ -428,8 +526,7 @@ class PrivateSyncFaultInjectionTests(_IsolatedPrivateSyncCase):
             )
             await db.commit()
 
-        with patch.object(chat_routes.manager, "broadcast", AsyncMock()), \
-             patch.object(chat_routes, "export_conversation", AsyncMock()), \
+        with patch.object(chat_routes, "export_conversation", AsyncMock()), \
              patch("window_toc.apply_messages_changed_in_tx", AsyncMock(return_value=False)):
             await chat_routes.update_message("old_m", chat_routes.MsgUpdate(content="legacy edited"))
             await chat_routes._commit_private_reply("old_c", "u0", "new_m", "plain text", [], "", [])

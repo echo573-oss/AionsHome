@@ -91,7 +91,10 @@ def normalize_status(status: str) -> str:
 async def _sync_wish_card_status(wish_id: str, status: str) -> None:
     if status not in VALID_STATUSES:
         return
+    from private_messages import update_private_message
+    events = []
     async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         for table in ("messages", "chatroom_messages"):
             cur = await db.execute(
                 f"SELECT id, attachments FROM {table} WHERE attachments LIKE ?",
@@ -112,15 +115,22 @@ async def _sync_wish_card_status(wish_id: str, status: str) -> None:
                         isinstance(item, dict)
                         and item.get("type") == "wish_fulfillment"
                         and item.get("wish_id") == wish_id
+                        and item.get("status") != status
                     ):
                         item["status"] = status
                         changed = True
-                if changed:
+                if not changed:
+                    continue
+                if table == "messages":
+                    events.append(await update_private_message(db, msg_id, attachments=attachments))
+                else:
                     await db.execute(
-                        f"UPDATE {table} SET attachments=? WHERE id=?",
+                        "UPDATE chatroom_messages SET attachments=? WHERE id=?",
                         (json.dumps(attachments, ensure_ascii=False), msg_id),
                     )
         await db.commit()
+    for event in events:
+        await manager.broadcast(event)
 
 
 def normalize_visibility(visibility: str) -> str:

@@ -18,16 +18,31 @@ from private_messages import insert_private_message
 from routes import chat, sync
 
 
+class FrameSink:
+    """只替代客户端连接；服务端事务和 WS 管线照常运行。"""
+    headers = {"origin": "http://localhost:8080"}
+
+    def __init__(self):
+        self.frames = []
+
+    async def send_text(self, text):
+        self.frames.append(json.loads(text))
+
+
 class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "synthetic.db"
-        self.live = AsyncMock()
+        self.socket = FrameSink()
+        self.frames = self.socket.frames
         for item in (patch.object(chat, "get_db", self.db),
                      patch.object(sync, "get_db", self.db),
                      patch.object(rps, "get_db", self.db),
-                     patch.object(chat.manager, "broadcast", self.live),
+                     patch.object(chat.manager, "active", [self.socket]),
+                     patch("ws._offer_wechat_mode_event"),
+                     patch("sentinel_dispatch.observe_message_event"),
+                     patch("proactive_companionship.connect_db", lambda path: self.db()),
                      patch.object(chat, "export_conversation", AsyncMock()),
                      patch.object(chat, "record_aion_private_active", AsyncMock()),
                      patch.object(chat, "_with_link_previews", AsyncMock(return_value=[])),
@@ -37,6 +52,7 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(item.stop)
         async with self.db() as db:
             await db.executescript("""
+                CREATE TABLE schedules(id,type,trigger_at,content,created_at,status,origin,origin_room_id);
                 CREATE TABLE conversations(id TEXT PRIMARY KEY, updated_at REAL);
                 INSERT INTO conversations VALUES ('desk',0);
                 CREATE TABLE messages(id TEXT PRIMARY KEY,conv_id TEXT,role TEXT,content TEXT,
@@ -68,30 +84,29 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def send_until_broadcast(self, **kwargs):
         # 在首个实时投递点模拟掉线，不继续进入模型/工具流程。
-        self.live.side_effect = ConnectionError("offline")
-        with self.assertRaises(ConnectionError):
-            await chat.send_message("desk", chat.MsgCreate(content="example", **kwargs))
-        self.live.side_effect = None
+        with patch("expressive_voice.start_message", side_effect=ConnectionError("offline")):
+            with self.assertRaises(ConnectionError):
+                await chat.send_message("desk", chat.MsgCreate(content="example", **kwargs))
 
     async def test_user_rollback_includes_dedupe_and_timestamp(self):
         await self.break_event("msg_created")
         with self.assertRaisesRegex(sqlite3.IntegrityError, "sync failed"):
             await chat.send_message("desk", chat.MsgCreate(content="example"))
-        self.live.assert_not_called()
+        self.assertEqual(self.frames, [])
         for table in ("messages", "sync_events", "message_ingress_dedupe"):
             self.assertEqual(await self.rows(f"SELECT * FROM {table}"), [])
         self.assertEqual(await self.rows("SELECT updated_at FROM conversations"), [(0,)])
 
     async def test_post_commit_disconnect_replay_and_duplicate(self):
         await self.send_until_broadcast()
-        event = self.live.call_args.args[0]
+        event = self.frames[-1]
         page = await sync.sync_changes(after=0, limit=1)
         self.assertEqual(page["events"], [{**event, "created_at": page["events"][0]["created_at"]}])
         self.assertEqual(event["sync_seq"], 1)
         response = await chat.send_message("desk", chat.MsgCreate(content="example"))
         self.assertEqual(response.media_type, "text/event-stream")
-        self.assertTrue(self.live.call_args.args[0]["data"]["duplicate"])
-        self.assertIsNone(self.live.call_args.args[0]["sync_seq"])
+        self.assertTrue(self.frames[-1]["data"]["duplicate"])
+        self.assertIsNone(self.frames[-1]["sync_seq"])
         self.assertEqual((await sync.sync_changes(after=1, limit=1))["events"], [])
         self.assertEqual(await self.rows("SELECT id FROM messages"), [(event["data"]["id"],)])
 
@@ -119,23 +134,21 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
                 await chat._commit_private_reply("desk", "u", "r", "reply", [], "", [])
         for table in ("messages", "sync_events", "memories"):
             self.assertEqual(await self.rows(f"SELECT * FROM {table}"), [])
-        self.live.assert_not_called()
+        self.assertEqual(self.frames, [])
 
     async def test_live_voice_projection_matches_replay_no_second_write(self):
         raw = "hello [NEXT_CHAT:7] <autonomy_state>{}</autonomy_state>"
         with patch("expressive_voice.enabled", return_value=False):
-            event, _ = await chat._commit_private_reply(
+            event, _, next_chat = await chat._commit_private_reply(
                 "desk", "u", "r", raw + " [语音|方向=自然|内容=hello]", [], "reason", [])
         manager = ws.ConnectionManager()
-        manager.active.append(object())
-        sent = AsyncMock()
-        with (patch.object(manager, "_send_with_timeout", sent),
-              patch("sync_events.persist_sync_event", AsyncMock()) as second,
+        manager.active.append(self.socket)
+        with (patch("sync_events.persist_sync_event", wraps=sync_events.persist_sync_event) as second,
               patch("proactive_companionship.connect_db", side_effect=RuntimeError("offline")),
               patch("ws._offer_wechat_mode_event"), patch("sentinel_dispatch.observe_message_event")):
-            await manager.broadcast(event)
+            await manager.broadcast(event, next_chat=next_chat)
         second.assert_not_awaited()
-        live = json.loads(sent.call_args.args[1])
+        live, = self.frames
         replay, = (await sync.sync_changes(after=0, limit=10))["events"]
         self.assertEqual(live["data"], replay["data"])
         self.assertEqual(live["sync_seq"], replay["sync_seq"])
@@ -159,8 +172,9 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["type"] for e in replay],
                          ["msg_created", "msg_updated", "msg_updated", "msg_updated", "msg_deleted"])
         self.assertEqual([e["sync_seq"] for e in replay], list(range(1, 6)))
-        for call, event in zip(self.live.call_args_list, replay, strict=True):
-            self.assertEqual(call.args[0], {k: v for k, v in event.items() if k != "created_at"})
+        messages = [f for f in self.frames if f["type"].startswith("msg_")]
+        for frame, event in zip(messages, replay, strict=True):
+            self.assertEqual(frame, {k: v for k, v in event.items() if k != "created_at"})
         self.assertEqual(replay[2]["data"]["starred"], 1)
         self.assertEqual(replay[3]["data"]["ai_feedback_rating"], "like")
 
@@ -168,14 +182,14 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.send_until_broadcast()
         uid, stamp = (await self.rows("SELECT id,created_at FROM messages"))[0]
         await chat._save_private_message("desk", "r", "assistant", "reply", stamp+1)
-        self.live.reset_mock()
+        self.frames.clear()
         await self.break_event("msg_deleted")
         with self.assertRaisesRegex(sqlite3.IntegrityError, "sync failed"):
             await chat.edit_resend_message(uid, chat.MsgEditResend(content="changed"))
         self.assertEqual(await self.rows("SELECT content FROM messages ORDER BY created_at"),
                          [("example",), ("reply",)])
         self.assertEqual(await self.rows("SELECT count(*) FROM sync_events"), [(2,)])
-        self.live.assert_not_called()
+        self.assertEqual(self.frames, [])
 
     async def test_ignore_trigger_cannot_reuse_a_stale_cursor(self):
         async with self.db() as db:
@@ -184,7 +198,7 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
             await db.commit()
         with self.assertRaisesRegex(RuntimeError, "游标"):
             await chat._save_private_message("desk", "r", "assistant", "reply", 1)
-        self.live.assert_not_called()
+        self.assertEqual(self.frames, [])
         self.assertEqual(await self.rows("SELECT * FROM messages"), [])
 
     async def test_ignored_insert_cannot_create_a_phantom_replay(self):
@@ -193,12 +207,12 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
                                 BEGIN SELECT RAISE(IGNORE); END""")
         with self.assertRaisesRegex(RuntimeError, "未写入"):
             await chat._save_private_message("desk", "r", "assistant", "reply", 1)
-        self.live.assert_not_called()
+        self.assertEqual(self.frames, [])
         self.assertEqual(await self.rows("SELECT * FROM sync_events"), [])
 
     async def test_broadcast_refuses_private_write_without_cursor(self):
         event = {"type": "msg_created", "data": {"id": "bare"}}
-        with patch("sync_events.persist_sync_event", AsyncMock()) as persist:
+        with patch("sync_events.persist_sync_event", wraps=sync_events.persist_sync_event) as persist:
             with self.assertRaisesRegex(ValueError, "事务"):
                 await ws.ConnectionManager().broadcast(event)
             with self.assertRaisesRegex(ValueError, "事务"):
@@ -207,15 +221,15 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_clients_retry_one_turn(self):
         # 两请求并发；在收到消息后的首个广播处停止，不触发模型。
-        self.live.side_effect = ConnectionError("offline")
+        self.enterContext(patch("expressive_voice.start_message", side_effect=ConnectionError("offline")))
         results = await asyncio.gather(*[
             chat.send_message("desk", chat.MsgCreate(content="same")) for _ in range(2)
         ], return_exceptions=True)
         self.assertTrue(all(isinstance(exc, ConnectionError) for exc in results), results)
         self.assertEqual(await self.rows("SELECT count(*) FROM messages"), [(1,)])
         self.assertEqual(await self.rows("SELECT count(*) FROM sync_events"), [(1,)])
-        self.assertEqual(self.live.call_count, 2)
-        self.assertCountEqual([c.args[0]["sync_seq"] for c in self.live.call_args_list], [1, None])
+        self.assertEqual(len(self.frames), 2)
+        self.assertCountEqual([c["sync_seq"] for c in self.frames], [1, None])
 
     async def test_reconnect_http_contract_after_live_failure(self):
         import httpx
@@ -235,10 +249,7 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(page["events"][0]["sync_seq"], 2)
 
     async def test_live_timer_is_not_part_of_replay_or_a_second_content_write(self):
-        async with self.db() as db:
-            await db.execute("""CREATE TABLE schedules(id,type,trigger_at,content,created_at,status,
-                                origin,origin_room_id)""")
-        event, _ = await chat._commit_private_reply("desk", "u", "r", "text [NEXT_CHAT:7]", [], "", [])
+        event, _, next_chat = await chat._commit_private_reply("desk", "u", "r", "text [NEXT_CHAT:7]", [], "", [])
         self.assertEqual(await self.rows("SELECT attachments FROM messages"), [("",)])
         self.assertEqual(event["data"]["attachments"], [])
         await chat.update_message("r", chat.MsgUpdate(content="edited"))
@@ -247,7 +258,7 @@ class PrivateSyncTests(unittest.IsolatedAsyncioTestCase):
               patch("proactive_companionship.is_proactive_enabled", return_value=True),
               patch("proactive_companionship.proactive_status_event", AsyncMock(return_value={"type": "status"})),
               patch("ws._offer_wechat_mode_event"), patch("sentinel_dispatch.observe_message_event")):
-            await manager.broadcast(event)
+            await manager.broadcast(event, next_chat=next_chat)
         self.assertEqual(await self.rows("SELECT content FROM messages"), [("edited",)])
         self.assertEqual(await self.rows("SELECT count(*) FROM schedules"), [(1,)])
         page = await sync.sync_changes(after=0, limit=5)

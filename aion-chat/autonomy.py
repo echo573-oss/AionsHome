@@ -15,6 +15,7 @@ from config import DEFAULT_MODEL, SETTINGS, load_worldbook, save_settings
 from context_builder import fetch_merged_timeline, render_merged_timeline
 from database import get_db
 from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from link_preview import build_link_preview_attachments, strip_urls_for_message
 from lounge_friends import LoungeFriend, redact_visitor_key
 from lounge_visit_reporting import publish_outbound_report
@@ -987,15 +988,17 @@ async def _save_aion_private_message(
         sender="aion", source_msg_id=msg_id,
     )
     async with get_db() as db:
-        await check_wake_delivery(db, lock_for_write=True)
         msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant", "content": content, "created_at": now, "attachments": att_list}
+        msg, next_chat = prepare_private_reply(msg)
+        await check_wake_delivery(db, lock_for_write=True)
         event = await insert_private_message(db, msg)
         await db.commit()
-    await manager.broadcast(event)
+    msg = event["data"]
+    await manager.broadcast(event, next_chat=next_chat)
     if auto_tts and manager.any_tts_enabled():
         voice = manager.get_tts_voice()
         if voice:
-            synthesize_message_tts_later(msg_id, content, voice, manager)
+            synthesize_message_tts_later(msg_id, msg["content"], voice, manager)
     try:
         from routes.files import export_conversation
         await export_conversation(conv_id)

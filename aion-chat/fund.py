@@ -20,6 +20,7 @@ from config import (
 )
 from database import get_db
 from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from db_connection import connect_db
 from ws import manager
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
@@ -414,9 +415,10 @@ async def run_fund_analysis(manual: bool = False):
     async with get_db() as db:
         ai_msg = {"id": ai_msg_id, "conv_id": conv_id, "role": "assistant",
                   "content": full_text, "created_at": now2, "attachments": []}
+        ai_msg, next_chat = prepare_private_reply(ai_msg)
         event = await insert_private_message(db, ai_msg)
         await db.commit()
-    await manager.broadcast(event)
+    await manager.broadcast(event, next_chat=next_chat)
 
     if fund_tts:
         try:

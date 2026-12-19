@@ -110,23 +110,22 @@ class ProactiveCompanionshipTests(unittest.IsolatedAsyncioTestCase):
         await self._seed_timer("aion", "old-a")
         await self._seed_timer("connor", "old-c")
         created_at = 1_800_000_000.0
+        from private_reply import prepare_private_reply
+        message, delay = prepare_private_reply({
+            "id": "a1", "conv_id": "conv", "role": "assistant",
+            "content": "我过会儿再来[NEXT_CHAT:7]", "created_at": created_at,
+        })
+        self.assertEqual(delay, 7)
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
                 "INSERT INTO messages (id,conv_id,role,content,created_at) VALUES (?,?,?,?,?)",
-                ("a1", "conv", "assistant", "我过会儿再来[NEXT_CHAT:7]", created_at),
+                ("a1", "conv", "assistant", message["content"], created_at),
             )
             await db.commit()
 
-        event, changed = await pc.process_visible_message_event({
-            "type": "msg_created",
-            "data": {
-                "id": "a1",
-                "conv_id": "conv",
-                "role": "assistant",
-                "content": "我过会儿再来[NEXT_CHAT:7]",
-                "created_at": created_at,
-            },
-        })
+        event, changed = await pc.process_visible_message_event(
+            {"type": "msg_created", "data": message}, next_chat=delay,
+        )
 
         self.assertTrue(changed)
         self.assertEqual(event["data"]["content"], "我过会儿再来")

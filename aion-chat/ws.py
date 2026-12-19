@@ -58,7 +58,7 @@ def _with_notification_sender(event: dict) -> dict:
         if data.get("role") == "assistant":
             sender_name = data.get("sender_name") if event.get("sync_seq") else None
             sender_name = sender_name or private_ai_name()
-            data["sender"] = sender_name
+            data.setdefault("sender", sender_name)
             data["sender_name"] = sender_name
         return enriched
 
@@ -395,7 +395,7 @@ class ConnectionManager:
             self._tts_message_clients.pop(msg_id, None)
         log.debug("TTS event dropped because no playable client is active: %s", data.get("type"))
 
-    async def broadcast(self, data: dict, exclude: WebSocket = None, *, expressive_autoplay: bool = False):
+    async def broadcast(self, data: dict, exclude: WebSocket = None, *, expressive_autoplay: bool = False, next_chat: int | None = None):
         if data.get("type") == "debug" and not data["data"].get("provider"):
             try:
                 from system_logs import enrich_debug
@@ -407,10 +407,6 @@ class ConnectionManager:
         # Diagnostics must also arrive after a generation has been stopped.
         if data.get("type") != "system_log":
             data = generation_event(data)
-        next_chat = data.get("_next_chat_minutes")
-        if next_chat is not None:
-            data = dict(data)
-            del data["_next_chat_minutes"]
         from expressive_voice import prepare_message, start_message
         await prepare_message(data)
         proactive_changed = False

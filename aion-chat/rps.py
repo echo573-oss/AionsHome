@@ -245,8 +245,15 @@ async def attach_to_message(scope, source_id, message, round_id=''):
         attachments = json.loads(saved['attachments'] or '[]')
         message = {**message, 'attachments': attachments}
         row, invitation = await prepare_invitation(db, scope, source_id, message, round_id)
-        await db.execute(f'UPDATE {table} SET attachments=? WHERE id=?', (json.dumps(attachments, ensure_ascii=False), message['id']))
+        if scope == 'private':
+            from private_messages import update_private_message
+            updated = await update_private_message(db, message['id'], attachments=attachments)
+        else:
+            await db.execute('UPDATE chatroom_messages SET attachments=? WHERE id=?',
+                             (json.dumps(attachments, ensure_ascii=False), message['id']))
         await db.commit()
+    if scope == 'private':
+        await manager.broadcast(updated)
     if invitation:
         await publish_round(row, invitation)
     return message, row['actor']

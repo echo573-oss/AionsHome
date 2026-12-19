@@ -16,6 +16,7 @@ from config import (
 )
 from database import get_db
 from private_messages import insert_private_message
+from private_reply import prepare_private_reply
 from ws import manager
 from system_logs import room_log_context
 from ai_providers import stream_ai, CLI_STATUS_PREFIX
@@ -2140,9 +2141,10 @@ class CameraMonitor:
                 core_msg = {"id": core_msg_id, "conv_id": conv_id, "role": "assistant",
                             "content": full_text, "created_at": now2, "attachments": [],
                             "reasoning_content": reasoning_content}
+                core_msg, next_chat = prepare_private_reply(core_msg)
                 event = await insert_private_message(db, core_msg)
                 await db.commit()
-            await manager.broadcast(event)
+            await manager.broadcast(event, next_chat=next_chat)
 
             # 延迟导入避免循环
             from routes.files import export_conversation
@@ -2738,9 +2740,10 @@ async def perform_cam_check(conv_id: str, model_key: str):
         ai_msg = {"id": msg_id, "conv_id": conv_id, "role": "assistant",
                   "content": full_text, "created_at": now, "attachments": [],
                   "reasoning_content": reasoning_content}
+        ai_msg, next_chat = prepare_private_reply(ai_msg)
         event = await insert_private_message(db, ai_msg)
         await db.commit()
-    await manager.broadcast(event)
+    await manager.broadcast(event, next_chat=next_chat)
     await _broadcast_trigger_debug(
         msg_id=msg_id,
         model_key=model_key,
