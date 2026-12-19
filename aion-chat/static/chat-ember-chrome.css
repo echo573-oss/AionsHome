@@ -181,23 +181,29 @@ body.letter .ember-pure-restore-zone {
 }
 .ember-header-popover .ember-menu-row,
 .ember-header-popover .ember-menu-btn,
+.ember-header-popover .ember-menu-slot > button,
 .ember-header-popover .header-actions > button {
-  width: 100%;
-  min-height: 40px;
-  height: auto;
-  padding: 8px 11px;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  min-height: 40px !important;
+  height: auto !important;
+  margin: 0 !important;
+  padding: 9px 12px !important;
   border: 0 !important;
   border-radius: 8px !important;
   background: transparent !important;
   box-shadow: none !important;
   color: inherit !important;
-  font-size: 13px;
-  font-weight: 400;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  text-align: left;
+  font-size: 14px !important;
+  font-weight: 400 !important;
+  line-height: 1.4 !important;
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  text-align: left !important;
   cursor: pointer;
   touch-action: manipulation;
   transition: background 0.16s ease;
@@ -208,33 +214,42 @@ body.letter .ember-pure-restore-zone {
 }
 .ember-header-popover .ember-menu-row:hover,
 .ember-header-popover .ember-menu-btn:hover,
+.ember-header-popover .ember-menu-slot > button:hover,
 .ember-header-popover .header-actions > button:hover {
   background: rgba(226, 182, 134, 0.13) !important;
 }
 body[data-theme="light"] .ember-header-popover .ember-menu-row:hover,
 body[data-theme="light"] .ember-header-popover .ember-menu-btn:hover,
+body[data-theme="light"] .ember-header-popover .ember-menu-slot > button:hover,
 body[data-theme="light"] .ember-header-popover .header-actions > button:hover {
   background: rgba(154, 112, 74, 0.10) !important;
 }
+/* 去掉收纳菜单里的仪表盘与齿轮小图标，改用纯净左对齐文字 */
 .ember-header-popover :is(.chat-quota-trigger, .config-btn, .room-settings-btn) {
   flex: none !important;
-  width: 100% !important;
   justify-content: flex-start !important;
+  font-size: 0 !important;
+}
+.ember-header-popover .chat-quota-trigger svg {
+  display: none !important;
 }
 .ember-header-popover .chat-quota-trigger::after {
   content: "账号额度";
-  font-size: 13px;
-  margin-left: 8px;
+  font-size: 14px;
+  line-height: 1.4;
+  margin-left: 0;
 }
 .ember-header-popover .config-btn::after {
   content: "聊天设置";
-  font-size: 13px;
-  margin-left: 8px;
+  font-size: 14px;
+  line-height: 1.4;
+  margin-left: 0;
 }
 .ember-header-popover .room-settings-btn::after {
   content: "聊天室设置";
-  font-size: 13px;
-  margin-left: 8px;
+  font-size: 14px;
+  line-height: 1.4;
+  margin-left: 0;
 }
 .ember-header-popover .tts-toggle {
   width: auto !important;
