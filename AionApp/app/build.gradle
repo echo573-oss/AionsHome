@@ -36,6 +36,13 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
+
+    packaging {
+        jniLibs {
+            // AGP 8.2.2 未压缩 .so 按 4KB 对齐，Android 15+ 16KB 检查会弹窗；改为压缩安装解压可同时通过校验并缩小包体。
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {
